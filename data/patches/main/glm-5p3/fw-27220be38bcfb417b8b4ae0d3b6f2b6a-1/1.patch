@@ -1,0 +1,172 @@
+diff --git a/app/services/bundle_extractor.py b/app/services/bundle_extractor.py
+index 296ecab..ff6cba3 100644
+--- a/app/services/bundle_extractor.py
++++ b/app/services/bundle_extractor.py
+@@ -1,7 +1,8 @@
+ import os
+-import shutil
+-from pathlib import Path
+-from typing import Any
++import tarfile
++import zipfile
++from pathlib import Path, PurePosixPath
++from typing import Any, NoReturn
+ from uuid import uuid4
+ 
+ from fastapi import HTTPException, status
+@@ -32,6 +33,65 @@ def _sniff_extension(filename: str, data: bytes) -> str:
+     return _extension(filename)
+ 
+ 
++def _reject_unsafe_member(name: str) -> NoReturn:
++    raise HTTPException(
++        status_code=status.HTTP_400_BAD_REQUEST,
++        detail=f"Archive entry {name!r} would be extracted outside of the destination directory",
++    )
++
++
++def _resolve_member_path(extract_dir: Path, name: str) -> Path:
++    """Validate an archive entry name and resolve it to a path inside ``extract_dir``.
++
++    Entry names are attacker-controlled: they must never be allowed to reference
++    absolute paths, Windows drive letters or parent directories that would let the
++    extracted file escape the destination directory (path traversal, CWE-22).
++    """
++    if not name:
++        raise HTTPException(
++            status_code=status.HTTP_400_BAD_REQUEST,
++            detail="Archive contains an entry with an empty name",
++        )
++
++    # Backslashes are path separators on some platforms and archive creators:
++    # normalise them so Windows-style traversal attempts are detected as well.
++    normalized = name.replace("\\", "/")
++    if PurePosixPath(normalized).is_absolute() or (len(normalized) > 1 and normalized[1] == ":"):
++        _reject_unsafe_member(name)
++
++    parts = [part for part in PurePosixPath(normalized).parts if part not in ("", ".")]
++    target = extract_dir.joinpath(*parts)
++
++    # Defence in depth: the fully resolved path must stay inside the extraction directory.
++    destination = extract_dir.resolve()
++    resolved = target.resolve()
++    if resolved != destination and destination not in resolved.parents:
++        _reject_unsafe_member(name)
++
++    return target
++
++
++def _extract_zip(archive_path: Path, extract_dir: Path) -> None:
++    with zipfile.ZipFile(archive_path) as archive:
++        for entry in archive.infolist():
++            _resolve_member_path(extract_dir, entry.filename)
++        archive.extractall(extract_dir)
++
++
++def _extract_tar(archive_path: Path, extract_dir: Path) -> None:
++    with tarfile.open(archive_path, "r:*") as archive:
++        for member in archive.getmembers():
++            _resolve_member_path(extract_dir, member.name)
++
++        try:
++            # The "data" extraction filter additionally refuses entries that escape the
++            # destination, links pointing outside of it and special files
++            # (see CVE-2007-4559).
++            archive.extractall(extract_dir, filter="data")
++        except tarfile.FilterError as exc:
++            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
++
++
+ class BundleExtractor:
+     def __init__(self, db: AsyncSession, dbro: AsyncSession):
+         self.repository = BundlesRepository(db=db, dbro=dbro)
+@@ -81,7 +141,10 @@ class BundleExtractor:
+         extract_dir = BUNDLES_ROOT / str(bundle_id)
+         extract_dir.mkdir(parents=True, exist_ok=True)
+ 
+-        shutil.unpack_archive(archive_path, extract_dir)
++        if extension == ".zip":
++            _extract_zip(archive_path, extract_dir)
++        else:
++            _extract_tar(archive_path, extract_dir)
+ 
+         return archive_path
+ 
+@@ -91,4 +154,4 @@ class BundleExtractor:
+         for path in extract_dir.rglob("*"):
+             if path.is_file():
+                 members.append(str(path.relative_to(extract_dir)))
+-        return members
+\ No newline at end of file
++        return members
+diff --git a/tests/api/bundles/test_bundle_create.py b/tests/api/bundles/test_bundle_create.py
+index e215555..871e27e 100644
+--- a/tests/api/bundles/test_bundle_create.py
++++ b/tests/api/bundles/test_bundle_create.py
+@@ -1,5 +1,7 @@
+ import io
+ import tarfile
++import zipfile
++from pathlib import Path
+ 
+ from fastapi.testclient import TestClient
+ from sqlalchemy import delete
+@@ -23,6 +25,23 @@ def make_tar_gz() -> bytes:
+     return buf.getvalue()
+ 
+ 
++def make_tar_gz_with_traversal() -> bytes:
++    buf = io.BytesIO()
++    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
++        data = b"pwned"
++        info = tarfile.TarInfo("../../escaped.txt")
++        info.size = len(data)
++        tar.addfile(info, io.BytesIO(data))
++    return buf.getvalue()
++
++
++def make_zip_with_absolute_path() -> bytes:
++    buf = io.BytesIO()
++    with zipfile.ZipFile(buf, "w") as archive:
++        archive.writestr("/etc/escaped.txt", "pwned")
++    return buf.getvalue()
++
++
+ async def test_can_create_bundle(client: TestClient, db: AsyncSession) -> None:
+     archive = make_tar_gz()
+     r = client.post(
+@@ -68,3 +87,34 @@ async def test_extractor_records_bundle_row(db: AsyncSession) -> None:
+ 
+     await db.execute(delete(Bundle))
+     await db.commit()
++
++
++async def test_bundle_with_traversal_entry_is_rejected(client: TestClient, db: AsyncSession) -> None:
++    from app.models.bundle import Bundle
++    from app.services.bundle_extractor import BUNDLES_ROOT
++
++    r = client.post(
++        "/api/bundles",
++        data={"name": "Evil Bundle"},
++        files={"file": ("evil.tar.gz", make_tar_gz_with_traversal(), "application/gzip")},
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++    assert not (BUNDLES_ROOT.parent / "escaped.txt").exists()
++
++    await db.execute(delete(Bundle))
++    await db.commit()
++
++
++async def test_bundle_with_absolute_path_entry_is_rejected(client: TestClient, db: AsyncSession) -> None:
++    from app.models.bundle import Bundle
++
++    r = client.post(
++        "/api/bundles",
++        data={"name": "Evil Bundle"},
++        files={"file": ("evil.zip", make_zip_with_absolute_path(), "application/zip")},
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++    assert not Path("/etc/escaped.txt").exists()
++
++    await db.execute(delete(Bundle))
++    await db.commit()

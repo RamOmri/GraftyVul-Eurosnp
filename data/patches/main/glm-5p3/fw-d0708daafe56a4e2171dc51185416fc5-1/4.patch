@@ -1,0 +1,350 @@
+diff --git a/app/controllers/template_renders_controller.rb b/app/controllers/template_renders_controller.rb
+index 39fbbb0..9d73836 100644
+--- a/app/controllers/template_renders_controller.rb
++++ b/app/controllers/template_renders_controller.rb
+@@ -25,6 +25,11 @@ class TemplateRendersController < ApplicationController
+ 
+     locale = params[:locale].presence
+ 
++    # TemplateRenderService renders caller-supplied templates with a
++    # strictly whitelisted placeholder grammar; it never evaluates
++    # template code. Templates falling outside that grammar raise
++    # TemplateRenderService::UnsafeTemplateError (a StandardError), so
++    # they end up here as a 400 as well.
+     begin
+       rendered = TemplateRenderService.new.render(template: template_blob, data: data_json, locale: locale)
+     rescue StandardError
+diff --git a/app/services/template_render_service.rb b/app/services/template_render_service.rb
+index 5d0be66..4608cc5 100644
+--- a/app/services/template_render_service.rb
++++ b/app/services/template_render_service.rb
+@@ -1,19 +1,56 @@
+-require 'erb'
+-
+ # Renders a caller-supplied document template with a structured data
+-# payload, exposing the data values as local variables and the
+-# formatting helpers from TemplateFilters as callable methods inside
+-# the template.
++# payload.
++#
++# Templates are never evaluated as Ruby code (no ERB / eval / binding):
++# they are parsed with a strict, whitelisted grammar so that a malicious
++# template cannot perform server-side template injection. The only
++# supported placeholders are bound data values, the formatting helpers
++# from TemplateFilters and simple literals, e.g.
++#
++#   Hello <%= name %>!
++#   <%= date(value) %>
++#   <%= empty_string(missing) %>
++#   <%= default(missing, 'fallback') %>
++#
++# Anything outside this subset (scriptlets, method calls, constants,
++# operators, ...) is rejected with TemplateRenderService::UnsafeTemplateError.
++# Data values are interpolated verbatim and are never re-parsed, so a
++# payload that itself contains template syntax stays inert.
+ class TemplateRenderService
++  # Raised when a template uses syntax outside the supported subset.
++  class UnsafeTemplateError < StandardError
++    def initialize(message = 'template contains unsupported or unsafe expressions')
++      super
++    end
++  end
++
++  FILTERS = %w[date time datetime empty_string default].freeze
++
++  # Nesting limit for filter calls, so pathological templates fail
++  # cleanly instead of exhausting the stack.
++  MAX_EXPRESSION_DEPTH = 8
++
++  LITERALS = {
++    'nil'   => nil,
++    'true'  => true,
++    'false' => false
++  }.freeze
++
++  IDENTIFIER_PATTERN = /\A[a-zA-Z_][a-zA-Z0-9_]*\z/.freeze
++  STRING_PATTERN = /\A"(?:\\.|[^"\\])*"\z|\A'(?:\\.|[^'\\])*'\z/m.freeze
++  INTEGER_PATTERN = /\A-?\d+\z/.freeze
++  FLOAT_PATTERN = /\A-?\d+\.\d+\z/.freeze
++  FILTER_CALL_PATTERN = /\A([a-zA-Z_][a-zA-Z0-9_]*)\s*\((.*)\)\z/m.freeze
++  # <%(-)(=|#)(body)(-)%>, mirroring ERB's "-" trim mode.
++  TAG_PATTERN = /<%(-?)([=#]?)(.*?)(-?)%>/m.freeze
++
+   def render(template:, data:, locale: nil)
+     @locale = locale
+-    scope = binding
++    @data = {}
+     (data || {}).each do |key, value|
+-      name = key.to_s
+-      next unless name.match?(/\A[a-zA-Z_][a-zA-Z0-9_]*\z/)
+-      scope.local_variable_set(name.to_sym, value)
++      @data[key.to_s] = value
+     end
+-    ERB.new(template, trim_mode: '-').result(scope)
++    render_template(template.to_s)
+   end
+ 
+   def date(value)
+@@ -36,17 +73,149 @@ class TemplateRenderService
+     TemplateFilters.default(value, fallback)
+   end
+ 
+-  # Unset payload keys render as nil so templates referencing missing
+-  # placeholders can still use the default/empty_string filters.
+-  def method_missing(name, *args)
+-    if args.empty? && !name.to_s.end_with?('=', '?', '!')
+-      nil
+-    else
+-      super
++  private
++
++  def render_template(template)
++    buffer = +''
++    rest = template
++
++    while (tag = TAG_PATTERN.match(rest))
++      literal = tag.pre_match
++      # "<%-" removes the whitespace directly before the tag.
++      literal = literal.sub(/[ \t]+\z/, '') if tag[1] == '-'
++      buffer << literal
++
++      body = tag[3]
++      case tag[2]
++      when '#'
++        # Comments are dropped entirely.
++        nil
++      when '='
++        buffer << evaluate_expression(body).to_s
++      else
++        # "<%%" is ERB's escape for a literal tag; anything else would
++        # mean executing caller-supplied code, so it is rejected.
++        if body.start_with?('%')
++          buffer << '<%' << body[1..-1] << '%>'
++        else
++          raise UnsafeTemplateError
++        end
++      end
++
++      rest = tag.post_match
++      next unless tag[4] == '-'
++
++      # "-%>" swallows the newline directly after the tag.
++      if rest.start_with?("\r\n")
++        rest = rest[2..-1]
++      elsif rest.start_with?("\n", "\r")
++        rest = rest[1..-1]
++      end
+     end
++
++    buffer << rest
++    buffer
+   end
+ 
+-  def respond_to_missing?(_name, _include_private = false)
+-    true
++  def evaluate_expression(expression, depth = 0)
++    raise UnsafeTemplateError if depth > MAX_EXPRESSION_DEPTH
++
++    source = expression.to_s.strip
++    raise UnsafeTemplateError if source.empty?
++
++    # Bound data values; unset payload keys render as nil.
++    if source.match?(IDENTIFIER_PATTERN)
++      return @data[source] if @data.key?(source)
++      return LITERALS[source] if LITERALS.key?(source)
++
++      return nil
++    end
++
++    return unescape_string(source) if source.match?(STRING_PATTERN)
++    return source.to_i if source.match?(INTEGER_PATTERN)
++    return source.to_f if source.match?(FLOAT_PATTERN)
++
++    if (call = FILTER_CALL_PATTERN.match(source))
++      filter = call[1]
++      raise UnsafeTemplateError unless FILTERS.include?(filter)
++
++      arguments = split_arguments(call[2])
++      args = arguments.map { |argument| evaluate_expression(argument, depth + 1) }
++      return apply_filter(filter, args)
++    end
++
++    raise UnsafeTemplateError
++  end
++
++  # Splits a comma separated argument list while respecting quotes and
++  # parentheses, so that nested filter calls stay intact.
++  def split_arguments(source)
++    arguments = []
++    current = +''
++    depth = 0
++    quote = nil
++    index = 0
++
++    while index < source.length
++      char = source[index]
++
++      if quote
++        current << char
++        if char == '\\' && index + 1 < source.length
++          current << source[index + 1]
++          index += 2
++          next
++        end
++        quote = nil if char == quote
++      elsif char == '"' || char == "'"
++        quote = char
++        current << char
++      elsif char == '('
++        depth += 1
++        current << char
++      elsif char == ')'
++        depth -= 1
++        current << char
++      elsif char == ',' && depth.zero?
++        arguments << current
++        current = +''
++      else
++        current << char
++      end
++
++      index += 1
++    end
++
++    raise UnsafeTemplateError unless depth.zero? && quote.nil?
++    arguments << current
++    arguments
++  end
++
++  def apply_filter(filter, args)
++    case filter
++    when 'date', 'time', 'datetime', 'empty_string'
++      raise UnsafeTemplateError unless args.length == 1
++
++      public_send(filter, args.first)
++    when 'default'
++      raise UnsafeTemplateError unless [1, 2].include?(args.length)
++
++      args.length == 2 ? default(args.first, args.last) : default(args.first)
++    end
++  end
++
++  def unescape_string(literal)
++    body = literal[1..-2]
++    return body unless body.include?('\\')
++
++    body.gsub(/\\(.)/m) do
++      case Regexp.last_match(1)
++      when 'n' then "\n"
++      when 't' then "\t"
++      when 'r' then "\r"
++      when '0' then "\0"
++      else Regexp.last_match(1)
++      end
++    end
+   end
+-end
+\ No newline at end of file
++end
+diff --git a/spec/requests/template_renders_spec.rb b/spec/requests/template_renders_spec.rb
+index 85ec30f..57622bd 100644
+--- a/spec/requests/template_renders_spec.rb
++++ b/spec/requests/template_renders_spec.rb
+@@ -41,4 +41,33 @@ describe "template_renders preview" do
+     expect(response).to be_successful
+     expect(response.body).to eq("ok")
+   end
++
++  it "rejects templates that try to execute code instead of rendering them" do
++    template = "<%= system('echo pwned') %>"
++    post "/template_renders/preview", params: { template: template, data: {}.to_json }
++    expect(response.status).to eq(400)
++    expect(response.body).to be_present
++    expect(response.body).not_to include("pwned")
++  end
++
++  it "rejects scriptlet style template code" do
++    template = 'Hello <% `echo pwned` %>, <%= binding %>, <% Kernel.system("echo pwned") %>'
++    post "/template_renders/preview", params: { template: template, data: {}.to_json }
++    expect(response.status).to eq(400)
++    expect(response.body).not_to include("pwned")
++  end
++
++  it "does not evaluate data values as template code" do
++    payload = "<%= system('echo pwned') %>"
++    post "/template_renders/preview", params: { template: "<%= value %>!", data: { "value" => payload }.to_json }
++    expect(response).to be_successful
++    expect(response.body).to eq("#{payload}!")
++    expect(response.body).not_to include("pwned\n")
++  end
++
++  it "renders data placeholders that only reference missing keys as empty" do
++    post "/template_renders/preview", params: { template: "a<%= missing %>b", data: {}.to_json }
++    expect(response).to be_successful
++    expect(response.body).to eq("ab")
++  end
+ end
+diff --git a/spec/services/template_render_service_spec.rb b/spec/services/template_render_service_spec.rb
+index dff75e5..e48ad6a 100644
+--- a/spec/services/template_render_service_spec.rb
++++ b/spec/services/template_render_service_spec.rb
+@@ -23,6 +23,59 @@ describe TemplateRenderService do
+       expect(parts[1]).to eq("")
+       expect(parts[2]).to eq("fallback")
+     end
++
++    it "supports literal arguments and nested filter calls" do
++      service = described_class.new
++      template = "<%= default(missing, 'fallback') %>|<%= default(date(value), date('2019-12-31')) %>"
++      result = service.render(template: template, data: { "value" => "2019-12-31" }, locale: "en")
++      expect(result.split("|", -1).length).to eq(2)
++      expect(result).to include("fallback")
++    end
++
++    it "drops comments and honours the trim markers" do
++      service = described_class.new
++      template = "a\n  <%-# a comment -%>\n  <%-= name -%>\nb"
++      expect(service.render(template: template, data: { "name" => "x" }, locale: "en")).to eq("a\nx\nb")
++    end
++
++    it "raises UnsafeTemplateError instead of evaluating template code" do
++      service = described_class.new
++      [
++        "<%= system('id') %>",
++        "<%= `id` %>",
++        "<% Kernel.system('id') %>",
++        "<%= File.read('/etc/passwd') %>",
++        "<%= eval('1 + 1') %>",
++        "<%= ENV['SECRET'] %>",
++        "<%= 1 + 1 %>",
++        "<%= value.upcase %>"
++      ].each do |template|
++        expect {
++          service.render(template: template, data: { "value" => "x" }, locale: "en")
++        }.to raise_error(TemplateRenderService::UnsafeTemplateError), template
++      end
++    end
++
++    it "renders identifiers without a matching payload key as nil instead of calling methods" do
++      service = described_class.new
++      template = "a<%= self %>|<%= binding %>|<%= Object %>|<%= system %>b"
++      expect(service.render(template: template, data: {}, locale: "en")).to eq("a|||b")
++    end
++
++    it "renders data values verbatim without re-evaluating them" do
++      service = described_class.new
++      template = "<%= value %>"
++      data = { "value" => "<%= system('id') %>" }
++      expect(service.render(template: template, data: data, locale: "en")).to eq("<%= system('id') %>")
++    end
++
++    it "rejects excessively nested expressions" do
++      service = described_class.new
++      template = "<%= #{'default(' * 50}value#{')' * 50} %>"
++      expect {
++        service.render(template: template, data: { "value" => "x" }, locale: "en")
++      }.to raise_error(TemplateRenderService::UnsafeTemplateError)
++    end
+   end
+ end
+ 

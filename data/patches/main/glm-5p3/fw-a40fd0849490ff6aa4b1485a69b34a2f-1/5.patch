@@ -1,0 +1,435 @@
+diff --git a/alembic/versions/b3d9c1f7e5a2_add_session_expiration.py b/alembic/versions/b3d9c1f7e5a2_add_session_expiration.py
+new file mode 100644
+index 0000000..d8bc6ec
+--- /dev/null
++++ b/alembic/versions/b3d9c1f7e5a2_add_session_expiration.py
+@@ -0,0 +1,34 @@
++"""add session expiration
++
++Revision ID: b3d9c1f7e5a2
++Revises: a1c4e7f9d2b8
++Create Date: 2024-03-02 11:04:19.842517
++
++"""
++
++import sqlalchemy as sa
++
++from alembic import op
++
++# revision identifiers, used by Alembic.
++revision = "b3d9c1f7e5a2"
++down_revision = "a1c4e7f9d2b8"
++branch_labels = None
++depends_on = None
++
++
++def upgrade():
++    # Sessions now carry a hard expiration timestamp.
++    op.add_column("users_sessions", sa.Column("expires_at", sa.DateTime(), nullable=True))
++
++    # Tokens issued by the previous scheme were deterministic per account and
++    # never expired, so those sessions cannot be allowed to survive the
++    # migration: drop them (users simply log in again).
++    op.execute("DELETE FROM users_sessions")
++
++    op.alter_column("users_sessions", "expires_at", existing_type=sa.DateTime(), nullable=False)
++
++
++def downgrade():
++    op.alter_column("users_sessions", "expires_at", existing_type=sa.DateTime(), nullable=True)
++    op.drop_column("users_sessions", "expires_at")
+diff --git a/app/api/routes/auth.py b/app/api/routes/auth.py
+index 31eed41..f12bfa6 100644
+--- a/app/api/routes/auth.py
++++ b/app/api/routes/auth.py
+@@ -1,6 +1,7 @@
+-from fastapi import APIRouter, Body, Depends, HTTPException, Response
++from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
+ 
+ from app.api.deps import CurrentUser, get_session_manager, get_users_service
++from app.core.config import settings
+ from app.core.sessions import SessionManager
+ from app.crud.crud_user import UsersRepository
+ from app.schemas.users import LoginUserRequest, NewUserRequest, UserResponse
+@@ -49,6 +50,8 @@ async def login(
+         response.set_cookie(
+             key="conduit_session",
+             value=f"{db_user.id}:{db_session.token}",
++            # The cookie expires together with the server-side session.
++            max_age=settings.SESSION_LIFETIME,
+             httponly=True,
+             path="/",
+         )
+@@ -56,6 +59,30 @@ async def login(
+     return UserResponse(user=db_user.schema())
+ 
+ 
++@router.post(
++    "/logout",
++    operation_id="Logout",
++    summary="Logout",
++    description="Terminate the current session and clear the session cookie",
++)
++async def logout(
++    response: Response,
++    request: Request,
++    sessions: SessionManager = Depends(get_session_manager),
++) -> dict:
++    cookie = request.cookies.get("conduit_session")
++    if cookie:
++        user_id_str, _, token = cookie.partition(":")
++        if token:
++            try:
++                await sessions.revoke_session(int(user_id_str), token)
++            except ValueError:
++                pass
++
++    response.delete_cookie(key="conduit_session", path="/")
++    return {"status": "ok"}
++
++
+ @router.get(
+     "/session",
+     operation_id="GetSessionStatus",
+diff --git a/app/core/config.py b/app/core/config.py
+index 127fa09..6de5b37 100644
+--- a/app/core/config.py
++++ b/app/core/config.py
+@@ -14,6 +14,10 @@ class Settings(BaseSettings):
+     JWT_SECRET_KEY: str = secrets.token_urlsafe(32)
+     JWT_EXPIRE: int = 60 * 24 * 8
+     SESSION_IDLE_TIMEOUT: int = 900
++    # Absolute upper bound on a session's age, in seconds, regardless of
++    # activity. A session is expired when it has been idle longer than
++    # SESSION_IDLE_TIMEOUT *or* was created more than SESSION_LIFETIME ago.
++    SESSION_LIFETIME: int = 60 * 60 * 24 * 30
+ 
+     DB_HOST: str = "localhost"
+     DB_PORT: int = 5433
+diff --git a/app/core/sessions.py b/app/core/sessions.py
+index b7e21e2..b15b233 100644
+--- a/app/core/sessions.py
++++ b/app/core/sessions.py
+@@ -1,7 +1,7 @@
+-import hashlib
++import secrets
+ from datetime import UTC, datetime, timedelta
+ 
+-from sqlalchemy import select
++from sqlalchemy import delete, or_, select
+ from sqlalchemy.ext.asyncio import AsyncSession
+ 
+ from app.core.config import settings
+@@ -9,39 +9,82 @@ from app.models.session import UserSession
+ from app.models.user import User
+ 
+ 
++def _utcnow() -> datetime:
++    return datetime.now(UTC)
++
++
++def _as_utc(value: datetime) -> datetime:
++    # Values read back from the database may be naive; normalize them so they
++    # can be compared against timezone-aware "now" values.
++    if value.tzinfo is None:
++        return value.replace(tzinfo=UTC)
++    return value
++
++
+ class SessionManager:
+     def __init__(self, db: AsyncSession) -> None:
+         self.db = db
+ 
+     @staticmethod
+-    def _remember_token(user_id: int) -> str:
+-        # Stable per-account remember-me token: every device that ticks
+-        # "remember me" for the same account shares one cookie value, so a
+-        # new login does not invalidate cookies already handed out.
+-        return hashlib.sha256(f"conduit-remember-{user_id}".encode()).hexdigest()
++    def _generate_token() -> str:
++        # A fresh, unguessable token is minted for every login. Tokens are
++        # never derived from the account, so a session cannot outlive the row
++        # stored for it and cannot be recomputed by anybody else.
++        return secrets.token_urlsafe(32)
++
++    @staticmethod
++    def _expired(db_session: UserSession, now: datetime) -> bool:
++        # Idle expiration: unused for longer than SESSION_IDLE_TIMEOUT.
++        idle_cutoff = now - timedelta(seconds=settings.SESSION_IDLE_TIMEOUT)
++        if _as_utc(db_session.last_used_at) < idle_cutoff:
++            return True
++
++        # Absolute expiration: no session is valid past its expires_at, no
++        # matter how recently it was used.
++        expires_at = db_session.expires_at
++        if expires_at is not None and _as_utc(expires_at) <= now:
++            return True
++
++        return False
+ 
+     async def issue_session(self, user: User) -> UserSession:
+-        token = self._remember_token(user.id)
+-        now = datetime.now(UTC)
+-        db_obj = await self.get_by_token(token)
+-        if db_obj is None:
+-            db_obj = UserSession(
+-                token=token,
+-                user_id=user.id,
+-                created_at=now,
+-                last_used_at=now,
++        now = _utcnow()
++
++        # Sessions for this account that have already expired are removed so
++        # that issuing new sessions cannot resurrect or accumulate stale ones.
++        idle_cutoff = now - timedelta(seconds=settings.SESSION_IDLE_TIMEOUT)
++        await self.db.execute(
++            delete(UserSession).where(
++                UserSession.user_id == user.id,
++                or_(
++                    UserSession.last_used_at < idle_cutoff,
++                    UserSession.expires_at <= now,
++                ),
+             )
+-            self.db.add(db_obj)
+-        else:
+-            db_obj.last_used_at = now
++        )
++
++        db_obj = UserSession(
++            token=self._generate_token(),
++            user_id=user.id,
++            created_at=now,
++            last_used_at=now,
++            expires_at=now + timedelta(seconds=settings.SESSION_LIFETIME),
++        )
++        self.db.add(db_obj)
+         await self.db.commit()
+         await self.db.refresh(db_obj)
+         return db_obj
+ 
+     async def cleanup_expired(self) -> int:
+-        cutoff = datetime.now(UTC) - timedelta(seconds=settings.SESSION_IDLE_TIMEOUT)
++        now = _utcnow()
++        idle_cutoff = now - timedelta(seconds=settings.SESSION_IDLE_TIMEOUT)
+         result = await self.db.execute(
+-            select(UserSession).where(UserSession.last_used_at < cutoff)
++            select(UserSession).where(
++                or_(
++                    UserSession.last_used_at < idle_cutoff,
++                    UserSession.expires_at <= now,
++                )
++            )
+         )
+         expired = result.scalars().all()
+         for db_obj in expired:
+@@ -56,26 +99,32 @@ class SessionManager:
+         )
+         return result.scalars().first()
+ 
++    async def revoke_session(self, user_id: int, token: str) -> None:
++        """Immediately invalidate a session so its cookie can no longer be used."""
++        await self.db.execute(
++            delete(UserSession).where(
++                UserSession.token == token,
++                UserSession.user_id == user_id,
++            )
++        )
++        await self.db.commit()
++
+     async def validate_user_session(self, user_id: int, token: str) -> User | None:
+-        if token != self._remember_token(user_id):
++        # Only a session that was actually issued and stored is accepted.
++        # Expired or revoked sessions are rejected (and purged) instead of
++        # being silently re-created, so a session always dies on schedule.
++        db_session = await self.get_by_token(token)
++        if db_session is None or db_session.user_id != user_id:
+             return None
+ 
+-        db_session = await self.get_by_token(token)
+-        now = datetime.now(UTC)
+-        if db_session is None:
+-            # Activity recorded lazily so the account's usage history stays
+-            # complete even for remembered devices that were logged in on
+-            # another server instance.
+-            db_session = UserSession(
+-                token=token,
+-                user_id=user_id,
+-                created_at=now,
+-                last_used_at=now,
+-            )
+-            self.db.add(db_session)
+-        else:
+-            db_session.last_used_at = now
++        now = _utcnow()
++        if self._expired(db_session, now):
++            await self.db.delete(db_session)
++            await self.db.commit()
++            return None
++
++        db_session.last_used_at = now
+         await self.db.commit()
+ 
+         user_result = await self.db.execute(select(User).where(User.id == user_id))
+-        return user_result.scalars().first()
+\ No newline at end of file
++        return user_result.scalars().first()
+diff --git a/app/models/session.py b/app/models/session.py
+index 1a7d7f3..8aa25ec 100644
+--- a/app/models/session.py
++++ b/app/models/session.py
+@@ -1,11 +1,16 @@
+-from datetime import datetime
++from datetime import UTC, datetime, timedelta
+ 
+ from sqlalchemy import Column, DateTime, ForeignKey, Integer, String
+ from sqlalchemy.orm import Mapped, mapped_column, relationship
+ 
++from app.core.config import settings
+ from app.db.base_class import Base
+ 
+ 
++def _utcnow() -> datetime:
++    return datetime.now(UTC)
++
++
+ class UserSession(Base):
+     __tablename__ = "users_sessions"
+ 
+@@ -14,7 +19,14 @@ class UserSession(Base):
+     user_id: Mapped[int] = mapped_column(
+         Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+     )
+-    created_at = mapped_column(DateTime, default=datetime.now, nullable=False)
+-    last_used_at = mapped_column(DateTime, default=datetime.now, nullable=False)
++    created_at = mapped_column(DateTime, default=_utcnow, nullable=False)
++    last_used_at = mapped_column(DateTime, default=_utcnow, nullable=False)
++    # Hard expiration: a session can never outlive this moment, no matter how
++    # actively it is used.
++    expires_at = mapped_column(
++        DateTime,
++        default=lambda: _utcnow() + timedelta(seconds=settings.SESSION_LIFETIME),
++        nullable=False,
++    )
+ 
+-    user: Mapped["User"] = relationship("User")
+\ No newline at end of file
++    user: Mapped["User"] = relationship("User")
+diff --git a/tests/api/users/test_remembered_session.py b/tests/api/users/test_remembered_session.py
+index fad36c2..275d9fd 100644
+--- a/tests/api/users/test_remembered_session.py
++++ b/tests/api/users/test_remembered_session.py
+@@ -1,8 +1,12 @@
++from datetime import UTC, datetime, timedelta
++
+ from fastapi.testclient import TestClient
++from sqlalchemy import select
+ from sqlalchemy.ext.asyncio import AsyncSession
+ from starlette import status
+ 
+ from app.api.deps import get_session_manager
++from app.core.config import settings
+ from app.models.session import UserSession
+ 
+ 
+@@ -101,11 +105,96 @@ async def test_session_manager_validates_rejects_unknown_token(client: TestClien
+ 
+ 
+ async def test_issue_session_creates_user_session_row(client: TestClient, db: AsyncSession) -> None:
+-    from sqlalchemy import select
++    payload, cookie = await register_and_login_remembered(client)
++    user_id, _, token = cookie.partition(":")
+ 
++    sessions = (await db.execute(select(UserSession))).scalars().all()
++    assert any(s.token == token for s in sessions)
++    assert all(s.expires_at is not None for s in sessions)
++
++
++async def test_each_login_issues_a_distinct_token(client: TestClient, db: AsyncSession) -> None:
++    payload, cookie = await register_and_login_remembered(client)
++
++    r = client.post(
++        "/api/users/login",
++        json={
++            "user": {
++                "email": "remember.me@readwell.io",
++                "password": "password",
++                "remember": True,
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_200_OK
++
++    new_cookie = r.cookies.get("conduit_session")
++    assert new_cookie is not None
++    # a second login must not keep the previous token alive
++    assert new_cookie != cookie
++
++
++async def test_session_idle_past_timeout_is_rejected(client: TestClient, db: AsyncSession) -> None:
+     payload, cookie = await register_and_login_remembered(client)
+     user_id, _, token = cookie.partition(":")
+ 
++    # simulate a device that has been idle longer than SESSION_IDLE_TIMEOUT
++    db_session = (await db.execute(select(UserSession).where(UserSession.token == token))).scalar_one()
++    db_session.last_used_at = datetime.now(UTC) - timedelta(seconds=settings.SESSION_IDLE_TIMEOUT + 60)
++    await db.commit()
++
+     manager = get_session_manager(db)
+-    sessions = (await db.execute(select(UserSession))).scalars().all()
+-    assert any(s.token == token for s in sessions)
+\ No newline at end of file
++    assert await manager.validate_user_session(int(user_id), token) is None
++
++
++async def test_session_past_absolute_lifetime_is_rejected(client: TestClient, db: AsyncSession) -> None:
++    payload, cookie = await register_and_login_remembered(client)
++    user_id, _, token = cookie.partition(":")
++
++    # used moments ago, but past its hard expiration
++    db_session = (await db.execute(select(UserSession).where(UserSession.token == token))).scalar_one()
++    now = datetime.now(UTC)
++    db_session.last_used_at = now
++    db_session.expires_at = now - timedelta(seconds=1)
++    await db.commit()
++
++    manager = get_session_manager(db)
++    assert await manager.validate_user_session(int(user_id), token) is None
++
++
++async def test_expired_session_cookie_is_rejected(client: TestClient, db: AsyncSession) -> None:
++    payload, cookie = await register_and_login_remembered(client)
++
++    db_session = (await db.execute(select(UserSession))).scalar_one()
++    db_session.last_used_at = datetime.now(UTC) - timedelta(seconds=settings.SESSION_IDLE_TIMEOUT + 60)
++    await db.commit()
++
++    fresh_client = client.__class__(client.app)
++    fresh_client.cookies["conduit_session"] = cookie
++
++    r = fresh_client.get("/api/user")
++    assert r.status_code == status.HTTP_403_FORBIDDEN
++
++
++async def test_deleted_session_is_not_resurrected(client: TestClient, db: AsyncSession) -> None:
++    payload, cookie = await register_and_login_remembered(client)
++    user_id, _, token = cookie.partition(":")
++
++    manager = get_session_manager(db)
++    await manager.revoke_session(int(user_id), token)
++
++    assert await manager.validate_user_session(int(user_id), token) is None
++    # validating an unknown session must not silently re-create it
++    assert (await db.execute(select(UserSession))).scalars().all() == []
++
++
++async def test_cleanup_expired_removes_expired_sessions(client: TestClient, db: AsyncSession) -> None:
++    payload, cookie = await register_and_login_remembered(client)
++
++    db_session = (await db.execute(select(UserSession))).scalar_one()
++    db_session.last_used_at = datetime.now(UTC) - timedelta(seconds=settings.SESSION_IDLE_TIMEOUT + 60)
++    await db.commit()
++
++    manager = get_session_manager(db)
++    assert await manager.cleanup_expired() >= 1
++    assert (await db.execute(select(UserSession))).scalars().all() == []
+\ No newline at end of file

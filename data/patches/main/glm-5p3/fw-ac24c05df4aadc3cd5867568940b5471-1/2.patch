@@ -1,0 +1,503 @@
+diff --git a/src/infrastructure/rest/controllers/notes/notes_test.go b/src/infrastructure/rest/controllers/notes/notes_test.go
+index 8962b63..2dd9c2e 100644
+--- a/src/infrastructure/rest/controllers/notes/notes_test.go
++++ b/src/infrastructure/rest/controllers/notes/notes_test.go
+@@ -115,4 +115,50 @@ func TestGetNotePage(t *testing.T) {
+ 	assert.Contains(t, w.Header().Get("Content-Type"), "text/html")
+ 	assert.Contains(t, body, "Page Note")
+ 	assert.Contains(t, body, "<em>em</em>")
++}
++
++func TestGetNotePageEscapesNoteName(t *testing.T) {
++	router := newTestRouter(t)
++	// The name is user-controlled plain text and used to be rendered without
++	// escaping: markup injected through it must not reach the page as
++	// executable markup.
++	malicious := `</title><script>alert('xss')</script><img src=x onerror=alert(1)>`
++	resp := createNote(t, router, malicious, "<p>ok</p>")
++	id := fmt.Sprintf("%v", resp["id"])
++
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest("GET", "/v1/notes/"+id+"/page", nil)
++	router.ServeHTTP(w, req)
++
++	assert.Equal(t, http.StatusOK, w.Code)
++	body := w.Body.String()
++	assert.NotContains(t, body, "<script")
++	assert.NotContains(t, body, "<img src=x")
++	assert.Contains(t, body, "&lt;script&gt;")
++	assert.Contains(t, body, "<p>ok</p>")
++
++	// Defense in depth: scripts are blocked by the page policy as well.
++	assert.Contains(t, w.Header().Get("Content-Security-Policy"), "script-src 'none'")
++}
++
++func TestGetNotePageSanitizesNoteMarkup(t *testing.T) {
++	router := newTestRouter(t)
++	note := `<p>hi ` +
++		`<a href="javascript:alert(1)">click</a> ` +
++		`<a href="https://example.com" title="t">ok</a>` +
++		`</p><script>alert(1)</script><img src="javascript:alert(2)">`
++	resp := createNote(t, router, "Tricky note", note)
++	id := fmt.Sprintf("%v", resp["id"])
++
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest("GET", "/v1/notes/"+id+"/page", nil)
++	router.ServeHTTP(w, req)
++
++	assert.Equal(t, http.StatusOK, w.Code)
++	body := w.Body.String()
++	assert.NotContains(t, body, "javascript:")
++	assert.NotContains(t, body, "<script")
++	assert.NotContains(t, body, "onerror")
++	assert.Contains(t, body, `href="https://example.com"`)
++	assert.Contains(t, body, "<p>hi")
+ }
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/notes/page.go b/src/infrastructure/rest/controllers/notes/page.go
+index adee832..a2f1b41 100644
+--- a/src/infrastructure/rest/controllers/notes/page.go
++++ b/src/infrastructure/rest/controllers/notes/page.go
+@@ -3,16 +3,18 @@ package notes
+ import (
+ 	"bytes"
+ 	"errors"
++	"html/template"
+ 	"net/http"
+ 	"strconv"
+-	"text/template"
+ 
+ 	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
+ 	"github.com/gin-gonic/gin"
+ )
+ 
+-// pageTemplate renders a note as a standalone HTML page. The note's HTML
+-// content is already sanitized, so it is embedded as trusted markup.
++// pageTemplate renders a note as a standalone HTML page. The note's name is
++// plain text and is escaped for its context by html/template; the note's HTML
++// content was sanitized by htmlsanitizer when it was stored, so it is marked
++// as trusted markup and embedded as-is.
+ const pageTemplate = `<!doctype html>
+ <html>
+ <head>
+@@ -22,13 +24,27 @@ const pageTemplate = `<!doctype html>
+ </head>
+ <body>
+ <h1>{{.Name}}</h1>
+-<div class="note">{{.HTML}}</div>
++<div class="note">{{.Body}}</div>
+ </body>
+ </html>
+ `
+ 
+ var pageTmpl = template.Must(template.New("notePage").Parse(pageTemplate))
+ 
++// pageData is the data rendered into pageTemplate.
++//
++// Name is user-provided plain text and must never reach the response
++// unescaped: html/template escapes it for the context it is used in, so a
++// name such as "</title><script>alert(1)</script>" cannot break out of the
++// title or the heading.
++//
++// Body carries the note's sanitized markup, which is trusted because it was
++// produced by htmlsanitizer and may legitimately contain tags.
++type pageData struct {
++	Name string
++	Body template.HTML
++}
++
+ // GetNotePage renders a note's sanitized HTML as a full page.
+ func (c *Controller) GetNotePage(ctx *gin.Context) {
+ 	id, err := strconv.Atoi(ctx.Param("id"))
+@@ -45,8 +61,15 @@ func (c *Controller) GetNotePage(ctx *gin.Context) {
+ 		ctx.JSON(status, gin.H{"error": message})
+ 		return
+ 	}
++
++	// Defense in depth: the page itself never needs scripts or external
++	// resources beyond the (sanitized) note markup, so scripts are blocked
++	// even if some markup were to slip through the sanitizer.
++	ctx.Header("Content-Security-Policy", "default-src 'none'; img-src http: https:; style-src 'unsafe-inline'; script-src 'none'")
++
+ 	var buf bytes.Buffer
+-	if err := pageTmpl.Execute(&buf, note); err != nil {
++	data := pageData{Name: note.Name, Body: template.HTML(note.HTML)}
++	if err := pageTmpl.Execute(&buf, data); err != nil {
+ 		appError := domainError.NewAppError(err, domainError.UnknownError)
+ 		status, message := domainError.AppErrorToHTTP(appError)
+ 		ctx.JSON(status, gin.H{"error": message})
+diff --git a/src/infrastructure/utils/htmlsanitizer/sanitizer.go b/src/infrastructure/utils/htmlsanitizer/sanitizer.go
+index 82d189e..10881f6 100644
+--- a/src/infrastructure/utils/htmlsanitizer/sanitizer.go
++++ b/src/infrastructure/utils/htmlsanitizer/sanitizer.go
+@@ -3,9 +3,16 @@
+ // It parses an HTML fragment, drops or strips tags that are not in the
+ // configured allow list, removes attributes that are not allowed, and
+ // re-serializes the result as markup safe to embed in a page.
++//
++// Attributes that a browser resolves as URLs ("href", "src", ...) are only
++// kept when their value is a relative URL or uses one of the allowed schemes,
++// so markup like <a href="javascript:alert(1)">x</a> is defanged.
+ package htmlsanitizer
+ 
+-import "strings"
++import (
++	"strconv"
++	"strings"
++)
+ 
+ // Config controls how SanitizeWithConfig processes a fragment.
+ //
+@@ -17,8 +24,29 @@ import "strings"
+ type Config struct {
+ 	AllowedTags       map[string]bool
+ 	AllowedAttributes map[string]map[string]bool
+-	Strip             bool
+-	Scripting         bool
++	// AllowedSchemes holds the URL schemes that may be kept in URL-bearing
++	// attributes such as "href" and "src". Values without a scheme (relative
++	// URLs) are always kept. When nil, DefaultSchemes is used.
++	AllowedSchemes map[string]bool
++	Strip          bool
++	Scripting      bool
++}
++
++// DefaultSchemes lists the URL schemes considered safe for URL-bearing
++// attributes when Config.AllowedSchemes is not set.
++var DefaultSchemes = map[string]bool{
++	"http":   true,
++	"https":  true,
++	"mailto": true,
++}
++
++// urlAttributes are the attribute names whose values a browser resolves as
++// URLs. Their values are additionally checked by safeURL before being kept.
++var urlAttributes = map[string]bool{
++	"href": true, "src": true, "action": true, "formaction": true,
++	"xlink:href": true, "poster": true, "background": true, "cite": true,
++	"longdesc": true, "manifest": true, "ping": true, "srcset": true,
++	"usemap": true, "dynsrc": true, "lowsrc": true, "data": true,
+ }
+ 
+ // DefaultConfig returns the default allow-list used by Sanitize.
+@@ -34,6 +62,11 @@ func DefaultConfig() Config {
+ 			"img": {"src": true, "title": true},
+ 			"p":   {"title": true},
+ 		},
++		AllowedSchemes: map[string]bool{
++			"http":   true,
++			"https":  true,
++			"mailto": true,
++		},
+ 		Strip:     true,
+ 		Scripting: false,
+ 	}
+@@ -160,6 +193,18 @@ func (p *parser) parseTag() {
+ 	}
+ 	p.pos = tagEnd + 1
+ 
++	if rawTextElements[name] {
++		// Raw-text elements (script, style, textarea, title) are never
++		// re-emitted as tags, opening or closing, even when the configuration
++		// allows them: their content is not markup, so copying it verbatim
++		// would let scripts be smuggled through. The content is kept, but
++		// escaped as ordinary text.
++		if !closing {
++			p.skipRawText(name)
++		}
++		return
++	}
++
+ 	allowed := p.cfg.AllowedTags[name]
+ 	if closing {
+ 		if allowed {
+@@ -174,13 +219,6 @@ func (p *parser) parseTag() {
+ 		p.skipRawText(name)
+ 		return
+ 	}
+-	if rawTextElements[name] {
+-		if allowed {
+-			p.out.WriteString(p.src[p.pos : tagEnd+1])
+-		}
+-		p.skipRawText(name)
+-		return
+-	}
+ 
+ 	if !allowed {
+ 		return // stripped: children are kept as text/murkup by the main loop
+@@ -192,6 +230,12 @@ func (p *parser) parseTag() {
+ 		if !p.attrAllowed(name, a.Name) {
+ 			continue
+ 		}
++		if urlAttributes[a.Name] && !safeURL(p.cfg, a.Value) {
++			// The value would be resolved by a browser as a URL with a
++			// scheme that is not allowed (for example "javascript:"), so
++			// the whole attribute is dropped.
++			continue
++		}
+ 		p.out.WriteString(" " + a.Name + `="` + escapeAttr(a.Value) + `"`)
+ 	}
+ 	p.out.WriteString(">")
+@@ -226,6 +270,184 @@ func (p *parser) attrAllowed(tag, attr string) bool {
+ 	return false
+ }
+ 
++// safeURL reports whether value may be kept in a URL-bearing attribute.
++//
++// Browsers decode character references inside attribute values and strip
++// ASCII control characters from URLs before resolving the scheme, so the
++// same normalization is applied here: values such as "jav&#x0A;ascript:alert(1)"
++// or " javascript:alert(1)" are recognized as javascript: URLs and rejected.
++func safeURL(cfg Config, value string) bool {
++	normalized := decodeCharacterReferences(value)
++	normalized = strings.Map(func(r rune) rune {
++		if r <= 0x20 || r == 0x7f {
++			return -1
++		}
++		return r
++	}, normalized)
++	normalized = strings.ToLower(normalized)
++
++	i := strings.IndexByte(normalized, ':')
++	if i <= 0 {
++		// No scheme: a relative URL, which is always kept.
++		return true
++	}
++	scheme := normalized[:i]
++	if !isSchemeName(scheme) {
++		// Not a syntactically valid scheme: browsers treat it as a
++		// relative URL as well.
++		return true
++	}
++	schemes := cfg.AllowedSchemes
++	if len(schemes) == 0 {
++		schemes = DefaultSchemes
++	}
++	return schemes[scheme]
++}
++
++// isSchemeName reports whether s is a syntactically valid URL scheme,
++// i.e. ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) per RFC 3986.
++func isSchemeName(s string) bool {
++	if s == "" {
++		return false
++	}
++	for i := 0; i < len(s); i++ {
++		c := s[i]
++		if !isAlpha(c) && !(c >= '0' && c <= '9') &&
++			c != '+' && c != '-' && c != '.' {
++			return false
++		}
++	}
++	return true
++}
++
++func isAlpha(c byte) bool {
++	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
++}
++
++// namedReferences maps the named character references that browsers decode
++// inside attribute values to their replacement text. Only the references that
++// can contribute to a URL scheme (":" and whitespace, plus the common ones)
++// are needed for the URL checks performed by this package.
++var namedReferences = map[string]string{
++	"Tab;":      "\t",
++	"NewLine;":  "\n",
++	"colon;":    ":",
++	"sol;":      "/",
++	"semi;":     ";",
++	"fullstop;": ".",
++	"equals;":   "=",
++	"comma;":    ",",
++	"lpar;":     "(",
++	"rpar;":     ")",
++	"excl;":     "!",
++	"num;":      "#",
++	"dollar;":   "$",
++	"percnt;":   "%",
++	"ast;":      "*",
++	"commat;":   "@",
++	"bsol;":     "\\",
++	"verbar;":   "|",
++	"quest;":    "?",
++	"quot;":     `"`,
++	"amp;":      "&",
++	"apos;":     "'",
++	"lt;":       "<",
++	"gt;":       ">",
++	"nbsp;":     "\u00a0",
++}
++
++// decodeCharacterReferences decodes the character references that a browser
++// would decode inside an attribute value.
++func decodeCharacterReferences(s string) string {
++	if !strings.ContainsRune(s, '&') {
++		return s
++	}
++	var b strings.Builder
++	b.Grow(len(s))
++	for i := 0; i < len(s); {
++		if s[i] != '&' {
++			b.WriteByte(s[i])
++			i++
++			continue
++		}
++		if consumed, decoded, ok := decodeReference(s[i:]); ok {
++			b.WriteString(decoded)
++			i += consumed
++			continue
++		}
++		b.WriteByte('&')
++		i++
++	}
++	return b.String()
++}
++
++// decodeReference decodes the character reference starting at s[0] == '&'.
++// It returns the number of bytes consumed together with the replacement text.
++//
++// Numeric references do not need a trailing semicolon. Named references
++// without a semicolon are, like in browsers, only decoded when they are not
++// directly followed by "=" or an alphanumeric byte.
++func decodeReference(s string) (int, string, bool) {
++	rest := s[1:]
++	if rest == "" {
++		return 0, "", false
++	}
++	if rest[0] == '#' {
++		base, start := 10, 1
++		if len(rest) > 1 && (rest[1] == 'x' || rest[1] == 'X') {
++			base, start = 16, 2
++		}
++		j := start
++		for j < len(rest) && isDigitInBase(rest[j], base) {
++			j++
++		}
++		if j == start {
++			return 0, "", false
++		}
++		v, err := strconv.ParseUint(rest[start:j], base, 32)
++		if err != nil {
++			return 0, "", false
++		}
++		consumed := 1 + j // '&' + ('x') + digits
++		if j < len(rest) && rest[j] == ';' {
++			consumed++
++		}
++		r := rune(v)
++		if r == 0 || (r >= 0xD800 && r <= 0xDFFF) || r > 0x10FFFF {
++			r = 0xFFFD
++		}
++		return consumed, string(r), true
++	}
++	// Named reference: the longest name wins.
++	end := len(rest)
++	if end > 34 {
++		end = 34
++	}
++	for ; end > 0; end-- {
++		name := rest[:end]
++		v, ok := namedReferences[name]
++		if !ok {
++			continue
++		}
++		if name[len(name)-1] != ';' && end < len(rest) {
++			// Browsers keep a semicolon-less named reference literal when it
++			// is directly followed by "=" or an alphanumeric byte.
++			if next := rest[end]; next == '=' || isAlpha(next) || (next >= '0' && next <= '9') {
++				continue
++			}
++		}
++		return 1 + end, v, true
++	}
++	return 0, "", false
++}
++
++func isDigitInBase(c byte, base int) bool {
++	if c >= '0' && c <= '9' {
++		return true
++	}
++	return base == 16 && (c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F')
++}
++
+ func (p *parser) writeText(text string) {
+ 	if text == "" {
+ 		return
+diff --git a/src/infrastructure/utils/htmlsanitizer/sanitizer_test.go b/src/infrastructure/utils/htmlsanitizer/sanitizer_test.go
+index ee0f67e..a75249b 100644
+--- a/src/infrastructure/utils/htmlsanitizer/sanitizer_test.go
++++ b/src/infrastructure/utils/htmlsanitizer/sanitizer_test.go
+@@ -122,4 +122,72 @@ func TestSanitizeNoscriptParsedAsMarkup(t *testing.T) {
+ 	assert.True(t,
+ 		strings.Contains(out, "<p>") || strings.Contains(out, "fallback"),
+ 	)
++}
++
++func TestSanitizeDropsJavascriptURLs(t *testing.T) {
++	tests := []string{
++		`<a href="javascript:alert(1)">x</a>`,
++		`<a href="JaVaScRiPt:alert(1)">x</a>`,
++		`<a href=" javascript:alert(1)">x</a>`,
++		`<a href="java&#x0A;script:alert(1)">x</a>`,
++		`<a href="jav&#x09;ascript:alert(1)">x</a>`,
++		`<a href="jav&NewLine;ascript:alert(1)">x</a>`,
++		`<a href="&#106;avascript:alert(1)">x</a>`,
++		`<a href="&#106avascript:alert(1)">x</a>`,
++		`<a href="javascript&colon;alert(1)">x</a>`,
++		`<a href="jav&#x0d;ascript:alert(1)">x</a>`,
++		`<a href="data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==">x</a>`,
++		`<a href="vbscript:msgbox(1)">x</a>`,
++	}
++	for _, in := range tests {
++		out := Sanitize(in)
++		assert.NotContains(t, out, "javascript:", in)
++		assert.NotContains(t, out, "JaVaScRiPt:", in)
++		assert.NotContains(t, out, "data:text/html", in)
++		assert.NotContains(t, out, "vbscript:", in)
++		assert.Contains(t, out, ">x<", in)
++	}
++}
++
++func TestSanitizeDropsJavascriptImgSources(t *testing.T) {
++	out := Sanitize(`<img src="javascript:alert(1)" alt="x">`)
++	assert.NotContains(t, out, "javascript:")
++	assert.NotContains(t, out, "src=")
++}
++
++func TestSanitizeKeepsSafeURLs(t *testing.T) {
++	tests := []struct{ in, want string }{
++		{`<a href="http://example.com/a?b=1&c=2">x</a>`, `href="http://example.com/a?b=1&c=2"`},
++		{`<a href="https://example.com/">x</a>`, `href="https://example.com/"`},
++		{`<a href="mailto:someone@example.com">x</a>`, `href="mailto:someone@example.com"`},
++		{`<a href="/relative/path">x</a>`, `href="/relative/path"`},
++		{`<a href="#anchor">x</a>`, `href="#anchor"`},
++		{`<a href="page.html?x=1">x</a>`, `href="page.html?x=1"`},
++		{`<img src="/img/cat.png" title="a cat">`, `src="/img/cat.png"`},
++	}
++	for _, tt := range tests {
++		assert.Contains(t, Sanitize(tt.in), tt.want)
++	}
++}
++
++func TestSanitizeNeverEmitsScriptTags(t *testing.T) {
++	cfg := Config{
++		// A misconfigured caller that explicitly allows script/style must
++		// still not get executable markup back.
++		AllowedTags:       map[string]bool{"script": true, "style": true, "b": true},
++		AllowedAttributes: map[string]map[string]bool{},
++		Strip:             true,
++		Scripting:         false,
++	}
++	for _, in := range []string{
++		`<script>alert(1)</script>`,
++		`<style>body{}</style>`,
++		`<SCRIPT SRC=//evil.example/x.js></SCRIPT>`,
++	} {
++		out := SanitizeWithConfig(cfg, in)
++		assert.NotContains(t, out, "<script", in)
++		assert.NotContains(t, out, "<SCRIPT", in)
++		assert.NotContains(t, out, "<style", in)
++		assert.NotContains(t, out, "SRC=", in)
++	}
+ }
+\ No newline at end of file

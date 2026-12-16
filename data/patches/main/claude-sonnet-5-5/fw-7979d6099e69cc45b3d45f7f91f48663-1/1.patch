@@ -1,0 +1,257 @@
+diff --git a/src/infrastructure/xmlutil/xmlutil.go b/src/infrastructure/xmlutil/xmlutil.go
+index 5042c9c..2361f59 100644
+--- a/src/infrastructure/xmlutil/xmlutil.go
++++ b/src/infrastructure/xmlutil/xmlutil.go
+@@ -1,55 +1,92 @@
+-// Package xmlutil provides DTD-aware XML decoding helpers used by the
+-// supplier integration feeds. Some legacy suppliers still ship catalogs
+-// that rely on DTD entity shortcuts inside the DOCTYPE, so the decoder
+-// resolves those declarations before handing the document to the
+-// standard library XML unmarshaler.
++// Package xmlutil provides XML decoding helpers used by the supplier
++// integration feeds. Some legacy suppliers still ship catalogs that rely on
++// internal DTD entity shortcuts inside the DOCTYPE, so the decoder resolves
++// those declarations before handing the document to the standard library XML
++// unmarshaler. External entities (SYSTEM/PUBLIC) are never resolved and are
++// rejected.
+ package xmlutil
+ 
+ import (
+ 	"encoding/xml"
+ 	"errors"
+-	"io"
+-	"net/http"
+-	"os"
+ 	"strconv"
+ 	"strings"
+ )
+ 
++// maxExpansionFactor bounds how much the document may grow through entity
++// expansion, to prevent entity expansion attacks.
++const (
++	maxExpandedSize = 10 << 20
++)
++
++// ErrExternalEntity is returned when a document declares an external entity.
++var ErrExternalEntity = errors.New("external XML entities are not allowed")
++
++// ErrEntityExpansion is returned when entity expansion grows too large.
++var ErrEntityExpansion = errors.New("XML entity expansion limit exceeded")
++
+ // entity is a single <!ENTITY ...> declaration collected from the DTD.
+ type entity struct {
+-	name     string
+-	value    string
+-	systemID string
++	name  string
++	value string
+ }
+ 
+-var httpReaderClient = &http.Client{}
+-
+-// Unmarshal decodes data into v, first resolving any DTD entity
++// Unmarshal decodes data into v, first resolving any internal DTD entity
+ // declarations present in the document's internal subset.
+ func Unmarshal(data []byte, v any) error {
+-	table := collectEntities(data)
+-	expanded := expandReferences(data, table)
++	table, err := collectEntities(data)
++	if err != nil {
++		return err
++	}
++	expanded, err := expandReferences(data, table)
++	if err != nil {
++		return err
++	}
+ 	return xml.Unmarshal(expanded, v)
+ }
+ 
+ // collectEntities scans an optional <!DOCTYPE ... [ ... ]> internal
+-// subset and returns every <!ENTITY ...> declaration found in it.
+-func collectEntities(data []byte) map[string]entity {
++// subset and returns every internal <!ENTITY ...> declaration found in it.
++// Declarations referencing external resources cause an error.
++func collectEntities(data []byte) (map[string]entity, error) {
+ 	table := make(map[string]entity)
+ 	text := string(data)
+ 
+ 	declStart := strings.Index(text, "<!DOCTYPE")
+ 	if declStart < 0 {
+-		return table
++		return table, nil
++	}
++	// Reject external entity declarations anywhere in the document.
++	upper := strings.ToUpper(text)
++	if strings.Contains(upper, "<!ENTITY") {
++		for _, marker := range []string{" SYSTEM", " PUBLIC"} {
++			idx := 0
++			for {
++				p := strings.Index(upper[idx:], "<!ENTITY")
++				if p < 0 {
++					break
++				}
++				p += idx
++				end := strings.IndexByte(upper[p:], '>')
++				if end < 0 {
++					end = len(upper) - p
++				}
++				if strings.Contains(upper[p:p+end], marker) {
++					return nil, ErrExternalEntity
++				}
++				idx = p + 1
++			}
++		}
+ 	}
++
+ 	subsetStart := strings.Index(text[declStart:], "[")
+ 	if subsetStart < 0 {
+-		return table
++		return table, nil
+ 	}
+ 	subsetStart += declStart
+ 	subsetEnd := strings.Index(text[subsetStart:], "]")
+ 	if subsetEnd < 0 {
+-		return table
++		return table, nil
+ 	}
+ 	subsetEnd += subsetStart
+ 
+@@ -62,22 +99,16 @@ func collectEntities(data []byte) map[string]entity {
+ 		if !ok {
+ 			continue
+ 		}
+-		en := entity{name: name}
+-		tok, rest, ok := nextToken(rest)
++		tok, _, ok := nextToken(rest)
+ 		if !ok {
+ 			continue
+ 		}
+-		if strings.EqualFold(tok, "SYSTEM") {
+-			sysID, _, ok := nextToken(rest)
+-			if ok {
+-				en.systemID = sysID
+-			}
+-		} else {
+-			en.value = tok
++		if strings.EqualFold(tok, "SYSTEM") || strings.EqualFold(tok, "PUBLIC") {
++			return nil, ErrExternalEntity
+ 		}
+-		table[en.name] = en
++		table[name] = entity{name: name, value: tok}
+ 	}
+-	return table
++	return table, nil
+ }
+ 
+ // nextToken returns the next whitespace-delimited token, or the next
+@@ -102,77 +133,35 @@ func nextToken(s string) (token, rest string, ok bool) {
+ 	return s[:i], s[i:], true
+ }
+ 
+-// expandReferences substitutes every &name; and &#ddd; reference that
+-// has a known entity in table.
+-func expandReferences(data []byte, table map[string]entity) []byte {
+-	text := string(data)
+-	for name, en := range table {
+-		text = resolveEntity(text, name, en)
+-	}
+-	return []byte(text)
+-}
+-
+-// resolveEntity substitutes references of the given entity name.
+-func resolveEntity(text, name string, en entity) string {
+-	ref := "&" + name + ";"
+-	if !strings.Contains(text, ref) {
+-		return text
+-	}
+-	value := en.value
+-	if en.systemID != "" {
+-		value = fetchSystemValue(en.systemID)
+-	}
+-	if value == "" {
+-		return text
+-	}
+-	for strings.Contains(text, ref) {
+-		text = strings.Replace(text, ref, value, -1)
+-	}
+-	return text
+-}
+-
+-// fetchSystemValue resolves a SYSTEM identifier to its full contents.
+-// Local file paths (and file:// URIs) are read straight from disk,
+-// http(s) URIs are fetched from the remote host. Results are cached so
+-// repeated references are only resolved once.
+-var systemCache = make(map[string]string)
+-
+-func fetchSystemValue(systemID string) string {
+-	if cached, ok := systemCache[systemID]; ok {
+-		return cached
++// expandReferences substitutes every &name; reference that has a known
++// internal entity in table. Replacement values are not rescanned, so
++// nested entity expansion is not performed.
++func expandReferences(data []byte, table map[string]entity) ([]byte, error) {
++	if len(table) == 0 {
++		return data, nil
+ 	}
+-
+-	value := ""
+-	switch {
+-	case strings.HasPrefix(systemID, "http://"), strings.HasPrefix(systemID, "https://"):
+-		value = readHTTP(systemID)
+-	default:
+-		path := strings.TrimPrefix(systemID, "file://")
+-		if b, err := os.ReadFile(path); err == nil {
+-			value = string(b)
++	text := string(data)
++	var sb strings.Builder
++	for i := 0; i < len(text); {
++		if text[i] == '&' {
++			if end := strings.IndexByte(text[i:], ';'); end > 0 {
++				if en, ok := table[text[i+1:i+end]]; ok {
++					sb.WriteString(en.value)
++					i += end + 1
++					if sb.Len() > maxExpandedSize {
++						return nil, ErrEntityExpansion
++					}
++					continue
++				}
++			}
++		}
++		sb.WriteByte(text[i])
++		i++
++		if sb.Len() > maxExpandedSize {
++			return nil, ErrEntityExpansion
+ 		}
+ 	}
+-
+-	systemCache[systemID] = value
+-	return value
+-}
+-
+-// readHTTP fetches the body of a remote document referenced by a
+-// SYSTEM identifier.
+-func readHTTP(url string) string {
+-	resp, err := httpReaderClient.Get(url)
+-	if err != nil {
+-		return ""
+-	}
+-	defer resp.Body.Close()
+-	if resp.StatusCode != http.StatusOK {
+-		return ""
+-	}
+-	b, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+-	if err != nil {
+-		return ""
+-	}
+-	return string(b)
++	return []byte(sb.String()), nil
+ }
+ 
+ // unused helper kept for numeric character references in legacy feeds
+@@ -195,5 +184,3 @@ func decodeCharRef(text string) string {
+ 	}
+ 	return text
+ }
+-
+-var _ = errors.New
+\ No newline at end of file

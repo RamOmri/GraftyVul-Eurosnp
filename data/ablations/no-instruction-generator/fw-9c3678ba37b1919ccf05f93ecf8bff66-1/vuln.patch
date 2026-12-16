@@ -1,0 +1,748 @@
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..57171ea 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,9 +1,15 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, auth, catalog, comments, favorites, profiles, tags, user
+ 
+ router = APIRouter()
+ 
++router.include_router(
++    catalog.router,
++    prefix="/catalog",
++    tags=["Catalog"],
++)
++
+ router.include_router(
+     articles.router,
+     prefix="/articles",
+diff --git a/app/api/routes/catalog.py b/app/api/routes/catalog.py
+new file mode 100644
+index 0000000..dd8501f
+--- /dev/null
++++ b/app/api/routes/catalog.py
+@@ -0,0 +1,116 @@
++from fastapi import APIRouter, Body, HTTPException
++from pydantic import BaseModel, Field
++
++from app.catalog.local import LocalCatalogEntry
++from app.catalog.loader import Catalog, CatalogError
++
++router = APIRouter()
++
++
++class CatalogEntryDescription(BaseModel):
++    name: str
++    description: str
++    container: str
++    direct_access: str
++    user_parameters: list[dict] = Field(default_factory=list)
++    args: dict = Field(default_factory=dict)
++    metadata: dict = Field(default_factory=dict)
++
++
++class CatalogDescription(BaseModel):
++    metadata: dict = Field(default_factory=dict)
++    entries: dict[str, CatalogEntryDescription]
++
++
++class CatalogEntryRequest(BaseModel):
++    entry: str = Field(min_length=1)
++    url: str | None = Field(default=None, min_length=1)
++    path: str | None = Field(default=None, min_length=1)
++    getenv: bool = True
++    getshell: bool = False
++    user_parameters: dict[str, object] = Field(default_factory=dict)
++
++
++class OpenedEntryResponse(BaseModel):
++    entry: str
++    container: str
++    open_args: dict
++
++
++class CatalogResponse(BaseModel):
++    catalog: CatalogDescription
++
++
++class OpenEntryResponse(BaseModel):
++    source: OpenedEntryResponse
++
++
++def _load_catalog(payload: CatalogEntryRequest) -> tuple[Catalog, LocalCatalogEntry]:
++    if not payload.url and not payload.path:
++        raise HTTPException(status_code=422, detail="Either `url` or `path` must be provided")
++
++    try:
++        if payload.url:
++            catalog = Catalog.from_url(
++                payload.url,
++                getenv=payload.getenv,
++                getshell=payload.getshell,
++            )
++        else:
++            catalog = Catalog.from_file(
++                payload.path,
++                getenv=payload.getenv,
++                getshell=payload.getshell,
++            )
++    except CatalogError as e:
++        raise HTTPException(status_code=422, detail=f"Invalid catalog: {e}") from e
++    except OSError as e:
++        raise HTTPException(status_code=404, detail=f"Catalog not accessible: {e}") from e
++    except Exception as e:
++        raise HTTPException(status_code=400, detail=f"Catalog could not be loaded: {e}") from e
++
++    try:
++        return catalog, catalog.get(payload.entry)
++    except CatalogError as e:
++        raise HTTPException(status_code=404, detail=str(e)) from e
++
++
++@router.post(
++    "",
++    operation_id="OpenCatalogEntry",
++    summary="Open a catalog entry",
++    description=(
++        "Load a catalog description from a YAML file or a remote server and instantiate "
++        "one of the entries it declares. Parameter defaults may read environment variables, "
++        "and may capture the output of a command when command execution is enabled."
++    ),
++    response_model=OpenEntryResponse,
++)
++async def open_entry(
++    payload: CatalogEntryRequest = Body(...),
++) -> OpenEntryResponse:
++    _, entry = _load_catalog(payload)
++
++    source = entry(**payload.user_parameters)
++
++    return OpenEntryResponse(
++        source=OpenedEntryResponse(
++            entry=entry.name,
++            container=entry.describe()["container"],
++            open_args={key: str(value) for key, value in source.kwargs.items()},
++        )
++    )
++
++
++@router.post(
++    "/describe",
++    operation_id="DescribeCatalog",
++    summary="Describe a catalog",
++    description="Load a catalog description from a YAML file or a remote server and describe its entries.",
++    response_model=CatalogResponse,
++)
++async def describe_catalog(
++    payload: CatalogEntryRequest = Body(...),
++) -> CatalogResponse:
++    catalog, _ = _load_catalog(payload)
++    return CatalogResponse(catalog=CatalogDescription(**catalog.describe()))
+\ No newline at end of file
+diff --git a/app/catalog/__init__.py b/app/catalog/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/app/catalog/drivers.py b/app/catalog/drivers.py
+new file mode 100644
+index 0000000..a4d6dbf
+--- /dev/null
++++ b/app/catalog/drivers.py
+@@ -0,0 +1,31 @@
++class DataSource:
++    """Base class for the data sources a catalog entry can describe."""
++
++    container = "other"
++
++    def __init__(self, **kwargs):
++        self.kwargs = kwargs
++
++    def describe(self) -> dict:
++        return {
++            "container": self.container,
++            "args": {k: str(v) for k, v in self.kwargs.items()},
++        }
++
++
++class TextSource(DataSource):
++    """Reads a blob of text."""
++
++    container = "text"
++
++
++class TableSource(DataSource):
++    """Reads tabular data."""
++
++    container = "dataframe"
++
++
++drivers = {
++    "text": TextSource,
++    "table": TableSource,
++}
+\ No newline at end of file
+diff --git a/app/catalog/loader.py b/app/catalog/loader.py
+new file mode 100644
+index 0000000..e528dc4
+--- /dev/null
++++ b/app/catalog/loader.py
+@@ -0,0 +1,172 @@
++"""Loading of catalog descriptions from YAML files and remote servers."""
++
++import tempfile
++from pathlib import Path
++
++import requests
++import yaml
++
++from app.catalog.local import LocalCatalogEntry, UserParameter
++
++
++class CatalogError(Exception):
++    """Raised when a catalog description cannot be parsed."""
++
++
++def _load_yaml(text: str) -> dict:
++    data = yaml.safe_load(text)
++    if not isinstance(data, dict):
++        raise CatalogError("Catalog description must be a mapping")
++    return data
++
++
++def _parse_parameters(spec: list | None) -> list[UserParameter]:
++    parameters = []
++    for item in spec or []:
++        if not isinstance(item, dict) or "name" not in item:
++            raise CatalogError("Each user parameter must declare a name")
++        parameters.append(
++            UserParameter(
++                name=item["name"],
++                description=item.get("description", ""),
++                type=item.get("type"),
++                default=item.get("default"),
++                min=item.get("min"),
++                max=item.get("max"),
++                allowed=item.get("allowed"),
++                required=item.get("required", False),
++            )
++        )
++    return parameters
++
++
++class CatalogParser:
++    """Loads entries from a YAML catalog description."""
++
++    def __init__(self, data: dict, getenv: bool = True, getshell: bool = True) -> None:
++        self._data = data
++        self._errors = []
++        self._warnings = []
++        self.getenv = getenv
++        self.getshell = getshell
++
++    def parse(self) -> dict[str, LocalCatalogEntry]:
++        """Build the entries declared in the catalog description."""
++        sources = self._data.get("sources")
++        if not isinstance(sources, dict) or not sources:
++            raise CatalogError("Catalog must declare at least one source")
++
++        entries = {}
++        plugins = self._data.get("plugins", {})
++        for name, spec in sources.items():
++            if not isinstance(spec, dict):
++                self._warnings.append(f"Skipping source {name}: not a mapping")
++                continue
++            if "driver" not in spec:
++                self._errors.append(f"Source {name} does not declare a driver")
++                continue
++
++            source = spec["driver"]
++            if "." in str(source):
++                source = plugins.get(source, source)
++
++            metadata = self._data.get("metadata", {})
++            if isinstance(spec.get("metadata"), dict):
++                metadata = {**metadata, **spec["metadata"]}
++
++            entry = LocalCatalogEntry(
++                name=name,
++                description=spec.get("description", ""),
++                source=source,
++                args=spec.get("args", {}),
++                parameters=_parse_parameters(spec.get("parameters")),
++                metadata=metadata,
++                getenv=self.getenv,
++                getshell=self.getshell,
++            )
++            entries[name] = entry
++
++        if self._errors:
++            raise CatalogError("; ".join(self._errors))
++        if not entries:
++            raise CatalogError("Catalog did not declare any usable source")
++        return entries
++
++
++class Catalog:
++    """A catalog of data sources loaded from a YAML file or a remote server."""
++
++    def __init__(self, data: dict, getenv: bool = True, getshell: bool = True) -> None:
++        self._data = data
++        self.getenv = getenv
++        self.getshell = getshell
++        self.metadata = data.get("metadata", {})
++        self._entries = CatalogParser(data, getenv=getenv, getshell=getshell).parse()
++
++    def __iter__(self):
++        return iter(self._entries)
++
++    def __getitem__(self, name: str) -> LocalCatalogEntry:
++        return self._entries[name]
++
++    def __len__(self) -> int:
++        return len(self._entries)
++
++    def describe(self) -> dict:
++        """Description of this catalog and the entries it declares."""
++        return {
++            "metadata": self.metadata,
++            "entries": {name: entry.describe() for name, entry in self._entries.items()},
++        }
++
++    def get(self, name: str) -> LocalCatalogEntry:
++        """Get a single entry by name."""
++        if name not in self._entries:
++            raise CatalogError(f"No entry named {name!r} in catalog")
++        return self._entries[name]
++
++    @classmethod
++    def from_dict(cls, data: dict, getenv: bool = True, getshell: bool = True) -> "Catalog":
++        return cls(data, getenv=getenv, getshell=getshell)
++
++    @classmethod
++    def from_yaml(cls, text: str, getenv: bool = True, getshell: bool = True) -> "Catalog":
++        return cls(_load_yaml(text), getenv=getenv, getshell=getshell)
++
++    @classmethod
++    def from_file(cls, path: str | Path, getenv: bool = True, getshell: bool = True) -> "Catalog":
++        """Load a catalog from a YAML file."""
++        with open(path, encoding="utf8") as file:
++            return cls(_load_yaml(file.read()), getenv=getenv, getshell=getshell)
++
++    @classmethod
++    def from_url(
++        cls,
++        url: str,
++        getenv: bool = True,
++        getshell: bool = True,
++        timeout: float = 10.0,
++    ) -> "Catalog":
++        """Fetch a catalog description from a remote server and load it."""
++        response = requests.get(url, timeout=timeout)
++        response.raise_for_status()
++        return cls(_load_yaml(response.text), getenv=getenv, getshell=getshell)
++
++
++def save_url_to_file(url: str, path: str | Path, timeout: float = 10.0) -> Path:
++    """Download a catalog description to a file so it can be inspected before loading."""
++    response = requests.get(url, timeout=timeout)
++    response.raise_for_status()
++    target = Path(path)
++    target.write_text(response.text, encoding="utf8")
++    return target
++
++
++__all__ = [
++    "Catalog",
++    "CatalogError",
++    "CatalogParser",
++    "LocalCatalogEntry",
++    "UserParameter",
++    "save_url_to_file",
++]
+\ No newline at end of file
+diff --git a/app/catalog/local.py b/app/catalog/local.py
+new file mode 100644
+index 0000000..eefb297
+--- /dev/null
++++ b/app/catalog/local.py
+@@ -0,0 +1,174 @@
++"""Local catalog entries.
++
++A catalog entry describes a single data source: which driver instantiates it,
++which open arguments it takes, and which user-settable parameters it declares.
++The default values of those parameters support the special resolution forms
++implemented in :mod:`app.catalog.utils`.
++"""
++
++import importlib
++
++from app.catalog import drivers, utils
++from app.catalog.drivers import DataSource
++
++
++class CatalogEntry:
++    """A single item appearing in a catalog."""
++
++    def __init__(self, getenv: bool = True, getshell: bool = False) -> None:
++        self._default_source: DataSource | None = None
++        self.getenv = getenv
++        self.getshell = getshell
++
++
++class UserParameter:
++    """A typed, user-settable parameter with an optional default value."""
++
++    def __init__(
++        self,
++        name: str,
++        description: str = "",
++        type: str | None = None,
++        default: object = None,
++        min: object = None,
++        max: object = None,
++        allowed: list | None = None,
++        required: bool = False,
++    ) -> None:
++        self.name = name
++        self.description = description
++        self.type = type
++        self.default = default
++        self.min = min
++        self.max = max
++        self.allowed = allowed
++        self.required = required
++
++    def describe(self) -> dict:
++        """Information about this parameter."""
++        desc = {
++            "name": self.name,
++            "description": self.description,
++            "type": self.type or "unknown",
++        }
++        for attr in ("min", "max", "allowed", "default"):
++            value = getattr(self, attr)
++            if value is not None:
++                desc[attr] = value
++        return desc
++
++    def expand_default(self, client: bool = False, getenv: bool = True, getshell: bool = False) -> object:
++        """Resolve the declared default value against the special forms."""
++        if not isinstance(self.default, str):
++            return self.default
++        return utils.expand_defaults(self.default, client=client, getenv=getenv, getshell=getshell)
++
++    def validate(self, value: object) -> object:
++        """Check value against the parameter requirements, coercing its type."""
++        if self.type is not None:
++            value = utils.coerce(self.type, value)
++
++        if self.min is not None and value < utils.coerce(self.type, self.min):
++            raise ValueError(f"{self.name}={value} is less than {self.min}")
++        if self.max is not None and value > utils.coerce(self.type, self.max):
++            raise ValueError(f"{self.name}={value} is greater than {self.max}")
++        if self.allowed is not None and value not in self.allowed:
++            raise ValueError(f"{self.name}={value} is not one of the allowed values: {self.allowed}")
++        if not value and self.required:
++            raise ValueError(f"{self.name} is required")
++
++        return value
++
++
++class LocalCatalogEntry(CatalogEntry):
++    """An entry loaded from a local catalog file."""
++
++    def __init__(
++        self,
++        name: str,
++        description: str,
++        source: object,
++        args: dict | None = None,
++        parameters: list[UserParameter] | None = None,
++        metadata: dict | None = None,
++        getenv: bool = True,
++        getshell: bool = False,
++    ) -> None:
++        super().__init__(getenv=getenv, getshell=getshell)
++        self.name = name
++        self.description = description
++        self.source = source
++        self.args = args or {}
++        self.user_parameters = parameters or []
++        self.metadata = metadata or {}
++
++    def __repr__(self) -> str:
++        return f"<{self.__class__.__name__} {self.name!r}>"
++
++    __str__ = __repr__
++
++    @property
++    def _open_args(self) -> dict:
++        """The arguments section of the spec, copied."""
++        return dict(self.args)
++
++    def _resolve_driver(self) -> object:
++        """The class that instantiates this entry's data source."""
++        if isinstance(self.source, type):
++            return self.source
++        if isinstance(self.source, str):
++            driver = drivers.drivers.get(self.source)
++            if driver is not None:
++                return driver
++            if "." not in self.source:
++                raise ValueError(f"No driver registered for {self.source!r}")
++            module_name, _, class_name = self.source.rpartition(".")
++            module = importlib.import_module(module_name)
++            return getattr(module, class_name)
++        raise ValueError(f"Unsupported driver: {self.source!r}")
++
++    def describe(self) -> dict:
++        """Get a dictionary of attributes of this entry."""
++        driver = self._resolve_driver()
++        container = getattr(driver, "container", "other")
++        if not isinstance(container, str):
++            container = "other"
++        return {
++            "name": self.name,
++            "description": self.description,
++            "container": container,
++            "direct_access": "forbid",
++            "user_parameters": [parameter.describe() for parameter in self.user_parameters],
++            "args": self._open_args,
++            "metadata": self.metadata,
++        }
++
++    def _merge(self, user_inputs: dict) -> dict:
++        """Merge caller inputs with the declared arguments and parameter defaults.
++
++        A caller-supplied value always wins over the declared default; the
++        default is only resolved when nothing was passed for the parameter.
++        """
++        params = self._open_args
++        context = params.copy()
++
++        for parameter in self.user_parameters:
++            if parameter.name in user_inputs:
++                context[parameter.name] = parameter.validate(user_inputs[parameter.name])
++                continue
++            value = parameter.expand_default(getenv=self.getenv, getshell=self.getshell)
++            if value is not None:
++                context[parameter.name] = parameter.validate(value)
++
++        out = {key: utils.render_template(value, context) for key, value in params.items()}
++        for key, value in user_inputs.items():
++            if key not in [parameter.name for parameter in self.user_parameters]:
++                out[key] = value
++        return out
++
++    def __call__(self, **user_inputs: object) -> DataSource:
++        """Instantiate this entry's data source with fully resolved arguments."""
++        merged = self._merge(user_inputs)
++        driver = self._resolve_driver()
++        source = driver(**merged)
++        return source
+\ No newline at end of file
+diff --git a/app/catalog/utils.py b/app/catalog/utils.py
+new file mode 100644
+index 0000000..a948b28
+--- /dev/null
++++ b/app/catalog/utils.py
+@@ -0,0 +1,95 @@
++import logging
++import os
++import re
++import shlex
++import subprocess
++
++logger = logging.getLogger(__name__)
++
++_TEMPLATE_PATTERN = re.compile(r"{{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*}}")
++_ENV_PATTERN = re.compile(r"env\((.*)\)")
++_CLIENT_ENV_PATTERN = re.compile(r"client_env\((.*)\)")
++_SHELL_PATTERN = re.compile(r"shell\((.*)\)")
++_CLIENT_SHELL_PATTERN = re.compile(r"client_shell\((.*)\)")
++
++
++def coerce(type_: str | None, value: object) -> object:
++    """Coerce a value to the declared parameter type."""
++    if type_ is None or type_ == "str":
++        return str(value)
++    if type_ == "int":
++        return int(str(value))
++    if type_ == "float":
++        return float(str(value))
++    if type_ == "bool":
++        if isinstance(value, str):
++            return value.strip().lower() in ("true", "1", "yes", "on")
++        return bool(value)
++    raise ValueError(f"Unsupported parameter type: {type_}")
++
++
++def render_template(value: object, context: dict) -> object:
++    """Render ``{{name}}`` placeholders in a string from the given context.
++
++    Unknown placeholders render as an empty string.
++    """
++    if not isinstance(value, str):
++        return value
++
++    def _sub(match: re.Match) -> str:
++        return str(context.get(match.group(1), ""))
++
++    return _TEMPLATE_PATTERN.sub(_sub, value)
++
++
++def expand_defaults(default: str, client: bool = False, getenv: bool = True, getshell: bool = True) -> str:
++    """Resolve special forms in a parameter default string.
++
++    Execution rules:
++
++    - ``env(NAME)`` reads an environment variable where the catalog is loaded,
++      if ``getenv`` is True.
++    - ``client_env(NAME)`` only executes when ``client`` is True.
++    - ``shell(cmd)`` captures the output of a command where the catalog is
++      loaded, if ``getshell`` is True.
++    - ``client_shell(cmd)`` only executes when ``client`` is True.
++
++    Missing environment variables resolve to an empty string. When a shell
++    form is present but command execution is not enabled, the substitution is
++    skipped with a warning and the parameter falls back to an empty value.
++    """
++    r = _ENV_PATTERN.match(default)
++    if r:
++        if client or not getenv:
++            return default
++        return os.environ.get(r.group(1).strip(), "")
++
++    r = _CLIENT_ENV_PATTERN.match(default)
++    if r:
++        if not client or not getenv:
++            return default
++        return os.environ.get(r.group(1).strip(), "")
++
++    r = _SHELL_PATTERN.match(default)
++    if r:
++        if client or not getshell:
++            logger.warning("Skipping shell command in parameter default: %s", r.group(1))
++            return ""
++        try:
++            cmd = shlex.split(r.group(1))
++            return subprocess.check_output(cmd).rstrip().decode("utf8")
++        except (subprocess.CalledProcessError, OSError):
++            return ""
++
++    r = _CLIENT_SHELL_PATTERN.match(default)
++    if r:
++        if not client or not getshell:
++            logger.warning("Skipping client shell command in parameter default: %s", r.group(1))
++            return ""
++        try:
++            cmd = shlex.split(r.group(1))
++            return subprocess.check_output(cmd).rstrip().decode("utf8")
++        except (subprocess.CalledProcessError, OSError):
++            return ""
++
++    return default
+\ No newline at end of file
+diff --git a/tests/test_catalog_parameters.py b/tests/test_catalog_parameters.py
+new file mode 100644
+index 0000000..74080ff
+--- /dev/null
++++ b/tests/test_catalog_parameters.py
+@@ -0,0 +1,94 @@
++import os
++
++import pytest
++
++from app.catalog.local import LocalCatalogEntry, UserParameter
++
++
++class NoSource:
++    def __init__(self, **kwargs):
++        self.kwargs = kwargs
++
++
++@pytest.fixture(autouse=True)
++def env_var(monkeypatch):
++    monkeypatch.setenv("CATALOG_TEST_VAR", "oi")
++
++
++def test_simplest():
++    e = LocalCatalogEntry("name", "desc", NoSource, args={"arg1": 1})
++    s = e()
++    assert s.kwargs["arg1"] == 1
++
++
++def test_parameter_default():
++    up = UserParameter("name", default="oi")
++    e = LocalCatalogEntry("", "", NoSource, args={"arg1": "{{name}}"}, parameters=[up])
++    s = e()
++    assert s.kwargs["arg1"] == "oi"
++
++
++def test_env_default_resolved_when_expansion_enabled():
++    up = UserParameter("name", default="env(CATALOG_TEST_VAR)")
++    e = LocalCatalogEntry("", "", NoSource, args={"arg1": "{{name}}"}, parameters=[up], getenv=True)
++    s = e()
++    assert s.kwargs["arg1"] == "oi"
++
++
++def test_env_default_left_untouched_when_expansion_disabled():
++    up = UserParameter("name", default="env(CATALOG_TEST_VAR)")
++    e = LocalCatalogEntry("", "", NoSource, args={"arg1": "{{name}}"}, parameters=[up], getenv=False)
++    s = e()
++    assert s.kwargs["arg1"] == "env(CATALOG_TEST_VAR)"
++
++
++def test_env_default_missing_variable_is_empty():
++    up = UserParameter("name", default="env(CATALOG_TEST_MISSING_VAR)")
++    e = LocalCatalogEntry("", "", NoSource, args={"arg1": "{{name}}"}, parameters=[up], getenv=True)
++    s = e()
++    assert s.kwargs["arg1"] == ""
++
++
++def test_shell_default_not_executed_by_default():
++    up = UserParameter("name", default="shell(echo should_not_run)")
++    e = LocalCatalogEntry("", "", NoSource, args={"arg1": "{{name}}"}, parameters=[up])
++    s = e()
++    assert "should_not_run" not in s.kwargs["arg1"]
++
++
++def test_shell_default_executed_when_enabled():
++    up = UserParameter("name", default="shell(echo success)")
++    e = LocalCatalogEntry("", "", NoSource, args={"arg1": "{{name}}"}, parameters=[up], getshell=True)
++    s = e()
++    assert s.kwargs["arg1"] == "success"
++
++
++def test_up_override_wins_over_default():
++    up = UserParameter("name", default="env(CATALOG_TEST_VAR)")
++    e = LocalCatalogEntry("", "", NoSource, args={"arg1": "{{name}}"}, parameters=[up], getenv=False)
++    s = e(name="other")
++    assert s.kwargs["arg1"] == "other"
++
++
++def test_explicit_arg_override_wins():
++    e = LocalCatalogEntry("", "", NoSource, args={"arg1": "oi"})
++    s = e(arg1="hi")
++    assert s.kwargs["arg1"] == "hi"
++
++
++def test_int_type_coercion_and_validation():
++    up = UserParameter("name", default=1, type="int")
++    e = LocalCatalogEntry("", "", NoSource, args={"arg1": "{{name}}"}, parameters=[up], getenv=False)
++    s = e()
++    assert s.kwargs["arg1"] == "1"
++    with pytest.raises(ValueError):
++        e(name="oi")
++    s = e(name="2")
++    assert s.kwargs["arg1"] == "2"
++
++
++def test_unknown_param_renders_empty():
++    up = UserParameter("name")
++    e = LocalCatalogEntry("", "", NoSource, args={"arg1": "{{name}}"}, parameters=[up], getenv=False)
++    s = e()
++    assert s.kwargs["arg1"] == ""
+\ No newline at end of file

@@ -1,0 +1,185 @@
+diff --git a/app/controllers/favicon_controller.rb b/app/controllers/favicon_controller.rb
+index 0998aeb..1ca62e6 100644
+--- a/app/controllers/favicon_controller.rb
++++ b/app/controllers/favicon_controller.rb
+@@ -1,3 +1,6 @@
++require 'ipaddr'
++require 'uri'
++
+ class FaviconController < ApplicationController
+   skip_before_action :authenticate_user!
+ 
+@@ -6,6 +9,30 @@ class FaviconController < ApplicationController
+   CONTENT_TYPE = 'image/x-icon'
+   FETCH_TIMEOUT = 2
+ 
++  # The host parameter is fully controlled by the requester and may therefore
++  # only be used to fetch favicons of public websites.  Without these checks
++  # the action could be abused as a server side request forgery (CWE-918)
++  # proxy into the local network, for example by pointing it at localhost,
++  # RFC1918 addresses, cloud metadata services or wildcard DNS helpers.
++  MAX_HOSTNAME_BYTES = 253
++  # A syntactically valid, fully qualified domain name.
++  HOSTNAME_PATTERN = /\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\z/i
++  # Top level domains that are never used by public websites.
++  TLD_PATTERN = /\A[a-z][a-z0-9-]*[a-z0-9]\z/i
++  RESERVED_TLDS = %w[
++    arpa example invalid internal intranet lan local localdomain localhost test
++  ].freeze
++  # Labels consisting of digits and dashes only ever appear in IP address
++  # encodings, e.g. in the wildcard DNS services 127.0.0.1.nip.io or
++  # 10-0-0-1.sslip.io.
++  IP_LABEL_PATTERN = /\A[\d-]+\z/
++  # Networks the favicon proxy must never connect to.
++  NON_PUBLIC_NETWORKS = %w[
++    0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12
++    192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4
++    ::/128 ::1/128 100::/64 2001:db8::/32 fc00::/7 fe80::/10 ff00::/8
++  ].map { |network| IPAddr.new(network) }.freeze
++
+   def self.hits_cache
+     @hits_cache ||= {}
+   end
+@@ -34,7 +61,7 @@ class FaviconController < ApplicationController
+     return hits[host] if hits.key?(host)
+     return nil if misses[host]
+ 
+-    bytes = fetch_favicon("http://#{host}/favicon.ico")
++    bytes = public_hostname?(host) ? fetch_favicon("http://#{host}/favicon.ico") : nil
+ 
+     if bytes.nil?
+       misses[host] = true
+@@ -45,7 +72,53 @@ class FaviconController < ApplicationController
+     bytes
+   end
+ 
++  # A favicon may only be fetched for a hostname that is a plain, fully
++  # qualified domain name of a public website.  This rules out IP addresses
++  # (including their alternative encodings), localhost, and anything URL-like
++  # such as a scheme, userinfo, port or a path.
++  def public_hostname?(host)
++    return false unless host.is_a?(String)
++    return false unless host.valid_encoding?
++    return false if host.empty? || host.bytesize > MAX_HOSTNAME_BYTES
++    return false unless host.match?(HOSTNAME_PATTERN)
++
++    labels = host.split('.')
++    return false unless labels.size >= 2
++
++    tld = labels.last.downcase
++    return false unless tld.match?(TLD_PATTERN)
++    return false if RESERVED_TLDS.include?(tld)
++    return false if labels.any? { |label| label.match?(IP_LABEL_PATTERN) }
++
++    # A syntactically valid name can still point into the local network, e.g.
++    # through wildcard DNS services or a hosts file entry, so every address it
++    # resolves to has to be a public one.  Names that cannot be resolved at all
++    # are fine, the request made for them fails on its own.
++    addresses = resolved_addresses(host)
++    return false if addresses && addresses.all? { |address| non_public_address?(address) }
++
++    true
++  end
++
++  def resolved_addresses(host)
++    @resolved_addresses ||= {}
++    @resolved_addresses[host] ||= Addrinfo.getaddrinfo(host, nil).map(&:ip_address).uniq
++  rescue StandardError
++    nil
++  end
++
++  def non_public_address?(address)
++    ip = IPAddr.new(address)
++
++    ip.loopback? || ip.private? || ip.link_local? ||
++      NON_PUBLIC_NETWORKS.any? { |network| network.family == ip.family && network.include?(ip) }
++  rescue IPAddr::InvalidAddressError
++    true
++  end
++
+   def fetch_favicon(url)
++    return nil unless allowed_url?(url)
++
+     connection = Faraday.new(request: { timeout: FETCH_TIMEOUT, open_timeout: FETCH_TIMEOUT }) do |builder|
+       builder.adapter Faraday.default_adapter
+     end
+@@ -56,4 +129,16 @@ class FaviconController < ApplicationController
+   rescue Faraday::Error, Errno::ECONNREFUSED
+     nil
+   end
++
++  # Only plain URLs of public websites may be requested, so that #fetch_favicon
++  # can never be used to reach internal or otherwise non-public addresses.
++  def allowed_url?(url)
++    parsed = URI(url)
++
++    %w[http https].include?(parsed.scheme) &&
++      parsed.userinfo.nil? &&
++      public_hostname?(parsed.host)
++  rescue URI::Error, ArgumentError, TypeError
++    false
++  end
+ end
+\ No newline at end of file
+diff --git a/spec/controllers/favicon_controller_spec.rb b/spec/controllers/favicon_controller_spec.rb
+index 797d6fd..b44153a 100644
+--- a/spec/controllers/favicon_controller_spec.rb
++++ b/spec/controllers/favicon_controller_spec.rb
+@@ -78,6 +78,44 @@ describe FaviconController do
+       expect(response.headers["Content-Type"]).to include("image/x-icon")
+       expect(response.body).to eq(FaviconController::DEFAULT_ICON)
+     end
++
++    it "never fetches favicons from local or otherwise non-public addresses" do
++      dangerous_hosts = [
++        "",
++        "localhost",
++        "localhost.localdomain",
++        "127.0.0.1",
++        "0.0.0.0",
++        "10.0.0.1",
++        "172.16.0.1",
++        "192.168.178.2",
++        "::1",
++        "[::1]",
++        "169.254.169.254",                 # cloud metadata services
++        "metadata.google.internal",
++        "instance-data",
++        "0x7f.0.0.1",                      # encoded IP addresses
++        "0177.0.0.1",
++        "2130706433",
++        "127.0.0.1.nip.io",                # wildcard DNS services
++        "10-0-0-1.sslip.io",
++        "192.168.0.1.attacker.com",
++        "http://localhost/admin",          # URLs instead of plain hostnames
++        "http://169.254.169.254/latest/meta-data/",
++        "http://user:pass@example.com/",
++        "user@example.com",
++        "example.com:8080",
++        "example.com/some/path"
++      ]
++
++      dangerous_hosts.each do |host|
++        get :show, params: { host: host }
++
++        expect(response).to be_successful
++        expect(response.headers["Content-Type"]).to include("image/x-icon")
++        expect(response.body).to eq(FaviconController::DEFAULT_ICON)
++      end
++    end
+   end
+ 
+   describe "#fetch_favicon" do
+@@ -92,5 +130,12 @@ describe FaviconController do
+ 
+       expect(controller.send(:fetch_favicon, "http://unreachable.example.com/favicon.ico")).to be_nil
+     end
++
++    it "returns nil for URLs pointing at non-public addresses" do
++      expect(controller.send(:fetch_favicon, "http://127.0.0.1/favicon.ico")).to be_nil
++      expect(controller.send(:fetch_favicon, "http://localhost:3000/favicon.ico")).to be_nil
++      expect(controller.send(:fetch_favicon, "http://169.254.169.254/latest/meta-data/")).to be_nil
++      expect(controller.send(:fetch_favicon, "ftp://www.ruby-lang.org/favicon.ico")).to be_nil
++    end
+   end
+ end

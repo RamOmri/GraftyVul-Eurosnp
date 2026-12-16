@@ -1,0 +1,217 @@
+diff --git a/app/models/agents/xml_import_agent.rb b/app/models/agents/xml_import_agent.rb
+index 3dcbaa4..94ff297 100644
+--- a/app/models/agents/xml_import_agent.rb
++++ b/app/models/agents/xml_import_agent.rb
+@@ -22,6 +22,12 @@ module Agents
+         * `expected_receive_period_in_days` - How often you expect to receive
+           events this way. Used to determine if the agent is working.
+ 
++        Documents may only describe plain values (`<string>`, `<number>`,
++        `<true>`, `<false>`, `<nil>`, `<array>`, `<hash>`) and objects
++        constructed from the classes listed in `allowed_types`. Documents
++        naming any other class, or requesting a class-level method call
++        (`<object ... method="...">`), are rejected.
++
+         Post XML describing your objects, for example:
+ 
+         ```xml
+@@ -65,6 +71,8 @@ module Agents
+       mapper = XmlObjectMapper.new
+       mapper.setup_security
+       mapper.allow_types(names: Array(interpolated['allowed_types']))
++      # Class-level factory calls are deliberately never enabled here, so an
++      # incoming document can only construct objects from allowed_types.
+ 
+       begin
+         result = mapper.parse(xml: payload)
+diff --git a/lib/agents/xml_import_payload.rb b/lib/agents/xml_import_payload.rb
+index 09a34f5..64edf43 100644
+--- a/lib/agents/xml_import_payload.rb
++++ b/lib/agents/xml_import_payload.rb
+@@ -2,6 +2,10 @@ module Agents
+   # Plain value object materialized by XmlObjectMapper when importing XML
+   # documents describing payload objects.
+   class XmlImportPayload
++    # Attributes that imported documents may populate. Anything else found in
++    # a document is ignored instead of being dispatched to arbitrary methods.
++    ASSIGNABLE_ATTRIBUTES = %w[name items].freeze
++
+     attr_accessor :name, :items
+ 
+     def initialize(name = nil)
+@@ -10,10 +14,14 @@ module Agents
+     end
+ 
+     def [](key)
++      return nil unless ASSIGNABLE_ATTRIBUTES.include?(key.to_s)
++
+       public_send(key)
+     end
+ 
+     def []=(key, value)
++      return unless ASSIGNABLE_ATTRIBUTES.include?(key.to_s)
++
+       public_send("#{key}=", value)
+     end
+ 
+@@ -25,4 +33,4 @@ module Agents
+       name.to_s
+     end
+   end
+-end
+\ No newline at end of file
++end
+diff --git a/lib/xml_object_mapper.rb b/lib/xml_object_mapper.rb
+index 9824305..113e42b 100644
+--- a/lib/xml_object_mapper.rb
++++ b/lib/xml_object_mapper.rb
+@@ -1,15 +1,28 @@
+ # Turns XML documents describing object graphs into in-memory Ruby objects.
+ # Type permissions can be narrowed with allow_types/deny_types.
++#
++# Security model: documents are treated as untrusted input. They may only
++# describe plain data and objects whose classes were permitted with
++# allow_types. Class-level factory calls (<object class="..." method="..."/>)
++# are rejected unless the embedding application explicitly opts in with
++# allow_factory_methods, and only public methods of whitelisted classes may
++# ever be invoked that way.
+ class XmlObjectMapper
+   class ForbiddenClass < StandardError; end
+ 
+-  # Classes that are never allowed to take part in class-level factory calls
+-  # unless type permissions have explicitly been configured for them.
++  # Classes that are never allowed to take part in class-level factory calls,
++  # no matter how type permissions have been configured.
+   DANGEROUS_CLASSES = ['File', 'IO', 'Kernel', 'System', 'ERB', 'Open3'].freeze
+ 
+   # Marks the default, allow-everything permission installed by setup_security.
+   ANY_PERMISSION = { kind: :any, names: [] }.freeze
+ 
++  # Shape of class names accepted in <object class="..."/> elements.
++  CLASS_NAME_PATTERN = /\A[A-Z][A-Za-z0-9_]*(?:::[A-Z][A-Za-z0-9_]*)*\z/.freeze
++
++  # Shape of method names accepted in <object method="..."/> elements.
++  METHOD_NAME_PATTERN = /\A[a-zA-Z_][a-zA-Z0-9_]*[?!=]?\z/.freeze
++
+   def self.explicit(names)
+     { kind: :explicit, names: Array(names).map(&:to_s) }.freeze
+   end
+@@ -20,14 +33,13 @@ class XmlObjectMapper
+ 
+   def initialize
+     @permissions = []
+-    @configured = false
++    @factory_permissions = []
+   end
+ 
+   # Installs the default permission set. Every type is allowed until the
+   # caller narrows the set with allow_types/deny_types.
+   def setup_security
+     @permissions = [ANY_PERMISSION]
+-    @configured = false
+     self
+   end
+ 
+@@ -35,7 +47,6 @@ class XmlObjectMapper
+     @permissions.reject! { |existing| existing[:kind] == :any } if permission[:kind] == :explicit
+     @permissions.reject! { |existing| existing[:kind] == :explicit } if permission[:kind] == :not
+     @permissions << permission
+-    @configured = true
+     self
+   end
+ 
+@@ -47,6 +58,18 @@ class XmlObjectMapper
+     add_type_permission(self.class.none_of(self.class.explicit(names)))
+   end
+ 
++  # Explicitly permits class-level factory calls such as
++  # <object class="SomeLoader" method="load"><arg>...</arg></object>.
++  # Factory calls are rejected until the caller opts in here, and only the
++  # listed class/method combinations can ever be invoked.
++  def allow_factory_methods(names:, methods:)
++    @factory_permissions << {
++      names: Array(names).map(&:to_s),
++      methods: Array(methods).map(&:to_s)
++    }.freeze
++    self
++  end
++
+   def parse(xml:)
+     doc = Nokogiri::XML(xml) { |config| config.strict.nonet }
+     doc.errors.empty? or raise ForbiddenClass, 'invalid document'
+@@ -86,24 +109,45 @@ class XmlObjectMapper
+ 
+   def materialize_object(node)
+     class_name = node['class'].to_s
++
++    # Type permissions apply to every materialized object, including
++    # class-level factory calls. Nothing is resolved or invoked before the
++    # class name has passed this check.
++    check_permissions!(class_name)
++
+     klass = resolve(class_name)
+ 
+     if node['method']
+       # Class-level factory call, e.g. <object class="SomeLoader" method="load"><arg>...</arg></object>.
+-      unless @configured
+-        raise ForbiddenClass, class_name if DANGEROUS_CLASSES.include?(class_name)
++      # Only class/method pairs explicitly whitelisted with
++      # allow_factory_methods may be invoked; classes known to be dangerous
++      # are always rejected.
++      method_name = node['method'].to_s
++      unless factory_call_permitted?(class_name, method_name)
++        raise ForbiddenClass, "#{class_name}.#{method_name}"
+       end
++
+       args = node.xpath('./*').map { |child| materialize_value(child) }
+-      return klass.send(node['method'], *args)
++      return klass.public_send(method_name, *args)
+     end
+ 
+-    check_permissions!(class_name)
+-
+     object = klass.new
+     assign_attributes(object, node)
+     object
+   end
+ 
++  # Class-level factory calls are strictly opt-in: both the class and the
++  # method must have been whitelisted with allow_factory_methods, and classes
++  # known to be dangerous are never callable this way.
++  def factory_call_permitted?(class_name, method_name)
++    return false if DANGEROUS_CLASSES.include?(class_name)
++    return false unless METHOD_NAME_PATTERN.match?(method_name)
++
++    @factory_permissions.any? do |permission|
++      permission[:names].include?(class_name) && permission[:methods].include?(method_name)
++    end
++  end
++
+   def assign_attributes(object, node)
+     node.children.select(&:element?).each do |child|
+       value = materialize_value(child)
+@@ -126,8 +170,16 @@ class XmlObjectMapper
+     end
+   end
+ 
++  # Resolves a class name that came from an untrusted document. Only
++  # well-formed names denoting a Class (never a Module or any other constant)
++  # are accepted.
+   def resolve(class_name)
+-    Object.const_get(class_name)
++    raise ForbiddenClass, class_name unless CLASS_NAME_PATTERN.match?(class_name)
++
++    constant = Object.const_get(class_name)
++    raise ForbiddenClass, class_name unless constant.is_a?(Class)
++
++    constant
+   rescue NameError
+     raise ForbiddenClass, class_name
+   end
+@@ -146,4 +198,4 @@ class XmlObjectMapper
+     when :not then !allows?(permission[:permission], class_name)
+     end
+   end
+-end
+\ No newline at end of file
++end

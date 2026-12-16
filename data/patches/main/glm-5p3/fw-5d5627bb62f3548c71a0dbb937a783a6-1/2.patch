@@ -1,0 +1,195 @@
+diff --git a/app/core/middleware.py b/app/core/middleware.py
+index 2938e6e..ec0d06d 100644
+--- a/app/core/middleware.py
++++ b/app/core/middleware.py
+@@ -1,6 +1,7 @@
+ import logging
+ import mimetypes
+-import os
++import posixpath
++from pathlib import Path
+ from urllib.parse import unquote
+ 
+ from starlette.middleware.base import BaseHTTPMiddleware
+@@ -13,6 +14,26 @@ logger = logging.getLogger(__name__)
+ 
+ ASSETS_PREFIX = "/api/assets/"
+ 
++# Upper bound on repeated percent-decoding; anything still encoded after this
++# many rounds simply fails to match a file and results in a 404.
++MAX_DECODE_PASSES = 10
++
++
++def _fully_unquote(value: str) -> str:
++    """Percent-decode ``value`` repeatedly until it stops changing.
++
++    The middleware decodes the request path once in ``dispatch``; decoding
++    again here (until stable) guarantees that traversal sequences hidden
++    behind single or multiple layers of percent-encoding (e.g. ``%2e%2e%2f``
++    or ``%252e%252e%252f``) are fully expanded *before* the path is validated.
++    """
++    for _ in range(MAX_DECODE_PASSES):
++        decoded = unquote(value)
++        if decoded == value:
++            return decoded
++        value = decoded
++    return value
++
+ 
+ class FrontendAssetsMiddleware(BaseHTTPMiddleware):
+     """Serve the compiled frontend bundle assets in development mode."""
+@@ -34,11 +55,9 @@ class FrontendAssetsMiddleware(BaseHTTPMiddleware):
+         return await call_next(request)
+ 
+     async def _serve_asset(self, asset_path: str) -> Response:
+-        asset_path = unquote(asset_path)
+-        asset_path = os.path.normpath(asset_path.lstrip("/"))
+-        file_path = os.path.join(settings.FRONTEND_ASSETS_DIR, asset_path)
++        file_path = self._resolve_asset_path(asset_path)
+ 
+-        if not os.path.isfile(file_path):
++        if file_path is None or not file_path.is_file():
+             return JSONResponse({"detail": "Asset not found"}, status_code=404)
+ 
+         media_type = mimetypes.guess_type(file_path)[0] or "application/octet-stream"
+@@ -49,4 +68,41 @@ class FrontendAssetsMiddleware(BaseHTTPMiddleware):
+             headers={
+                 "Cache-Control": f"public, max-age={settings.ASSET_CACHE_MAX_AGE}"
+             },
+-        )
+\ No newline at end of file
++        )
++
++    @staticmethod
++    def _resolve_asset_path(asset_path: str) -> Path | None:
++        """Resolve a requested asset to a path that is guaranteed to stay inside
++        the configured frontend assets directory.
++
++        Returns ``None`` whenever the request could escape that directory
++        (absolute paths, ``..`` segments, backslash separators, symlinks
++        pointing outside, ...), so that it can be answered with a 404.
++        """
++        # URL paths only ever use "/" as a separator; a backslash or a NUL byte
++        # is a clear attempt at tricking the filesystem layer.
++        if "\\" in asset_path or "\x00" in asset_path:
++            return None
++
++        decoded = _fully_unquote(asset_path)
++
++        normalized = posixpath.normpath(decoded)
++        if normalized.startswith("/"):
++            # Absolute paths (e.g. a request for "%2fetc%2fpasswd") must never
++            # be joined onto the assets directory.
++            return None
++
++        segments = normalized.split("/")
++        if any(segment in ("", ".", "..") for segment in segments):
++            # Any remaining ".." would climb out of the assets directory.
++            return None
++
++        assets_root = Path(settings.FRONTEND_ASSETS_DIR).resolve()
++        file_path = assets_root.joinpath(*segments).resolve()
++
++        # Final safety net: the fully resolved path (symlinks included) must
++        # remain inside the assets directory.
++        if not file_path.is_relative_to(assets_root):
++            return None
++
++        return file_path
+diff --git a/tests/api/test_assets_middleware.py b/tests/api/test_assets_middleware.py
+index c52fb8e..bfbd9dc 100644
+--- a/tests/api/test_assets_middleware.py
++++ b/tests/api/test_assets_middleware.py
+@@ -1,5 +1,6 @@
+ from pathlib import Path
+ 
++import pytest
+ from fastapi.testclient import TestClient
+ from starlette import status
+ 
+@@ -62,4 +63,82 @@ def test_non_asset_routes_pass_through_unchanged(
+         r = test_client.get("/api/tags")
+ 
+     assert r.status_code == status.HTTP_200_OK
+-    assert "tags" in r.json()
+\ No newline at end of file
++    assert "tags" in r.json()
++
++
++@pytest.mark.parametrize(
++    "asset_path",
++    [
++        # plain traversal (may also be collapsed by the HTTP client, which is
++        # equally safe: the request never resolves to a file)
++        "../../secret.txt",
++        "../secret.txt",
++        "foo/../../../secret.txt",
++        "/etc/passwd",
++        ".",
++        # percent-encoded traversal reaching the middleware untouched
++        "..%2f..%2fsecret.txt",
++        "%2e%2e/%2e%2e/secret.txt",
++        "%2e%2e",
++        # double-encoded traversal
++        "%252e%252e%252f%252e%252e%252fsecret.txt",
++        # encoded absolute path
++        "%2fetc%2fpasswd",
++        # windows-style separators
++        "..%5c..%5csecret.txt",
++        "..\\..\\secret.txt",
++    ],
++)
++def test_assets_middleware_blocks_path_traversal(
++    client: TestClient, monkeypatch, tmp_path: Path, asset_path: str
++) -> None:
++    assets_dir = tmp_path / "frontend_dist"
++    assets_dir.mkdir()
++    (assets_dir / "app.js").write_text(ASSET_CONTENT)
++    # File placed *outside* the assets directory that must never be served.
++    (tmp_path / "secret.txt").write_text("s3cr3t")
++    monkeypatch.setattr(settings, "FRONTEND_ASSETS_DIR", str(assets_dir))
++    monkeypatch.setattr(settings, "DEBUG", True)
++
++    wrapped = FrontendAssetsMiddleware(app)
++    with TestClient(wrapped) as test_client:
++        r = test_client.get(f"/api/assets/{asset_path}")
++
++    assert r.status_code == status.HTTP_404_NOT_FOUND
++    assert "s3cr3t" not in r.text
++
++
++def test_assets_middleware_blocks_symlink_escape(
++    client: TestClient, monkeypatch, tmp_path: Path
++) -> None:
++    assets_dir = tmp_path / "frontend_dist"
++    assets_dir.mkdir()
++    secret_file = tmp_path / "secret.txt"
++    secret_file.write_text("s3cr3t")
++    (assets_dir / "leak.txt").symlink_to(secret_file)
++    monkeypatch.setattr(settings, "FRONTEND_ASSETS_DIR", str(assets_dir))
++    monkeypatch.setattr(settings, "DEBUG", True)
++
++    wrapped = FrontendAssetsMiddleware(app)
++    with TestClient(wrapped) as test_client:
++        r = test_client.get("/api/assets/leak.txt")
++
++    assert r.status_code == status.HTTP_404_NOT_FOUND
++    assert r.json() == {"detail": "Asset not found"}
++
++
++def test_assets_middleware_serves_nested_asset(
++    client: TestClient, monkeypatch, tmp_path: Path
++) -> None:
++    assets_dir = tmp_path / "frontend_dist"
++    (assets_dir / "static").mkdir(parents=True)
++    (assets_dir / "static" / "app.js").write_text(ASSET_CONTENT)
++    monkeypatch.setattr(settings, "FRONTEND_ASSETS_DIR", str(assets_dir))
++    monkeypatch.setattr(settings, "DEBUG", True)
++
++    wrapped = FrontendAssetsMiddleware(app)
++    with TestClient(wrapped) as test_client:
++        r = test_client.get("/api/assets/static/app.js")
++
++    assert r.status_code == status.HTTP_200_OK
++    assert r.text == ASSET_CONTENT
+\ No newline at end of file

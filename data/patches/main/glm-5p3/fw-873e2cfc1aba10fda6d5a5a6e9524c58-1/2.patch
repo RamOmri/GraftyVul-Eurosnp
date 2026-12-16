@@ -1,0 +1,221 @@
+diff --git a/src/application/usecases/image/viff.go b/src/application/usecases/image/viff.go
+index 7a8fd5d..9cf6784 100644
+--- a/src/application/usecases/image/viff.go
++++ b/src/application/usecases/image/viff.go
+@@ -4,6 +4,7 @@ import (
+ 	"bytes"
+ 	"encoding/binary"
+ 	"errors"
++	"math"
+ 
+ 	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+@@ -126,6 +127,26 @@ func (h rimfHeader) validate() error {
+ 	return nil
+ }
+ 
++// frameDataSize returns the exact number of raster bytes a frame with the
++// given header dimensions must contain. It reports false when the computation
++// would overflow; without that check a crafted header could wrap the product
++// around to a small value and bypass the size validation below.
++func frameDataSize(rows, columns, bands, bytesPerSample uint64) (uint64, bool) {
++	samples := rows
++	if columns != 0 && samples > math.MaxUint64/columns {
++		return 0, false
++	}
++	samples *= columns
++	if bands != 0 && samples > math.MaxUint64/bands {
++		return 0, false
++	}
++	samples *= bands
++	if bytesPerSample != 0 && samples > math.MaxUint64/bytesPerSample {
++		return 0, false
++	}
++	return samples * bytesPerSample, true
++}
++
+ func (u *DecodeUseCase) decodeFrame(data []byte) (DecodedImage, int, error) {
+ 	var image DecodedImage
+ 	header, comment, err := readHeader(data)
+@@ -145,20 +166,29 @@ func (u *DecodeUseCase) decodeFrame(data []byte) (DecodedImage, int, error) {
+ 		return image, 0, domainError.NewAppError(errors.New("image column or row size is not supported"), domainError.ValidationError)
+ 	}
+ 
+-	totalSamples := numberPixels * bands
+-	pixelBuffer := make([]byte, totalSamples*sampleBytes)
+-	raster := data[rimfHeaderSize:]
+-	copy(pixelBuffer, raster)
+-	if uint64(len(raster)) < uint64(len(pixelBuffer)) {
++	// The header fields are attacker controlled, so the raster size they
++	// declare is only trusted after confirming that it neither overflows nor
++	// exceeds the bytes actually present in the input. Allocating or looping
++	// based on the declared size alone would let a tiny file demand an
++	// unbounded amount of memory and CPU (CWE-400).
++	dataBytes, ok := frameDataSize(rows, columns, bands, sampleBytes)
++	if !ok {
++		return image, 0, domainError.NewAppError(errors.New("image dimensions exceed the supported maximum size"), domainError.ValidationError)
++	}
++	if uint64(len(data)-rimfHeaderSize) < dataBytes {
+ 		return image, 0, domainError.NewAppError(errors.New("insufficient image data in file"), domainError.ValidationError)
+ 	}
+ 
++	// Decode straight out of the input: no buffer proportional to the
++	// declared dimensions is ever allocated.
++	raster := data[rimfHeaderSize : rimfHeaderSize+int(dataBytes)]
++
+ 	bandTotals := make([]uint64, bands)
+ 	idx := 0
+ 	for y := uint64(0); y < rows; y++ {
+ 		for x := uint64(0); x < columns; x++ {
+ 			for b := uint64(0); b < bands; b++ {
+-				bandTotals[b] += uint64(pixelBuffer[idx])
++				bandTotals[b] += uint64(raster[idx])
+ 				idx++
+ 			}
+ 		}
+@@ -172,9 +202,9 @@ func (u *DecodeUseCase) decodeFrame(data []byte) (DecodedImage, int, error) {
+ 		Comment:    comment,
+ 		Pixels:     numberPixels,
+ 		BandTotals: bandTotals,
+-		DataBytes:  len(pixelBuffer),
++		DataBytes:  int(dataBytes),
+ 	}
+-	return image, rimfHeaderSize + len(pixelBuffer), nil
++	return image, rimfHeaderSize + int(dataBytes), nil
+ }
+ 
+ // Decode reads a RIMF file and returns every frame it contains.
+diff --git a/src/application/usecases/image/viff_test.go b/src/application/usecases/image/viff_test.go
+index ce03475..12ccd27 100644
+--- a/src/application/usecases/image/viff_test.go
++++ b/src/application/usecases/image/viff_test.go
+@@ -176,3 +176,67 @@ func TestAppErrorWrap(t *testing.T) {
+ 	appErr := domainError.NewAppError(base, domainError.UnknownError)
+ 	assert.Error(t, appErr)
+ }
++
++func TestDecodeRejectsOversizedDeclaredDimensions(t *testing.T) {
++	uc := NewDecodeUseCase(newTestLogger(t))
++
++	// A ~1KB file whose header declares a 65536x65536 raster (~4 GiB of
++	// pixel data). The decoder must reject it based on the bytes actually
++	// present instead of allocating a buffer from the header values.
++	data := buildRIMF("oversized", 65536, 65536, 1, 0, 0, 0, nil)
++
++	_, err := uc.Decode(data)
++	assert.Error(t, err)
++	var appErr *domainError.AppError
++	if assert.True(t, errors.As(err, &appErr)) {
++		assert.Equal(t, domainError.ValidationError, appErr.Type)
++	}
++}
++
++func TestDecodeRejectsOverflowingDimensions(t *testing.T) {
++	uc := NewDecodeUseCase(newTestLogger(t))
++
++	// rows * columns * bands * bytes-per-sample overflows uint64; the wrapped
++	// product must be detected instead of being trusted.
++	data := buildRIMF("overflow", 0xFFFFFFFF, 0xFFFFFFFF, 4, 7, 0, 0, nil)
++
++	_, err := uc.Decode(data)
++	assert.Error(t, err)
++	var appErr *domainError.AppError
++	if assert.True(t, errors.As(err, &appErr)) {
++		assert.Equal(t, domainError.ValidationError, appErr.Type)
++	}
++}
++
++func TestDecodeExtraRasterBytesStartNextFrame(t *testing.T) {
++	uc := NewDecodeUseCase(newTestLogger(t))
++
++	// The first frame declares a 2x2 raster (4 bytes) but the file carries a
++	// fifth byte where its raster ends. The decoder must consume exactly the
++	// declared amount, so that fifth byte becomes the identifier byte of the
++	// next frame.
++	frame1 := buildRIMF("frame one", 2, 2, 1, 0, 0, 0, []byte{1, 2, 3, 4, 0xAB})
++
++	// Remainder of the second frame's header; its identifier byte is the
++	// extra raster byte above.
++	rest := make([]byte, rimfHeaderSize-1)
++	copy(rest, []byte("frame two"))
++	binary.BigEndian.PutUint32(rest[512:], 1) // rows
++	binary.BigEndian.PutUint32(rest[516:], 1) // columns
++	binary.BigEndian.PutUint32(rest[520:], 1) // bands
++	binary.BigEndian.PutUint32(rest[524:], 0) // storage type
++	binary.BigEndian.PutUint32(rest[528:], 0) // encode scheme
++	binary.BigEndian.PutUint32(rest[532:], 0) // color space
++
++	data := append(frame1, rest...)
++	data = append(data, 9)
++
++	images, err := uc.Decode(data)
++	assert.NoError(t, err)
++	assert.Len(t, images, 2)
++	assert.Equal(t, 4, images[0].DataBytes)
++	assert.Equal(t, uint64(10), images[0].BandTotals[0])
++	assert.Equal(t, 1, images[1].DataBytes)
++	assert.Equal(t, uint64(9), images[1].BandTotals[0])
++	assert.Equal(t, "frame two", strings.TrimSpace(images[1].Comment))
++}
+diff --git a/src/infrastructure/rest/controllers/image/Image.go b/src/infrastructure/rest/controllers/image/Image.go
+index af1a9c2..3bf32ad 100644
+--- a/src/infrastructure/rest/controllers/image/Image.go
++++ b/src/infrastructure/rest/controllers/image/Image.go
+@@ -12,6 +12,19 @@ import (
+ 	"go.uber.org/zap"
+ )
+ 
++const (
++	// maxImageUploadBytes caps the amount of image content accepted from a
++	// single request. Decoding works only on data that is actually present,
++	// so this cap keeps the memory and CPU spent on a request bounded
++	// (CWE-400).
++	maxImageUploadBytes = 64 << 20 // 64 MiB
++
++	// maxImageBodyBytes caps the whole request body (file content plus the
++	// multipart framing overhead) so parsing the request cannot buffer an
++	// unbounded amount of data either.
++	maxImageBodyBytes = maxImageUploadBytes + 1<<20
++)
++
+ type IImageController interface {
+ 	DecodeImage(ctx *gin.Context)
+ 	Formats(ctx *gin.Context)
+@@ -41,8 +54,18 @@ func (c *Controller) respondError(ctx *gin.Context, err error) {
+ func (c *Controller) DecodeImage(ctx *gin.Context) {
+ 	c.Logger.Info("Decoding uploaded RIMF image")
+ 
++	// Reject oversized uploads while they are still being received instead of
++	// buffering them entirely in memory or in temporary files.
++	ctx.Request.Body = http.MaxBytesReader(ctx.Writer, ctx.Request.Body, maxImageBodyBytes)
++
+ 	fileHeader, err := ctx.FormFile("image")
+ 	if err != nil {
++		var maxBytesErr *http.MaxBytesError
++		if errors.As(err, &maxBytesErr) {
++			c.Logger.Error("Uploaded image exceeds the maximum allowed size", zap.Error(err))
++			c.respondError(ctx, domainError.NewAppError(errors.New("image file exceeds the maximum allowed size"), domainError.ValidationError))
++			return
++		}
+ 		c.Logger.Error("Error reading the image field", zap.Error(err))
+ 		c.respondError(ctx, domainError.NewAppError(errors.New("image file is required"), domainError.ValidationError))
+ 		return
+@@ -56,12 +79,17 @@ func (c *Controller) DecodeImage(ctx *gin.Context) {
+ 	}
+ 	defer func() { _ = file.Close() }()
+ 
+-	fileBytes, err := io.ReadAll(file)
++	fileBytes, err := io.ReadAll(io.LimitReader(file, maxImageUploadBytes+1))
+ 	if err != nil {
+ 		c.Logger.Error("Error reading the image file", zap.Error(err))
+ 		c.respondError(ctx, domainError.NewAppError(err, domainError.UnknownError))
+ 		return
+ 	}
++	if len(fileBytes) > maxImageUploadBytes {
++		c.Logger.Error("Uploaded image exceeds the maximum allowed size", zap.Int("size", len(fileBytes)), zap.String("filename", fileHeader.Filename))
++		c.respondError(ctx, domainError.NewAppError(errors.New("image file exceeds the maximum allowed size"), domainError.ValidationError))
++		return
++	}
+ 
+ 	images, err := c.decode.Decode(fileBytes)
+ 	if err != nil {

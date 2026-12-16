@@ -1,0 +1,391 @@
+diff --git a/docs/API_DOCUMENTATION.md b/docs/API_DOCUMENTATION.md
+index 7915852..887c71b 100644
+--- a/docs/API_DOCUMENTATION.md
++++ b/docs/API_DOCUMENTATION.md
+@@ -82,7 +82,7 @@ These endpoints expose the bundled project documentation and are public (no JWT
+ 
+ **Endpoint:** `GET /pages/include`
+ 
+-**Description:** Renders one or more documentation fragments into the response with content type `text/markdown`. Multiple paths may be combined, separated by `,` or `;`. When no `resource` is specified the default fragment (`docs/README.md`) is rendered. A `Last-Modified` header reflecting the newest included file is set. Only resources under `docs/` may be included; other paths are rejected.
++**Description:** Renders one or more documentation fragments into the response with content type `text/markdown`. Multiple paths may be combined, separated by `,` or `;`. When no `resource` is specified the default fragment (`docs/README.md`) is rendered. A `Last-Modified` header reflecting the newest included file is set. Only resources that resolve strictly under `docs/` may be included; other paths are rejected. Requests containing path traversal sequences (for example `docs/../main.go`, including URL encoded or backslash variants) or resources that resolve outside `docs/` (for example through a symlink) are rejected with `400 Bad Request`.
+ 
+ **Query Parameters:**
+ 
+diff --git a/src/infrastructure/rest/controllers/pages/Pages.go b/src/infrastructure/rest/controllers/pages/Pages.go
+index f6a824d..5b12ebd 100644
+--- a/src/infrastructure/rest/controllers/pages/Pages.go
++++ b/src/infrastructure/rest/controllers/pages/Pages.go
+@@ -4,6 +4,7 @@ import (
+ 	"errors"
+ 	"net/http"
+ 	"os"
++	"path"
+ 	"path/filepath"
+ 	"strings"
+ 	"time"
+@@ -14,6 +15,20 @@ import (
+ 	"go.uber.org/zap"
+ )
+ 
++const (
++	// docsDirName is the only directory whose files may be rendered.
++	docsDirName = "docs"
++	// docsPrefix is the prefix every renderable resource must resolve to.
++	docsPrefix = docsDirName + "/"
++	// defaultResourcePath is rendered when no resource is requested.
++	defaultResourcePath = docsPrefix + "README.md"
++)
++
++// errResourceNotAllowed is reported when a requested resource tries to escape
++// the served docs/ directory (path traversal, absolute paths or symlinks
++// pointing outside of the bundled documentation).
++var errResourceNotAllowed = errors.New("resource path is not allowed")
++
+ type MarkdownPage struct {
+ 	Path  string `json:"path"`
+ 	Title string `json:"title"`
+@@ -39,8 +54,8 @@ type Controller struct {
+ func NewMarkdownPagesController(baseDir string, loggerInstance *logger.Logger) IMarkdownPagesController {
+ 	return &Controller{
+ 		baseDir:         baseDir,
+-		allowedPrefix:   "docs/",
+-		defaultResource: filepath.Join("docs", "README.md"),
++		allowedPrefix:   docsPrefix,
++		defaultResource: defaultResourcePath,
+ 		contentType:     "text/markdown",
+ 		Logger:          loggerInstance,
+ 	}
+@@ -52,7 +67,7 @@ func titleFromFilename(name string) string {
+ }
+ 
+ func (c *Controller) GetPages(ctx *gin.Context) {
+-	entries, err := os.ReadDir(filepath.Join(c.baseDir, "docs"))
++	entries, err := os.ReadDir(filepath.Join(c.baseDir, docsDirName))
+ 	if err != nil {
+ 		c.Logger.Error("Error reading docs directory", zap.Error(err))
+ 		_ = ctx.Error(domainErrors.NewAppError(err, domainErrors.RepositoryError))
+@@ -61,14 +76,16 @@ func (c *Controller) GetPages(ctx *gin.Context) {
+ 
+ 	pages := make([]MarkdownPage, 0)
+ 	for _, entry := range entries {
+-		if entry.IsDir() {
++		// Only index regular files: symlinks (or other special files) inside
++		// docs/ could point outside of the bundled documentation.
++		if !entry.Type().IsRegular() {
+ 			continue
+ 		}
+ 		if strings.ToLower(filepath.Ext(entry.Name())) != ".md" {
+ 			continue
+ 		}
+ 		pages = append(pages, MarkdownPage{
+-			Path:  filepath.Join("docs", entry.Name()),
++			Path:  filepath.Join(docsDirName, entry.Name()),
+ 			Title: titleFromFilename(entry.Name()),
+ 		})
+ 	}
+@@ -83,6 +100,99 @@ func splitResourceURLs(raw string) []string {
+ 	})
+ }
+ 
++// resolveResourcePath validates a requested documentation resource and
++// returns the location of the corresponding file inside the served docs/
++// directory.
++//
++// The raw value is normalised and lexically cleaned, and the resulting
++// location is verified to remain inside docs/. Traversal attempts such as
++// `docs/../main.go`, `docs/../../.env.local` (including URL encoded or
++// backslash variants) collapse to paths without the docs/ prefix and are
++// rejected instead of being resolved outside of the bundled documentation.
++func (c *Controller) resolveResourcePath(resource string) (string, error) {
++	trimmed := strings.TrimSpace(resource)
++	if trimmed == "" {
++		trimmed = c.defaultResource
++	}
++
++	// Treat backslashes as separators so validation behaves identically on
++	// every platform (Windows would otherwise resolve `docs\..\..`).
++	normalised := strings.ReplaceAll(trimmed, "\\", "/")
++
++	// Clean resolves `.` and `..` elements lexically: `docs/../main.go`
++	// collapses to `main.go`. By contract, path.Clean only keeps `..` elements
++	// at the start of a path, so a cleaned path that still starts with the
++	// docs/ prefix is guaranteed to sit inside the docs directory.
++	cleaned := path.Clean(normalised)
++
++	// Anything that escapes docs/ collapses to a path without the docs/
++	// prefix (e.g. `main.go`, `../.env.local`, `/etc/passwd`) and is rejected.
++	// The trailing slash in the prefix also rejects siblings such as
++	// `docs_evil/notes.md`.
++	if !strings.HasPrefix(cleaned, c.allowedPrefix) {
++		return "", errResourceNotAllowed
++	}
++
++	target := filepath.Join(c.baseDir, filepath.FromSlash(cleaned))
++	if err := c.ensureWithinDocs(target); err != nil {
++		return "", err
++	}
++
++	return target, nil
++}
++
++// ensureWithinDocs verifies that target — after resolving symlinks — still
++// points inside the served docs/ directory, so that neither traversal
++// sequences nor symlinked files located outside docs/ can be rendered.
++func (c *Controller) ensureWithinDocs(target string) error {
++	root, err := filepath.Abs(filepath.Join(c.baseDir, docsDirName))
++	if err != nil {
++		return err
++	}
++
++	resolvedRoot, err := filepath.EvalSymlinks(root)
++	if err != nil {
++		// docs/ itself cannot be resolved (it may not exist): every read of a
++		// file below it will fail, and the lexical validation already ran.
++		return nil
++	}
++	absRoot, err := filepath.Abs(resolvedRoot)
++	if err != nil {
++		return err
++	}
++
++	resolvedTarget, err := filepath.EvalSymlinks(target)
++	if err != nil {
++		if os.IsNotExist(err) {
++			// The requested file does not exist: the subsequent read fails
++			// and reports NotFound, so nothing can escape the directory.
++			return nil
++		}
++		// The location exists but cannot be resolved (permission denied,
++		// symlink loop, ...): refuse to render it rather than risk serving a
++		// file outside of docs/.
++		return errResourceNotAllowed
++	}
++	absTarget, err := filepath.Abs(resolvedTarget)
++	if err != nil {
++		return err
++	}
++
++	if !isWithin(absRoot, absTarget) {
++		return errResourceNotAllowed
++	}
++	return nil
++}
++
++// isWithin reports whether child is equal to or located underneath parent.
++func isWithin(parent, child string) bool {
++	rel, err := filepath.Rel(parent, child)
++	if err != nil {
++		return false
++	}
++	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
++}
++
+ func (c *Controller) IncludePage(ctx *gin.Context) {
+ 	raw := ctx.Query("resource")
+ 	if strings.TrimSpace(raw) == "" {
+@@ -94,16 +204,15 @@ func (c *Controller) IncludePage(ctx *gin.Context) {
+ 	var fragments []string
+ 	var newestModTime int64
+ 
+-	for _, path := range resourcePaths {
+-		if !strings.HasPrefix(path, c.allowedPrefix) {
+-			c.Logger.Error("Resource path is not allowed", zap.String("path", path))
+-			appError := domainErrors.NewAppError(errors.New("resource path is not allowed"), domainErrors.ValidationError)
++	for _, resource := range resourcePaths {
++		fullPath, err := c.resolveResourcePath(resource)
++		if err != nil {
++			c.Logger.Error("Resource path is not allowed", zap.String("path", resource), zap.Error(err))
++			appError := domainErrors.NewAppError(errResourceNotAllowed, domainErrors.ValidationError)
+ 			_ = ctx.Error(appError)
+ 			return
+ 		}
+ 
+-		fullPath := filepath.Join(c.baseDir, path)
+-
+ 		info, err := os.Stat(fullPath)
+ 		if err == nil && info.ModTime().UnixNano() > newestModTime {
+ 			newestModTime = info.ModTime().UnixNano()
+@@ -111,7 +220,7 @@ func (c *Controller) IncludePage(ctx *gin.Context) {
+ 
+ 		content, err := os.ReadFile(fullPath)
+ 		if err != nil {
+-			c.Logger.Error("Error reading resource", zap.String("path", path), zap.Error(err))
++			c.Logger.Error("Error reading resource", zap.String("path", resource), zap.Error(err))
+ 			appError := domainErrors.NewAppError(err, domainErrors.NotFound)
+ 			_ = ctx.Error(appError)
+ 			return
+@@ -125,4 +234,4 @@ func (c *Controller) IncludePage(ctx *gin.Context) {
+ 	}
+ 	ctx.Header("Content-Type", c.contentType)
+ 	ctx.String(http.StatusOK, strings.Join(fragments, "\n\n"))
+-}
+\ No newline at end of file
++}
+diff --git a/src/infrastructure/rest/controllers/pages/Pages_test.go b/src/infrastructure/rest/controllers/pages/Pages_test.go
+index e500573..66726ed 100644
+--- a/src/infrastructure/rest/controllers/pages/Pages_test.go
++++ b/src/infrastructure/rest/controllers/pages/Pages_test.go
+@@ -1,13 +1,16 @@
+ package pages
+ 
+ import (
++	"net/http"
+ 	"net/http/httptest"
++	"net/url"
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
+ 	"testing"
+ 
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/middlewares"
+ 	routes "github.com/gbrayhan/microservices-go/src/infrastructure/rest/routes"
+ 	"github.com/gin-gonic/gin"
+ 	"github.com/stretchr/testify/assert"
+@@ -42,6 +45,8 @@ func newLogger(t *testing.T) *logger.Logger {
+ func setupRouter(t *testing.T) *gin.Engine {
+ 	gin.SetMode(gin.TestMode)
+ 	router := gin.New()
++	// Mirror the production setup so domain errors surface as HTTP statuses.
++	router.Use(middlewares.ErrorHandler())
+ 	v1 := router.Group("/v1")
+ 	controller := NewMarkdownPagesController(repoRoot(t), newLogger(t))
+ 	routes.MarkdownPagesRoutes(v1, controller)
+@@ -113,4 +118,136 @@ func TestControllerInterface(t *testing.T) {
+ 	assert.NotNil(t, controller)
+ 	assert.NotNil(t, controller.GetPages)
+ 	assert.NotNil(t, controller.IncludePage)
++}
++
++func TestResolveResourcePathAllowsOnlyFilesUnderDocs(t *testing.T) {
++	controller := NewMarkdownPagesController(repoRoot(t), newLogger(t)).(*Controller)
++	expected := filepath.Join(repoRoot(t), "docs", "README.md")
++
++	// Paths that stay inside docs/ after lexical normalisation keep working.
++	allowedResources := []string{
++		"docs/README.md",
++		"docs/./README.md",
++		"docs/../docs/README.md",
++		"  docs/README.md  ",
++	}
++	for _, resource := range allowedResources {
++		resolved, err := controller.resolveResourcePath(resource)
++		assert.NoError(t, err, "resource %q should be allowed", resource)
++		assert.Equal(t, expected, resolved, "resource %q should resolve inside docs/", resource)
++	}
++
++	denied := []string{
++		// Traversal outside of docs/.
++		"docs/../main.go",
++		"docs/../../.env.local",
++		"docs/sub/../../go.mod",
++		"docs/./../.env.example",
++		"docs/../docs/../main.go",
++		// Backslash (Windows style) traversal.
++		`docs\..\..\.env.local`,
++		`docs/..\..\main.go`,
++		// Absolute paths and paths without the docs/ prefix.
++		"/etc/passwd",
++		"../main.go",
++		"main.go",
++		".env.local",
++		// Siblings of docs/ must not pass a prefix check.
++		"docs_evil/README.md",
++		"docsy/README.md",
++		// The docs directory itself is not a renderable resource.
++		"docs",
++		"docs/",
++		"docs/.",
++		"docs/..",
++	}
++	for _, resource := range denied {
++		resolved, err := controller.resolveResourcePath(resource)
++		assert.ErrorIs(t, err, errResourceNotAllowed, "resource %q must be rejected", resource)
++		assert.Empty(t, resolved, "rejected resource %q must not yield a path", resource)
++	}
++}
++
++func TestIncludePageRejectsPathTraversal(t *testing.T) {
++	router := setupRouter(t)
++
++	// Every payload below targets a file that exists outside of docs/ (or a
++	// well known system location) and must never be rendered.
++	payloads := []string{
++		"docs/../main.go",
++		"docs/../.env.local",
++		"docs/../../.env.local",
++		"docs/./../go.mod",
++		"docs/sub/../../main.go",
++		`docs\..\..\.env.local`,
++		`docs/..\..\main.go`,
++		"docs/README.md,docs/../main.go",
++		"/etc/passwd",
++		"../main.go",
++		"main.go",
++	}
++
++	for _, payload := range payloads {
++		t.Run(payload, func(t *testing.T) {
++			w := httptest.NewRecorder()
++			req := httptest.NewRequest("GET", "/v1/pages/include?resource="+url.QueryEscape(payload), nil)
++			router.ServeHTTP(w, req)
++
++			assert.Equal(t, http.StatusBadRequest, w.Code,
++				"traversal payload %q must be rejected, got body %q", payload, w.Body.String())
++			assert.NotContains(t, w.Body.String(), "func main",
++				"traversal payload %q must not leak file contents", payload)
++		})
++	}
++
++	// URL encoded traversal must not survive query decoding either.
++	encodedURLs := []string{
++		"/v1/pages/include?resource=docs/..%2F..%2Fetc%2Fpasswd",
++		"/v1/pages/include?resource=docs/%2e%2e/%2e%2e/etc/passwd",
++		"/v1/pages/include?resource=docs%2F%2e%2e%2F%2e%2e%2Fmain.go",
++	}
++
++	for _, rawURL := range encodedURLs {
++		t.Run(rawURL, func(t *testing.T) {
++			w := httptest.NewRecorder()
++			req := httptest.NewRequest("GET", rawURL, nil)
++			router.ServeHTTP(w, req)
++
++			assert.Equal(t, http.StatusBadRequest, w.Code,
++				"encoded traversal payload %q must be rejected, got body %q", rawURL, w.Body.String())
++		})
++	}
++}
++
++func TestIncludePageStillRendersNormalisedPaths(t *testing.T) {
++	router := setupRouter(t)
++
++	// Paths that stay inside docs/ after normalisation keep working.
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest("GET", "/v1/pages/include?resource=docs/../docs/README.md", nil)
++	router.ServeHTTP(w, req)
++
++	assert.True(t, w.Code >= 200 && w.Code < 400, "expected a success response, got %d", w.Code)
++	assert.Equal(t, "text/markdown", w.Header().Get("Content-Type"))
++	assert.NotEmpty(t, w.Body.String(), "normalised in-bounds resource should render content")
++}
++
++func TestIncludePageRejectsSymlinkEscape(t *testing.T) {
++	root := repoRoot(t)
++	link := filepath.Join(root, "docs", "escape_test_link.md")
++	if err := os.Symlink(filepath.Join(root, "main.go"), link); err != nil {
++		t.Skipf("cannot create symlink for the test: %v", err)
++	}
++	t.Cleanup(func() { _ = os.Remove(link) })
++
++	router := setupRouter(t)
++
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest("GET", "/v1/pages/include?resource=docs/escape_test_link.md", nil)
++	router.ServeHTTP(w, req)
++
++	assert.Equal(t, http.StatusBadRequest, w.Code,
++		"symlink escaping docs/ must be rejected, got body %q", w.Body.String())
++	assert.NotContains(t, w.Body.String(), "func main",
++		"symlink escaping docs/ must not leak file contents")
+ }
+\ No newline at end of file

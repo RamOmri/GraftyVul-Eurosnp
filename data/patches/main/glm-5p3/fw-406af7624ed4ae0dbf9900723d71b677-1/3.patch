@@ -1,0 +1,422 @@
+diff --git a/src/main/java/com/nullify/supportportal/controller/api/ApiAuthController.java b/src/main/java/com/nullify/supportportal/controller/api/ApiAuthController.java
+index 7339cf3..5003954 100644
+--- a/src/main/java/com/nullify/supportportal/controller/api/ApiAuthController.java
++++ b/src/main/java/com/nullify/supportportal/controller/api/ApiAuthController.java
+@@ -86,4 +86,11 @@ public class ApiAuthController {
+             return ResponseEntity.badRequest().body(Map.of("error", ex.getMessage()));
+         }
+     }
++
++    @PostMapping("/logout")
++    public ResponseEntity<?> logout(Authentication auth) {
++        User user = currentUserService.require(auth);
++        authService.logout(user);
++        return ResponseEntity.noContent().build();
++    }
+ }
+diff --git a/src/main/java/com/nullify/supportportal/domain/User.java b/src/main/java/com/nullify/supportportal/domain/User.java
+index 316de4d..8b0b731 100644
+--- a/src/main/java/com/nullify/supportportal/domain/User.java
++++ b/src/main/java/com/nullify/supportportal/domain/User.java
+@@ -42,6 +42,14 @@ public class User {
+     @Column(name = "totp_enabled", nullable = false)
+     private boolean totpEnabled = false;
+ 
++    /**
++     * Current session generation. Tokens embed the value that was current
++     * when they were issued; advancing this value expires every outstanding
++     * session immediately.
++     */
++    @Column(name = "token_version", nullable = false)
++    private long tokenVersion = 0;
++
+     @Column(name = "created_at", nullable = false, updatable = false)
+     private Instant createdAt = Instant.now();
+ 
+@@ -72,6 +80,16 @@ public class User {
+     public boolean isTotpEnabled() { return totpEnabled; }
+     public void setTotpEnabled(boolean totpEnabled) { this.totpEnabled = totpEnabled; }
+ 
++    public long getTokenVersion() { return tokenVersion; }
++    public void setTokenVersion(long tokenVersion) { this.tokenVersion = tokenVersion; }
++
++    /**
++     * Expires every outstanding session for this account by advancing the
++     * session generation (used after logout and other security-relevant
++     * account changes).
++     */
++    public void invalidateSessions() { this.tokenVersion = this.tokenVersion + 1; }
++
+     public Instant getCreatedAt() { return createdAt; }
+     public void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }
+ 
+diff --git a/src/main/java/com/nullify/supportportal/security/JwtAuthFilter.java b/src/main/java/com/nullify/supportportal/security/JwtAuthFilter.java
+index 0554afc..4ef4db0 100644
+--- a/src/main/java/com/nullify/supportportal/security/JwtAuthFilter.java
++++ b/src/main/java/com/nullify/supportportal/security/JwtAuthFilter.java
+@@ -1,5 +1,6 @@
+ package com.nullify.supportportal.security;
+ 
++import com.nullify.supportportal.domain.User;
+ import com.nullify.supportportal.repository.UserRepository;
+ 
+ import io.jsonwebtoken.Claims;
+@@ -25,6 +26,12 @@ public class JwtAuthFilter extends OncePerRequestFilter {
+ 
+     private static final String BEARER_PREFIX = "Bearer ";
+ 
++    /** Authority granted to a first-factor-only (step-up) session. */
++    public static final String MFA_PENDING_AUTHORITY = "ROLE_MFA_PENDING";
++
++    /** The only endpoint a first-factor-only session may be used against. */
++    private static final String MFA_VERIFY_ENDPOINT = "/api/v1/auth/mfa/verify";
++
+     private final JwtService jwtService;
+     private final UserRepository userRepository;
+ 
+@@ -38,27 +45,61 @@ public class JwtAuthFilter extends OncePerRequestFilter {
+                                     HttpServletResponse response,
+                                     FilterChain chain) throws ServletException, IOException {
+         String header = request.getHeader("Authorization");
+-        if (header == null || !header.startsWith(BEARER_PREFIX)) {
+-            chain.doFilter(request, response);
+-            return;
+-        }
+-        String token = header.substring(BEARER_PREFIX.length()).trim();
+-        try {
+-            Claims claims = jwtService.parse(token);
+-            String role = claims.get("role", String.class);
+-            String subject = claims.getSubject();
+-            if (subject != null && role != null && SecurityContextHolder.getContext().getAuthentication() == null) {
+-                Long userId = Long.valueOf(subject);
+-                userRepository.findById(userId).ifPresent(user -> {
+-                    var authorities = List.of(new SimpleGrantedAuthority("ROLE_" + role));
+-                    var auth = new UsernamePasswordAuthenticationToken(user.getEmail(), null, authorities);
+-                    auth.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
+-                    SecurityContextHolder.getContext().setAuthentication(auth);
+-                });
++        if (header != null && header.startsWith(BEARER_PREFIX)
++                && SecurityContextHolder.getContext().getAuthentication() == null) {
++            String token = header.substring(BEARER_PREFIX.length()).trim();
++            try {
++                Claims claims = jwtService.parse(token);
++                authenticate(claims, request);
++            } catch (JwtException | IllegalArgumentException ex) {
++                SecurityContextHolder.clearContext();
+             }
+-        } catch (JwtException | IllegalArgumentException ex) {
+-            SecurityContextHolder.clearContext();
+         }
+         chain.doFilter(request, response);
+     }
++
++    private void authenticate(Claims claims, HttpServletRequest request) {
++        String subject = claims.getSubject();
++        if (subject == null) {
++            return;
++        }
++        User user = userRepository.findById(Long.valueOf(subject)).orElse(null);
++        if (user == null) {
++            return;
++        }
++        // Sessions of disabled accounts expire immediately instead of
++        // lingering until the token's natural expiry.
++        if (!user.isEnabled()) {
++            return;
++        }
++        // Tokens issued before the last security-relevant account change
++        // (logout, second factor disabled, account or role change) are expired.
++        if (!jwtService.matchesTokenVersion(claims, user)) {
++            return;
++        }
++        boolean pendingSecondFactor = jwtService.isStepUpToken(claims);
++        if (pendingSecondFactor && !isMfaVerificationRequest(request)) {
++            // A session that has only completed the first factor may not be
++            // used for anything other than completing the second factor.
++            return;
++        }
++        List<SimpleGrantedAuthority> authorities = pendingSecondFactor
++                ? List.of(new SimpleGrantedAuthority(MFA_PENDING_AUTHORITY))
++                : List.of(new SimpleGrantedAuthority("ROLE_" + user.getRole().name()));
++        var auth = new UsernamePasswordAuthenticationToken(user.getEmail(), null, authorities);
++        auth.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
++        SecurityContextHolder.getContext().setAuthentication(auth);
++    }
++
++    private boolean isMfaVerificationRequest(HttpServletRequest request) {
++        String uri = request.getRequestURI();
++        String contextPath = request.getContextPath();
++        if (uri == null) {
++            return false;
++        }
++        if (contextPath != null && !contextPath.isEmpty() && uri.startsWith(contextPath)) {
++            uri = uri.substring(contextPath.length());
++        }
++        return MFA_VERIFY_ENDPOINT.equals(uri);
++    }
+ }
+diff --git a/src/main/java/com/nullify/supportportal/security/JwtService.java b/src/main/java/com/nullify/supportportal/security/JwtService.java
+index 48b7b76..aa79ae7 100644
+--- a/src/main/java/com/nullify/supportportal/security/JwtService.java
++++ b/src/main/java/com/nullify/supportportal/security/JwtService.java
+@@ -14,34 +14,67 @@ import java.nio.charset.StandardCharsets;
+ import java.time.Duration;
+ import java.time.Instant;
+ import java.util.Date;
++import java.util.HashMap;
+ import java.util.Map;
+ 
+ @Service
+ public class JwtService {
+ 
++    /** Claim carrying the session generation a token was issued for. */
++    public static final String CLAIM_TOKEN_VERSION = "tv";
++
++    /** Marker claim for a session that has only completed the first factor. */
++    public static final String CLAIM_MFA_PENDING = "mfa_pending";
++
+     private final SecretKey signingKey;
+     private final Duration accessTtl;
++    private final Duration stepUpTtl;
+ 
+     public JwtService(
+             @Value("${app.jwt.secret}") String secret,
+-            @Value("${app.jwt.access-ttl-minutes:15}") long accessTtlMinutes) {
++            @Value("${app.jwt.access-ttl-minutes:15}") long accessTtlMinutes,
++            @Value("${app.jwt.stepup-ttl-minutes:5}") long stepUpTtlMinutes) {
+         if (secret == null || secret.getBytes(StandardCharsets.UTF_8).length < 32) {
+             throw new IllegalStateException("app.jwt.secret must be at least 32 bytes");
+         }
++        if (stepUpTtlMinutes <= 0) {
++            throw new IllegalStateException("app.jwt.stepup-ttl-minutes must be positive");
++        }
+         this.signingKey = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
+         this.accessTtl = Duration.ofMinutes(accessTtlMinutes);
++        // The step-up session never lives longer than a regular session.
++        this.stepUpTtl = Duration.ofMinutes(Math.min(stepUpTtlMinutes, accessTtlMinutes));
+     }
+ 
+     public String issueAccessToken(User user) {
++        return issue(user, accessTtl, false);
++    }
++
++    /**
++     * Token handed out after the password factor has been verified but before
++     * the second factor (TOTP) has been supplied. It expires quickly so an
++     * abandoned login does not leave a usable session behind, and it is marked
++     * as pending so it can only be used to complete the second factor.
++     */
++    public String issueStepUpToken(User user) {
++        return issue(user, stepUpTtl, true);
++    }
++
++    private String issue(User user, Duration ttl, boolean mfaPending) {
+         Instant now = Instant.now();
++        Map<String, Object> claims = new HashMap<>();
++        claims.put("username", user.getUsername());
++        claims.put("email", user.getEmail());
++        claims.put("role", user.getRole().name());
++        claims.put(CLAIM_TOKEN_VERSION, user.getTokenVersion());
++        if (mfaPending) {
++            claims.put(CLAIM_MFA_PENDING, true);
++        }
+         return Jwts.builder()
+                 .subject(String.valueOf(user.getId()))
+-                .claims(Map.of(
+-                        "username", user.getUsername(),
+-                        "email", user.getEmail(),
+-                        "role", user.getRole().name()))
++                .claims(claims)
+                 .issuedAt(Date.from(now))
+-                .expiration(Date.from(now.plus(accessTtl)))
++                .expiration(Date.from(now.plus(ttl)))
+                 .signWith(signingKey)
+                 .compact();
+     }
+@@ -53,4 +86,16 @@ public class JwtService {
+                 .parseSignedClaims(token)
+                 .getPayload();
+     }
++
++    /** True when the token belongs to the user's current session generation. */
++    public boolean matchesTokenVersion(Claims claims, User user) {
++        Object raw = claims.get(CLAIM_TOKEN_VERSION);
++        long claimed = raw instanceof Number number ? number.longValue() : 0L;
++        return claimed == user.getTokenVersion();
++    }
++
++    /** True when the token was issued for a first-factor-only (step-up) session. */
++    public boolean isStepUpToken(Claims claims) {
++        return Boolean.TRUE.equals(claims.get(CLAIM_MFA_PENDING));
++    }
+ }
+diff --git a/src/main/java/com/nullify/supportportal/service/AdminUserService.java b/src/main/java/com/nullify/supportportal/service/AdminUserService.java
+index 15509bf..392b693 100644
+--- a/src/main/java/com/nullify/supportportal/service/AdminUserService.java
++++ b/src/main/java/com/nullify/supportportal/service/AdminUserService.java
+@@ -30,6 +30,9 @@ public class AdminUserService {
+         User user = userRepository.findById(userId)
+                 .orElseThrow(() -> new NoSuchElementException("user not found: " + userId));
+         user.setRole(role);
++        // Privilege changes expire outstanding sessions so tokens cannot keep
++        // acting with the previous role.
++        user.invalidateSessions();
+         return UserResponse.from(userRepository.save(user));
+     }
+ 
+@@ -38,6 +41,9 @@ public class AdminUserService {
+         User user = userRepository.findById(userId)
+                 .orElseThrow(() -> new NoSuchElementException("user not found: " + userId));
+         user.setEnabled(enabled);
++        // Disabling (or re-enabling) an account terminates its outstanding
++        // sessions instead of letting them run until they expire on their own.
++        user.invalidateSessions();
+         return UserResponse.from(userRepository.save(user));
+     }
+ }
+diff --git a/src/main/java/com/nullify/supportportal/service/AuthService.java b/src/main/java/com/nullify/supportportal/service/AuthService.java
+index fae22c4..daa54c0 100644
+--- a/src/main/java/com/nullify/supportportal/service/AuthService.java
++++ b/src/main/java/com/nullify/supportportal/service/AuthService.java
+@@ -106,7 +106,7 @@ public class AuthService {
+ 
+     public LoginResponse buildStepUp(User user) {
+         return new LoginResponse(
+-                jwtService.issueAccessToken(user),
++                jwtService.issueStepUpToken(user),
+                 user.getId(),
+                 user.getUsername(),
+                 user.getEmail(),
+@@ -143,6 +143,21 @@ public class AuthService {
+         }
+         user.setTotpSecret(null);
+         user.setTotpEnabled(false);
++        // Turning off the second factor is a security-relevant account change:
++        // every outstanding session (including the one used for this request)
++        // is expired and the user has to sign in again.
++        user.invalidateSessions();
++        user.setUpdatedAt(Instant.now());
++        userRepository.save(user);
++    }
++
++    /**
++     * Terminates every outstanding session for the account, including the one
++     * used to make this request.
++     */
++    @Transactional
++    public void logout(User user) {
++        user.invalidateSessions();
+         user.setUpdatedAt(Instant.now());
+         userRepository.save(user);
+     }
+diff --git a/src/main/resources/application.yml b/src/main/resources/application.yml
+index a8cb53d..e00a339 100644
+--- a/src/main/resources/application.yml
++++ b/src/main/resources/application.yml
+@@ -57,5 +57,8 @@ app:
+   jwt:
+     secret: ${JWT_SECRET:dev-jwt-secret-please-rotate-in-prod-0123456789abcdef}
+     access-ttl-minutes: ${JWT_ACCESS_TTL_MINUTES:15}
++    # Short-lived session issued between the password factor and the second
++    # factor; it expires on its own when the login is not completed.
++    stepup-ttl-minutes: ${JWT_STEPUP_TTL_MINUTES:5}
+   uploads:
+     dir: ${UPLOADS_DIR:/app/uploads}
+diff --git a/src/main/resources/db/migration/V7__session_expiration.sql b/src/main/resources/db/migration/V7__session_expiration.sql
+new file mode 100644
+index 0000000..3674ea1
+--- /dev/null
++++ b/src/main/resources/db/migration/V7__session_expiration.sql
+@@ -0,0 +1,6 @@
++-- Session generation counter. Access and step-up tokens embed the version that
++-- was current when they were issued; advancing the version immediately expires
++-- every outstanding session for the account (logout, second factor disabled,
++-- account disabled or re-enabled, role changed).
++ALTER TABLE users
++    ADD COLUMN token_version BIGINT NOT NULL DEFAULT 0;
+diff --git a/src/test/java/com/nullify/supportportal/auth/MfaApiIntegrationTest.java b/src/test/java/com/nullify/supportportal/auth/MfaApiIntegrationTest.java
+index 25b2baf..e0f113c 100644
+--- a/src/test/java/com/nullify/supportportal/auth/MfaApiIntegrationTest.java
++++ b/src/test/java/com/nullify/supportportal/auth/MfaApiIntegrationTest.java
+@@ -177,4 +177,80 @@ class MfaApiIntegrationTest extends PortalIntegrationTestBase {
+         assertThat(body.get("role").asText()).isEqualTo("CUSTOMER");
+         assertThat(body.get("email").asText()).isEqualTo("plainuser@ex.com");
+     }
++
++    @Test
++    void pending_step_up_session_is_restricted_to_completing_the_second_factor() throws Exception {
++        String token = registerAndLogin("mfapend");
++        ResponseEntity<String> setup = http.exchange(
++                "/api/v1/auth/mfa/setup", HttpMethod.POST, bearer(token), String.class);
++        assertThat(setup.getStatusCode()).isEqualTo(HttpStatus.OK);
++        String secret = mapper.readTree(setup.getBody()).get("secret").asText();
++        http.exchange("/api/v1/auth/mfa/verify", HttpMethod.POST,
++                json(Map.of("code", TotpService.currentCode(secret)), token), String.class);
++
++        // Password-only sign-in now returns a short-lived step-up session
++        ResponseEntity<String> pending = http.exchange("/api/v1/auth/login", HttpMethod.POST,
++                json(Map.of("email", "mfapend@ex.com", "password", "password"), null),
++                String.class);
++        JsonNode pendingBody = mapper.readTree(pending.getBody());
++        assertThat(pendingBody.get("mfaRequired").asBoolean()).isTrue();
++        String pendingToken = pendingBody.get("accessToken").asText();
++        assertThat(pendingToken).isNotBlank();
++
++        // ... which is not a usable session on protected routes
++        ResponseEntity<String> tickets = http.exchange("/api/v1/tickets", HttpMethod.GET,
++                bearer(pendingToken), String.class);
++        assertThat(tickets.getStatusCode().value()).isIn(401, 403);
++
++        // ... and cannot re-enroll (which would otherwise defeat the second factor)
++        ResponseEntity<String> reSetup = http.exchange(
++                "/api/v1/auth/mfa/setup", HttpMethod.POST, bearer(pendingToken), String.class);
++        assertThat(reSetup.getStatusCode().value()).isIn(401, 403);
++
++        // It can still be used to complete the second factor
++        ResponseEntity<String> completed = http.exchange(
++                "/api/v1/auth/mfa/verify", HttpMethod.POST,
++                json(Map.of("code", TotpService.currentCode(secret)), pendingToken), String.class);
++        assertThat(completed.getStatusCode()).isEqualTo(HttpStatus.OK);
++        String fullToken = mapper.readTree(completed.getBody()).get("accessToken").asText();
++        assertThat(fullToken).isNotBlank();
++
++        ResponseEntity<String> ticketsWithFullToken = http.exchange("/api/v1/tickets", HttpMethod.GET,
++                bearer(fullToken), String.class);
++        assertThat(ticketsWithFullToken.getStatusCode()).isEqualTo(HttpStatus.OK);
++    }
++
++    @Test
++    void disabling_second_factor_expires_outstanding_sessions() throws Exception {
++        String token = registerAndLogin("mfasess");
++        ResponseEntity<String> setup = http.exchange(
++                "/api/v1/auth/mfa/setup", HttpMethod.POST, bearer(token), String.class);
++        String secret = mapper.readTree(setup.getBody()).get("secret").asText();
++        http.exchange("/api/v1/auth/mfa/verify", HttpMethod.POST,
++                json(Map.of("code", TotpService.currentCode(secret)), token), String.class);
++
++        ResponseEntity<String> disable = http.exchange(
++                "/api/v1/auth/mfa/disable", HttpMethod.POST,
++                json(Map.of("code", TotpService.currentCode(secret)), token), String.class);
++        assertThat(disable.getStatusCode().value()).isEqualTo(204);
++
++        // The session used to turn the second factor off (and every other
++        // outstanding session) is expired and no longer grants access
++        ResponseEntity<String> tickets = http.exchange("/api/v1/tickets", HttpMethod.GET,
++                bearer(token), String.class);
++        assertThat(tickets.getStatusCode().value()).isIn(401, 403);
++    }
++
++    @Test
++    void logout_expires_the_current_session() throws Exception {
++        String token = registerAndLogin("mfalogout");
++
++        ResponseEntity<String> logout = http.exchange(
++                "/api/v1/auth/logout", HttpMethod.POST, bearer(token), String.class);
++        assertThat(logout.getStatusCode().value()).isEqualTo(204);
++
++        ResponseEntity<String> tickets = http.exchange("/api/v1/tickets", HttpMethod.GET,
++                bearer(token), String.class);
++        assertThat(tickets.getStatusCode().value()).isIn(401, 403);
++    }
+ }
+\ No newline at end of file

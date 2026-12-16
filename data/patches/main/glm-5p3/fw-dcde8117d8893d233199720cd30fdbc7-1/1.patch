@@ -1,0 +1,494 @@
+diff --git a/.dockerignore b/.dockerignore
+index 44d159e..4f8b7b2 100644
+--- a/.dockerignore
++++ b/.dockerignore
+@@ -4,3 +4,15 @@ Dockerfile.case
+ **/.git
+ node_modules
+ .venv
++uploads
++secrets.txt
++secrets/
++.env
++.env.*
++*.env
++*.pem
++*.key
++*.p12
++*.jks
++*.keystore
++*.pfx
+diff --git a/src/main/java/com/nullify/supportportal/config/SecurityConfig.java b/src/main/java/com/nullify/supportportal/config/SecurityConfig.java
+index d553f84..f51c387 100644
+--- a/src/main/java/com/nullify/supportportal/config/SecurityConfig.java
++++ b/src/main/java/com/nullify/supportportal/config/SecurityConfig.java
+@@ -46,8 +46,12 @@ public class SecurityConfig {
+             .csrf(csrf -> csrf.disable())
+             .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+             .authorizeHttpRequests(auth -> auth
+-                .requestMatchers("/api/v1/auth/**", "/api/v1/health", "/api/v1/tools/**").permitAll()
++                .requestMatchers("/api/v1/auth/**", "/api/v1/health").permitAll()
+                 .requestMatchers("/api/v1/admin/**").hasRole("ADMIN")
++                // The tools endpoints let the server issue outbound HTTP requests
++                // and expose the history of previously checked URLs, so they must
++                // never be reachable by unauthenticated callers.
++                .requestMatchers("/api/v1/tools/**").authenticated()
+                 .anyRequest().authenticated())
+             .addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class)
+             .httpBasic(basic -> basic.disable())
+diff --git a/src/main/java/com/nullify/supportportal/util/PortalHttpSession.java b/src/main/java/com/nullify/supportportal/util/PortalHttpSession.java
+index 9dc91fa..fb63e47 100644
+--- a/src/main/java/com/nullify/supportportal/util/PortalHttpSession.java
++++ b/src/main/java/com/nullify/supportportal/util/PortalHttpSession.java
+@@ -1,5 +1,6 @@
+ package com.nullify.supportportal.util;
+ 
++import java.io.IOException;
+ import java.net.URI;
+ import java.net.http.HttpClient;
+ import java.net.http.HttpRequest;
+@@ -7,7 +8,10 @@ import java.net.http.HttpResponse;
+ import java.time.Duration;
+ import java.util.Collections;
+ import java.util.HashMap;
++import java.util.LinkedHashMap;
++import java.util.Locale;
+ import java.util.Map;
++import java.util.Set;
+ import java.util.TreeMap;
+ import java.util.concurrent.ConcurrentHashMap;
+ 
+@@ -16,16 +20,92 @@ import org.springframework.stereotype.Component;
+ @Component
+ public class PortalHttpSession {
+ 
++    private static final int MAX_REDIRECTS = 5;
++    private static final Set<Integer> REDIRECT_STATUSES = Set.of(301, 302, 303, 307, 308);
++    private static final Set<Integer> REDIRECT_STATUSES_SWITCHING_TO_GET = Set.of(301, 302, 303);
++    private static final Set<String> SENSITIVE_RESPONSE_HEADERS = Set.of("set-cookie", "set-cookie2");
++
++    /**
++     * Scope used for cookies a caller explicitly seeds through
++     * {@link #withCookies(Map)}. Such cookies are supplied by the caller on
++     * purpose, so they are attached to every outbound request.
++     */
++    private static final String SEEDED_SCOPE = "*";
++
+     private final HttpClient client = HttpClient.newBuilder()
+             .connectTimeout(Duration.ofSeconds(5))
+-            .followRedirects(HttpClient.Redirect.NORMAL)
++            // Redirects are followed manually (see #exchange) so that cookies and
++            // caller supplied headers are never replayed to a different origin
++            // than the one they were intended for.
++            .followRedirects(HttpClient.Redirect.NEVER)
+             .build();
+ 
+-    private final ConcurrentHashMap<String, String> cookieJar = new ConcurrentHashMap<>();
++    /**
++     * Cookie storage partitioned by upstream origin (lower-cased host plus
++     * effective port). Cookies handed out by one origin - e.g. session
++     * identifiers - are only ever replayed to that same origin, so they cannot
++     * be disclosed to unrelated hosts (or to other portal users).
++     */
++    private final ConcurrentHashMap<String, ConcurrentHashMap<String, String>> cookieJar = new ConcurrentHashMap<>();
+ 
+     public HttpExchangeResult exchange(String method, URI uri, Map<String, String> extraHeaders, String body) {
+-        HttpRequest.Builder builder = HttpRequest.newBuilder(uri);
+-        String cookieHeader = buildCookieHeader();
++        URI target = uri;
++        String scope = cookieScope(target);
++        String currentMethod = method;
++        String currentBody = body;
++        Map<String, String> currentHeaders = extraHeaders;
++
++        HttpResponse<String> response;
++        try {
++            int followed = 0;
++            while (true) {
++                HttpRequest request = newRequest(currentMethod, target, currentHeaders, currentBody);
++                HttpResponse<String> candidate = client.send(request, HttpResponse.BodyHandlers.ofString());
++                URI next = redirectTarget(target, candidate);
++                if (next == null) {
++                    response = candidate;
++                    break;
++                }
++                if (followed == MAX_REDIRECTS) {
++                    throw new IOException("too many redirects");
++                }
++                followed++;
++                storeCookies(candidate);
++                String nextScope = cookieScope(next);
++                if (REDIRECT_STATUSES_SWITCHING_TO_GET.contains(candidate.statusCode())
++                        && !"GET".equals(currentMethod) && !"HEAD".equals(currentMethod)) {
++                    currentMethod = "GET";
++                    currentBody = null;
++                }
++                if (!nextScope.equals(scope)) {
++                    // A different origin must never receive cookies or headers
++                    // that were meant for the original target.
++                    currentHeaders = Map.of();
++                }
++                target = next;
++                scope = nextScope;
++            }
++        } catch (InterruptedException ex) {
++            Thread.currentThread().interrupt();
++            throw new IllegalStateException("upstream unavailable", ex);
++        } catch (IOException ex) {
++            throw new IllegalStateException("upstream unavailable", ex);
++        }
++        storeCookies(response);
++        Map<String, String> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
++        response.headers().map().forEach((name, values) -> {
++            // Session cookies captured from the upstream are never handed back
++            // out through the exchange result.
++            if (!values.isEmpty() && !SENSITIVE_RESPONSE_HEADERS.contains(name.toLowerCase(Locale.ROOT))) {
++                headers.put(name, values.get(0));
++            }
++        });
++        return new HttpExchangeResult(response.statusCode(), headers, response.body());
++    }
++
++    private HttpRequest newRequest(String method, URI target, Map<String, String> extraHeaders, String body) {
++        HttpRequest.Builder builder = HttpRequest.newBuilder(target);
++        String cookieHeader = buildCookieHeader(cookieScope(target));
+         if (cookieHeader != null && !cookieHeader.isEmpty()) {
+             builder.header("Cookie", cookieHeader);
+         }
+@@ -49,40 +129,93 @@ public class PortalHttpSession {
+             }
+             default -> throw new IllegalArgumentException("unsupported method: " + method);
+         }
+-        HttpResponse<String> response;
++        return builder.build();
++    }
++
++    /**
++     * Resolves the redirect target of a response, or null when the response must
++     * not be followed. Mirrors the {@code HttpClient.Redirect.NORMAL} semantics
++     * previously relied upon: follow 301/302/303/307/308 that carry a usable
++     * Location, and never downgrade from https to http.
++     */
++    private URI redirectTarget(URI base, HttpResponse<String> response) {
++        if (!REDIRECT_STATUSES.contains(response.statusCode())) {
++            return null;
++        }
++        String location = response.headers().firstValue("Location").orElse(null);
++        if (location == null || location.isBlank()) {
++            return null;
++        }
++        URI next;
+         try {
+-            response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+-        } catch (java.io.IOException | InterruptedException ex) {
+-            Thread.currentThread().interrupt();
+-            throw new IllegalStateException("upstream unavailable", ex);
++            next = base.resolve(location);
++        } catch (IllegalArgumentException ex) {
++            return null;
+         }
+-        storeCookies(response);
+-        Map<String, String> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+-        response.headers().map().forEach((name, values) -> {
+-            if (!values.isEmpty()) {
+-                headers.put(name, values.get(0));
+-            }
+-        });
+-        return new HttpExchangeResult(response.statusCode(), headers, response.body());
++        if (next.getHost() == null) {
++            return null;
++        }
++        String scheme = next.getScheme();
++        if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
++            return null;
++        }
++        if ("https".equalsIgnoreCase(base.getScheme()) && "http".equalsIgnoreCase(scheme)) {
++            return null;
++        }
++        return next;
++    }
++
++    /**
++     * Cookie scope of a URI: lower-cased host plus effective port. Cookies are
++     * never shared between two different scopes.
++     */
++    private String cookieScope(URI uri) {
++        if (uri == null || uri.getHost() == null) {
++            return null;
++        }
++        String host = uri.getHost().toLowerCase(Locale.ROOT);
++        int port = uri.getPort();
++        if (port == -1) {
++            port = "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
++        }
++        return host + ":" + port;
+     }
+ 
+     void storeCookies(HttpResponse<String> response) {
++        String scope = cookieScope(response.uri());
++        if (scope == null) {
++            // Cookies that cannot be attributed to an origin are dropped rather
++            // than risk disclosing them to an unrelated host.
++            return;
++        }
+         for (String value : response.headers().allValues("set-cookie")) {
+             int semi = value.indexOf(';');
+             String pair = semi >= 0 ? value.substring(0, semi) : value;
+             int eq = pair.indexOf('=');
+             if (eq > 0) {
+-                cookieJar.put(pair.substring(0, eq).trim(), pair.substring(eq + 1).trim());
++                jar(scope).put(pair.substring(0, eq).trim(), pair.substring(eq + 1).trim());
+             }
+         }
+     }
+ 
+-    String buildCookieHeader() {
+-        if (cookieJar.isEmpty()) {
++    String buildCookieHeader(String scope) {
++        if (scope == null) {
++            return "";
++        }
++        Map<String, String> selected = new LinkedHashMap<>();
++        ConcurrentHashMap<String, String> seeded = cookieJar.get(SEEDED_SCOPE);
++        if (seeded != null) {
++            selected.putAll(seeded);
++        }
++        ConcurrentHashMap<String, String> origin = cookieJar.get(scope);
++        if (origin != null) {
++            selected.putAll(origin);
++        }
++        if (selected.isEmpty()) {
+             return "";
+         }
+         StringBuilder sb = new StringBuilder();
+-        for (Map.Entry<String, String> entry : cookieJar.entrySet()) {
++        for (Map.Entry<String, String> entry : selected.entrySet()) {
+             if (sb.length() > 0) {
+                 sb.append("; ");
+             }
+@@ -92,13 +225,21 @@ public class PortalHttpSession {
+     }
+ 
+     public Map<String, String> cookies() {
+-        return Collections.unmodifiableMap(new HashMap<>(cookieJar));
++        Map<String, String> all = new HashMap<>();
++        for (ConcurrentHashMap<String, String> jar : cookieJar.values()) {
++            all.putAll(jar);
++        }
++        return Collections.unmodifiableMap(all);
+     }
+ 
+     public PortalHttpSession withCookies(Map<String, String> initial) {
+-        if (initial != null) {
+-            cookieJar.putAll(initial);
++        if (initial != null && !initial.isEmpty()) {
++            jar(SEEDED_SCOPE).putAll(initial);
+         }
+         return this;
+     }
+-}
+\ No newline at end of file
++
++    private ConcurrentHashMap<String, String> jar(String scope) {
++        return cookieJar.computeIfAbsent(scope, key -> new ConcurrentHashMap<>());
++    }
++}
+diff --git a/src/test/java/com/nullify/supportportal/tools/ToolsApiIntegrationTest.java b/src/test/java/com/nullify/supportportal/tools/ToolsApiIntegrationTest.java
+new file mode 100644
+index 0000000..736b7fa
+--- /dev/null
++++ b/src/test/java/com/nullify/supportportal/tools/ToolsApiIntegrationTest.java
+@@ -0,0 +1,113 @@
++package com.nullify.supportportal.tools;
++
++import com.fasterxml.jackson.databind.JsonNode;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import com.nullify.supportportal.PortalIntegrationTestBase;
++import com.sun.net.httpserver.HttpServer;
++
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.boot.test.web.client.TestRestTemplate;
++import org.springframework.http.HttpEntity;
++import org.springframework.http.HttpHeaders;
++import org.springframework.http.HttpMethod;
++import org.springframework.http.HttpStatus;
++import org.springframework.http.MediaType;
++import org.springframework.http.ResponseEntity;
++
++import java.net.InetSocketAddress;
++import java.nio.charset.StandardCharsets;
++import java.util.List;
++import java.util.Map;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++class ToolsApiIntegrationTest extends PortalIntegrationTestBase {
++
++    @Autowired TestRestTemplate http;
++    @Autowired ObjectMapper mapper;
++
++    private HttpServer upstream;
++    private int upstreamPort;
++
++    @BeforeEach
++    void startUpstream() throws Exception {
++        upstream = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
++        upstreamPort = upstream.getAddress().getPort();
++        upstream.createContext("/status", ex -> {
++            byte[] body = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
++            ex.getResponseHeaders().set("Content-Type", "application/json");
++            ex.sendResponseHeaders(200, body.length);
++            ex.getResponseBody().write(body);
++            ex.close();
++        });
++        upstream.start();
++    }
++
++    @AfterEach
++    void stopUpstream() {
++        if (upstream != null) {
++            upstream.stop(0);
++        }
++    }
++
++    private HttpEntity<Map<String, ?>> json(Map<String, ?> body, String token) {
++        HttpHeaders h = new HttpHeaders();
++        h.setContentType(MediaType.APPLICATION_JSON);
++        h.setAccept(List.of(MediaType.APPLICATION_JSON));
++        if (token != null) h.setBearerAuth(token);
++        return new HttpEntity<>(body, h);
++    }
++
++    private HttpEntity<Void> authOnly(String token) {
++        HttpHeaders h = new HttpHeaders();
++        h.setAccept(List.of(MediaType.APPLICATION_JSON));
++        if (token != null) h.setBearerAuth(token);
++        return new HttpEntity<>(h);
++    }
++
++    private String register(String name) throws Exception {
++        ResponseEntity<String> r = http.exchange("/api/v1/auth/register", HttpMethod.POST,
++                json(Map.of("username", name, "email", name + "@ex.com", "password", "password"), null),
++                String.class);
++        assertThat(r.getStatusCode()).isEqualTo(HttpStatus.OK);
++        return mapper.readTree(r.getBody()).get("accessToken").asText();
++    }
++
++    @Test
++    void http_check_is_not_available_to_unauthenticated_callers() {
++        ResponseEntity<String> response = http.exchange("/api/v1/tools/http-check", HttpMethod.POST,
++                json(Map.of("url", "http://127.0.0.1:" + upstreamPort + "/status"), null), String.class);
++        assertThat(response.getStatusCode().value()).isIn(401, 403);
++    }
++
++    @Test
++    void http_check_history_is_not_available_to_unauthenticated_callers() {
++        ResponseEntity<String> response = http.exchange("/api/v1/tools/http-check/history", HttpMethod.GET,
++                authOnly(null), String.class);
++        assertThat(response.getStatusCode().value()).isIn(401, 403);
++    }
++
++    @Test
++    void authenticated_user_can_run_http_check_and_see_history() throws Exception {
++        String token = register("checkcust" + Long.toString(System.nanoTime(), 36));
++
++        ResponseEntity<String> check = http.exchange("/api/v1/tools/http-check", HttpMethod.POST,
++                json(Map.of("url", "http://127.0.0.1:" + upstreamPort + "/status", "method", "GET"), token),
++                String.class);
++        assertThat(check.getStatusCode()).isEqualTo(HttpStatus.OK);
++        JsonNode checkBody = mapper.readTree(check.getBody());
++        assertThat(checkBody.get("status").asInt()).isEqualTo(200);
++        assertThat(checkBody.get("bodySnippet").asText()).contains("ok");
++
++        ResponseEntity<String> history = http.exchange("/api/v1/tools/http-check/history", HttpMethod.GET,
++                authOnly(token), String.class);
++        assertThat(history.getStatusCode()).isEqualTo(HttpStatus.OK);
++        JsonNode historyBody = mapper.readTree(history.getBody());
++        assertThat(historyBody.isArray()).isTrue();
++        assertThat(historyBody.get(0).get("url").asText())
++                .isEqualTo("http://127.0.0.1:" + upstreamPort + "/status");
++    }
++}
+diff --git a/src/test/java/com/nullify/supportportal/util/PortalHttpSessionTest.java b/src/test/java/com/nullify/supportportal/util/PortalHttpSessionTest.java
+index cb99bd3..be2ad52 100644
+--- a/src/test/java/com/nullify/supportportal/util/PortalHttpSessionTest.java
++++ b/src/test/java/com/nullify/supportportal/util/PortalHttpSessionTest.java
+@@ -168,4 +168,74 @@ class PortalHttpSessionTest {
+         assertThat(session.exchange("DELETE", uri("/verb"), Map.of(), null).status()).isEqualTo(204);
+         assertThat(lastMethod.get()).isEqualTo("DELETE");
+     }
++
++    @Test
++    void cookiesFromOneOriginAreNotReplayedToAnotherOrigin() throws Exception {
++        HttpServer other = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
++        other.start();
++        AtomicReference<String> otherCookieHeader = new AtomicReference<>();
++        other.createContext("/collect", ex -> {
++            try {
++                otherCookieHeader.set(ex.getRequestHeaders().getFirst("Cookie"));
++                respond(ex, 200, "collect");
++            } finally {
++                ex.close();
++            }
++        });
++        try {
++            route("/set", ex -> respond(ex, 200, "set", "Set-Cookie", "sid=session-1; Path=/"));
++
++            session.exchange("GET", uri("/set"), Map.of(), null);
++            assertThat(session.cookies()).containsEntry("sid", "session-1");
++
++            session.exchange("GET",
++                    URI.create("http://127.0.0.1:" + other.getAddress().getPort() + "/collect"),
++                    Map.of(), null);
++            assertThat(otherCookieHeader.get()).isNull();
++        } finally {
++            other.stop(0);
++        }
++    }
++
++    @Test
++    void crossOriginRedirectDoesNotForwardCookiesOrCallerHeaders() throws Exception {
++        HttpServer other = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
++        other.start();
++        AtomicReference<String> otherCookieHeader = new AtomicReference<>();
++        AtomicReference<String> otherTokenHeader = new AtomicReference<>();
++        other.createContext("/collect", ex -> {
++            try {
++                otherCookieHeader.set(ex.getRequestHeaders().getFirst("Cookie"));
++                otherTokenHeader.set(ex.getRequestHeaders().getFirst("X-Token"));
++                respond(ex, 200, "collect");
++            } finally {
++                ex.close();
++            }
++        });
++        try {
++            route("/hop", ex -> respond(ex, 302, "hop",
++                    "Set-Cookie", "sid=session-1; Path=/",
++                    "Location", "http://127.0.0.1:" + other.getAddress().getPort() + "/collect"));
++
++            HttpExchangeResult result = session.exchange("GET", uri("/hop"),
++                    Map.of("X-Token", "secret-token"), null);
++
++            assertThat(result.status()).isEqualTo(200);
++            assertThat(otherCookieHeader.get()).isNull();
++            assertThat(otherTokenHeader.get()).isNull();
++        } finally {
++            other.stop(0);
++        }
++    }
++
++    @Test
++    void exchangeResultDoesNotExposeSessionCookiesFromUpstream() throws Exception {
++        route("/set", ex -> respond(ex, 200, "set", "Set-Cookie", "sid=session-1; Path=/"));
++
++        HttpExchangeResult result = session.exchange("GET", uri("/set"), Map.of(), null);
++
++        assertThat(result.status()).isEqualTo(200);
++        assertThat(result.headers()).doesNotContainKey("Set-Cookie");
++        assertThat(session.cookies()).containsEntry("sid", "session-1");
++    }
+ }
+\ No newline at end of file

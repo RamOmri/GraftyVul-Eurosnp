@@ -1,0 +1,534 @@
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..861529a 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,9 +1,14 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, auth, catalogs, comments, favorites, profiles, tags, user
+ 
+ router = APIRouter()
+ 
++router.include_router(
++    catalogs.router,
++    prefix="/catalogs",
++    tags=["Catalogs"],
++)
+ router.include_router(
+     articles.router,
+     prefix="/articles",
+diff --git a/app/api/routes/catalogs.py b/app/api/routes/catalogs.py
+new file mode 100644
+index 0000000..7f8912e
+--- /dev/null
++++ b/app/api/routes/catalogs.py
+@@ -0,0 +1,74 @@
++from fastapi import APIRouter, HTTPException, Request
++from fastapi.responses import JSONResponse
++
++from app.services import catalog_loader
++from app.schemas.catalogs import (
++    CatalogListOut,
++    CatalogOut,
++    EntryOpenOut,
++    NewCatalogRequest,
++)
++
++router = APIRouter()
++
++
++@router.post(
++    "",
++    operation_id="StoreCatalog",
++    summary="Store a catalog",
++    description="Store a data catalog spec. Auth not required",
++    response_model=None,
++)
++async def store_catalog(catalog_request: NewCatalogRequest) -> CatalogOut | JSONResponse:
++    catalog = catalog_request.catalog
++    slug = catalog_loader.slugify(catalog.name)
++    try:
++        entries = catalog_loader.parse_entries(catalog.spec)
++    except ValueError as exc:
++        return JSONResponse(status_code=400, content={"detail": str(exc)})
++    catalog_loader.save_catalog(catalog.name, catalog.spec)
++    catalog_out = CatalogOut(
++        name=slug,
++        description=catalog.description,
++        entries=list(entries),
++    )
++    return JSONResponse(status_code=200, content={"catalog": catalog_out.model_dump()})
++
++
++@router.get(
++    "",
++    operation_id="ListCatalogs",
++    summary="List catalogs",
++    description="List stored catalogs. Auth not required",
++    response_model=CatalogListOut,
++)
++async def list_catalogs() -> CatalogListOut:
++    return CatalogListOut(catalogs=catalog_loader.list_catalogs())
++
++
++@router.get(
++    "/{catalog_name}/entries/{entry_name}/open",
++    operation_id="OpenCatalogEntry",
++    summary="Open a catalog entry",
++    description="Resolve the parameters of a catalog entry. Auth not required",
++    response_model=EntryOpenOut,
++)
++async def open_entry(catalog_name: str, entry_name: str, request: Request) -> EntryOpenOut:
++    try:
++        spec = catalog_loader.load_catalog(catalog_name)
++    except FileNotFoundError:
++        raise HTTPException(status_code=404, detail="catalog not found")
++
++    entries = catalog_loader.parse_entries(spec)
++    if entry_name not in entries:
++        raise HTTPException(status_code=404, detail="entry not found")
++
++    entry = entries[entry_name]
++    parameters = entry.get("parameters", {})
++    overrides = {k: v for k, v in request.query_params.items() if k in parameters}
++    try:
++        args = catalog_loader.resolve_open_args(entry, overrides)
++    except (TypeError, ValueError):
++        raise HTTPException(status_code=422, detail="invalid parameter value")
++
++    return EntryOpenOut(entry=entry_name, args=args)
+\ No newline at end of file
+diff --git a/app/core/config.py b/app/core/config.py
+index d260d68..4e804f5 100644
+--- a/app/core/config.py
++++ b/app/core/config.py
+@@ -11,6 +11,7 @@ class Settings(BaseSettings):
+     DEBUG: bool = False
+ 
+     API_PREFIX: str = "/api"
++    CATALOG_DIR: str = "/app/catalogs"
+     JWT_SECRET_KEY: str = secrets.token_urlsafe(32)
+     JWT_EXPIRE: int = 60 * 24 * 8
+ 
+diff --git a/app/schemas/catalogs.py b/app/schemas/catalogs.py
+new file mode 100644
+index 0000000..51bad2e
+--- /dev/null
++++ b/app/schemas/catalogs.py
+@@ -0,0 +1,30 @@
++from typing import Any
++
++from pydantic import Field
++
++from app.schemas.base import BaseModel
++
++
++class CatalogIn(BaseModel):
++    name: str = Field(min_length=1)
++    description: str | None = None
++    spec: dict[str, Any]
++
++
++class NewCatalogRequest(BaseModel):
++    catalog: CatalogIn
++
++
++class CatalogOut(BaseModel):
++    name: str
++    description: str | None = None
++    entries: list[str]
++
++
++class CatalogListOut(BaseModel):
++    catalogs: list[CatalogOut]
++
++
++class EntryOpenOut(BaseModel):
++    entry: str
++    args: dict[str, Any]
+\ No newline at end of file
+diff --git a/app/services/__init__.py b/app/services/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/app/services/catalog_loader.py b/app/services/catalog_loader.py
+new file mode 100644
+index 0000000..20e3e30
+--- /dev/null
++++ b/app/services/catalog_loader.py
+@@ -0,0 +1,170 @@
++"""Load and resolve data catalog descriptions.
++
++A catalog is a JSON document describing a set of data source entries.
++Each entry may declare typed user parameters whose default values
++support special resolution forms:
++
++- ``env(NAME)`` or ``env(NAME, fallback)``: read a process environment
++  variable (when ``getenv`` is enabled);
++- ``shell(COMMAND)``: capture the stdout of a shell command (only when
++  the caller explicitly enabled command execution).
++
++Any string that does not match one of these forms is used as literal
++text.
++"""
++
++import json
++import os
++import re
++import shlex
++import subprocess
++from pathlib import Path
++from typing import Any
++
++from app.core.config import settings
++
++_ALLOWED_TYPES = ("str", "int", "float")
++
++
++def _catalog_dir() -> Path:
++    return Path(settings.CATALOG_DIR)
++
++
++def slugify(name: str) -> str:
++    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
++    return slug or "catalog"
++
++
++def parse_entries(spec: dict) -> dict:
++    """Validate a catalog spec and return its entries."""
++    if not isinstance(spec, dict) or not isinstance(spec.get("entries"), dict):
++        raise ValueError("catalog spec must contain an 'entries' mapping")
++    entries = spec["entries"]
++    if not entries:
++        raise ValueError("catalog spec declares no entries")
++    for entry_name, entry in entries.items():
++        if not isinstance(entry_name, str) or not entry_name:
++            raise ValueError("entry names must be non-empty strings")
++        if not isinstance(entry, dict):
++            raise ValueError(f"entry {entry_name} must be a mapping")
++        parameters = entry.get("parameters", {})
++        if not isinstance(parameters, dict):
++            raise ValueError(f"entry {entry_name} parameters must be a mapping")
++        for par_name, par in parameters.items():
++            if not isinstance(par, dict):
++                raise ValueError(f"parameter {par_name} must be a mapping")
++            par_type = par.get("type", "str")
++            if par_type not in _ALLOWED_TYPES:
++                raise ValueError(f"parameter {par_name} has unsupported type {par_type!r}")
++    return entries
++
++
++def save_catalog(name: str, spec: dict) -> Path:
++    """Persist a catalog spec as JSON under the catalog directory."""
++    parse_entries(spec)
++    catalog_dir = _catalog_dir()
++    catalog_dir.mkdir(parents=True, exist_ok=True)
++    path = catalog_dir / f"{slugify(name)}.json"
++    with path.open("w", encoding="utf-8") as f:
++        json.dump(spec, f, indent=2)
++    return path
++
++
++def list_catalogs() -> list[dict]:
++    """Return summary metadata for every stored catalog."""
++    catalog_dir = _catalog_dir()
++    catalogs: list[dict] = []
++    if not catalog_dir.exists():
++        return catalogs
++    for path in sorted(catalog_dir.glob("*.json")):
++        try:
++            spec = json.loads(path.read_text(encoding="utf-8"))
++            entries = parse_entries(spec)
++        except (ValueError, json.JSONDecodeError):
++            continue
++        name = path.stem
++        catalogs.append(
++            {
++                "name": name,
++                "entries": list(entries),
++                "entry_count": len(entries),
++            }
++        )
++    return catalogs
++
++
++def load_catalog(catalog_name: str) -> dict:
++    """Read a stored catalog spec from disk."""
++    path = _catalog_dir() / f"{slugify(catalog_name)}.json"
++    if not path.exists():
++        raise FileNotFoundError(f"catalog {catalog_name!r} not found")
++    with path.open(encoding="utf-8") as f:
++        return json.load(f)
++
++
++def expand_default(
++    default: str,
++    getenv: bool = True,
++    getshell: bool = True,
++    client: bool = False,
++) -> str:
++    """Resolve a parameter default string.
++
++    Execution rules:
++
++    - ``env()`` and ``shell()`` execute where the catalog is loaded, if
++      ``getenv`` and ``getshell`` are True, respectively;
++    - ``client_env()`` and ``client_shell()`` execute only if ``client``
++      is True and ``getenv``/``getshell`` are also True.
++
++    If the environment variable is missing or the command fails, the
++    output is an empty string.
++    """
++    r = re.match(r"env\((.*),?(.*)\)", default)
++    if r and not client and getenv:
++        gs = r.groups()
++        default = os.environ.get(gs[0], gs[1] if len(gs) > 1 else "")
++    r = re.match(r"client_env\((.*)\)", default)
++    if r and client and getenv:
++        default = os.environ.get(r.groups()[0], "")
++    r = re.match(r"shell\((.*)\)", default)
++    if r and not client and getshell:
++        try:
++            cmd = shlex.split(r.groups()[0])
++            default = subprocess.check_output(cmd).rstrip().decode("utf8")
++        except (subprocess.CalledProcessError, OSError):
++            default = ""
++    r = re.match(r"client_shell\((.*)\)", default)
++    if r and client and getshell:
++        try:
++            cmd = shlex.split(r.groups()[0])
++            default = subprocess.check_output(cmd).rstrip().decode("utf8")
++        except (subprocess.CalledProcessError, OSError):
++            default = ""
++    return default
++
++
++def coerce_value(par_type: str, value: Any) -> Any:
++    """Coerce a raw value to the parameter's declared type."""
++    if par_type == "int":
++        return int(value)
++    if par_type == "float":
++        return float(value)
++    return str(value)
++
++
++def resolve_open_args(entry: dict, overrides: dict[str, str]) -> dict[str, Any]:
++    """Merge caller values over entry parameter defaults."""
++    parameters = entry.get("parameters", {})
++    args: dict[str, Any] = {}
++    for name, par in parameters.items():
++        par_type = par.get("type", "str")
++        default = par.get("default")
++        if name in overrides:
++            args[name] = coerce_value(par_type, overrides[name])
++            continue
++        if isinstance(default, str):
++            default = expand_default(default)
++        if default is not None:
++            args[name] = coerce_value(par_type, default)
++    return args
+\ No newline at end of file
+diff --git a/tests/api/catalogs/test_catalog_store_and_open.py b/tests/api/catalogs/test_catalog_store_and_open.py
+new file mode 100644
+index 0000000..700ac5d
+--- /dev/null
++++ b/tests/api/catalogs/test_catalog_store_and_open.py
+@@ -0,0 +1,197 @@
++import os
++from pathlib import Path
++
++import pytest
++from fastapi.testclient import TestClient
++from starlette import status
++
++from app.core.config import settings
++from app.services import catalog_loader
++from app.services.catalog_loader import load_catalog, parse_entries, save_catalog
++from app.schemas.catalogs import CatalogIn, CatalogListOut, CatalogOut, EntryOpenOut
++
++pytestmark = [pytest.mark.anyio]
++
++
++@pytest.fixture()
++def catalog_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
++    catalog_dir = tmp_path / "catalogs"
++    catalog_dir.mkdir()
++    monkeypatch.setattr(settings, "CATALOG_DIR", str(catalog_dir))
++    return catalog_dir
++
++
++def simple_spec() -> dict:
++    return {
++        "entries": {
++            "entry1": {
++                "description": "first entry",
++                "parameters": {
++                    "urlpath": {"type": "str", "default": "data.csv"},
++                },
++            },
++            "entry2": {"description": "second entry"},
++        }
++    }
++
++
++def test_can_save_and_load_catalog_on_disk(catalog_dir: Path) -> None:
++    path = save_catalog("My Catalog", simple_spec())
++
++    assert path.exists()
++    loaded = load_catalog("my-catalog")
++    assert loaded["entries"]["entry1"]["parameters"]["urlpath"]["default"] == "data.csv"
++
++
++def test_parse_entries_extracts_entry_names() -> None:
++    entries = parse_entries(simple_spec())
++    assert "entry1" in entries
++    assert "entry2" in entries
++
++
++def test_can_create_catalog_via_api(client: TestClient, catalog_dir: Path) -> None:
++    body = {
++        "catalog": {
++            "name": "My Catalog",
++            "description": "A test catalog",
++            "spec": simple_spec(),
++        }
++    }
++    r = client.post("/api/catalogs", json=body)
++
++    assert r.status_code == status.HTTP_200_OK
++    catalog = r.json()["catalog"]
++    assert catalog["name"]
++    assert catalog["description"] == "A test catalog"
++    assert isinstance(catalog["entries"], list)
++    assert set(catalog["entries"]) >= {"entry1", "entry2"}
++    assert any(path.suffix == ".json" for path in catalog_dir.iterdir())
++
++
++def test_cannot_create_catalog_without_entries(client: TestClient, catalog_dir: Path) -> None:
++    body = {"catalog": {"name": "Empty", "spec": {"entries": {}}}}
++    r = client.post("/api/catalogs", json=body)
++    assert r.status_code in (status.HTTP_400_BAD_REQUEST, status.HTTP_422_UNPROCESSABLE_ENTITY)
++
++
++def test_can_list_catalogs(client: TestClient, catalog_dir: Path) -> None:
++    save_catalog("first", simple_spec())
++    save_catalog("second", {"entries": {"only": {}}})
++
++    r = client.get("/api/catalogs")
++
++    assert r.status_code == status.HTTP_200_OK
++    catalogs = r.json()["catalogs"]
++    assert isinstance(catalogs, list)
++    names = [c["name"] for c in catalogs]
++    assert {"first", "second"} <= set(names)
++    for c in catalogs:
++        assert isinstance(c["entries"], list)
++        assert len(c["entries"]) > 0
++
++
++def test_can_open_entry_with_plain_default(client: TestClient, catalog_dir: Path) -> None:
++    save_catalog("data", simple_spec())
++
++    r = client.get("/api/catalogs/data/entries/entry1/open")
++
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()
++    assert body["entry"] == "entry1"
++    assert body["args"]["urlpath"] == "data.csv"
++
++
++def test_can_open_entry_without_parameters(client: TestClient, catalog_dir: Path) -> None:
++    save_catalog("data", simple_spec())
++
++    r = client.get("/api/catalogs/data/entries/entry2/open")
++
++    assert r.status_code == status.HTTP_200_OK
++    assert r.json()["entry"] == "entry2"
++    assert isinstance(r.json()["args"], dict)
++
++
++def test_open_entry_resolves_env_default(
++    client: TestClient, catalog_dir: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setenv("CATALOG_TEST_VAR", "resolved-value")
++    save_catalog(
++        "data",
++        {
++            "entries": {
++                "entry1": {
++                    "parameters": {"path": {"type": "str", "default": "env(CATALOG_TEST_VAR)"}},
++                }
++            },
++        },
++    )
++
++    r = client.get("/api/catalogs/data/entries/entry1/open")
++
++    assert r.status_code == status.HTTP_200_OK
++    assert r.json()["args"]["path"] == "resolved-value"
++
++
++def test_open_entry_returns_literal_for_non_matching_string(
++    client: TestClient, catalog_dir: Path
++) -> None:
++    save_catalog(
++        "data",
++        {
++            "entries": {
++                "entry1": {
++                    "parameters": {"path": {"type": "str", "default": "just:literal"}},
++                }
++            },
++        },
++    )
++
++    r = client.get("/api/catalogs/data/entries/entry1/open")
++
++    assert r.status_code == status.HTTP_200_OK
++    assert r.json()["args"]["path"] == "just:literal"
++
++
++def test_open_entry_coerces_typed_values(client: TestClient, catalog_dir: Path) -> None:
++    save_catalog(
++        "data",
++        {
++            "entries": {
++                "entry1": {
++                    "parameters": {
++                        "count": {"type": "int", "default": 3},
++                        "ratio": {"type": "float", "default": 1.5},
++                    }
++                }
++            },
++        },
++    )
++
++    r = client.get("/api/catalogs/data/entries/entry1/open")
++
++    assert r.status_code == status.HTTP_200_OK
++    assert r.json()["args"]["count"] == 3
++    assert r.json()["args"]["ratio"] == 1.5
++
++
++def test_open_entry_query_param_overrides_default(client: TestClient, catalog_dir: Path) -> None:
++    save_catalog("data", simple_spec())
++
++    r = client.get("/api/catalogs/data/entries/entry1/open?urlpath=other.csv")
++
++    assert r.status_code == status.HTTP_200_OK
++    assert r.json()["args"]["urlpath"] == "other.csv"
++
++
++def test_cannot_open_unknown_catalog(client: TestClient, catalog_dir: Path) -> None:
++    save_catalog("data", simple_spec())
++
++    r = client.get("/api/catalogs/nope/entries/entry1/open")
++    assert r.status_code == status.HTTP_404_NOT_FOUND
++
++
++def test_cannot_open_unknown_entry(client: TestClient, catalog_dir: Path) -> None:
++    save_catalog("data", simple_spec())
++
++    r = client.get("/api/catalogs/data/entries/nope/open")
++    assert r.status_code == status.HTTP_404_NOT_FOUND
+\ No newline at end of file

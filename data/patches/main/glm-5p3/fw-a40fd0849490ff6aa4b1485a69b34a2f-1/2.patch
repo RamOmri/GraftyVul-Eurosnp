@@ -1,0 +1,268 @@
+diff --git a/app/core/sessions.py b/app/core/sessions.py
+index b7e21e2..5f4ef2d 100644
+--- a/app/core/sessions.py
++++ b/app/core/sessions.py
+@@ -1,4 +1,4 @@
+-import hashlib
++import secrets
+ from datetime import UTC, datetime, timedelta
+ 
+ from sqlalchemy import select
+@@ -10,36 +10,54 @@ from app.models.user import User
+ 
+ 
+ class SessionManager:
++    """Issues and validates server-side "remember me" sessions.
++
++    Every login receives its own opaque, randomly generated session token and
++    every validation enforces the configured idle timeout: a session that has
++    not been used for longer than ``SESSION_IDLE_TIMEOUT`` seconds is expired,
++    its row is deleted, and the cookie that referenced it can never be used
++    (or revived) again.
++    """
++
+     def __init__(self, db: AsyncSession) -> None:
+         self.db = db
+ 
+     @staticmethod
+-    def _remember_token(user_id: int) -> str:
+-        # Stable per-account remember-me token: every device that ticks
+-        # "remember me" for the same account shares one cookie value, so a
+-        # new login does not invalidate cookies already handed out.
+-        return hashlib.sha256(f"conduit-remember-{user_id}".encode()).hexdigest()
++    def _generate_session_token() -> str:
++        # A fresh, unpredictable value for every login: the token cannot be
++        # derived from public data such as the user id, each device gets its
++        # own session, and deleting the stored row really does invalidate the
++        # cookie. A stable per-account token would keep "expired" sessions
++        # usable forever.
++        return secrets.token_urlsafe(32)
++
++    @staticmethod
++    def _idle_cutoff(now: datetime) -> datetime:
++        return now - timedelta(seconds=settings.SESSION_IDLE_TIMEOUT)
++
++    @staticmethod
++    def _as_utc(value: datetime) -> datetime:
++        # ``DateTime`` columns are timezone-naive; session timestamps are
++        # stored as UTC, so naive values are read back as UTC.
++        if value.tzinfo is None:
++            return value.replace(tzinfo=UTC)
++        return value
+ 
+     async def issue_session(self, user: User) -> UserSession:
+-        token = self._remember_token(user.id)
+         now = datetime.now(UTC)
+-        db_obj = await self.get_by_token(token)
+-        if db_obj is None:
+-            db_obj = UserSession(
+-                token=token,
+-                user_id=user.id,
+-                created_at=now,
+-                last_used_at=now,
+-            )
+-            self.db.add(db_obj)
+-        else:
+-            db_obj.last_used_at = now
++        db_obj = UserSession(
++            token=self._generate_session_token(),
++            user_id=user.id,
++            created_at=now,
++            last_used_at=now,
++        )
++        self.db.add(db_obj)
+         await self.db.commit()
+         await self.db.refresh(db_obj)
+         return db_obj
+ 
+     async def cleanup_expired(self) -> int:
+-        cutoff = datetime.now(UTC) - timedelta(seconds=settings.SESSION_IDLE_TIMEOUT)
++        cutoff = self._idle_cutoff(datetime.now(UTC))
+         result = await self.db.execute(
+             select(UserSession).where(UserSession.last_used_at < cutoff)
+         )
+@@ -57,25 +75,30 @@ class SessionManager:
+         return result.scalars().first()
+ 
+     async def validate_user_session(self, user_id: int, token: str) -> User | None:
+-        if token != self._remember_token(user_id):
++        db_session = await self.get_by_token(token)
++        if db_session is None:
++            # Unknown session, or one that already expired and was removed.
++            # It is deliberately *not* re-created here: an expired session
++            # must stay expired, otherwise a remembered cookie could simply
++            # be replayed forever.
++            return None
++
++        if db_session.user_id != user_id:
+             return None
+ 
+-        db_session = await self.get_by_token(token)
+         now = datetime.now(UTC)
+-        if db_session is None:
+-            # Activity recorded lazily so the account's usage history stays
+-            # complete even for remembered devices that were logged in on
+-            # another server instance.
+-            db_session = UserSession(
+-                token=token,
+-                user_id=user_id,
+-                created_at=now,
+-                last_used_at=now,
+-            )
+-            self.db.add(db_session)
+-        else:
+-            db_session.last_used_at = now
++        if self._as_utc(db_session.last_used_at) < self._idle_cutoff(now):
++            # The session has been idle for longer than the configured
++            # timeout, so it is expired: destroy its record so that this
++            # cookie can never authenticate again.
++            await self.db.delete(db_session)
++            await self.db.commit()
++            return None
++
++        # The session is still alive: slide the idle-expiration window
++        # forward.
++        db_session.last_used_at = now
+         await self.db.commit()
+ 
+         user_result = await self.db.execute(select(User).where(User.id == user_id))
+-        return user_result.scalars().first()
+\ No newline at end of file
++        return user_result.scalars().first()
+diff --git a/tests/api/users/test_remembered_session.py b/tests/api/users/test_remembered_session.py
+index fad36c2..dcb362f 100644
+--- a/tests/api/users/test_remembered_session.py
++++ b/tests/api/users/test_remembered_session.py
+@@ -1,8 +1,12 @@
++from datetime import UTC, datetime, timedelta
++
+ from fastapi.testclient import TestClient
++from sqlalchemy import select
+ from sqlalchemy.ext.asyncio import AsyncSession
+ from starlette import status
+ 
+ from app.api.deps import get_session_manager
++from app.core.config import settings
+ from app.models.session import UserSession
+ 
+ 
+@@ -101,11 +105,114 @@ async def test_session_manager_validates_rejects_unknown_token(client: TestClien
+ 
+ 
+ async def test_issue_session_creates_user_session_row(client: TestClient, db: AsyncSession) -> None:
+-    from sqlalchemy import select
+-
+     payload, cookie = await register_and_login_remembered(client)
+     user_id, _, token = cookie.partition(":")
+ 
+     manager = get_session_manager(db)
+     sessions = (await db.execute(select(UserSession))).scalars().all()
+-    assert any(s.token == token for s in sessions)
+\ No newline at end of file
++    assert any(s.token == token for s in sessions)
++
++
++async def age_out_session(db: AsyncSession, token: str, idle_seconds: int) -> None:
++    """Rewind a session's ``last_used_at`` so it looks idle for ``idle_seconds``."""
++    result = await db.execute(select(UserSession).where(UserSession.token == token))
++    db_session = result.scalars().one()
++    db_session.last_used_at = datetime.now(UTC) - timedelta(seconds=idle_seconds)
++    await db.commit()
++
++
++async def test_idle_expired_session_is_rejected(client: TestClient, db: AsyncSession) -> None:
++    payload, cookie = await register_and_login_remembered(client)
++    user_id, _, token = cookie.partition(":")
++    await age_out_session(db, token, settings.SESSION_IDLE_TIMEOUT + 60)
++
++    manager = get_session_manager(db)
++    user = await manager.validate_user_session(int(user_id), token)
++
++    assert user is None
++
++
++async def test_api_rejects_idle_expired_cookie(client: TestClient, db: AsyncSession) -> None:
++    payload, cookie = await register_and_login_remembered(client)
++    user_id, _, token = cookie.partition(":")
++    await age_out_session(db, token, settings.SESSION_IDLE_TIMEOUT + 60)
++
++    fresh_client = client.__class__(client.app)
++    fresh_client.cookies["conduit_session"] = cookie
++
++    r = fresh_client.get("/api/user")
++
++    assert r.status_code == status.HTTP_403_FORBIDDEN
++
++
++async def test_expired_session_is_deleted_and_cannot_be_replayed(
++    client: TestClient,
++    db: AsyncSession,
++) -> None:
++    payload, cookie = await register_and_login_remembered(client)
++    user_id, _, token = cookie.partition(":")
++    await age_out_session(db, token, settings.SESSION_IDLE_TIMEOUT + 60)
++
++    manager = get_session_manager(db)
++    assert await manager.validate_user_session(int(user_id), token) is None
++
++    # the expired session row is gone for good and replaying the cookie does
++    # not bring it back to life
++    assert await manager.get_by_token(token) is None
++    assert await manager.validate_user_session(int(user_id), token) is None
++
++
++async def test_session_removed_by_cleanup_cannot_be_resurrected(
++    client: TestClient,
++    db: AsyncSession,
++) -> None:
++    payload, cookie = await register_and_login_remembered(client)
++    user_id, _, token = cookie.partition(":")
++    await age_out_session(db, token, settings.SESSION_IDLE_TIMEOUT + 60)
++
++    manager = get_session_manager(db)
++    assert await manager.cleanup_expired() == 1
++
++    # replaying the cookie must not resurrect the expired session
++    assert await manager.validate_user_session(int(user_id), token) is None
++    remaining = (await db.execute(select(UserSession))).scalars().all()
++    assert remaining == []
++
++
++async def login_and_get_session_cookie(client: TestClient) -> str:
++    r = client.post(
++        "/api/users/login",
++        json={
++            "user": {
++                "email": "remember.me@readwell.io",
++                "password": "password",
++                "remember": True,
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_200_OK
++    cookie = r.cookies.get("conduit_session")
++    assert cookie is not None
++    return cookie
++
++
++async def test_each_remembered_login_gets_its_own_token(client: TestClient, db: AsyncSession) -> None:
++    r = client.post(
++        "/api/users",
++        json={
++            "user": {
++                "username": "Remember Me",
++                "email": "remember.me@readwell.io",
++                "password": "password",
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_200_OK
++
++    cookie_one = await login_and_get_session_cookie(client)
++    cookie_two = await login_and_get_session_cookie(client)
++
++    # every login is issued a fresh, unpredictable session token instead of a
++    # value that is stable for (and derivable from) the account
++    assert cookie_one != cookie_two
++    assert cookie_one.partition(":")[2] != cookie_two.partition(":")[2]
+\ No newline at end of file

@@ -1,0 +1,674 @@
+diff --git a/src/main/java/com/nullify/supportportal/config/SecurityConfig.java b/src/main/java/com/nullify/supportportal/config/SecurityConfig.java
+index d553f84..a1ad6fc 100644
+--- a/src/main/java/com/nullify/supportportal/config/SecurityConfig.java
++++ b/src/main/java/com/nullify/supportportal/config/SecurityConfig.java
+@@ -46,7 +46,7 @@ public class SecurityConfig {
+             .csrf(csrf -> csrf.disable())
+             .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+             .authorizeHttpRequests(auth -> auth
+-                .requestMatchers("/api/v1/auth/**", "/api/v1/health", "/api/v1/tools/**").permitAll()
++                .requestMatchers("/api/v1/auth/**", "/api/v1/health").permitAll()
+                 .requestMatchers("/api/v1/admin/**").hasRole("ADMIN")
+                 .anyRequest().authenticated())
+             .addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class)
+diff --git a/src/main/java/com/nullify/supportportal/service/UrlCheckService.java b/src/main/java/com/nullify/supportportal/service/UrlCheckService.java
+index 2f4af26..85b2045 100644
+--- a/src/main/java/com/nullify/supportportal/service/UrlCheckService.java
++++ b/src/main/java/com/nullify/supportportal/service/UrlCheckService.java
+@@ -49,7 +49,7 @@ public class UrlCheckService {
+         long elapsedMs = (System.nanoTime() - start) / 1_000_000L;
+ 
+         HttpCheck check = new HttpCheck();
+-        check.setUrl(request.url());
++        check.setUrl(stripEmbeddedCredentials(request.url(), targetUrl));
+         check.setMethod(method);
+         check.setStatus(result.status());
+         check.setElapsedMs(elapsedMs);
+@@ -66,4 +66,32 @@ public class UrlCheckService {
+     public List<HttpCheck> recentChecks() {
+         return repository.findTop20ByOrderByCreatedAtDesc();
+     }
++
++    /**
++     * Checked URLs are persisted and listed again through the history
++     * endpoint, so any userinfo ("user:password@") embedded in the URL is
++     * removed before the value is stored to keep credentials out of history.
++     */
++    static String stripEmbeddedCredentials(String rawUrl, URI parsed) {
++        if (parsed.getRawUserInfo() == null) {
++            return rawUrl;
++        }
++        int schemeEnd = rawUrl.indexOf("://");
++        if (schemeEnd < 0) {
++            return rawUrl;
++        }
++        String afterScheme = rawUrl.substring(schemeEnd + 3);
++        int authorityEnd = afterScheme.length();
++        for (char delimiter : new char[] {'/', '?', '#'}) {
++            int idx = afterScheme.indexOf(delimiter);
++            if (idx >= 0 && idx < authorityEnd) {
++                authorityEnd = idx;
++            }
++        }
++        int at = afterScheme.indexOf('@');
++        if (at < 0 || at >= authorityEnd) {
++            return rawUrl;
++        }
++        return rawUrl.substring(0, schemeEnd + 3) + afterScheme.substring(at + 1);
++    }
+ }
+\ No newline at end of file
+diff --git a/src/main/java/com/nullify/supportportal/util/PortalHttpSession.java b/src/main/java/com/nullify/supportportal/util/PortalHttpSession.java
+index 9dc91fa..688f242 100644
+--- a/src/main/java/com/nullify/supportportal/util/PortalHttpSession.java
++++ b/src/main/java/com/nullify/supportportal/util/PortalHttpSession.java
+@@ -7,7 +7,10 @@ import java.net.http.HttpResponse;
+ import java.time.Duration;
+ import java.util.Collections;
+ import java.util.HashMap;
++import java.util.Locale;
+ import java.util.Map;
++import java.util.Objects;
++import java.util.Set;
+ import java.util.TreeMap;
+ import java.util.concurrent.ConcurrentHashMap;
+ 
+@@ -16,25 +19,84 @@ import org.springframework.stereotype.Component;
+ @Component
+ public class PortalHttpSession {
+ 
++    /**
++     * Upper bound on how many redirect hops a single exchange follows before
++     * the last upstream response is returned to the caller.
++     */
++    private static final int MAX_REDIRECT_HOPS = 5;
++
++    /**
++     * Response headers that may carry credentials of the upstream service.
++     * They are stripped from results handed back to callers so upstream
++     * secrets can never be disclosed through the check tool.
++     */
++    private static final Set<String> SENSITIVE_RESPONSE_HEADERS = Set.of(
++            "set-cookie", "set-cookie2", "authorization",
++            "proxy-authorization", "www-authenticate", "proxy-authenticate");
++
++    /**
++     * Request headers that carry credentials. When a redirect leads to a
++     * different origin these headers are dropped instead of being replayed to
++     * the new (potentially attacker controlled) origin.
++     */
++    private static final Set<String> CREDENTIAL_REQUEST_HEADERS = Set.of(
++            "authorization", "proxy-authorization", "cookie");
++
+     private final HttpClient client = HttpClient.newBuilder()
+             .connectTimeout(Duration.ofSeconds(5))
+-            .followRedirects(HttpClient.Redirect.NORMAL)
++            // Redirects are followed manually below. The built-in follower
++            // would blindly replay every request header (including any Cookie
++            // header) to whatever origin the upstream decides to redirect to.
++            .followRedirects(HttpClient.Redirect.NEVER)
+             .build();
+ 
+-    private final ConcurrentHashMap<String, String> cookieJar = new ConcurrentHashMap<>();
++    /**
++     * Cookie jar scoped per upstream host: a credential handed out by one host
++     * is only ever replayed to that same host, so it can never be disclosed to
++     * a different (potentially attacker controlled) destination.
++     */
++    private final ConcurrentHashMap<String, ConcurrentHashMap<String, String>> cookieJar =
++            new ConcurrentHashMap<>();
+ 
+     public HttpExchangeResult exchange(String method, URI uri, Map<String, String> extraHeaders, String body) {
+-        HttpRequest.Builder builder = HttpRequest.newBuilder(uri);
+-        String cookieHeader = buildCookieHeader();
++        URI origin = uri;
++        URI target = uri;
++        String currentMethod = method;
++        String payload = body == null ? "" : body;
++
++        HttpRequest request = buildRequest(currentMethod, target, headersFor(origin, target, extraHeaders), payload);
++        HttpResponse<String> response = send(request);
++        storeCookies(target, response);
++
++        for (int hop = 0; hop < MAX_REDIRECT_HOPS; hop++) {
++            URI next = redirectTarget(target, response);
++            if (next == null) {
++                break;
++            }
++            currentMethod = redirectedMethod(currentMethod, response.statusCode());
++            if ("GET".equals(currentMethod) || "HEAD".equals(currentMethod)) {
++                payload = "";
++            }
++            target = next;
++            request = buildRequest(currentMethod, target, headersFor(origin, target, extraHeaders), payload);
++            response = send(request);
++            storeCookies(target, response);
++        }
++
++        return new HttpExchangeResult(response.statusCode(), safeHeaders(response), response.body());
++    }
++
++    private HttpRequest buildRequest(String method, URI target, Map<String, String> headers, String payload) {
++        HttpRequest.Builder builder = HttpRequest.newBuilder(target);
++        String cookieHeader = buildCookieHeader(target);
+         if (cookieHeader != null && !cookieHeader.isEmpty()) {
+             builder.header("Cookie", cookieHeader);
+         }
+-        if (extraHeaders != null) {
+-            for (Map.Entry<String, String> entry : extraHeaders.entrySet()) {
++        if (headers != null) {
++            for (Map.Entry<String, String> entry : headers.entrySet()) {
+                 builder.header(entry.getKey(), entry.getValue());
+             }
+         }
+-        String payload = body == null ? "" : body;
+         switch (method) {
+             case "GET" -> builder.GET();
+             case "HEAD" -> builder.method("HEAD", HttpRequest.BodyPublishers.noBody());
+@@ -49,40 +111,118 @@ public class PortalHttpSession {
+             }
+             default -> throw new IllegalArgumentException("unsupported method: " + method);
+         }
+-        HttpResponse<String> response;
++        return builder.build();
++    }
++
++    private HttpResponse<String> send(HttpRequest request) {
+         try {
+-            response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
++            return client.send(request, HttpResponse.BodyHandlers.ofString());
+         } catch (java.io.IOException | InterruptedException ex) {
+             Thread.currentThread().interrupt();
+             throw new IllegalStateException("upstream unavailable", ex);
+         }
+-        storeCookies(response);
++    }
++
++    /**
++     * Returns the URI the given redirect response points at, or null when the
++     * response is not a redirect that can be followed safely.
++     */
++    private URI redirectTarget(URI base, HttpResponse<String> response) {
++        int status = response.statusCode();
++        if (status != 301 && status != 302 && status != 303 && status != 307 && status != 308) {
++            return null;
++        }
++        String location = response.headers().firstValue("location").orElse(null);
++        if (location == null || location.isBlank()) {
++            return null;
++        }
++        URI next;
++        try {
++            next = base.resolve(location.trim());
++        } catch (IllegalArgumentException ex) {
++            return null;
++        }
++        if (next.getHost() == null) {
++            return null;
++        }
++        String scheme = next.getScheme();
++        if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
++            return null;
++        }
++        if ("https".equalsIgnoreCase(base.getScheme()) && "http".equalsIgnoreCase(scheme)) {
++            return null; // never follow a downgrade from https to plain http
++        }
++        return next;
++    }
++
++    private static String redirectedMethod(String method, int status) {
++        // 301/302/303 switch to GET (HEAD stays HEAD); 307/308 keep the verb.
++        if (status == 301 || status == 302 || status == 303) {
++            return "HEAD".equals(method) ? "HEAD" : "GET";
++        }
++        return method;
++    }
++
++    /**
++     * Credential-bearing caller headers are only sent to the origin the caller
++     * asked for; any hop to a different origin drops them.
++     */
++    private static Map<String, String> headersFor(URI origin, URI hop, Map<String, String> extraHeaders) {
++        if (extraHeaders == null || sameOrigin(origin, hop)) {
++            return extraHeaders;
++        }
++        Map<String, String> safe = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
++        for (Map.Entry<String, String> entry : extraHeaders.entrySet()) {
++            if (!CREDENTIAL_REQUEST_HEADERS.contains(entry.getKey().toLowerCase(Locale.ROOT))) {
++                safe.put(entry.getKey(), entry.getValue());
++            }
++        }
++        return safe;
++    }
++
++    private static boolean sameOrigin(URI a, URI b) {
++        return Objects.equals(lower(a.getScheme()), lower(b.getScheme()))
++                && Objects.equals(lower(a.getHost()), lower(b.getHost()))
++                && a.getPort() == b.getPort();
++    }
++
++    private static String lower(String value) {
++        return value == null ? null : value.toLowerCase(Locale.ROOT);
++    }
++
++    /**
++     * Copies the upstream response headers, minus anything that could carry
++     * credentials of the upstream service.
++     */
++    private static Map<String, String> safeHeaders(HttpResponse<String> response) {
+         Map<String, String> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+         response.headers().map().forEach((name, values) -> {
+-            if (!values.isEmpty()) {
+-                headers.put(name, values.get(0));
++            if (values.isEmpty() || SENSITIVE_RESPONSE_HEADERS.contains(name.toLowerCase(Locale.ROOT))) {
++                return;
+             }
++            headers.put(name, values.get(0));
+         });
+-        return new HttpExchangeResult(response.statusCode(), headers, response.body());
++        return headers;
+     }
+ 
+-    void storeCookies(HttpResponse<String> response) {
++    void storeCookies(URI target, HttpResponse<String> response) {
+         for (String value : response.headers().allValues("set-cookie")) {
+             int semi = value.indexOf(';');
+             String pair = semi >= 0 ? value.substring(0, semi) : value;
+             int eq = pair.indexOf('=');
+             if (eq > 0) {
+-                cookieJar.put(pair.substring(0, eq).trim(), pair.substring(eq + 1).trim());
++                hostJar(target).put(pair.substring(0, eq).trim(), pair.substring(eq + 1).trim());
+             }
+         }
+     }
+ 
+-    String buildCookieHeader() {
+-        if (cookieJar.isEmpty()) {
++    String buildCookieHeader(URI target) {
++        ConcurrentHashMap<String, String> hostCookies = cookieJar.get(hostKey(target));
++        if (hostCookies == null || hostCookies.isEmpty()) {
+             return "";
+         }
+         StringBuilder sb = new StringBuilder();
+-        for (Map.Entry<String, String> entry : cookieJar.entrySet()) {
++        for (Map.Entry<String, String> entry : hostCookies.entrySet()) {
+             if (sb.length() > 0) {
+                 sb.append("; ");
+             }
+@@ -91,14 +231,34 @@ public class PortalHttpSession {
+         return sb.toString();
+     }
+ 
++    private ConcurrentHashMap<String, String> hostJar(URI target) {
++        return cookieJar.computeIfAbsent(hostKey(target), key -> new ConcurrentHashMap<>());
++    }
++
++    private static String hostKey(URI uri) {
++        return hostKey(uri == null ? null : uri.getHost());
++    }
++
++    private static String hostKey(String host) {
++        return host == null ? "" : host.toLowerCase(Locale.ROOT);
++    }
++
+     public Map<String, String> cookies() {
+-        return Collections.unmodifiableMap(new HashMap<>(cookieJar));
++        Map<String, String> flat = new HashMap<>();
++        for (Map<String, String> hostCookies : cookieJar.values()) {
++            flat.putAll(hostCookies);
++        }
++        return Collections.unmodifiableMap(flat);
+     }
+ 
+-    public PortalHttpSession withCookies(Map<String, String> initial) {
+-        if (initial != null) {
+-            cookieJar.putAll(initial);
++    /**
++     * Seeds the jar with caller supplied cookies scoped to a single host.
++     * Those cookies are only ever replayed to that host.
++     */
++    public PortalHttpSession withCookies(String host, Map<String, String> initial) {
++        if (initial != null && !initial.isEmpty()) {
++            cookieJar.computeIfAbsent(hostKey(host), key -> new ConcurrentHashMap<>()).putAll(initial);
+         }
+         return this;
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/src/test/java/com/nullify/supportportal/service/UrlCheckServiceTest.java b/src/test/java/com/nullify/supportportal/service/UrlCheckServiceTest.java
+index b1a2d6f..dc0f316 100644
+--- a/src/test/java/com/nullify/supportportal/service/UrlCheckServiceTest.java
++++ b/src/test/java/com/nullify/supportportal/service/UrlCheckServiceTest.java
+@@ -141,6 +141,44 @@ class UrlCheckServiceTest {
+                 .isInstanceOf(IllegalArgumentException.class);
+     }
+ 
++    @Test
++    void runCheckStoresUrlWithoutEmbeddedCredentials() {
++        stubExchange("ok");
++        UrlCheckService svc = service();
++
++        svc.runCheck(new HttpCheckRequest("http://user:secret@example.com/status", "GET", null, Map.of()));
++
++        ArgumentCaptor<HttpCheck> saved = ArgumentCaptor.forClass(HttpCheck.class);
++        verify(repo).save(saved.capture());
++        assertThat(saved.getValue().getUrl()).isEqualTo("http://example.com/status");
++    }
++
++    @Test
++    void runCheckStoresUrlWithoutEmbeddedCredentialsWhenQueryPresent() {
++        stubExchange("ok");
++        UrlCheckService svc = service();
++
++        svc.runCheck(new HttpCheckRequest("https://ops:hunter2@example.com/status?verbose=true&x=1", "GET", null, null));
++
++        ArgumentCaptor<HttpCheck> saved = ArgumentCaptor.forClass(HttpCheck.class);
++        verify(repo).save(saved.capture());
++        assertThat(saved.getValue().getUrl())
++                .isEqualTo("https://example.com/status?verbose=true&x=1")
++                .doesNotContain("ops");
++    }
++
++    @Test
++    void runCheckKeepsUrlsThatHaveNoEmbeddedCredentials() {
++        stubExchange("ok");
++        UrlCheckService svc = service();
++
++        svc.runCheck(new HttpCheckRequest("http://example.com/status?a=b#c", "GET", null, null));
++
++        ArgumentCaptor<HttpCheck> saved = ArgumentCaptor.forClass(HttpCheck.class);
++        verify(repo).save(saved.capture());
++        assertThat(saved.getValue().getUrl()).isEqualTo("http://example.com/status?a=b#c");
++    }
++
+     @Test
+     void recentChecksDelegatesToRepository() {
+         when(repo.findAll()).thenReturn(java.util.List.of());
+diff --git a/src/test/java/com/nullify/supportportal/tools/ToolsApiIntegrationTest.java b/src/test/java/com/nullify/supportportal/tools/ToolsApiIntegrationTest.java
+new file mode 100644
+index 0000000..a4e0d7b
+--- /dev/null
++++ b/src/test/java/com/nullify/supportportal/tools/ToolsApiIntegrationTest.java
+@@ -0,0 +1,98 @@
++package com.nullify.supportportal.tools;
++
++import com.fasterxml.jackson.databind.JsonNode;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import com.nullify.supportportal.PortalIntegrationTestBase;
++
++import org.junit.jupiter.api.Test;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.boot.test.web.client.TestRestTemplate;
++import org.springframework.boot.test.web.server.LocalServerPort;
++import org.springframework.http.HttpEntity;
++import org.springframework.http.HttpHeaders;
++import org.springframework.http.HttpMethod;
++import org.springframework.http.HttpStatus;
++import org.springframework.http.MediaType;
++import org.springframework.http.ResponseEntity;
++
++import java.util.List;
++import java.util.Map;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++class ToolsApiIntegrationTest extends PortalIntegrationTestBase {
++
++    @Autowired TestRestTemplate http;
++    @Autowired ObjectMapper mapper;
++    @LocalServerPort int port;
++
++    private HttpEntity<Map<String, ?>> json(Map<String, ?> body, String token) {
++        HttpHeaders headers = new HttpHeaders();
++        headers.setContentType(MediaType.APPLICATION_JSON);
++        headers.setAccept(List.of(MediaType.APPLICATION_JSON));
++        if (token != null) headers.setBearerAuth(token);
++        return new HttpEntity<>(body, headers);
++    }
++
++    private HttpEntity<Void> authOnly(String token) {
++        HttpHeaders headers = new HttpHeaders();
++        headers.setAccept(List.of(MediaType.APPLICATION_JSON));
++        if (token != null) headers.setBearerAuth(token);
++        return new HttpEntity<>(headers);
++    }
++
++    private String registerCustomer(String username, String email, String password) throws Exception {
++        ResponseEntity<String> response = http.exchange(
++                "/api/v1/auth/register", HttpMethod.POST,
++                json(Map.of("username", username, "email", email, "password", password), null),
++                String.class);
++        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
++        return mapper.readTree(response.getBody()).get("accessToken").asText();
++    }
++
++    @Test
++    void anonymous_http_check_is_rejected() {
++        ResponseEntity<String> response = http.exchange(
++                "/api/v1/tools/http-check", HttpMethod.POST,
++                json(Map.of("url", "http://example.com", "method", "GET"), null),
++                String.class);
++        assertThat(response.getStatusCode().value()).isIn(401, 403);
++    }
++
++    @Test
++    void anonymous_history_is_rejected() {
++        ResponseEntity<String> response = http.exchange(
++                "/api/v1/tools/http-check/history", HttpMethod.GET, null, String.class);
++        assertThat(response.getStatusCode().value()).isIn(401, 403);
++    }
++
++    @Test
++    void authenticated_http_check_runs_and_history_hides_embedded_credentials() throws Exception {
++        String token = registerCustomer("toolsuser", "toolsuser@supportdesk.io", "password123");
++
++        ResponseEntity<String> response = http.exchange(
++                "/api/v1/tools/http-check", HttpMethod.POST,
++                json(Map.of("url", "http://user:secret@127.0.0.1:" + port + "/actuator/health",
++                        "method", "GET"), token),
++                String.class);
++        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
++        JsonNode body = mapper.readTree(response.getBody());
++        assertThat(body.get("status").asInt()).isEqualTo(200);
++        assertThat(body.get("checkId").asLong()).isGreaterThan(0);
++
++        ResponseEntity<String> history = http.exchange(
++                "/api/v1/tools/http-check/history", HttpMethod.GET,
++                authOnly(token), String.class);
++        assertThat(history.getStatusCode()).isEqualTo(HttpStatus.OK);
++        JsonNode checks = mapper.readTree(history.getBody());
++        assertThat(checks.isArray()).isTrue();
++        boolean found = false;
++        for (JsonNode check : checks) {
++            assertThat(check.get("url").asText()).doesNotContain("secret").doesNotContain("user:");
++            if (check.get("url").asText().contains("/actuator/health")) {
++                found = true;
++            }
++        }
++        assertThat(found).isTrue();
++    }
++}
+diff --git a/src/test/java/com/nullify/supportportal/util/PortalHttpSessionTest.java b/src/test/java/com/nullify/supportportal/util/PortalHttpSessionTest.java
+index cb99bd3..5b66776 100644
+--- a/src/test/java/com/nullify/supportportal/util/PortalHttpSessionTest.java
++++ b/src/test/java/com/nullify/supportportal/util/PortalHttpSessionTest.java
+@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
+ class PortalHttpSessionTest {
+ 
+     private HttpServer server;
++    private HttpServer otherHostServer;
+     private PortalHttpSession session;
+     private final AtomicReference<String> lastCookieHeader = new AtomicReference<>();
+ 
+@@ -29,18 +30,28 @@ class PortalHttpSessionTest {
+     void setUp() throws IOException {
+         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+         server.start();
++        // A second loopback server that is addressed through a different host
++        // name ("localhost" instead of "127.0.0.1") to simulate a different
++        // upstream origin.
++        otherHostServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
++        otherHostServer.start();
+         session = new PortalHttpSession();
+     }
+ 
+     @AfterEach
+     void tearDown() {
+         server.stop(0);
++        otherHostServer.stop(0);
+     }
+ 
+     private URI uri(String path) {
+         return URI.create("http://127.0.0.1:" + server.getAddress().getPort() + path);
+     }
+ 
++    private URI otherHostUri(String path) {
++        return URI.create("http://localhost:" + otherHostServer.getAddress().getPort() + path);
++    }
++
+     private void route(String path, HttpHandler handler) {
+         server.createContext(path, ex -> {
+             try {
+@@ -51,6 +62,16 @@ class PortalHttpSessionTest {
+         });
+     }
+ 
++    private void routeOtherHost(String path, HttpHandler handler) {
++        otherHostServer.createContext(path, ex -> {
++            try {
++                handler.handle(ex);
++            } finally {
++                ex.close();
++            }
++        });
++    }
++
+     private static void respond(HttpExchange ex, int status, String body, String... headers) throws IOException {
+         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+         ex.getResponseHeaders().set("Content-Type", "text/plain; charset=utf-8");
+@@ -107,11 +128,11 @@ class PortalHttpSessionTest {
+     }
+ 
+     @Test
+-    void withCookiesMergesCallerCookiesAndReturnsSameInstance() {
++    void withCookiesMergesCallerCookiesForAGivenHostAndReturnsSameInstance() {
+         Map<String, String> initial = new HashMap<>();
+         initial.put("seeded", "seed-val");
+ 
+-        PortalHttpSession returned = session.withCookies(initial);
++        PortalHttpSession returned = session.withCookies("127.0.0.1", initial);
+ 
+         assertThat(returned).isSameAs(session);
+         assertThat(session.cookies()).containsEntry("seeded", "seed-val");
+@@ -121,16 +142,23 @@ class PortalHttpSessionTest {
+     }
+ 
+     @Test
+-    void withCookiesAreCarriedOnOutboundRequests() throws Exception {
++    void withCookiesAreCarriedOnOutboundRequestsToThatHostOnly() throws Exception {
++        AtomicReference<String> otherHostCookie = new AtomicReference<>();
+         route("/echo", ex -> {
+             lastCookieHeader.set(ex.getRequestHeaders().getFirst("Cookie"));
+             respond(ex, 200, "echo");
+         });
++        routeOtherHost("/echo", ex -> {
++            otherHostCookie.set(ex.getRequestHeaders().getFirst("Cookie"));
++            respond(ex, 200, "echo");
++        });
+ 
+-        session.withCookies(Map.of("pre", "pre-val"));
++        session.withCookies("127.0.0.1", Map.of("pre", "pre-val"));
+         session.exchange("GET", uri("/echo"), Map.of(), null);
++        session.exchange("GET", otherHostUri("/echo"), Map.of(), null);
+ 
+         assertThat(lastCookieHeader.get()).contains("pre=pre-val");
++        assertThat(otherHostCookie.get()).isNullOrEmpty();
+     }
+ 
+     @Test
+@@ -145,6 +173,15 @@ class PortalHttpSessionTest {
+         assertThat(result.body()).isEqualTo("final-destination");
+     }
+ 
++    @Test
++    void redirectLoopsTerminate() throws Exception {
++        route("/loop", ex -> respond(ex, 302, "looping", "Location", "/loop"));
++
++        HttpExchangeResult result = session.exchange("GET", uri("/loop"), Map.of(), null);
++
++        assertThat(result.status()).isEqualTo(302);
++    }
++
+     @Test
+     void cookiesViewReflectsLaterSetCookieResponses() throws Exception {
+         route("/set2", ex -> respond(ex, 200, "ok", "Set-Cookie", "later=later-val; Path=/"));
+@@ -168,4 +205,66 @@ class PortalHttpSessionTest {
+         assertThat(session.exchange("DELETE", uri("/verb"), Map.of(), null).status()).isEqualTo(204);
+         assertThat(lastMethod.get()).isEqualTo("DELETE");
+     }
+-}
+\ No newline at end of file
++
++    @Test
++    void cookiesFromOneHostAreNeverReplayedToAnotherHost() throws Exception {
++        AtomicReference<String> probedCookie = new AtomicReference<>();
++        route("/set", ex -> respond(ex, 200, "set", "Set-Cookie", "sid=session-1; Path=/"));
++        route("/probe", ex -> {
++            lastCookieHeader.set(ex.getRequestHeaders().getFirst("Cookie"));
++            respond(ex, 200, "probe");
++        });
++        routeOtherHost("/probe", ex -> {
++            probedCookie.set(ex.getRequestHeaders().getFirst("Cookie"));
++            respond(ex, 200, "probe");
++        });
++
++        session.exchange("GET", uri("/set"), Map.of(), null);
++        assertThat(session.cookies()).containsEntry("sid", "session-1");
++
++        session.exchange("GET", otherHostUri("/probe"), Map.of(), null);
++        assertThat(probedCookie.get()).isNullOrEmpty();
++
++        session.exchange("GET", uri("/probe"), Map.of(), null);
++        assertThat(lastCookieHeader.get()).contains("sid=session-1");
++    }
++
++    @Test
++    void crossHostRedirectIsFollowedWithoutReplayingCredentials() throws Exception {
++        AtomicReference<String> sinkCookie = new AtomicReference<>();
++        AtomicReference<String> sinkAuthorization = new AtomicReference<>();
++        route("/set", ex -> respond(ex, 200, "set", "Set-Cookie", "sid=session-1; Path=/"));
++        route("/hop", ex -> respond(ex, 302, "redirecting", "Location", otherHostUri("/sink").toString()));
++        routeOtherHost("/sink", ex -> {
++            sinkCookie.set(ex.getRequestHeaders().getFirst("Cookie"));
++            sinkAuthorization.set(ex.getRequestHeaders().getFirst("Authorization"));
++            respond(ex, 200, "sink-body");
++        });
++
++        session.exchange("GET", uri("/set"), Map.of(), null);
++
++        HttpExchangeResult result = session.exchange("GET", uri("/hop"),
++                Map.of("Authorization", "Bearer portal-secret"), null);
++
++        // the redirect is still followed ...
++        assertThat(result.status()).isEqualTo(200);
++        assertThat(result.body()).isEqualTo("sink-body");
++        // ... but neither the cookie scoped to the first host nor the
++        // Authorization header is replayed to the other origin
++        assertThat(sinkCookie.get()).isNullOrEmpty();
++        assertThat(sinkAuthorization.get()).isNullOrEmpty();
++    }
++
++    @Test
++    void setCookieAndAuthenticateHeadersAreNotExposedInResultHeaders() throws Exception {
++        route("/secret", ex -> respond(ex, 200, "body",
++                "Set-Cookie", "sid=session-1; Path=/",
++                "WWW-Authenticate", "Basic realm=\"internal\""));
++
++        HttpExchangeResult result = session.exchange("GET", uri("/secret"), Map.of(), null);
++
++        assertThat(result.headers()).doesNotContainKey("Set-Cookie");
++        assertThat(result.headers()).doesNotContainKey("WWW-Authenticate");
++        assertThat(result.headers()).containsEntry("Content-Type", "text/plain; charset=utf-8");
++    }
++}

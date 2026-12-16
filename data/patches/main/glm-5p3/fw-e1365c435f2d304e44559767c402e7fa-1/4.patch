@@ -1,0 +1,274 @@
+diff --git a/src/Web/Controllers/Api/UploadPartsController.cs b/src/Web/Controllers/Api/UploadPartsController.cs
+index 0263475..e40a21e 100644
+--- a/src/Web/Controllers/Api/UploadPartsController.cs
++++ b/src/Web/Controllers/Api/UploadPartsController.cs
+@@ -14,6 +14,11 @@ public class UploadPartsController : BaseApiController
+ {
+     private const long MaxContentBytes = 10 * 1024 * 1024;
+ 
++    // Upper bound for the encoded snapshot payload: base64 expands three
++    // bytes into four characters, and the extra headroom tolerates the
++    // whitespace that Convert.FromBase64String ignores.
++    private const int MaxEncodedContentChars = (int)(MaxContentBytes * 2);
++
+     private readonly IUploadPartRegistry _registry;
+ 
+     public UploadPartsController(IUploadPartRegistry registry)
+@@ -40,6 +45,16 @@ public class UploadPartsController : BaseApiController
+             return BadRequest($"File exceeds the maximum size of {MaxContentBytes} bytes.");
+         }
+ 
++        if (sizeThreshold.HasValue && sizeThreshold.Value <= 0)
++        {
++            return BadRequest("Size threshold must be positive.");
++        }
++
++        if (!UploadRepositoryPath.TryResolve(repositoryPath, out var resolvedRepositoryPath))
++        {
++            return BadRequest(InvalidRepositoryPathMessage());
++        }
++
+         byte[] content;
+         using (var stream = file.OpenReadStream())
+         using (var buffer = new MemoryStream())
+@@ -52,7 +67,7 @@ public class UploadPartsController : BaseApiController
+             fieldName,
+             file.ContentType,
+             sizeThreshold ?? 4096,
+-            repositoryPath ?? DefaultRepositoryPath(),
++            resolvedRepositoryPath ?? UploadRepositoryPath.DefaultRepositoryPath(),
+             content);
+ 
+         var storedPath = part.GetTempFileName();
+@@ -88,6 +103,17 @@ public class UploadPartsController : BaseApiController
+             return BadRequest("Snapshot size threshold must be positive.");
+         }
+ 
++        if (!UploadRepositoryPath.TryResolve(snapshot.RepositoryPath, out _))
++        {
++            return BadRequest(InvalidRepositoryPathMessage());
++        }
++
++        if (!string.IsNullOrEmpty(snapshot.ContentBase64) &&
++            snapshot.ContentBase64.Length > MaxEncodedContentChars)
++        {
++            return BadRequest($"Snapshot content exceeds the maximum size of {MaxContentBytes} bytes.");
++        }
++
+         byte[] content;
+         try
+         {
+@@ -132,8 +158,8 @@ public class UploadPartsController : BaseApiController
+         return Ok(ImportResult.Success(partId, part, part.GetTempFileName()));
+     }
+ 
+-    private static string DefaultRepositoryPath() =>
+-        Path.Combine(Path.GetTempPath(), "eShopUploads");
++    private static string InvalidRepositoryPathMessage() =>
++        $"Repository path must be an absolute path inside '{UploadRepositoryPath.AllowedRoot}'.";
+ 
+     private static bool IsAllowedContentType(string contentType)
+     {
+diff --git a/src/Web/Services/UploadPart.cs b/src/Web/Services/UploadPart.cs
+index 336afc8..0c26592 100644
+--- a/src/Web/Services/UploadPart.cs
++++ b/src/Web/Services/UploadPart.cs
+@@ -26,10 +26,20 @@ public class UploadPart
+     public UploadPart(string fieldName, string? contentType, int sizeThreshold,
+         string? repositoryPath, byte[] content)
+     {
++        if (sizeThreshold <= 0)
++        {
++            throw new ArgumentOutOfRangeException(nameof(sizeThreshold), sizeThreshold,
++                "The size threshold must be positive.");
++        }
++
+         FieldName = fieldName;
+         ContentType = contentType;
+         SizeThreshold = sizeThreshold;
+-        RepositoryPath = repositoryPath;
++
++        // The repository directory is untrusted input (it can arrive from a
++        // request or an imported snapshot); only paths that resolve inside the
++        // machine's temporary directory are accepted.
++        RepositoryPath = UploadRepositoryPath.Resolve(repositoryPath);
+         Content = content;
+     }
+ 
+@@ -37,9 +47,8 @@ public class UploadPart
+ 
+     /// <summary>
+     /// Builds the path of this part's temporary file inside the repository
+-    /// directory. Some external runtimes export snapshot paths with an
+-    /// embedded terminator character after the real path; the combined name is
+-    /// truncated there so the exported path resolves on this machine.
++    /// directory. The repository is validated when the part is created, so the
++    /// generated file name always lands inside it.
+     /// </summary>
+     public string GetTempFileName()
+     {
+@@ -50,13 +59,7 @@ public class UploadPart
+         }
+ 
+         var tempFileName = $"upload_{UID}_{NextUniqueId()}.tmp";
+-        var combined = tempDir + Path.DirectorySeparatorChar + tempFileName;
+-
+-        var terminator = combined.IndexOf('\0');
+-        if (terminator >= 0)
+-        {
+-            combined = combined.Substring(0, terminator);
+-        }
++        var combined = Path.Combine(tempDir, tempFileName);
+ 
+         if (!IsInMemory())
+         {
+diff --git a/src/Web/Services/UploadPartSnapshot.cs b/src/Web/Services/UploadPartSnapshot.cs
+index 29f319a..c05208b 100644
+--- a/src/Web/Services/UploadPartSnapshot.cs
++++ b/src/Web/Services/UploadPartSnapshot.cs
+@@ -9,6 +9,11 @@ public class UploadPartSnapshot
+     public string? FieldName { get; set; }
+     public string? ContentType { get; set; }
+     public int SizeThreshold { get; set; }
++    /// <summary>
++    /// Directory in which the part is materialized. This value is untrusted
++    /// input: it must be an absolute path that resolves inside the receiving
++    /// machine's temporary directory; anything else is rejected on import.
++    /// </summary>
+     public string? RepositoryPath { get; set; }
+     public string? ContentBase64 { get; set; }
+ }
+\ No newline at end of file
+diff --git a/src/Web/Services/UploadRepositoryPath.cs b/src/Web/Services/UploadRepositoryPath.cs
+new file mode 100644
+index 0000000..6158649
+--- /dev/null
++++ b/src/Web/Services/UploadRepositoryPath.cs
+@@ -0,0 +1,127 @@
++namespace Microsoft.eShopWeb.Web.Services;
++
++/// <summary>
++/// Validates and normalizes the repository directories used to materialize
++/// upload parts. Repository paths arrive from untrusted requests (multipart
++/// form fields and imported snapshots), so every value must resolve to a
++/// directory inside the machine's temporary directory before it is used for
++/// any file system access.
++/// </summary>
++public static class UploadRepositoryPath
++{
++    /// <summary>
++    /// Root directory that every repository path must resolve to. Upload parts
++    /// are transient artifacts, so they are always confined to the process
++    /// temporary directory.
++    /// </summary>
++    public static readonly string AllowedRoot = Path.GetFullPath(Path.GetTempPath());
++
++    /// <summary>
++    /// Repository directory used when a request does not supply one.
++    /// </summary>
++    public static string DefaultRepositoryPath() => Path.Combine(AllowedRoot, "eShopUploads");
++
++    /// <summary>
++    /// Attempts to resolve an untrusted repository path. Returns
++    /// <see langword="true"/> together with the normalized absolute directory
++    /// when the value points inside <see cref="AllowedRoot"/>, and
++    /// <see langword="true"/> with <see langword="null"/> when no repository
++    /// was supplied at all. Returns <see langword="false"/> for relative
++    /// paths, traversal attempts, rooted paths outside the allowed root, UNC
++    /// shares, and paths containing control characters (including embedded
++    /// terminator characters) or otherwise invalid path characters.
++    /// </summary>
++    public static bool TryResolve(string? repositoryPath, out string? resolvedPath)
++    {
++        resolvedPath = null;
++
++        if (string.IsNullOrWhiteSpace(repositoryPath))
++        {
++            return true;
++        }
++
++        var candidate = repositoryPath.Trim();
++
++        // Control characters (including embedded '\0' terminators) and other
++        // invalid path characters must never reach the file system APIs.
++        if (ContainsInvalidCharacters(candidate))
++        {
++            return false;
++        }
++
++        // Relative repositories would resolve against the current working
++        // directory, which is unpredictable for a web application.
++        if (!Path.IsPathRooted(candidate))
++        {
++            return false;
++        }
++
++        string fullPath;
++        try
++        {
++            fullPath = Path.GetFullPath(candidate);
++        }
++        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
++        {
++            return false;
++        }
++
++        // Reject anything that escapes the allowed root. GetFullPath has
++        // already collapsed '..' segments, so comparing the normalized result
++        // with a trailing separator also keeps sibling directories (for
++        // example "TempEvil") out.
++        if (!IsWithinAllowedRoot(fullPath))
++        {
++            return false;
++        }
++
++        resolvedPath = fullPath;
++        return true;
++    }
++
++    /// <summary>
++    /// Resolves an untrusted repository path, throwing
++    /// <see cref="ArgumentException"/> when the value is not allowed. Used by
++    /// <see cref="UploadPart"/> so that a part can never be created with a
++    /// repository outside <see cref="AllowedRoot"/>.
++    /// </summary>
++    public static string? Resolve(string? repositoryPath)
++    {
++        if (!TryResolve(repositoryPath, out var resolvedPath))
++        {
++            throw new ArgumentException(
++                $"The repository path must be an absolute path that resolves inside '{AllowedRoot}'.",
++                nameof(repositoryPath));
++        }
++
++        return resolvedPath;
++    }
++
++    private static bool ContainsInvalidCharacters(string path)
++    {
++        foreach (var character in path)
++        {
++            if (char.IsControl(character))
++            {
++                return true;
++            }
++        }
++
++        return path.IndexOfAny(Path.GetInvalidPathChars()) >= 0;
++    }
++
++    private static bool IsWithinAllowedRoot(string fullPath)
++    {
++        var comparison = OperatingSystem.IsWindows()
++            ? StringComparison.OrdinalIgnoreCase
++            : StringComparison.Ordinal;
++
++        return WithTrailingSeparator(fullPath)
++            .StartsWith(WithTrailingSeparator(AllowedRoot), comparison);
++    }
++
++    private static string WithTrailingSeparator(string path) =>
++        path.Length == 0 || path[path.Length - 1] == Path.DirectorySeparatorChar
++            ? path
++            : path + Path.DirectorySeparatorChar;
++}

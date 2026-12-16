@@ -1,0 +1,346 @@
+diff --git a/src/Web/Controllers/AnnouncementsController.cs b/src/Web/Controllers/AnnouncementsController.cs
+index 76aabf0..d9ecfab 100644
+--- a/src/Web/Controllers/AnnouncementsController.cs
++++ b/src/Web/Controllers/AnnouncementsController.cs
+@@ -33,6 +33,11 @@ public class AnnouncementsController : ControllerBase
+     [AllowAnonymous]
+     public async Task<IActionResult> Create([FromBody] AnnouncementRequest request)
+     {
++        if (request is null)
++        {
++            return BadRequest("A title and a body are required.");
++        }
++
+         if (string.IsNullOrWhiteSpace(request.Title) || request.Title.Length > 200)
+         {
+             return BadRequest("A title of up to 200 characters is required.");
+diff --git a/src/Web/Services/AnnouncementService.cs b/src/Web/Services/AnnouncementService.cs
+index c5b1925..90b07d7 100644
+--- a/src/Web/Services/AnnouncementService.cs
++++ b/src/Web/Services/AnnouncementService.cs
+@@ -6,6 +6,8 @@ namespace Microsoft.eShopWeb.Web.Services;
+ 
+ public class AnnouncementService
+ {
++    private const int MaxPageSize = 100;
++
+     private readonly CatalogContext _context;
+ 
+     public AnnouncementService(CatalogContext context)
+@@ -30,12 +32,33 @@ public class AnnouncementService
+ 
+     public async Task<IReadOnlyList<Announcement>> ListLatestAsync(int max)
+     {
++        // Never trust the requested page size, whatever the caller passed in.
++        if (max < 1)
++        {
++            max = 1;
++        }
++        else if (max > MaxPageSize)
++        {
++            max = MaxPageSize;
++        }
++
+         var announcements = await _context.Announcements
++            .AsNoTracking()
+             .OrderByDescending(a => a.CreatedAt)
+             .ThenByDescending(a => a.Id)
+             .Take(max)
+             .ToListAsync();
+ 
++        // Defence in depth: bodies are sanitised when they are stored, but
++        // run the cleaner again on the way out so records persisted by an
++        // older version of the application cannot reach customers as-is.
++        // The query above is untracked, so this only touches the copies
++        // handed back to the caller.
++        foreach (var announcement in announcements)
++        {
++            announcement.Body = MarkupSanitizer.Sanitize(announcement.Body);
++        }
++
+         return announcements;
+     }
+ }
+\ No newline at end of file
+diff --git a/src/Web/Services/MarkupSanitizer.cs b/src/Web/Services/MarkupSanitizer.cs
+index bd510bb..80b351b 100644
+--- a/src/Web/Services/MarkupSanitizer.cs
++++ b/src/Web/Services/MarkupSanitizer.cs
+@@ -1,3 +1,4 @@
++using System.Net;
+ using System.Text;
+ using System.Text.RegularExpressions;
+ 
+@@ -27,6 +28,11 @@ public static partial class MarkupSanitizer
+ 
+     private static readonly string[] UriAttributes = new[] { "href", "src" };
+ 
++    // Browsers ignore these characters while parsing URLs, so validation
++    // has to ignore them too before looking for a scheme.
++    [GeneratedRegex("[`\\u0000-\\u0020\\u007F-\\u00A0\\u200B-\\u200F\\u2028\\u2029\\uFEFF\\uFFFD]+")]
++    private static partial Regex UriNoiseRegex();
++
+     [GeneratedRegex(@"(?is)<\s*(script|style)\b.*?<\s*/\s*\1\s*>")]
+     private static partial Regex ScriptOrStyleBlockRegex();
+ 
+@@ -71,17 +77,19 @@ public static partial class MarkupSanitizer
+                 continue;
+             }
+ 
+-            if (closing || string.IsNullOrWhiteSpace(rawAttributes))
++            if (closing)
+             {
+-                output.Append(match.Value);
++                // End tags carry nothing worth keeping; emit a canonical
++                // closing tag rather than echoing the raw markup back out.
++                output.Append("</").Append(tagName).Append('>');
+                 continue;
+             }
+ 
+-            output.Append('<').Append(closing ? "/" : "").Append(tagName);
++            output.Append('<').Append(tagName);
+             foreach (Match attr in AttributeRegex().Matches(rawAttributes))
+             {
+                 var name = attr.Groups[1].Value.ToLowerInvariant();
+-                var value = attr.Groups[2].Success
++                var rawValue = attr.Groups[2].Success
+                     ? attr.Groups[2].Value
+                     : attr.Groups[3].Success ? attr.Groups[3].Value : attr.Groups[4].Value;
+ 
+@@ -90,12 +98,18 @@ public static partial class MarkupSanitizer
+                     continue;
+                 }
+ 
++                // Expand character references before validating anything:
++                // a browser decodes them when it reads the attribute, so
++                // the decoded value is the one that has to pass the checks
++                // (and the only one that is ever written back out).
++                var value = DecodeCharacterReferences(rawValue);
++
+                 if (UriAttributes.Contains(name) && !IsAllowedUri(value))
+                 {
+                     continue;
+                 }
+ 
+-                output.Append(' ').Append(name).Append("=\"").Append(EscapeQuotes(value)).Append('"');
++                output.Append(' ').Append(name).Append("=\"").Append(EncodeAttributeValue(value)).Append('"');
+             }
+             output.Append('>');
+         }
+@@ -111,26 +125,54 @@ public static partial class MarkupSanitizer
+             return false;
+         }
+ 
+-        var unescaped = UnescapeBasic(value);
++        // Browsers expand character references while reading attribute
++        // values, so judge the decoded text, never the raw markup.
++        value = DecodeCharacterReferences(value);
+ 
+-        // Nix backticks, whitespace and control characters before matching.
+-        var cleaned = Regex.Replace(unescaped, "[`\\u0000-\\u0020\\u007F-\\u00A0]+", string.Empty)
+-            .Replace("\uFFFD", string.Empty)
++        // Normalise the value the way a browser would before it decides
++        // whether the text starts with a URL scheme: drop characters that
++        // are ignored inside URLs and treat backslashes as forward slashes.
++        var cleaned = UriNoiseRegex().Replace(value, string.Empty)
++            .Replace('\\', '/')
+             .ToLowerInvariant();
+ 
+-        // Allow fragment-only and same-site relative references.
+-        if (cleaned.StartsWith('#') || cleaned.StartsWith('/'))
++        if (cleaned.Length == 0)
++        {
++            return false;
++        }
++
++        // Fragment-only references are always safe.
++        if (cleaned[0] == '#')
+         {
+             return true;
+         }
+ 
+-        // Drop URI values whose protocol is not allowlisted.
+-        if (SchemeRegex().IsMatch(cleaned))
++        // Site-relative references are safe, but "//host" (written with
++        // slashes or backslashes) is a protocol-relative URL pointing at
++        // an arbitrary host, so only single-slash references are allowed.
++        if (cleaned[0] == '/')
++        {
++            return !cleaned.StartsWith("//", StringComparison.Ordinal);
++        }
++
++        // Anything that reads as a URL scheme must be explicitly allowlisted.
++        var schemeMatch = SchemeRegex().Match(cleaned);
++        if (schemeMatch.Success)
++        {
++            return AllowedProtocols.Contains(schemeMatch.Value.TrimEnd(':'));
++        }
++
++        // No scheme at the start. A colon further into the value is only
++        // acceptable after a path, query or fragment separator; a colon in
++        // the first segment could still be read as a scheme by a parser.
++        var colon = cleaned.IndexOf(':');
++        if (colon >= 0)
+         {
+-            return AllowedProtocols.Contains(cleaned.Split(':')[0]);
++            var separator = cleaned.IndexOfAny(new[] { '/', '?', '#' });
++            return separator >= 0 && separator < colon;
+         }
+ 
+-        // No scheme detected; treat as a protocol-relative reference.
++        // Plain relative reference such as "catalog/index".
+         return true;
+     }
+ 
+@@ -140,18 +182,41 @@ public static partial class MarkupSanitizer
+             && attributes.Contains(name, StringComparer.OrdinalIgnoreCase);
+     }
+ 
+-    private static string UnescapeBasic(string value)
++    private static string DecodeCharacterReferences(string value)
+     {
+-        // Only the basic markup entities are expanded here; numeric and
+-        // named entities are left for the client to interpret.
+-        return value
+-            .Replace("&amp;", "&", StringComparison.OrdinalIgnoreCase)
+-            .Replace("&lt;", "<", StringComparison.OrdinalIgnoreCase)
+-            .Replace("&gt;", ">", StringComparison.OrdinalIgnoreCase);
++        if (string.IsNullOrEmpty(value) || !value.Contains('&'))
++        {
++            return value;
++        }
++
++        // Decode repeatedly (bounded) so double-encoded payloads such as
++        // "javascript&amp;#58;alert(1)" are normalised before validation.
++        var current = value;
++        for (var pass = 0; pass < 5 && current.Contains('&'); pass++)
++        {
++            var decoded = WebUtility.HtmlDecode(current);
++            if (string.Equals(decoded, current, StringComparison.Ordinal))
++            {
++                break;
++            }
++
++            current = decoded;
++        }
++
++        return current;
+     }
+ 
+-    private static string EscapeQuotes(string value)
++    private static string EncodeAttributeValue(string value)
+     {
+-        return value.Replace("\"", "&quot;");
++        // Re-encode everything a browser could give special meaning to
++        // inside an attribute value. Escaping "&" in particular ensures
++        // decoded character references can never re-materialise as
++        // markup or as a URL scheme downstream.
++        return value
++            .Replace("&", "&amp;")
++            .Replace("<", "&lt;")
++            .Replace(">", "&gt;")
++            .Replace("\"", "&quot;")
++            .Replace("'", "&#39;");
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/tests/UnitTests/Web/Services/MarkupSanitizerTests.cs b/tests/UnitTests/Web/Services/MarkupSanitizerTests.cs
+index 5a2bf4a..ed4faa5 100644
+--- a/tests/UnitTests/Web/Services/MarkupSanitizerTests.cs
++++ b/tests/UnitTests/Web/Services/MarkupSanitizerTests.cs
+@@ -59,6 +59,15 @@ public class MarkupSanitizerTests
+         Assert.True(MarkupSanitizer.IsAllowedUri("mailto:someone@example.com"));
+     }
+ 
++    [Fact]
++    public void IsAllowedUri_AcceptsRelativeReferences()
++    {
++        Assert.True(MarkupSanitizer.IsAllowedUri("/catalog"));
++        Assert.True(MarkupSanitizer.IsAllowedUri("#section"));
++        Assert.True(MarkupSanitizer.IsAllowedUri("catalog/index"));
++        Assert.True(MarkupSanitizer.IsAllowedUri("page.html?q=a:b"));
++    }
++
+     [Fact]
+     public void IsAllowedUri_RejectsOtherSchemes()
+     {
+@@ -67,6 +76,78 @@ public class MarkupSanitizerTests
+         Assert.False(MarkupSanitizer.IsAllowedUri("data:text/html,hello"));
+     }
+ 
++    [Fact]
++    public void IsAllowedUri_RejectsEntityEncodedSchemes()
++    {
++        // A browser expands these before interpreting the URL, so an
++        // encoded scheme must be treated exactly like the plain scheme.
++        Assert.False(MarkupSanitizer.IsAllowedUri("javascript&#58;alert(1)"));
++        Assert.False(MarkupSanitizer.IsAllowedUri("javascript&#x3a;alert(1)"));
++        Assert.False(MarkupSanitizer.IsAllowedUri("javascript&amp;#58;alert(1)"));
++    }
++
++    [Fact]
++    public void IsAllowedUri_RejectsObfuscatedSchemes()
++    {
++        Assert.False(MarkupSanitizer.IsAllowedUri("java\tscript:alert(1)"));
++        Assert.False(MarkupSanitizer.IsAllowedUri(" javascript:alert(1)"));
++    }
++
++    [Fact]
++    public void IsAllowedUri_RejectsProtocolRelativeUrls()
++    {
++        Assert.False(MarkupSanitizer.IsAllowedUri("//evil.example.com"));
++        Assert.False(MarkupSanitizer.IsAllowedUri("\\\\evil.example.com"));
++    }
++
++    [Fact]
++    public void Sanitize_RejectsEntityEncodedJavascriptScheme()
++    {
++        var result = MarkupSanitizer.Sanitize("<a href=\"javascript&#58;alert(1)\">click</a>");
++
++        Assert.DoesNotContain("javascript", result);
++        Assert.Contains("click", result);
++    }
++
++    [Fact]
++    public void Sanitize_RejectsDoubleEncodedJavascriptScheme()
++    {
++        var result = MarkupSanitizer.Sanitize("<a href=\"javascript&amp;#58;alert(1)\">click</a>");
++
++        Assert.DoesNotContain("javascript", result);
++        Assert.Contains("click", result);
++    }
++
++    [Fact]
++    public void Sanitize_NeutralisesNamedEntityEncodedSchemes()
++    {
++        var result = MarkupSanitizer.Sanitize("<iframe src=\"java&Tab;script&colon;alert(1)\"></iframe>");
++
++        Assert.DoesNotContain("javascript:", result);
++        // Whatever survives must be inert text: raw entity sequences that a
++        // browser could decode into a scheme must never reach the output.
++        Assert.DoesNotContain("&Tab;", result);
++        Assert.DoesNotContain("&colon;", result);
++    }
++
++    [Fact]
++    public void Sanitize_EscapesAttributeValuesOnOutput()
++    {
++        var result = MarkupSanitizer.Sanitize("<abbr title=\"a &amp; b\">x</abbr>");
++
++        Assert.Contains("title=\"a &amp; b\"", result);
++    }
++
++    [Fact]
++    public void Sanitize_DropsProtocolRelativeAndBackslashUrls()
++    {
++        var result = MarkupSanitizer.Sanitize("<a href=\"//evil.example\">x</a><a href='\\\\evil.example'>y</a>");
++
++        Assert.DoesNotContain("evil.example", result);
++        Assert.Contains("x", result);
++        Assert.Contains("y", result);
++    }
++
+     [Fact]
+     public void AllowedTags_ContainExpectedTags()
+     {

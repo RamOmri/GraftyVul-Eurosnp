@@ -1,0 +1,383 @@
+diff --git a/app/controllers/tmp_uploads_controller.rb b/app/controllers/tmp_uploads_controller.rb
+index fb4abf1..f65e4f2 100644
+--- a/app/controllers/tmp_uploads_controller.rb
++++ b/app/controllers/tmp_uploads_controller.rb
+@@ -3,9 +3,16 @@ class TmpUploadsController < ApplicationController
+   skip_before_action :authenticate_user!, only: [:create, :show]
+   wrap_parameters false
+ 
++  # Upper bound for the size of an accepted serialized part.
++  MAX_PAYLOAD_BYTES = 64 * 1024 * 1024
++
+   # POST /tmp_uploads
+   def create
+     payload = params[:payload].to_s
++    if payload.bytesize > MAX_PAYLOAD_BYTES
++      return render json: { error: 'payload is too large' }, status: :bad_request
++    end
++
+     decoded = begin
+       Base64.strict_decode64(payload)
+     rescue ArgumentError
+@@ -16,7 +23,9 @@ class TmpUploadsController < ApplicationController
+     rescue JSON::ParserError, TypeError
+       nil
+     end
+-    return render json: { error: 'payload must be a serialized part' }, status: :bad_request if parsed.nil? || !parsed.is_a?(Hash)
++    if parsed.nil? || !parsed.is_a?(Hash) || !Huginn::UploadedPart.valid_serialized_attributes?(parsed)
++      return render json: { error: 'payload must be a serialized part' }, status: :bad_request
++    end
+ 
+     upload = TmpUpload.create!(name: parsed['field_name'] || 'part', payload: payload)
+     render json: { id: upload.id, name: upload.name, status: 'stored', secret: upload.secret }, status: :created
+@@ -34,5 +43,7 @@ class TmpUploadsController < ApplicationController
+       content_preview: part.bytes.to_s[0, 80],
+       repository: part.repository,
+     }
++  rescue Huginn::UploadedPart::InvalidPayloadError, ArgumentError, JSON::ParserError
++    render json: { error: 'stored payload is not a valid serialized part' }, status: :unprocessable_entity
+   end
+-end
+\ No newline at end of file
++end
+diff --git a/lib/huginn/uploaded_part.rb b/lib/huginn/uploaded_part.rb
+index f2c5814..ec7a262 100644
+--- a/lib/huginn/uploaded_part.rb
++++ b/lib/huginn/uploaded_part.rb
+@@ -8,18 +8,33 @@ module Huginn
+   # parts stay cached in memory; larger parts spill to a backing file inside
+   # the configured repository directory so they can be restored later, for
+   # example when a part is moved between worker processes.
++  #
++  # Serialized parts are untrusted input: every attribute is validated before
++  # it is used, and a backing file can only ever be written inside the
++  # configured upload repository.
+   class UploadedPart
+     DEFAULT_REPOSITORY = Rails.root.join("tmp", "uploads", "parts").to_s
+ 
++    # Raised when a serialized part contains attributes that are missing, have
++    # an unexpected type or value, or would write a backing file outside of
++    # the configured upload repository.
++    class InvalidPayloadError < StandardError; end
++
++    REPOSITORY_ROOT = File.expand_path(DEFAULT_REPOSITORY).freeze
++    MIN_SIZE_THRESHOLD = 0
++    MAX_SIZE_THRESHOLD = 256 * 1024 * 1024
++    MAX_ATTRIBUTE_BYTES = 255
++    UNSAFE_FILE_NAME_CHARS = /[^A-Za-z0-9._-]/
++
+     attr_reader :field_name, :content_type, :size_threshold, :repository, :file_name
+ 
+     def initialize(field_name:, content_type:, size_threshold:, repository:, cached_content:, file_name:)
+-      @field_name = field_name
+-      @content_type = content_type
+-      @size_threshold = Integer(size_threshold)
+-      @repository = repository
+-      @file_name = file_name
+-      @serialized_content = cached_content
++      @field_name = self.class.parse_string_attribute(field_name, "field_name")
++      @content_type = self.class.parse_string_attribute(content_type, "content_type")
++      @size_threshold = self.class.parse_size_threshold(size_threshold)
++      @repository = self.class.parse_repository(repository)
++      @serialized_content = self.class.parse_content_attribute(cached_content)
++      @file_name = self.class.parse_file_name(file_name)
+     end
+ 
+     def self.dump(part)
+@@ -35,6 +50,7 @@ module Huginn
+ 
+     def self.load(payload)
+       attributes = JSON.parse(Base64.strict_decode64(payload))
++      validate_serialized_attributes!(attributes)
+       new(
+         field_name: attributes["field_name"],
+         content_type: attributes["content_type"],
+@@ -45,6 +61,150 @@ module Huginn
+       ).tap { |part| part.restore_content }
+     end
+ 
++    # Validates the decoded attributes of a serialized part and raises
++    # InvalidPayloadError when one of them is missing, has an unexpected type
++    # or value, or points outside of the configured upload repository.
++    def self.validate_serialized_attributes!(attributes)
++      raise InvalidPayloadError, "serialized part must be a JSON object" unless attributes.is_a?(Hash)
++
++      %w[field_name content_type file_name].each do |attribute|
++        value = attributes[attribute]
++        unless value.nil? || (value.is_a?(String) && value.bytesize <= MAX_ATTRIBUTE_BYTES)
++          raise InvalidPayloadError, "#{attribute} must be a string of at most #{MAX_ATTRIBUTE_BYTES} bytes"
++        end
++      end
++
++      unless valid_size_threshold?(attributes["size_threshold"])
++        raise InvalidPayloadError, "size_threshold must be an integer between #{MIN_SIZE_THRESHOLD} and #{MAX_SIZE_THRESHOLD}"
++      end
++
++      unless repository_allowed?(attributes["repository"])
++        raise InvalidPayloadError, "repository must be #{DEFAULT_REPOSITORY} or a directory inside of it"
++      end
++
++      cached_content = attributes["cached_content_b64"]
++      unless cached_content.nil? || cached_content.is_a?(String)
++        raise InvalidPayloadError, "cached_content_b64 must be a string"
++      end
++
++      true
++    end
++
++    # Returns whether the decoded attributes of a serialized part may safely
++    # be turned back into an UploadedPart.
++    def self.valid_serialized_attributes?(attributes)
++      validate_serialized_attributes!(attributes)
++      true
++    rescue InvalidPayloadError
++      false
++    end
++
++    # A repository is only allowed when it is the configured upload repository
++    # itself or a directory inside of it. Values that are not plain strings,
++    # absolute paths pointing anywhere else on disk, and traversal attempts
++    # that escape the repository are all rejected.
++    def self.repository_allowed?(repository)
++      case repository
++      when nil
++        true
++      when String, Pathname
++        candidate = repository.to_s
++        return false if candidate.empty? || candidate.include?("\0")
++
++        begin
++          expanded = File.expand_path(candidate, REPOSITORY_ROOT)
++        rescue ArgumentError
++          return false
++        end
++        expanded == REPOSITORY_ROOT || expanded.start_with?(REPOSITORY_ROOT + File::SEPARATOR)
++      else
++        false
++      end
++    end
++
++    def self.valid_size_threshold?(threshold)
++      parse_size_threshold(threshold)
++      true
++    rescue InvalidPayloadError
++      false
++    end
++
++    # Coerces the in-memory size threshold of a part and keeps it within sane
++    # bounds.
++    def self.parse_size_threshold(threshold)
++      integer = begin
++        Integer(threshold)
++      rescue ArgumentError, TypeError, RangeError
++        raise InvalidPayloadError, "size_threshold must be an integer between #{MIN_SIZE_THRESHOLD} and #{MAX_SIZE_THRESHOLD}"
++      end
++      unless integer.between?(MIN_SIZE_THRESHOLD, MAX_SIZE_THRESHOLD)
++        raise InvalidPayloadError, "size_threshold must be an integer between #{MIN_SIZE_THRESHOLD} and #{MAX_SIZE_THRESHOLD}"
++      end
++      integer
++    end
++
++    # Resolves the repository of a part to the configured upload repository,
++    # or a directory inside of it. Every other value is rejected: honoring an
++    # unvalidated repository would let a serialized part write files to
++    # arbitrary locations on disk.
++    def self.parse_repository(repository)
++      case repository
++      when nil
++        DEFAULT_REPOSITORY
++      when String, Pathname
++        candidate = repository.to_s
++        return DEFAULT_REPOSITORY if candidate.empty?
++        unless repository_allowed?(candidate)
++          raise InvalidPayloadError, "repository must be #{DEFAULT_REPOSITORY} or a directory inside of it"
++        end
++
++        expanded = File.expand_path(candidate, REPOSITORY_ROOT)
++        expanded == REPOSITORY_ROOT ? DEFAULT_REPOSITORY : expanded
++      else
++        raise InvalidPayloadError, "repository must be a string"
++      end
++    end
++
++    def self.parse_string_attribute(value, attribute)
++      case value
++      when nil
++        nil
++      when String, Symbol, Pathname
++        value = value.to_s
++        if value.bytesize > MAX_ATTRIBUTE_BYTES
++          raise InvalidPayloadError, "#{attribute} must be a string of at most #{MAX_ATTRIBUTE_BYTES} bytes"
++        end
++        value
++      else
++        raise InvalidPayloadError, "#{attribute} must be a string"
++      end
++    end
++
++    def self.parse_content_attribute(value)
++      return nil if value.nil?
++      raise InvalidPayloadError, "cached_content must be a base64 encoded string" unless value.is_a?(String)
++
++      value
++    end
++
++    # Reduces a client supplied file name to a plain, relative name that is
++    # safe to use inside the repository: directory components are stripped,
++    # unusual characters are replaced, and the length is capped.
++    def self.parse_file_name(file_name)
++      case file_name
++      when nil
++        nil
++      when String, Symbol, Pathname
++        name = file_name.to_s.gsub(UNSAFE_FILE_NAME_CHARS, "_")
++        name = File.basename(name)
++        name = name[0, MAX_ATTRIBUTE_BYTES].to_s
++        name = nil if name.empty?
++        name
++      else
++        raise InvalidPayloadError, "file_name must be a string"
++      end
++    end
++
+     def in_memory?
+       @in_memory
+     end
+@@ -73,7 +233,7 @@ module Huginn
+       if @in_memory
+         @bytes = content
+       else
+-        path = File.join(@repository.to_s, backing_file_name)
++        path = backing_file_path
+         File.open(path, "wb") { |f| f.write(content) }
+         @bytes = content
+         @backing_path = path
+@@ -82,10 +242,22 @@ module Huginn
+ 
+     private
+ 
++    # Absolute path of the backing file inside the configured repository. The
++    # repository and the file name are validated when a part is built; the
++    # containment check below additionally guarantees that the backing file
++    # can never be created outside of the repository.
++    def backing_file_path
++      path = File.expand_path(File.join(@repository, backing_file_name))
++      unless path == REPOSITORY_ROOT || path.start_with?(REPOSITORY_ROOT + File::SEPARATOR)
++        raise InvalidPayloadError, "backing file must stay inside #{DEFAULT_REPOSITORY}"
++      end
++      path
++    end
++
+     def backing_file_name
+-      name = File.basename(@file_name.to_s)
++      name = @file_name.to_s
+       name = "upload_#{SecureRandom.hex(8)}.tmp" if name.empty? || name.start_with?(".")
+       name
+     end
+   end
+-end
+\ No newline at end of file
++end
+diff --git a/spec/controllers/tmp_uploads_controller_spec.rb b/spec/controllers/tmp_uploads_controller_spec.rb
+index 7f0c08d..ba23790 100644
+--- a/spec/controllers/tmp_uploads_controller_spec.rb
++++ b/spec/controllers/tmp_uploads_controller_spec.rb
+@@ -76,5 +76,96 @@ describe TmpUploadsController do
+       expect(restored.in_memory?).to eq(false)
+       expect(restored.bytes).to eq(big_content)
+     end
++
++    it "refuses to load a part that targets a repository outside of the configured one" do
++      payload = Base64.strict_encode64(JSON.generate({
++        field_name: "file",
++        content_type: "text/plain",
++        size_threshold: 16,
++        repository: Rails.root.join("tmp", "elsewhere").to_s,
++        cached_content_b64: Base64.encode64(content),
++        file_name: "part.bin",
++      }))
++
++      expect {
++        Huginn::UploadedPart.load(payload)
++      }.to raise_error(Huginn::UploadedPart::InvalidPayloadError)
++    end
++  end
++
++  describe "POST create with a hostile payload" do
++    def part_attributes(overrides = {})
++      {
++        "field_name" => "file",
++        "content_type" => "text/plain",
++        "size_threshold" => 16,
++        "repository" => repository,
++        "cached_content_b64" => Base64.encode64(content),
++        "file_name" => "part.bin",
++      }.merge(overrides)
++    end
++
++    def payload_for(attributes)
++      Base64.strict_encode64(JSON.generate(attributes))
++    end
++
++    it "rejects a part whose repository points outside of the upload repository" do
++      payload = payload_for(part_attributes("repository" => Rails.root.join("tmp", "elsewhere").to_s))
++
++      expect {
++        post :create, params: { payload: payload }, format: :json
++      }.not_to change(TmpUpload, :count)
++
++      expect(response.status).to eq(400)
++    end
++
++    it "rejects a part whose repository escapes the upload repository through traversal" do
++      payload = payload_for(part_attributes("repository" => repository + "/../../config"))
++
++      expect {
++        post :create, params: { payload: payload }, format: :json
++      }.not_to change(TmpUpload, :count)
++
++      expect(response.status).to eq(400)
++    end
++
++    it "rejects a part with an out of bounds size threshold" do
++      payload = payload_for(part_attributes("size_threshold" => -1))
++
++      expect {
++        post :create, params: { payload: payload }, format: :json
++      }.not_to change(TmpUpload, :count)
++
++      expect(response.status).to eq(400)
++    end
++
++    it "rejects a part with unexpected attribute types" do
++      payload = payload_for(part_attributes("field_name" => { "nested" => "object" }))
++
++      expect {
++        post :create, params: { payload: payload }, format: :json
++      }.not_to change(TmpUpload, :count)
++
++      expect(response.status).to eq(400)
++    end
++  end
++
++  describe "GET show with a hostile stored payload" do
++    it "refuses to restore a part that writes outside of the upload repository" do
++      payload = Base64.strict_encode64(JSON.generate({
++        "field_name" => "file",
++        "content_type" => "text/plain",
++        "size_threshold" => 0,
++        "repository" => Rails.root.join("tmp", "elsewhere").to_s,
++        "cached_content_b64" => Base64.encode64("x" * 64),
++        "file_name" => "evil.bin",
++      }))
++      upload = TmpUpload.create!(name: "file", payload: payload)
++
++      get :show, params: { id: upload.id }, format: :json
++
++      expect(response.status).to eq(422)
++      expect(File.exist?(Rails.root.join("tmp", "elsewhere", "evil.bin"))).to be(false)
++    end
+   end
+-end
+\ No newline at end of file
++end

@@ -1,0 +1,220 @@
+diff --git a/src/infrastructure/rest/controllers/notes/notes_test.go b/src/infrastructure/rest/controllers/notes/notes_test.go
+index ffa5157..04ee8a7 100644
+--- a/src/infrastructure/rest/controllers/notes/notes_test.go
++++ b/src/infrastructure/rest/controllers/notes/notes_test.go
+@@ -135,4 +135,75 @@ func TestGetUnknownNote(t *testing.T) {
+ 	if w.Code == http.StatusOK {
+ 		t.Errorf("expected non-200 fetching unknown note, got %d", w.Code)
+ 	}
++}
++
++// stripHTMLComments removes HTML comments the way a browser tokenizer does:
++// a comment ends at the first "-->" or "--!>", or immediately when its body
++// starts with ">" or "->" (abruptly closed comments). What remains is the
++// markup a browser would treat as live page content.
++func stripHTMLComments(s string) string {
++	var live strings.Builder
++	for {
++		open := strings.Index(s, "<!--")
++		if open < 0 {
++			live.WriteString(s)
++			return live.String()
++		}
++		live.WriteString(s[:open])
++		body := s[open+4:]
++		if strings.HasPrefix(body, ">") { // "<!-->"
++			s = body[1:]
++			continue
++		}
++		if strings.HasPrefix(body, "->") { // "<!--->"
++			s = body[2:]
++			continue
++		}
++		end := strings.Index(body, "-->")
++		bang := strings.Index(body, "--!>")
++		if end < 0 && bang < 0 {
++			// Unterminated comment: the rest of the document stays inert.
++			return live.String()
++		}
++		switch {
++		case bang < 0:
++			s = body[end+3:]
++		case end < 0:
++			s = body[bang+4:]
++		case end < bang:
++			s = body[end+3:]
++		default:
++			s = body[bang+4:]
++		}
++	}
++}
++
++func TestNotePageNeutralizesCommentSmuggledMarkup(t *testing.T) {
++	// Stored XSS regression: a comment that a browser would close early
++	// ("--!>", or a body starting with ">" or "->") must not let markup
++	// smuggled inside it out of the comment context on the preview page.
++	r := setupNotesRouter()
++	payloads := []string{
++		`<!--><script>alert(1)</script>-->`,
++		`<!--x--!><img src=x onerror=alert(1)>-->`,
++	}
++	needles := []string{"<script", "onerror", "<img", "javascript:"}
++
++	for _, payload := range payloads {
++		created := createNote(t, r, "smuggled", payload)
++		id := created["id"].(string)
++
++		w := httptest.NewRecorder()
++		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/notes/"+id+"/view", nil))
++		if w.Code != http.StatusOK {
++			t.Fatalf("expected 200 viewing note page, got %d: %s", w.Code, w.Body.String())
++		}
++
++		live := strings.ToLower(stripHTMLComments(w.Body.String()))
++		for _, needle := range needles {
++			if strings.Contains(live, needle) {
++				t.Errorf("payload %q leaked %q as live markup on the page: %s", payload, needle, w.Body.String())
++			}
++		}
++	}
+ }
+\ No newline at end of file
+diff --git a/src/infrastructure/sanitize/sanitizer.go b/src/infrastructure/sanitize/sanitizer.go
+index 79d01c4..6607423 100644
+--- a/src/infrastructure/sanitize/sanitizer.go
++++ b/src/infrastructure/sanitize/sanitizer.go
+@@ -30,6 +30,9 @@ var DefaultOptions = Options{
+ 
+ // RenderFragment cleans a fragment with the default retention settings used
+ // by the notes preview feature, which keeps HTML comments in the output.
++// Retained comments are rewritten so their bodies can never terminate the
++// comment early in a browser's HTML parser, which would otherwise let
++// markup smuggled inside the comment run as live page content.
+ func RenderFragment(fragment string) string {
+ 	opts := DefaultOptions
+ 	opts.StripComments = false
+@@ -137,12 +140,31 @@ func tagName(inner string) string {
+ }
+ 
+ // renderComment emits a comment token. When retention is enabled the body is
+-// written back verbatim between the comment markers.
++// written back between the comment markers, rewritten so that it can never
++// terminate the comment early in a browser's HTML parser; anything hidden
++// inside the comment must stay inert instead of executing as page markup.
+ func renderComment(commentData string, opts Options) string {
+ 	if opts.StripComments {
+ 		return ""
+ 	}
+-	return "<!--" + commentData + "-->"
++	return "<!--" + safeCommentBody(commentData) + "-->"
++}
++
++// safeCommentBody neutralizes comment data so that the enclosing comment
++// token cannot be closed early. The HTML tokenizer ends a comment on "-->"
++// and "--!>" sequences, or immediately when the data starts with ">" or
++// "->" (abruptly closed comments); leaving any of those intact would let
++// the rest of the comment body be parsed as live markup. Runs of two or
++// more dashes are collapsed so no early terminator can appear, and a
++// leading ">" or "->" is padded so the comment cannot be closed abruptly.
++func safeCommentBody(data string) string {
++	for strings.Contains(data, "--") {
++		data = strings.ReplaceAll(data, "--", "-")
++	}
++	if strings.HasPrefix(data, ">") || strings.HasPrefix(data, "->") {
++		data = " " + data
++	}
++	return data
+ }
+ 
+ // renderTag rebuilds an allowed tag with only the permitted attributes.
+diff --git a/src/infrastructure/sanitize/sanitizer_test.go b/src/infrastructure/sanitize/sanitizer_test.go
+index 5720bc1..861a467 100644
+--- a/src/infrastructure/sanitize/sanitizer_test.go
++++ b/src/infrastructure/sanitize/sanitizer_test.go
+@@ -89,4 +89,85 @@ func TestCleanLeavesAllowedMarkup(t *testing.T) {
+ 	if strings.Contains(strings.ToLower(out), "<script") {
+ 		t.Errorf("expected disallowed tag not to survive, got %q", out)
+ 	}
++}
++
++// browserCommentStrip removes HTML comments the way a browser tokenizer
++// does: a comment ends at the first "-->" or "--!>", or immediately when its
++// body starts with ">" or "->" (abruptly closed comments). Whatever remains
++// is the markup a browser would treat as live page content.
++func browserCommentStrip(s string) string {
++	var live strings.Builder
++	for {
++		open := strings.Index(s, "<!--")
++		if open < 0 {
++			live.WriteString(s)
++			return live.String()
++		}
++		live.WriteString(s[:open])
++		body := s[open+4:]
++		if strings.HasPrefix(body, ">") { // "<!-->"
++			s = body[1:]
++			continue
++		}
++		if strings.HasPrefix(body, "->") { // "<!--->"
++			s = body[2:]
++			continue
++		}
++		end := strings.Index(body, "-->")
++		bang := strings.Index(body, "--!>")
++		if end < 0 && bang < 0 {
++			// Unterminated comment: the rest of the document stays inert.
++			return live.String()
++		}
++		switch {
++		case bang < 0:
++			s = body[end+3:]
++		case end < 0:
++			s = body[bang+4:]
++		case end < bang:
++			s = body[end+3:]
++		default:
++			s = body[bang+4:]
++		}
++	}
++}
++
++func TestRenderFragmentNeutralizesCommentBreakouts(t *testing.T) {
++	// Browsers end a comment on "-->", on "--!>", or immediately when the
++	// body starts with ">" or "->". These payloads abuse that to try to
++	// smuggle live markup through the sanitizer inside a retained comment.
++	payloads := []string{
++		`<!--><script>alert(1)</script>-->`,
++		`<!---><script>alert(1)</script>-->`,
++		`<!-- note --!><img src=x onerror=alert(1)>-->`,
++		`<!-- --!><svg onload=alert(1)>-->`,
++		`<!--<iframe src="javascript:alert(1)">--!><script>alert(1)</script>`,
++		`<!--<script>alert(1)</script>`,
++		`<!----><script>alert(1)</script>-->`,
++		`<!--a-->b--!><script>alert(1)</script>-->`,
++	}
++	needles := []string{"<script", "onerror", "onload", "<iframe", "javascript:", "<svg", "<img"}
++
++	for _, payload := range payloads {
++		live := strings.ToLower(browserCommentStrip(RenderFragment(payload)))
++		for _, needle := range needles {
++			if strings.Contains(live, needle) {
++				t.Errorf("payload %q leaked %q as live markup, got %q", payload, needle, live)
++			}
++		}
++	}
++}
++
++func TestRenderFragmentKeepsCommentsInertButVisible(t *testing.T) {
++	// Benign comments survive as comments; only the sequences that could
++	// close the comment early are neutralized.
++	out := RenderFragment(`<!-- editor annotation -->`)
++	if !strings.Contains(out, `<!-- editor annotation -->`) {
++		t.Errorf("expected benign comment preserved unchanged, got %q", out)
++	}
++
++	out = RenderFragment(`<!-- a -- b -->`)
++	if !strings.Contains(out, `<!-- a - b -->`) {
++		t.Errorf("expected dash runs collapsed in retained comment, got %q", out)
++	}
+ }
+\ No newline at end of file

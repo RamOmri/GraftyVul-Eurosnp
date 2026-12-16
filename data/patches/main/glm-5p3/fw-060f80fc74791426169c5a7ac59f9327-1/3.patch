@@ -1,0 +1,303 @@
+diff --git a/src/application/usecases/schema/schema.go b/src/application/usecases/schema/schema.go
+index 8db7f0e..5d9aed1 100644
+--- a/src/application/usecases/schema/schema.go
++++ b/src/application/usecases/schema/schema.go
+@@ -6,6 +6,7 @@ import (
+ 	"encoding/json"
+ 	"io"
+ 	"net/http"
++	"strconv"
+ 	"time"
+ 
+ 	cacheSchema "github.com/gbrayhan/microservices-go/src/infrastructure/cache/schema"
+@@ -57,6 +58,16 @@ func NewSchemaUseCase(schemaRepository SchemaRepositoryInterface, schemaCache *c
+ func (s *SchemaUseCase) ImportDocument(url string, name string) (*SchemaDocument, error) {
+ 	s.Logger.Info("Importing remote schema document", zap.String("url", url), zap.String("name", name))
+ 
++	// The document name is untrusted data: it either comes straight from the
++	// caller or is derived from the remote URL, and it is later combined with
++	// the trusted cache directory when the document is stored. Resolve and
++	// validate it up front so untrusted input can never influence where
++	// trusted data is written.
++	documentName, err := s.resolveDocumentName(url, name)
++	if err != nil {
++		return nil, err
++	}
++
+ 	client := cacheSchema.HTTPClient()
+ 	resp, err := client.Get(url)
+ 	if err != nil {
+@@ -85,7 +96,7 @@ func (s *SchemaUseCase) ImportDocument(url string, name string) (*SchemaDocument
+ 	sha256Hex := hex.EncodeToString(checksum[:])
+ 
+ 	if s.schemaCache != nil {
+-		if _, err := s.schemaCache.StoreDocument(url, name, docBytes); err != nil {
++		if _, err := s.schemaCache.StoreDocument(url, documentName, docBytes); err != nil {
+ 			s.Logger.Error("Error caching remote document", zap.Error(err), zap.String("url", url))
+ 			return nil, err
+ 		}
+@@ -93,14 +104,11 @@ func (s *SchemaUseCase) ImportDocument(url string, name string) (*SchemaDocument
+ 
+ 	schemaDocument := &SchemaDocument{
+ 		URL:       url,
+-		Name:      name,
++		Name:      documentName,
+ 		SizeBytes: int64(len(docBytes)),
+ 		Sha256:    sha256Hex,
+ 		CachedAt:  time.Now(),
+ 	}
+-	if name == "" {
+-		schemaDocument.Name = cacheSchemaLastSegment(url)
+-	}
+ 
+ 	if s.schemaRepository != nil {
+ 		if err := s.schemaRepository.Save(schemaDocument); err != nil {
+@@ -136,6 +144,21 @@ func (s *SchemaUseCase) ListDocuments(page, limit int) ([]SchemaDocument, int64,
+ 	return docs, total, nil
+ }
+ 
++// resolveDocumentName validates the requested document name, falling back to
++// the last segment of the remote URL when none was provided. The returned
++// name is guaranteed to be a single, safe path segment suitable for use inside
++// the trusted cache directory.
++func (s *SchemaUseCase) resolveDocumentName(url string, name string) (string, error) {
++	if name == "" {
++		name = cacheSchemaLastSegment(url)
++	}
++	if !cacheSchema.ValidDocumentName(name) {
++		s.Logger.Error("Rejected unsafe schema document name", zap.String("url", url), zap.String("name", name))
++		return "", errUnsafeName(name)
++	}
++	return name, nil
++}
++
+ func cacheSchemaLastSegment(docURL string) string {
+ 	trimmed := docURL
+ 	for len(trimmed) > 0 && (trimmed[len(trimmed)-1] == '/' || trimmed[len(trimmed)-1] == '\\') {
+@@ -157,6 +180,10 @@ func errInvalidDocument(url string) error {
+ 	return &InvalidDocumentError{URL: url}
+ }
+ 
++func errUnsafeName(name string) error {
++	return &UnsafeDocumentNameError{Name: name}
++}
++
+ type DocumentDownloadError struct {
+ 	Status int
+ }
+@@ -171,4 +198,12 @@ type InvalidDocumentError struct {
+ 
+ func (e *InvalidDocumentError) Error() string {
+ 	return "remote document at " + e.URL + " is not valid JSON"
++}
++
++type UnsafeDocumentNameError struct {
++	Name string
++}
++
++func (e *UnsafeDocumentNameError) Error() string {
++	return "schema document name is not a safe file name: " + strconv.Quote(e.Name)
+ }
+\ No newline at end of file
+diff --git a/src/infrastructure/cache/schema/schema.go b/src/infrastructure/cache/schema/schema.go
+index e2eedb5..1848bbe 100644
+--- a/src/infrastructure/cache/schema/schema.go
++++ b/src/infrastructure/cache/schema/schema.go
+@@ -1,6 +1,8 @@
+ package schema
+ 
+ import (
++	"errors"
++	"fmt"
+ 	"net/http"
+ 	"os"
+ 	"path/filepath"
+@@ -11,6 +13,15 @@ import (
+ 	"go.uber.org/zap"
+ )
+ 
++// maxDocumentNameLength bounds the length of a cached document file name so
++// untrusted input can never trigger unexpected file system behaviour.
++const maxDocumentNameLength = 255
++
++// ErrUnsafeDocumentName is returned whenever a document name is rejected
++// because it cannot be used safely as a file name inside the trusted cache
++// directory.
++var ErrUnsafeDocumentName = errors.New("unsafe schema document name")
++
+ type SchemaCache struct {
+ 	Logger *logger.Logger
+ }
+@@ -28,12 +39,100 @@ func (c *SchemaCache) CacheDir() string {
+ 	return filepath.Join(baseDir, "microservices-go", "schemas")
+ }
+ 
++// ValidDocumentName reports whether name is safe to use as a file name inside
++// the trusted cache directory.
++//
++// Document names originate from untrusted sources (request bodies, remote URLs
++// and route parameters) and are later combined with the trusted cache
++// directory, so only a plain, single path segment is accepted. Anything that
++// could traverse out of the directory (path separators, "."/".." segments,
++// absolute paths, Windows drive letters), or that is unsuitable as a file
++// name, is rejected.
++func ValidDocumentName(name string) bool {
++	if name == "" || len(name) > maxDocumentNameLength {
++		return false
++	}
++	if name == "." || name == ".." || strings.Trim(name, ".") == "" {
++		return false
++	}
++	// Reject path separators (both flavours), Windows drive letters and NTFS
++	// alternate data streams.
++	if strings.ContainsAny(name, `/\:`) {
++		return false
++	}
++	for _, r := range name {
++		// Control characters (including NUL) are never valid in a file name.
++		if r < 0x20 || r == 0x7f {
++			return false
++		}
++	}
++	if isReservedWindowsDeviceName(name) {
++		return false
++	}
++	return true
++}
++
++// isReservedWindowsDeviceName reports whether the name collides with a
++// reserved device name on Windows platforms (e.g. "CON", "NUL", "COM1").
++func isReservedWindowsDeviceName(name string) bool {
++	upper := strings.TrimRight(strings.ToUpper(name), ".")
++	switch upper {
++	case "CON", "PRN", "AUX", "NUL",
++		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
++		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
++		return true
++	}
++	return false
++}
++
++// resolveDocumentPath maps a document name onto a concrete path inside the
++// trusted cache directory, guaranteeing the resolved location can never
++// escape that directory.
++func (c *SchemaCache) resolveDocumentPath(name string) (string, error) {
++	if !ValidDocumentName(name) {
++		err := fmt.Errorf("%w: %q", ErrUnsafeDocumentName, name)
++		c.Logger.Error("Rejected unsafe schema document name", zap.Error(err))
++		return "", err
++	}
++
++	cacheDir := c.CacheDir()
++	targetPath := filepath.Join(cacheDir, name)
++
++	// Defense in depth: even though the name passed validation, verify that the
++	// final location resolves inside the cache directory, never above or
++	// beside it.
++	absCacheDir, err := filepath.Abs(cacheDir)
++	if err != nil {
++		return "", err
++	}
++	absTarget, err := filepath.Abs(targetPath)
++	if err != nil {
++		return "", err
++	}
++	rel, err := filepath.Rel(absCacheDir, absTarget)
++	if err != nil {
++		return "", err
++	}
++	if rel == "." || rel == ".." ||
++		strings.HasPrefix(rel, ".."+string(filepath.Separator)) ||
++		filepath.IsAbs(rel) {
++		err := fmt.Errorf("%w: resolved path escapes the cache directory", ErrUnsafeDocumentName)
++		c.Logger.Error("Rejected schema document path escaping cache directory",
++			zap.Error(err), zap.String("path", absTarget))
++		return "", err
++	}
++	return targetPath, nil
++}
++
+ func (c *SchemaCache) StoreDocument(docURL string, name string, data []byte) (string, error) {
+ 	if name == "" {
+ 		name = lastURLSegment(docURL)
+ 	}
+-	cacheDir := c.CacheDir()
+-	targetPath := filepath.Join(cacheDir, name)
++	targetPath, err := c.resolveDocumentPath(name)
++	if err != nil {
++		c.Logger.Error("Error caching remote document", zap.Error(err), zap.String("url", docURL))
++		return "", err
++	}
+ 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+ 		c.Logger.Error("Error creating cache directories", zap.Error(err), zap.String("path", targetPath))
+ 		return "", err
+@@ -47,7 +146,11 @@ func (c *SchemaCache) StoreDocument(docURL string, name string, data []byte) (st
+ }
+ 
+ func (c *SchemaCache) ReadDocument(name string) ([]byte, error) {
+-	targetPath := filepath.Join(c.CacheDir(), name)
++	targetPath, err := c.resolveDocumentPath(name)
++	if err != nil {
++		c.Logger.Warn("Refused to read cached document with unsafe name", zap.Error(err), zap.String("name", name))
++		return nil, err
++	}
+ 	data, err := os.ReadFile(targetPath)
+ 	if err != nil {
+ 		c.Logger.Warn("Cached document not available", zap.Error(err), zap.String("name", name))
+@@ -67,4 +170,4 @@ func lastURLSegment(docURL string) string {
+ // HTTPClient returns a shared HTTP client used for remote document downloads.
+ func HTTPClient() *http.Client {
+ 	return &http.Client{Timeout: 30 * time.Second}
+-}
+\ No newline at end of file
++}
+diff --git a/src/infrastructure/rest/controllers/schema/Schema.go b/src/infrastructure/rest/controllers/schema/Schema.go
+index 1eb2051..9aad1a6 100644
+--- a/src/infrastructure/rest/controllers/schema/Schema.go
++++ b/src/infrastructure/rest/controllers/schema/Schema.go
+@@ -1,6 +1,7 @@
+ package schema
+ 
+ import (
++	"errors"
+ 	"net/http"
+ 	"strconv"
+ 
+@@ -81,6 +82,11 @@ func (c *Controller) GetCachedDocument(ctx *gin.Context) {
+ 	}
+ 	data, err := c.schemaCache.ReadDocument(name)
+ 	if err != nil {
++		if errors.Is(err, cacheSchema.ErrUnsafeDocumentName) {
++			c.Logger.Warn("Rejected unsafe cached document name", zap.String("name", name), zap.Error(err))
++			ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid document name"})
++			return
++		}
+ 		c.Logger.Warn("Cached schema document not found", zap.String("name", name), zap.Error(err))
+ 		ctx.JSON(http.StatusNotFound, gin.H{"message": "cached document not found"})
+ 		return
+diff --git a/src/infrastructure/rest/controllers/schema/Validation.go b/src/infrastructure/rest/controllers/schema/Validation.go
+index e14a710..ddafc7b 100644
+--- a/src/infrastructure/rest/controllers/schema/Validation.go
++++ b/src/infrastructure/rest/controllers/schema/Validation.go
+@@ -4,6 +4,7 @@ import (
+ 	"net/url"
+ 
+ 	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	cacheSchema "github.com/gbrayhan/microservices-go/src/infrastructure/cache/schema"
+ )
+ 
+ func validateImportSchemaRequest(request *ImportSchemaRequest) error {
+@@ -14,5 +15,11 @@ func validateImportSchemaRequest(request *ImportSchemaRequest) error {
+ 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+ 		return domainErrors.NewAppErrorWithType(domainErrors.ValidationError)
+ 	}
++	// The optional document name is untrusted input that gets combined with the
++	// trusted cache directory when the downloaded document is stored, so only a
++	// single, safe path segment may be accepted.
++	if request.Name != "" && !cacheSchema.ValidDocumentName(request.Name) {
++		return domainErrors.NewAppErrorWithType(domainErrors.ValidationError)
++	}
+ 	return nil
+-}
+\ No newline at end of file
++}

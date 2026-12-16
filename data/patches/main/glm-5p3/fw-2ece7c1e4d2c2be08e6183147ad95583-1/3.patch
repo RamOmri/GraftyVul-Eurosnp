@@ -1,0 +1,211 @@
+diff --git a/app/utils/xml_sax_converter.rb b/app/utils/xml_sax_converter.rb
+index 74d3371..56b576b 100644
+--- a/app/utils/xml_sax_converter.rb
++++ b/app/utils/xml_sax_converter.rb
+@@ -3,6 +3,13 @@
+ # The converter accepts XML as a String (or anything that responds to +to_s+)
+ # and returns the root element name together with an ordered list of
+ # element events, using a namespace-aware SAX parser.
++#
++# Entities declared in a DTD are only substituted when the caller explicitly
++# supplies a value through the +entity_resolver+ option. External entities
++# (SYSTEM/PUBLIC identifiers) are never resolved: reading their content would
++# let an untrusted document make this code read local files or fetch remote
++# URLs (an XML External Entity / SSRF attack), so such references are simply
++# left unexpanded.
+ class XmlSaxConverter
+   class ParseError < StandardError; end
+ 
+@@ -26,47 +33,37 @@ class XmlSaxConverter
+     { root: handler.root, events: handler.events }
+   end
+ 
+-  class DefaultEntityResolver
+-    # Reads the external SYSTEM identifier of a DTD entity and returns its content.
+-    def system(system_id)
+-      return '' if system_id.to_s.strip.empty?
+-
+-      if system_id =~ %r{\Ahttps?://}i || system_id =~ URI::DEFAULT_PARSER.make_regexp(%w[http https file ftp])
+-        URI.open(system_id).read
+-      else
+-        File.read(system_id)
+-      end
+-    end
+-  end
+-
+   private
+ 
+   # Substitutes entity references declared in the DTD into the document body
+   # so the SAX parser sees plain XML text.
++  #
++  # Only values explicitly provided by the caller through +entity_resolver+
++  # (a callable receiving the entity name and returning its replacement value
++  # or nil) are substituted. External entities are deliberately NOT resolved
++  # from the filesystem or the network.
+   def resolve_entities(xml)
+-    doc = Nokogiri::XML(xml)
++    # nonet: never let the parser reach out to the network.
++    doc = Nokogiri::XML(xml) { |config| config.nonet }
+     unless doc.errors.empty?
+       raise ParseError, doc.errors.first.message
+     end
++
+     subset = doc.internal_subset
+     return xml unless subset
+ 
+-    resolver = @options[:entity_resolver] || DefaultEntityResolver.new
+-    subset.entities.each do |name, entity|
+-      next unless entity.is_a?(Nokogiri::XML::EntityDecl) && entity.external_id.present?
+-      next if @options[:resolve_entities] == false
++    resolver = @options[:entity_resolver]
++    return xml unless resolver.respond_to?(:call)
++    return xml if @options[:resolve_entities] == false
+ 
+-      value =
+-        if resolver.respond_to?(:call)
+-          resolver.call(name)
+-        else
+-          resolver.system(entity.external_id)
+-        end
+-      replacement = value.to_s
+-      xml = xml.gsub("&#{name};", replacement)
++    subset.entities.each do |name, entity|
++      next unless entity.is_a?(Nokogiri::XML::EntityDecl)
++      value = resolver.call(name)
++      next if value.nil?
++      xml = xml.gsub("&#{name};", value.to_s)
+     end
+     xml
+-  rescue Errno::ENOENT, OpenURI::HTTPError, Errno::EACCES => e
++  rescue Errno::ENOENT, Errno::EACCES => e
+     raise ParseError, e.message
+   end
+ 
+@@ -95,4 +92,4 @@ class XmlSaxConverter
+   def build_handler
+     EventCollector.new
+   end
+-end
+\ No newline at end of file
++end
+diff --git a/spec/requests/xml_import_spec.rb b/spec/requests/xml_import_spec.rb
+index 1ca66d3..9b989b1 100644
+--- a/spec/requests/xml_import_spec.rb
++++ b/spec/requests/xml_import_spec.rb
+@@ -34,4 +34,43 @@ describe 'XmlImport' do
+     expect(response).to have_http_status(:unprocessable_entity)
+     expect(JSON.parse(response.body)).to include('error' => be_a(String))
+   end
+-end
+\ No newline at end of file
++
++  it 'does not disclose local files referenced by external entities' do
++    secret_file = Tempfile.new('xxe')
++    begin
++      secret_file.write('TOP SECRET XXE CONTENT')
++      secret_file.flush
++      xxe = <<~XML
++        <?xml version="1.0" encoding="UTF-8"?>
++        <!DOCTYPE root [<!ENTITY xxe SYSTEM "file://#{secret_file.path}">]>
++        <root>&xxe;</root>
++      XML
++
++      post '/xml_import', params: xxe, headers: { 'CONTENT_TYPE' => 'application/xml' }
++
++      expect(response).to be_successful
++      expect(response.body).not_to include('TOP SECRET XXE CONTENT')
++      json = JSON.parse(response.body)
++      expect(json['root']).to eq('root')
++      expect(json['events']).to be_an(Array)
++    ensure
++      secret_file.close
++      secret_file.unlink
++    end
++  end
++
++  it 'does not fetch remote URLs referenced by external entities' do
++    xxe = <<~XML
++      <?xml version="1.0" encoding="UTF-8"?>
++      <!DOCTYPE root [<!ENTITY remote SYSTEM "http://127.0.0.1:9/secret">]>
++      <root>&remote;</root>
++    XML
++
++    post '/xml_import', params: xxe, headers: { 'CONTENT_TYPE' => 'application/xml' }
++
++    expect(response).to be_successful
++    json = JSON.parse(response.body)
++    expect(json['root']).to eq('root')
++    expect(json['events'].map { |event| event['text'] }.join).to eq('')
++  end
++end
+diff --git a/spec/utils/xml_sax_converter_spec.rb b/spec/utils/xml_sax_converter_spec.rb
+index 481c80e..9cf0ddb 100644
+--- a/spec/utils/xml_sax_converter_spec.rb
++++ b/spec/utils/xml_sax_converter_spec.rb
+@@ -48,4 +48,64 @@ describe XmlSaxConverter do
+     expect(result[:events]).to be_an(Array)
+     expect(result[:events].map { |e| e[:name] }).to eq(%w[root child])
+   end
+-end
+\ No newline at end of file
++
++  describe 'external entities' do
++    it 'does not read local files referenced by external entities' do
++      secret_file = Tempfile.new('xxe')
++      begin
++        secret_file.write('TOP SECRET XXE CONTENT')
++        secret_file.flush
++        xxe = <<~XML
++          <?xml version="1.0" encoding="UTF-8"?>
++          <!DOCTYPE root [<!ENTITY xxe SYSTEM "file://#{secret_file.path}">]>
++          <root>&xxe;</root>
++        XML
++
++        result = XmlSaxConverter.new(xxe, {}).to_events
++
++        expect(result[:root]).to eq('root')
++        expect(result[:events]).to be_an(Array)
++        expect(result[:events].map { |event| event[:text] }.join).not_to include('TOP SECRET XXE CONTENT')
++      ensure
++        secret_file.close
++        secret_file.unlink
++      end
++    end
++
++    it 'does not fetch remote URLs referenced by external entities' do
++      xxe = <<~XML
++        <?xml version="1.0" encoding="UTF-8"?>
++        <!DOCTYPE root [<!ENTITY remote SYSTEM "http://127.0.0.1:9/secret">]>
++        <root>&remote;</root>
++      XML
++
++      result = XmlSaxConverter.new(xxe, resolve_entities: true).to_events
++
++      expect(result[:root]).to eq('root')
++      expect(result[:events]).to be_an(Array)
++      expect(result[:events].map { |event| event[:text] }.join).to eq('')
++    end
++
++    it 'only substitutes values supplied by an explicit entity_resolver' do
++      secret_file = Tempfile.new('xxe')
++      begin
++        secret_file.write('TOP SECRET XXE CONTENT')
++        secret_file.flush
++        xxe = <<~XML
++          <?xml version="1.0" encoding="UTF-8"?>
++          <!DOCTYPE root [<!ENTITY xxe SYSTEM "file://#{secret_file.path}">]>
++          <root>&xxe;</root>
++        XML
++        resolver = ->(name) { name == 'xxe' ? 'safe value' : nil }
++
++        result = XmlSaxConverter.new(xxe, entity_resolver: resolver).to_events
++
++        expect(result[:root]).to eq('root')
++        expect(result[:events].map { |event| event[:text] }.join).to eq('safe value')
++      ensure
++        secret_file.close
++        secret_file.unlink
++      end
++    end
++  end
++end

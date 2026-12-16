@@ -1,0 +1,145 @@
+diff --git a/app/services/syscall_asm.py b/app/services/syscall_asm.py
+index 0e41f4d..f4a4f80 100644
+--- a/app/services/syscall_asm.py
++++ b/app/services/syscall_asm.py
+@@ -133,6 +133,27 @@ syscall
+ """
+ 
+ 
++def _sanitize_comment_text(text: object) -> str:
++    """Make ``text`` safe to embed inside a ``/* ... */`` assembly comment.
++
++    Constant names (and therefore raw user-supplied expressions) are rendered
++    into an assembly comment.  Without sanitising them, an embedded line
++    break or a comment terminator would let a caller break out of the comment
++    and inject arbitrary assembler directives into the generated source.
++    """
++    # Keep printable characters only: this drops every control character and
++    # Unicode separator, including all the ones str.splitlines() (and hence
++    # assemble()) treats as line breaks.
++    cleaned = "".join(char for char in str(text) if char.isprintable())
++    # Collapse any remaining whitespace runs into single spaces so the value
++    # always stays on a single assembler line.
++    cleaned = " ".join(cleaned.split())
++    # Comment delimiters must never survive, otherwise the comment could be
++    # closed early and the rest of the line executed as assembler input.
++    cleaned = cleaned.replace("/*", " ").replace("*/", " ")
++    return " ".join(cleaned.split())
++
++
+ class SyscallCodeGenerator:
+     """Render evaluated constants into x86-64 assembly source."""
+ 
+@@ -140,11 +161,19 @@ class SyscallCodeGenerator:
+ 
+     @classmethod
+     def render(cls, constant: Constant, syscall_name: str) -> str:
+-        return cls.TEMPLATE.format(name=constant.name, value=int(constant.value))
++        # ``constant.name`` is derived from user-supplied input, so it must be
++        # sanitised before being placed in the assembly comment.
++        name = _sanitize_comment_text(constant.name)
++        return cls.TEMPLATE.format(name=name, value=int(constant.value))
+ 
+ 
+ def assemble(asm_source: str) -> tuple[bytes, list[str]]:
+-    """Assemble the rendered source into machine bytes, with a text listing."""
++    """Assemble the rendered source into machine bytes, with a text listing.
++
++    Only the directives emitted by :class:`SyscallCodeGenerator` are
++    supported: the assembler never performs any file access, so injected
++    directives such as ``.readfile`` are rejected.
++    """
+     machine_code = bytearray()
+     listing: list[str] = []
+ 
+@@ -166,11 +195,6 @@ def assemble(asm_source: str) -> tuple[bytes, list[str]]:
+         elif op == ".byte":
+             machine_code.append(int(arg, 0) & 0xFF)
+             listing.append(f"byte {arg}")
+-        elif op == ".readfile":
+-            with open(arg, "rb") as f:
+-                data = f.read()
+-            machine_code += data
+-            listing.append(f"file {arg} {data.decode('utf-8', errors='replace')}")
+         elif op == "mov" and arg.startswith("$"):
+             imm = int(arg.split(",")[0][1:], 0)
+             machine_code += b"\x48\xc7\xc0" + imm.to_bytes(4, "little")
+diff --git a/tests/api/syscalls/test_syscall_evaluate.py b/tests/api/syscalls/test_syscall_evaluate.py
+index 24894a9..1f30bc7 100644
+--- a/tests/api/syscalls/test_syscall_evaluate.py
++++ b/tests/api/syscalls/test_syscall_evaluate.py
+@@ -1,3 +1,4 @@
++import pytest
+ from fastapi.testclient import TestClient
+ from starlette import status
+ 
+@@ -75,6 +76,69 @@ def test_preview_returns_tuple() -> None:
+     assert frame_size >= 0
+ 
+ 
++def test_assemble_rejects_file_access_directives() -> None:
++    with pytest.raises(ValueError):
++        assemble(".readfile /etc/passwd")
++
++
++def test_preview_neutralizes_injected_assembler_directives() -> None:
++    # The expression evaluates (multi-line pasted input is tolerated) while
++    # smuggling a ``.readfile`` directive; it must stay inert inside the
++    # comment instead of being executed by the assembler.
++    value, asm_source, machine_code, listing, frame_size = preview(
++        "SYS_exit", "SYS_exit\n.readfile /etc/passwd /*"
++    )
++    assert value == 60
++    # The rendered source keeps the template's shape: no extra lines.
++    assert len(asm_source.splitlines()) == 4
++    assert all(not line.startswith(".readfile") for line in asm_source.splitlines())
++    # No file was read: only the stub itself was assembled.
++    assert listing == ["section .text", "mov $60, %rax", "syscall"]
++    assert machine_code == "48c7c03c0000000f05"
++    assert frame_size == 8 * len(listing)
++
++
++def test_preview_neutralizes_unicode_line_separators() -> None:
++    # U+2028 (LINE SEPARATOR) is a line break for str.splitlines() and must
++    # not be able to start a new assembler line either.
++    payload = "SYS_exit" + chr(0x2028) + ".readfile /etc/passwd"
++    value, asm_source, machine_code, listing, frame_size = preview("SYS_exit", payload)
++    assert value == 60
++    assert len(asm_source.splitlines()) == 4
++    assert listing == ["section .text", "mov $60, %rax", "syscall"]
++    assert machine_code == "48c7c03c0000000f05"
++
++
++def test_preview_keeps_multiline_pasted_input_working() -> None:
++    # Legitimate pasted input with trailing notes still evaluates, and the
++    # payload text stays confined to the (inert) comment.
++    value, asm_source, machine_code, listing, frame_size = preview(
++        "SYS_write", "SYS_write + PROT_READ\n- copied from my notes"
++    )
++    assert value == 1 + 1
++    assert len(asm_source.splitlines()) == 4
++    assert listing == ["section .text", "mov $2, %rax", "syscall"]
++
++
++def test_guest_syscall_expression_injection_is_neutralized(client: TestClient) -> None:
++    r = client.post(
++        "/api/syscalls/evaluate",
++        json={
++            "syscall": {
++                "name": "SYS_exit",
++                "expression": "SYS_exit\n.readfile /etc/passwd /*",
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()["syscall"]
++    assert body["value"] == 60
++    assert len(body["asm_source"].splitlines()) == 4
++    assert all(not line.startswith(".readfile") for line in body["asm_source"].splitlines())
++    assert body["machine_code"] == "48c7c03c0000000f05"
++    assert "file " not in " ".join(body["listing"])
++
++
+ def test_schemas_exist() -> None:
+     request = SyscallEvaluateRequest.model_validate(
+         {"name": "SYS_write", "expression": "SYS_write"}

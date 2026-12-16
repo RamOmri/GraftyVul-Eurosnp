@@ -1,0 +1,352 @@
+diff --git a/app/api/routes/decode.py b/app/api/routes/decode.py
+index 726699c..8c05a57 100644
+--- a/app/api/routes/decode.py
++++ b/app/api/routes/decode.py
+@@ -1,10 +1,6 @@
+ from fastapi import APIRouter
+ from pydantic import BaseModel, Field
+-from sqlalchemy import select
+ 
+-from app.db.session import SessionLocalRo
+-from app.models.event import Event
+-from app.models.user import User
+ from app.utils.json_text import decode_preview
+ 
+ router = APIRouter()
+@@ -24,38 +20,6 @@ class DecodePreviewResponse(BaseModel):
+     values_count: int
+ 
+ 
+-async def activity_snapshot(limit: int = 8) -> str:
+-    """Render a short plain-text trailer of recent activity events.
+-
+-    The trailer is appended after the previewed snippet so a decode of the
+-    preview buffer shows the snippet in the context of recent activity.
+-    """
+-    async with SessionLocalRo() as db:
+-        rows = await db.scalars(
+-            select(Event).order_by(Event.created_at.desc(), Event.id.desc()).limit(limit)
+-        )
+-        lines = []
+-        for row in rows:
+-            fields = [str(row.event_type)]
+-            payload = dict(row.payload or {})
+-            for key in sorted(payload):
+-                fields.append(f"{key}={payload[key]}")
+-            if row.origin:
+-                fields.append(f"origin={row.origin}")
+-            lines.append(" ".join(fields))
+-        accounts = await db.scalars(
+-            select(User).order_by(User.created_at.desc(), User.id.desc()).limit(4)
+-        )
+-        for account in accounts:
+-            fields = [str(account.name)]
+-            if account.email:
+-                fields.append(f"email={account.email}")
+-            if account.bio:
+-                fields.append(f"bio={account.bio}")
+-            lines.append(" ".join(fields))
+-    return "\n".join(lines) or "no recent activity"
+-
+-
+ @router.post(
+     "/decode",
+     operation_id="DecodePreview",
+@@ -64,9 +28,12 @@ async def activity_snapshot(limit: int = 8) -> str:
+     response_model=DecodePreviewResponse,
+ )
+ async def decode_preview_route(body: PreviewRequest) -> DecodePreviewResponse:
++    # Only the submitted snippet is decoded, and only tokens fully
++    # contained in it. Data the client did not submit (database rows for
++    # instance) must never be mixed into a buffer whose layout the
++    # client controls, otherwise an unterminated token or escape could
++    # swallow and disclose that data.
+     snippet = body.source.encode("utf-8", "surrogatepass")
+-    snapshot = await activity_snapshot()
+-    raw = snippet + snapshot.encode("utf-8", "surrogatepass")
+-    decoded = decode_preview(raw, limit=len(snippet))
++    decoded = decode_preview(snippet, limit=len(snippet))
+     values = [DecodedValue(value=item["value"], position=item["position"]) for item in decoded]
+-    return DecodePreviewResponse(values=values, values_count=len(values))
+\ No newline at end of file
++    return DecodePreviewResponse(values=values, values_count=len(values))
+diff --git a/app/utils/json_text.py b/app/utils/json_text.py
+index 85566ab..531130b 100644
+--- a/app/utils/json_text.py
++++ b/app/utils/json_text.py
+@@ -45,13 +45,17 @@ def utf32_to_utf8(codepoint: int) -> bytes:
+ def tokenize_string(raw: bytes, pos: int, limit: int | None = None) -> tuple[bytes, int] | None:
+     """Locate the next quoted string token starting at pos.
+ 
+-    The opening quote is looked for within the first limit bytes (the
+-    snippet region of a preview buffer); the closing quote may appear
+-    later, since escaped content can run past the region the caller
+-    vouched for.
++    When limit is given, it delimits the region of raw that the caller
++    vouched for (the previewed snippet of a preview buffer). Both the
++    opening quote and the closing quote must be found inside that
++    region, so a token can never run past the vouched bytes into the
++    rest of the buffer.
+ 
+     Returns the raw token content slice (without quotes) and the index
+-    after the closing quote, or None when no string token is present.
++    after the closing quote, or None when no complete string token is
++    present in the region. Without a limit the whole buffer is vouched
++    for, and a token left unterminated at the end of the buffer yields
++    its remaining content.
+     """
+     end = pos
+     n = len(raw) if limit is None else min(len(raw), limit)
+@@ -61,7 +65,6 @@ def tokenize_string(raw: bytes, pos: int, limit: int | None = None) -> tuple[byt
+         return None
+     beg = end + 1
+     end = beg
+-    n = len(raw)
+     while end < n:
+         if raw[end] == BACKSLASH:
+             end += 2
+@@ -69,7 +72,9 @@ def tokenize_string(raw: bytes, pos: int, limit: int | None = None) -> tuple[byt
+         if raw[end] == QUOTE:
+             return raw[beg:end], end + 1
+         end += 1
+-    return raw[beg:n], n
++    if limit is None:
++        return raw[beg:n], n
++    return None
+ 
+ 
+ def decode_string_token(
+@@ -81,15 +86,26 @@ def decode_string_token(
+     """Decode the escape sequences of a string token into its text bytes.
+ 
+     raw holds the whole buffer; token_start/token_len delimit the token
+-    content that has been validated by the lexer.
++    content that has been validated by the lexer. Escape sequences are
++    decoded strictly within those bounds: a sequence truncated by the
++    end of the token is invalid and replaced with a question mark, so
++    bytes past the token (such as the rest of the buffer) are never
++    interpreted or exposed.
+     """
+     out = bytearray()
+     beg = token_start
+     end = token_start
+-    while end < token_start + token_len:
++    token_end = min(token_start + token_len, len(raw))
++    while end < token_end:
+         if raw[end] == BACKSLASH:
+             out += raw[beg:end]
+-            esc = raw[end + 1] if end + 1 < len(raw) else None
++            if end + 1 >= token_end:
++                # Escape sequence truncated by the end of the token.
++                out += b"?"
++                end += 1
++                beg = end
++                continue
++            esc = raw[end + 1]
+             if esc == 0x72:  # r
+                 unescaped = b"\r"
+                 end += 2
+@@ -115,10 +131,16 @@ def decode_string_token(
+                 unescaped = b"\t"
+                 end += 2
+             elif esc == 0x75:  # u
++                if end + 6 > token_end:
++                    # \uXXXX escape truncated by the end of the token.
++                    out += b"?"
++                    end += 2
++                    beg = end
++                    continue
+                 codepoint = hex_to_digit(raw[end + 2 : end + 6])
+                 end += 6
+                 if (codepoint & 0xFC00) == 0xD800:
+-                    if raw[end] == BACKSLASH and raw[end + 1] == 0x75:
++                    if end + 6 <= token_end and raw[end] == BACKSLASH and raw[end + 1] == 0x75:
+                         surrogate = hex_to_digit(raw[end + 2 : end + 6])
+                         codepoint = (
+                             ((codepoint & 0x3F) << 10)
+@@ -127,8 +149,8 @@ def decode_string_token(
+                         )
+                         end += 6
+                     else:
+-                        unescaped = b"?"
+-                        out += unescaped
++                        # Unpaired surrogate escape.
++                        out += b"?"
+                         beg = end
+                         continue
+                 unescaped = utf32_to_utf8(codepoint)
+@@ -143,7 +165,7 @@ def decode_string_token(
+             beg = end
+         else:
+             end += 1
+-    out += raw[beg : token_start + token_len]
++    out += raw[beg:token_end]
+     decoded = bytes(out)
+     if on_value is not None:
+         on_value(decoded)
+@@ -153,9 +175,9 @@ def decode_string_token(
+ def decode_preview(raw: bytes, limit: int | None = None) -> list[dict]:
+     """Decode every string token (values and keys) found in raw.
+ 
+-    When limit is given, only tokens that start within the first limit
+-    bytes of raw are collected; the decoder still walks the whole
+-    buffer so escaped tokens that run long are handled uniformly.
++    When limit is given, it delimits the region of raw that the caller
++    vouched for; only tokens fully contained in that region are
++    collected, and nothing outside it is ever tokenized or decoded.
+     """
+     values: list[dict] = []
+     pos = 0
+@@ -173,4 +195,4 @@ def decode_preview(raw: bytes, limit: int | None = None) -> list[dict]:
+                 {"value": v.decode("utf-8", "replace"), "position": len(values)}
+             ),
+         )
+-    return values
+\ No newline at end of file
++    return values
+diff --git a/tests/api/test_decode_preview.py b/tests/api/test_decode_preview.py
+index 25c8093..4bfb859 100644
+--- a/tests/api/test_decode_preview.py
++++ b/tests/api/test_decode_preview.py
+@@ -1,6 +1,10 @@
++from datetime import datetime
++
+ from fastapi.testclient import TestClient
++from sqlalchemy.ext.asyncio import AsyncSession
+ from starlette import status
+ 
++from app.models.event import Event
+ from app.utils.json_text import (
+     decode_preview,
+     decode_string_token,
+@@ -8,6 +12,7 @@ from app.utils.json_text import (
+     tokenize_string,
+     utf32_to_utf8,
+ )
++from tests.conftest import create_jane_user
+ 
+ 
+ def test_decode_preview_endpoint(client: TestClient) -> None:
+@@ -44,6 +49,45 @@ def test_decode_preview_endpoint_missing_source(client: TestClient) -> None:
+     assert r.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+ 
+ 
++def test_decode_preview_endpoint_unterminated_token_yields_no_values(client: TestClient) -> None:
++    r = client.post("/api/preview/decode", json={"source": '"'})
++    assert r.status_code == status.HTTP_200_OK
++    assert r.json() == {"values": [], "values_count": 0}
++
++
++async def test_decode_preview_endpoint_does_not_expose_database_content(
++    db: AsyncSession, client: TestClient
++) -> None:
++    await create_jane_user(db)
++    db.add(
++        Event(
++            event_type="account_created",
++            payload={"email": "jane.doe@readwell.io", "note": "s3cr3t-event-payload"},
++            origin="https://events.test/origin",
++            created_at=datetime.now(),
++        )
++    )
++    await db.commit()
++    await db.close()
++
++    secrets = (
++        "jane.doe@readwell.io",
++        "Jane Bio",
++        "Jane Doe",
++        "s3cr3t-event-payload",
++        "account_created",
++    )
++    # Crafted snippets that used to make the decoder swallow data
++    # appended after the snippet: an unterminated token, a truncated
++    # escape and a truncated surrogate pair.
++    for source in ('"', '"\\', '{"a": "\\u', '["\\ud83d', '{"k": "v'):
++        r = client.post("/api/preview/decode", json={"source": source})
++        assert r.status_code == status.HTTP_200_OK
++        values = [item["value"] for item in r.json()["values"]]
++        for secret in secrets:
++            assert all(secret not in value for value in values)
++
++
+ def test_decode_preview_util_escapes() -> None:
+     raw = b'{"a": "line\\nbreak \\"quoted\\" back\\\\slash"}'
+     values = decode_preview(raw)
+@@ -67,6 +111,21 @@ def test_decode_preview_util_empty_input() -> None:
+     assert decode_preview(b"[1, 2, 3]") == []
+ 
+ 
++def test_decode_preview_util_limit_keeps_tokens_inside_vouched_region() -> None:
++    # A token that is not fully contained in the first `limit` bytes is
++    # never collected, so nothing past the vouched region is decoded.
++    assert decode_preview(b'"' + b"secret", limit=1) == []
++    assert decode_preview(b'"unterminated', limit=len(b'"unterminated')) == []
++    # Without a limit the whole buffer is vouched for.
++    assert decode_preview(b'"unterminated') == [{"value": "unterminated", "position": 0}]
++
++
++def test_decode_preview_util_truncated_escape_does_not_read_past_token() -> None:
++    raw = b'["\\u"]secret'
++    values = decode_preview(raw, limit=len(b'["\\u"]'))
++    assert [item["value"] for item in values] == ["?"]
++
++
+ def test_tokenize_string_plain() -> None:
+     raw = b'"hello"'
+     result = tokenize_string(raw, 0)
+@@ -80,6 +139,13 @@ def test_tokenize_string_no_string() -> None:
+     assert tokenize_string(b"123", 0) is None
+ 
+ 
++def test_tokenize_string_respects_limit() -> None:
++    raw = b'"abc" "def"'
++    assert tokenize_string(raw, 0, limit=5) == (b"abc", 5)
++    # The closing quote lies outside the vouched region: no token.
++    assert tokenize_string(raw, 6, limit=7) is None
++
++
+ def test_decode_string_token_with_callback() -> None:
+     collected: list[bytes] = []
+     out = decode_string_token(b'"abc"', 0, 5, on_value=lambda v: collected.append(v) or b"")
+@@ -92,6 +158,13 @@ def test_decode_string_token_without_callback() -> None:
+     assert isinstance(out, bytes)
+ 
+ 
++def test_decode_string_token_truncated_escape_stays_inside_token() -> None:
++    # A \u escape truncated by the end of the token must not consume the
++    # bytes that follow the token.
++    assert decode_string_token(b'["\\u"]secret', 2, 2) == b"?"
++    assert decode_string_token(b'["\\"]secret', 2, 2) == b'"'
++
++
+ def test_hex_to_digit() -> None:
+     assert hex_to_digit(b"0") == 0
+     assert hex_to_digit(b"a") == 10
+@@ -104,4 +177,4 @@ def test_utf32_to_utf8_ascii() -> None:
+ 
+ def test_utf32_to_utf8_multibyte() -> None:
+     assert utf32_to_utf8(0x00E9) == "é".encode("utf-8")
+-    assert utf32_to_utf8(0x1F600) == "\U0001f600".encode("utf-8")
+\ No newline at end of file
++    assert utf32_to_utf8(0x1F600) == "\U0001f600".encode("utf-8")
+diff --git a/tests/conftest.py b/tests/conftest.py
+index ca103da..be9249f 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -8,6 +8,7 @@ from sqlalchemy import delete
+ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+ 
+ from app.models.comment import Comment
++from app.models.event import Event
+ from app.models.tag import Tag
+ 
+ os.environ["PYTHON_ENVIRONNEMENT"] = "testing"
+@@ -36,6 +37,7 @@ async def db() -> AsyncGenerator:
+     async with TestingSessionLocal() as db:
+         yield db
+ 
++        await db.execute(delete(Event))
+         await db.execute(delete(Tag))
+         await db.execute(delete(Comment))
+         await db.execute(delete(Article))

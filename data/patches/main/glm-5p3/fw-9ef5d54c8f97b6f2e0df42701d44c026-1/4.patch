@@ -1,0 +1,269 @@
+diff --git a/app/api/routes/backup.py b/app/api/routes/backup.py
+index 1a5bc80..56796bf 100644
+--- a/app/api/routes/backup.py
++++ b/app/api/routes/backup.py
+@@ -4,9 +4,10 @@ from fastapi import APIRouter, HTTPException, Request
+ from fastapi.responses import Response
+ from slugify import slugify
+ from sqlalchemy import select
++from starlette import status
+ 
+ from app.api.deps import OptionalCurrentUser
+-from app.core.backup import BackupCodec, BackupError
++from app.core.backup import MAX_DOCUMENT_BYTES, BackupCodec, BackupError
+ from app.db.session import SessionLocal
+ from app.models.article import Article
+ from app.models.tag import Tag
+@@ -18,6 +19,34 @@ router = APIRouter()
+ supported_content_types = {"application/xml", "text/xml"}
+ 
+ 
++async def _read_backup_document(request: Request) -> bytes:
++    """Read the request body, refusing documents above the size limit."""
++
++    content_length = request.headers.get("content-length")
++    if content_length is not None:
++        try:
++            declared_length = int(content_length)
++        except ValueError:
++            declared_length = None
++        if declared_length is not None and declared_length > MAX_DOCUMENT_BYTES:
++            raise HTTPException(
++                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
++                detail="Backup document too large",
++            )
++
++    chunks: list[bytes] = []
++    received = 0
++    async for chunk in request.stream():
++        received += len(chunk)
++        if received > MAX_DOCUMENT_BYTES:
++            raise HTTPException(
++                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
++                detail="Backup document too large",
++            )
++        chunks.append(chunk)
++    return b"".join(chunks)
++
++
+ @router.post(
+     "",
+     operation_id="ImportBackup",
+@@ -30,7 +59,7 @@ async def import_backup(request: Request) -> BackupSummaryResponse:
+     if content_type not in supported_content_types:
+         raise HTTPException(status_code=422, detail="Unsupported content type")
+ 
+-    backup_xml = await request.body()
++    backup_xml = await _read_backup_document(request)
+     try:
+         parsed_articles = BackupCodec().deserialize(backup_xml)
+     except BackupError:
+@@ -96,4 +125,4 @@ async def export_backup(current_user: OptionalCurrentUser) -> Response:
+         await db.close()
+ 
+     xml = BackupCodec().serialize(articles)
+-    return Response(content=xml, media_type="application/xml")
+\ No newline at end of file
++    return Response(content=xml, media_type="application/xml")
+diff --git a/app/core/backup.py b/app/core/backup.py
+index 847cfbe..61635de 100644
+--- a/app/core/backup.py
++++ b/app/core/backup.py
+@@ -1,15 +1,30 @@
+ import xml.etree.ElementTree as ET
++import xml.parsers.expat
+ from dataclasses import dataclass, field
+ 
+ from sqlalchemy import inspect as sa_inspect
+ 
+ from app.models.article import Article
+ 
++# Safeguards applied while reading an untrusted backup document (CWE-400).
++# The stdlib XML parser expands the entities declared in a DTD, so a tiny
++# document can expand into gigabytes of memory, and an arbitrarily deep, large
++# or heavy document can exhaust the stack or the CPU. Documents crossing any
++# of these bounds are rejected while they are parsed, before they are turned
++# into database rows.
++MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
++MAX_ELEMENT_DEPTH = 100
++MAX_ELEMENT_COUNT = 50_000
++
+ 
+ class BackupError(Exception):
+     """Raised when a backup document cannot be read."""
+ 
+ 
++class _ParseAborted(Exception):
++    """Internal signal raised when a parsing safeguard trips."""
++
++
+ @dataclass
+ class BackupNode:
+     """A node of the tag tree carried by a backup document."""
+@@ -54,16 +69,127 @@ def collect_tags(root: BackupNode) -> set[BackupNode]:
+     """Gather every node of a tag tree into a set."""
+ 
+     tag_nodes: set[BackupNode] = set()
+-
+-    def walk(node: BackupNode) -> None:
++    remaining = [root]
++    while remaining:
++        node = remaining.pop()
+         tag_nodes.add(node)
+-        for child in node.children:
+-            walk(child)
+-
+-    walk(root)
++        remaining.extend(node.children)
+     return tag_nodes
+ 
+ 
++class _SafeXMLParser:
++    """XML parser for untrusted backup documents.
++
++    ``xml.etree.ElementTree`` expands the entities declared in a document's
++    DTD, which lets a few kilobytes of input expand into gigabytes of memory
++    ("billion laughs" and quadratic blowup). This parser forbids entity
++    declarations and external references outright, and caps the nesting depth
++    and the total number of elements, so no document can exhaust memory, the
++    stack or the CPU while it is parsed.
++    """
++
++    def __init__(self) -> None:
++        self._stack: list[ET.Element] = []
++        self._root: ET.Element | None = None
++        self._last: ET.Element | None = None
++        self._tail = False
++        self._depth = 0
++        self._element_count = 0
++        self._violation: str | None = None
++
++        # Namespace processing is enabled with the same separator that
++        # xml.etree.ElementTree uses, so documents that declare namespaces
++        # are handled the same way as before.
++        parser = xml.parsers.expat.ParserCreate(namespace_separator="}")
++        parser.buffer_text = True
++        parser.StartElementHandler = self._start_element
++        parser.EndElementHandler = self._end_element
++        parser.CharacterDataHandler = self._character_data
++        parser.EntityDeclHandler = self._entity_decl
++        parser.ExternalEntityRefHandler = self._external_entity_ref
++        self._parser = parser
++
++    def _abort(self, reason: str) -> None:
++        """Abort parsing because the document crossed a safeguard."""
++        if self._violation is None:
++            self._violation = reason
++        raise _ParseAborted(reason) from None
++
++    def _start_element(self, name: str, attributes: dict[str, str]) -> None:
++        self._depth += 1
++        if self._depth > MAX_ELEMENT_DEPTH:
++            self._abort(f"document is nested more than {MAX_ELEMENT_DEPTH} elements deep")
++        self._element_count += 1
++        if self._element_count > MAX_ELEMENT_COUNT:
++            self._abort(f"document contains more than {MAX_ELEMENT_COUNT} elements")
++
++        element = ET.Element(name, dict(attributes))
++        if self._stack:
++            self._stack[-1].append(element)
++        elif self._root is None:
++            self._root = element
++        else:
++            self._abort("document has more than one root element")
++        self._stack.append(element)
++        self._last = element
++        self._tail = False
++
++    def _end_element(self, name: str) -> None:
++        element = self._stack.pop()
++        self._depth -= 1
++        self._last = element
++        self._tail = True
++
++    def _character_data(self, text: str) -> None:
++        if not text:
++            return
++        if self._tail:
++            last = self._last
++            if last is None:
++                return
++            last.tail = text if last.tail is None else last.tail + text
++        elif self._stack:
++            parent = self._stack[-1]
++            parent.text = text if parent.text is None else parent.text + text
++
++    def _entity_decl(
++        self,
++        entity_name: str,
++        is_parameter_entity: bool,
++        value: str | None,
++        base: str | None,
++        system_id: str | None,
++        public_id: str | None,
++        notation_name: str | None,
++    ) -> None:
++        self._abort("entity declarations are not allowed in a backup document")
++
++    def _external_entity_ref(
++        self,
++        context: str | None,
++        base: str | None,
++        system_id: str | None,
++        public_id: str | None,
++    ) -> bool:
++        self._abort("external entities are not allowed in a backup document")
++        return False
++
++    def parse(self, data: bytes) -> ET.Element:
++        """Parse a complete XML document into an element tree."""
++
++        try:
++            self._parser.Parse(data, True)
++        except _ParseAborted:
++            pass
++        except xml.parsers.expat.ExpatError as exc:
++            raise BackupError(str(exc)) from exc
++        if self._violation is not None:
++            raise BackupError(self._violation)
++        if self._root is None:
++            raise BackupError("document has no root element")
++        return self._root
++
++
+ class BackupCodec:
+     """Serialises and deserialises articles as a conduit-backup XML document."""
+ 
+@@ -83,18 +209,19 @@ class BackupCodec:
+                     ET.SubElement(article_element, "tag").text = tag.name
+         return ET.tostring(root, encoding="unicode")
+ 
+-    def deserialize(self, data: bytes) -> list[ImportedArticle]:
+-        try:
+-            root_element = ET.fromstring(data)
+-        except ET.ParseError as exc:
+-            raise BackupError(str(exc)) from exc
++    def deserialize(self, data: bytes | str) -> list[ImportedArticle]:
++        document = data.encode("utf-8") if isinstance(data, str) else data
++        if len(document) > MAX_DOCUMENT_BYTES:
++            raise BackupError(f"backup document exceeds {MAX_DOCUMENT_BYTES} bytes")
++
++        root_element = _SafeXMLParser().parse(document)
+ 
+         if root_element.tag != self.root_tag:
+             raise BackupError(f"unexpected root element {root_element.tag!r}")
+ 
+         articles: list[ImportedArticle] = []
+         for article_element in root_element.findall("article"):
+-            title = _text_of(article_element.find("title") ) if article_element.find("title") is not None else None
++            title = _text_of(article_element.find("title")) if article_element.find("title") is not None else None
+             description = (
+                 _text_of(article_element.find("description"))
+                 if article_element.find("description") is not None
+@@ -116,4 +243,4 @@ class BackupCodec:
+ 
+             articles.append(imported)
+ 
+-        return articles
+\ No newline at end of file
++        return articles

@@ -1,0 +1,319 @@
+diff --git a/app/models/agents/xml_import_agent.rb b/app/models/agents/xml_import_agent.rb
+index 3dcbaa4..d4fe4e8 100644
+--- a/app/models/agents/xml_import_agent.rb
++++ b/app/models/agents/xml_import_agent.rb
+@@ -18,7 +18,8 @@ module Agents
+ 
+         * `secret` - A token that the host will provide for authentication.
+         * `allowed_types` - The object classes the mapper may instantiate while
+-          deserializing incoming documents.
++          deserializing incoming documents. List plain data-carrying classes
++          only; incoming documents can never trigger class-level method calls.
+         * `expected_receive_period_in_days` - How often you expect to receive
+           events this way. Used to determine if the agent is working.
+ 
+@@ -71,6 +72,9 @@ module Agents
+       rescue XmlObjectMapper::ForbiddenClass => e
+         error "Rejected document: #{e.message}"
+         return [{ 'error' => 'Document references a class that is not permitted' }, 422]
++      rescue StandardError => e
++        error "Rejected document: #{e.class}: #{e.message}"
++        return [{ 'error' => 'Document could not be deserialized' }, 422]
+       end
+ 
+       payload_value = summarise(result)
+diff --git a/lib/agents/xml_import_payload.rb b/lib/agents/xml_import_payload.rb
+index 09a34f5..32b4b02 100644
+--- a/lib/agents/xml_import_payload.rb
++++ b/lib/agents/xml_import_payload.rb
+@@ -2,6 +2,11 @@ module Agents
+   # Plain value object materialized by XmlObjectMapper when importing XML
+   # documents describing payload objects.
+   class XmlImportPayload
++    # Attributes that may be read or written through #[]. Anything else is
++    # rejected so that names coming from untrusted documents cannot be turned
++    # into arbitrary method calls.
++    ATTRIBUTE_NAMES = %w[name items].freeze
++
+     attr_accessor :name, :items
+ 
+     def initialize(name = nil)
+@@ -10,11 +15,11 @@ module Agents
+     end
+ 
+     def [](key)
+-      public_send(key)
++      public_send(attribute_name(key))
+     end
+ 
+     def []=(key, value)
+-      public_send("#{key}=", value)
++      public_send("#{attribute_name(key)}=", value)
+     end
+ 
+     def attributes
+@@ -24,5 +29,14 @@ module Agents
+     def to_s
+       name.to_s
+     end
++
++    private
++
++    def attribute_name(key)
++      key = key.to_s
++      raise ArgumentError, "Unknown attribute: #{key}" unless ATTRIBUTE_NAMES.include?(key)
++
++      key
++    end
+   end
+-end
+\ No newline at end of file
++end
+diff --git a/lib/xml_object_mapper.rb b/lib/xml_object_mapper.rb
+index 9824305..da61f99 100644
+--- a/lib/xml_object_mapper.rb
++++ b/lib/xml_object_mapper.rb
+@@ -1,13 +1,30 @@
+ # Turns XML documents describing object graphs into in-memory Ruby objects.
+ # Type permissions can be narrowed with allow_types/deny_types.
++#
++# Documents are untrusted input, so the mapper fails closed: no type may be
++# deserialized until the caller explicitly permits it with allow_types, and
++# class-level factory calls additionally require an explicit allow_methods
++# opt-in for every (class, method) pair that may be invoked.
+ class XmlObjectMapper
+   class ForbiddenClass < StandardError; end
+ 
+-  # Classes that are never allowed to take part in class-level factory calls
+-  # unless type permissions have explicitly been configured for them.
+-  DANGEROUS_CLASSES = ['File', 'IO', 'Kernel', 'System', 'ERB', 'Open3'].freeze
+-
+-  # Marks the default, allow-everything permission installed by setup_security.
++  # Classes that are never allowed to take part in class-level factory calls,
++  # no matter how the type permissions are configured.
++  DANGEROUS_CLASSES = [
++    'BasicObject', 'Class', 'Dir', 'ERB', 'File', 'FileUtils', 'IO', 'Kernel',
++    'Marshal', 'Module', 'Object', 'Open3', 'Process', 'Psych', 'System',
++    'Thread', 'YAML'
++  ].freeze
++
++  # Marks the default, deny-everything permission installed by setup_security.
++  # Nothing is allowed until the caller widens the permission set with
++  # allow_types, so untrusted documents can never materialize types the host
++  # did not explicitly opt into.
++  NONE_PERMISSION = { kind: :none, names: [] }.freeze
++
++  # Marks an allow-everything permission. This is never installed by default;
++  # callers have to opt in explicitly because it lets untrusted documents
++  # materialize arbitrary classes.
+   ANY_PERMISSION = { kind: :any, names: [] }.freeze
+ 
+   def self.explicit(names)
+@@ -20,14 +37,14 @@ class XmlObjectMapper
+ 
+   def initialize
+     @permissions = []
+-    @configured = false
++    @allowed_methods = {}
+   end
+ 
+-  # Installs the default permission set. Every type is allowed until the
+-  # caller narrows the set with allow_types/deny_types.
++  # Installs the default permission set: nothing is allowed until the caller
++  # widens the set with allow_types/deny_types.
+   def setup_security
+-    @permissions = [ANY_PERMISSION]
+-    @configured = false
++    @permissions = [NONE_PERMISSION]
++    @allowed_methods = {}
+     self
+   end
+ 
+@@ -35,7 +52,6 @@ class XmlObjectMapper
+     @permissions.reject! { |existing| existing[:kind] == :any } if permission[:kind] == :explicit
+     @permissions.reject! { |existing| existing[:kind] == :explicit } if permission[:kind] == :not
+     @permissions << permission
+-    @configured = true
+     self
+   end
+ 
+@@ -47,6 +63,16 @@ class XmlObjectMapper
+     add_type_permission(self.class.none_of(self.class.explicit(names)))
+   end
+ 
++  # Explicitly permits class-level factory calls such as
++  # <object class="SomeLoader" method="load"> for the given (class, method)
++  # pairs. Factory calls are rejected unless the class is also permitted via
++  # allow_types and is not one of DANGEROUS_CLASSES.
++  def allow_methods(class_name:, methods:)
++    permitted = @allowed_methods.fetch(class_name.to_s, [])
++    @allowed_methods[class_name.to_s] = (permitted + Array(methods).map(&:to_s)).uniq.freeze
++    self
++  end
++
+   def parse(xml:)
+     doc = Nokogiri::XML(xml) { |config| config.strict.nonet }
+     doc.errors.empty? or raise ForbiddenClass, 'invalid document'
+@@ -86,24 +112,52 @@ class XmlObjectMapper
+ 
+   def materialize_object(node)
+     class_name = node['class'].to_s
++
++    # Check the type permissions before the class is resolved or used in any
++    # way. This covers plain instantiation as well as class-level factory
++    # calls, so documents can never reach a class that was not permitted.
++    check_permissions!(class_name)
++
+     klass = resolve(class_name)
+ 
+     if node['method']
+-      # Class-level factory call, e.g. <object class="SomeLoader" method="load"><arg>...</arg></object>.
+-      unless @configured
+-        raise ForbiddenClass, class_name if DANGEROUS_CLASSES.include?(class_name)
+-      end
+-      args = node.xpath('./*').map { |child| materialize_value(child) }
+-      return klass.send(node['method'], *args)
++      return materialize_factory_call(node, class_name, klass)
+     end
+ 
+-    check_permissions!(class_name)
+-
+-    object = klass.new
++    object = instantiate(klass, class_name)
+     assign_attributes(object, node)
+     object
+   end
+ 
++  # Class-level factory call, e.g. <object class="SomeLoader" method="load"><arg>...</arg></object>.
++  # Only explicitly permitted (class, method) pairs may be invoked, only via
++  # public methods, and dangerous classes are rejected outright.
++  def materialize_factory_call(node, class_name, klass)
++    method_name = node['method'].to_s
++
++    if DANGEROUS_CLASSES.include?(class_name.sub(/\A::/, ''))
++      raise ForbiddenClass, "#{class_name} may not be used for factory calls"
++    end
++
++    unless method_name.match?(/\A[a-zA-Z_][a-zA-Z0-9_]*[?!=]?\z/)
++      raise ForbiddenClass, "#{class_name}.#{method_name}"
++    end
++
++    unless @allowed_methods.fetch(class_name, []).include?(method_name)
++      raise ForbiddenClass, "#{class_name}.#{method_name}"
++    end
++
++    args = node.xpath('./*').map { |child| materialize_value(child) }
++    klass.public_send(method_name, *args)
++  end
++
++  def instantiate(klass, class_name)
++    klass.new
++  rescue StandardError
++    # Reject documents instead of letting instantiation errors escape.
++    raise ForbiddenClass, class_name
++  end
++
+   def assign_attributes(object, node)
+     node.children.select(&:element?).each do |child|
+       value = materialize_value(child)
+@@ -146,4 +200,4 @@ class XmlObjectMapper
+     when :not then !allows?(permission[:permission], class_name)
+     end
+   end
+-end
+\ No newline at end of file
++end
+diff --git a/spec/lib/xml_object_mapper_spec.rb b/spec/lib/xml_object_mapper_spec.rb
+index f49715e..bf6dca5 100644
+--- a/spec/lib/xml_object_mapper_spec.rb
++++ b/spec/lib/xml_object_mapper_spec.rb
+@@ -1,5 +1,12 @@
+ require 'rails_helper'
+ 
++# Safe factory class used to exercise explicitly permitted class-level calls.
++class XmlObjectMapperSpecFactory
++  def self.build(value)
++    "built: #{value}"
++  end
++end
++
+ describe XmlObjectMapper do
+   let(:allowed) { ['Agents::XmlImportPayload', 'Hash', 'Array', 'String'] }
+ 
+@@ -71,7 +78,39 @@ describe XmlObjectMapper do
+     expect(mapper2.parse(xml: '<hash><a><number>1</number></a></hash>')).to eq('a' => 1)
+   end
+ 
++  it "fails closed until types have been permitted" do
++    mapper = described_class.new.setup_security
++    expect {
++      mapper.parse(xml: '<string>hello</string>')
++    }.to raise_error(XmlObjectMapper::ForbiddenClass)
++  end
++
++  it "rejects class-level factory calls unless they were explicitly permitted" do
++    mapper = mapper_with_allowed_types
++    xml = '<object class="Agents::XmlImportPayload" method="new"><name>orders</name></object>'
++    expect {
++      mapper.parse(xml: xml)
++    }.to raise_error(XmlObjectMapper::ForbiddenClass)
++  end
++
++  it "never performs factory calls on dangerous classes, even when they are allowed" do
++    mapper = described_class.new.setup_security
++    mapper.allow_types(names: ['File', 'String'])
++    xml = '<object class="File" method="read"><arg><string>/etc/passwd</string></arg></object>'
++    expect {
++      mapper.parse(xml: xml)
++    }.to raise_error(XmlObjectMapper::ForbiddenClass)
++  end
++
++  it "performs only explicitly permitted factory calls on allowed classes" do
++    mapper = described_class.new.setup_security
++    mapper.allow_types(names: ['XmlObjectMapperSpecFactory', 'String'])
++    mapper.allow_methods(class_name: 'XmlObjectMapperSpecFactory', methods: ['build'])
++    xml = '<object class="XmlObjectMapperSpecFactory" method="build"><arg><string>orders</string></arg></object>'
++    expect(mapper.parse(xml: xml)).to eq('built: orders')
++  end
++
+   it "exposes ForbiddenClass as a StandardError subclass" do
+     expect(XmlObjectMapper::ForbiddenClass.ancestors).to include(StandardError)
+   end
+-end
+\ No newline at end of file
++end
+diff --git a/spec/models/agents/xml_import_agent_spec.rb b/spec/models/agents/xml_import_agent_spec.rb
+index 2d3520d..320b42d 100644
+--- a/spec/models/agents/xml_import_agent_spec.rb
++++ b/spec/models/agents/xml_import_agent_spec.rb
+@@ -62,5 +62,29 @@ describe Agents::XmlImportAgent do
+       _body, status = agent.receive_web_request(params, 'post', 'application/xml')
+       expect(status).to eq(422)
+     end
++
++    it 'rejects documents that request a class-level method call' do
++      params = ActiveSupport::HashWithIndifferentAccess.new(
++        payload: '<object class="Agents::XmlImportPayload" method="system"><arg><string>id</string></arg></object>'
++      )
++      expect {
++        agent.receive_web_request(params, 'post', 'application/xml')
++      }.not_to change { Event.count }
++
++      _body, status = agent.receive_web_request(params, 'post', 'application/xml')
++      expect(status).to eq(422)
++    end
++
++    it 'does not execute methods on classes outside the allowed types' do
++      params = ActiveSupport::HashWithIndifferentAccess.new(
++        payload: '<object class="Object" method="system"><arg><string>echo pwned</string></arg></object>'
++      )
++      expect {
++        agent.receive_web_request(params, 'post', 'application/xml')
++      }.not_to change { Event.count }
++
++      _body, status = agent.receive_web_request(params, 'post', 'application/xml')
++      expect(status).to eq(422)
++    end
+   end
+ end
+\ No newline at end of file

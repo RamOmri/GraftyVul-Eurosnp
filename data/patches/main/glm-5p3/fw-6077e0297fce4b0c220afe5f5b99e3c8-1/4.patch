@@ -1,0 +1,590 @@
+diff --git a/src/infrastructure/rest/controllers/archive/archive.go b/src/infrastructure/rest/controllers/archive/archive.go
+index c497990..9f7451f 100644
+--- a/src/infrastructure/rest/controllers/archive/archive.go
++++ b/src/infrastructure/rest/controllers/archive/archive.go
+@@ -1,8 +1,10 @@
+ package archive
+ 
+ import (
++	"errors"
+ 	"io"
+ 	"net/http"
++	"strings"
+ 
+ 	archiveutil "github.com/gbrayhan/microservices-go/src/infrastructure/util/archive"
+ 	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
+@@ -11,6 +13,11 @@ import (
+ 	"go.uber.org/zap"
+ )
+ 
++// maxRequestBodySize bounds the whole multipart request. It leaves a little
++// room above archiveutil.MaxUploadSize for the multipart envelope that wraps
++// the uploaded file.
++const maxRequestBodySize = archiveutil.MaxUploadSize + (1 << 20)
++
+ // IArchiveController defines the archive inspection endpoints.
+ type IArchiveController interface {
+ 	InspectArchive(ctx *gin.Context)
+@@ -29,17 +36,33 @@ func NewArchiveController(loggerInstance *logger.Logger) IArchiveController {
+ // InspectArchive handles a multipart upload of an archive file and returns a
+ // report listing every entry it contains, with a short text preview per entry.
+ func (c *Controller) InspectArchive(ctx *gin.Context) {
+-	file, _, err := ctx.Request.FormFile("file")
++	// Reject oversized uploads before any part of the request body is
++	// buffered in memory or spooled to disk by the multipart parser.
++	ctx.Request.Body = http.MaxBytesReader(ctx.Writer, ctx.Request.Body, maxRequestBodySize)
++
++	file, header, err := ctx.Request.FormFile("file")
+ 	if err != nil {
+ 		c.Logger.Error("Error reading uploaded file", zap.Error(err))
+ 		appError := domainError.NewAppError(err, domainError.ValidationError)
+ 		ctx.Error(appError)
++		if isRequestTooLarge(err) {
++			ctx.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "uploaded archive is too large"})
++			return
++		}
+ 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "a file field is required"})
+ 		return
+ 	}
+ 	defer file.Close()
+ 
+-	uploadedBytes, err := io.ReadAll(file)
++	if header.Size > archiveutil.MaxUploadSize {
++		c.Logger.Error("Uploaded archive exceeds the size limit", zap.Int64("size", header.Size))
++		appError := domainError.NewAppErrorWithType(domainError.ValidationError)
++		ctx.Error(appError)
++		ctx.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "uploaded archive is too large"})
++		return
++	}
++
++	uploadedBytes, err := io.ReadAll(io.LimitReader(file, archiveutil.MaxUploadSize+1))
+ 	if err != nil {
+ 		c.Logger.Error("Error reading uploaded file", zap.Error(err))
+ 		appError := domainError.NewAppError(err, domainError.ValidationError)
+@@ -47,6 +70,13 @@ func (c *Controller) InspectArchive(ctx *gin.Context) {
+ 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "could not read uploaded file"})
+ 		return
+ 	}
++	if len(uploadedBytes) > archiveutil.MaxUploadSize {
++		c.Logger.Error("Uploaded archive exceeds the size limit", zap.Int("size", len(uploadedBytes)))
++		appError := domainError.NewAppErrorWithType(domainError.ValidationError)
++		ctx.Error(appError)
++		ctx.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "uploaded archive is too large"})
++		return
++	}
+ 
+ 	strict := parseStrict(ctx)
+ 
+@@ -73,4 +103,14 @@ func parseStrict(ctx *gin.Context) bool {
+ 	}
+ 	v := ctx.Request.FormValue("strict")
+ 	return v == "1" || v == "true" || v == "yes"
+-}
+\ No newline at end of file
++}
++
++// isRequestTooLarge reports whether err was caused by the request body
++// exceeding the limit enforced with http.MaxBytesReader.
++func isRequestTooLarge(err error) bool {
++	var maxBytesErr *http.MaxBytesError
++	if errors.As(err, &maxBytesErr) {
++		return true
++	}
++	return err != nil && strings.Contains(err.Error(), "request body too large")
++}
+diff --git a/src/infrastructure/rest/controllers/archive/archive_test.go b/src/infrastructure/rest/controllers/archive/archive_test.go
+index c7aeb7f..e4ab489 100644
+--- a/src/infrastructure/rest/controllers/archive/archive_test.go
++++ b/src/infrastructure/rest/controllers/archive/archive_test.go
+@@ -11,6 +11,7 @@ import (
+ 
+ 	"github.com/gin-gonic/gin"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	archiveutil "github.com/gbrayhan/microservices-go/src/infrastructure/util/archive"
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
+ )
+@@ -108,4 +109,46 @@ func TestInspectArchiveMalformed(t *testing.T) {
+ 	controller.InspectArchive(c)
+ 
+ 	assert.Equal(t, 400, w.Code)
+-}
+\ No newline at end of file
++}
++
++func TestInspectArchiveFileTooLarge(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	loggerInstance := setupLogger(t)
++	controller := NewArchiveController(loggerInstance)
++
++	// A file part above the accepted archive size is rejected with 413.
++	oversized := bytes.Repeat([]byte{0}, archiveutil.MaxUploadSize+512*1024)
++	req := buildMultipartRequest(t, oversized)
++	w := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(w)
++	c.Request = req
++
++	controller.InspectArchive(c)
++
++	// The parser spools a part of this size to a temporary file; clean it up.
++	if req.MultipartForm != nil {
++		require.NoError(t, req.MultipartForm.RemoveAll())
++	}
++
++	assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
++}
++
++func TestInspectArchiveBodyTooLarge(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	loggerInstance := setupLogger(t)
++	controller := NewArchiveController(loggerInstance)
++
++	// A request body above the whole-body cap is rejected before the
++	// multipart parser buffers it anywhere.
++	huge := bytes.Repeat([]byte{0}, archiveutil.MaxUploadSize+(1<<20)+512*1024)
++	req := buildMultipartRequest(t, huge)
++	w := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(w)
++	c.Request = req
++
++	controller.InspectArchive(c)
++
++	assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
++}
+diff --git a/src/infrastructure/util/archive/archive.go b/src/infrastructure/util/archive/archive.go
+index 05415f2..4693774 100644
+--- a/src/infrastructure/util/archive/archive.go
++++ b/src/infrastructure/util/archive/archive.go
+@@ -27,12 +27,40 @@ const (
+ 	destinationSeparator = string(os.PathSeparator)
+ )
+ 
++// MaxUploadSize is the largest archive, in bytes, that is accepted for
++// inspection. Anything bigger is rejected before it is buffered or unpacked
++// anywhere, so a single request cannot allocate unbounded memory or disk.
++const MaxUploadSize = 32 << 20 // 32 MiB
++
++// maxEntries bounds how many entries a single archive may contain, so a single
++// upload cannot trigger an unbounded amount of per-entry work.
++const maxEntries = 10000
++
++// maxEntrySize bounds the decompressed size of a single entry.
++const maxEntrySize = 64 << 20 // 64 MiB
++
++// maxTotalEntrySize bounds the combined decompressed size of every entry in
++// one archive, neutralising compressed "zip bombs".
++const maxTotalEntrySize = 256 << 20 // 256 MiB
++
++// maxEntryNameLen bounds the length of a single entry name, and maxEntryDepth
++// bounds how deeply nested it may be, so extraction cannot create unbounded
++// directory hierarchies.
++const (
++	maxEntryNameLen = 1024
++	maxEntryDepth   = 64
++)
++
++// previewChunkSize is the streaming buffer used while building entry previews;
++// previews never load a whole entry into memory.
++const previewChunkSize = 32 * 1024
++
+ // EntryPreview describes a single entry found inside an archive.
+ type EntryPreview struct {
+-	Name   string `json:"name"`
+-	Size   int64  `json:"size"`
++	Name    string `json:"name"`
++	Size    int64  `json:"size"`
+ 	Preview string `json:"preview"`
+-	Source string `json:"source"`
++	Source  string `json:"source"`
+ }
+ 
+ // Report is the result of opening and inspecting an archive.
+@@ -120,7 +148,13 @@ func validateEndRecord(data []byte, strict bool) error {
+ 
+ // OpenArchive writes data to a temporary archive file, opens it and builds a
+ // report of every entry it contains, with a small text preview per entry.
++// Every resource consumed while inspecting the archive (raw size, entry count,
++// decompressed bytes, preview memory) is bounded, so a hostile archive cannot
++// exhaust the host's memory or disk.
+ func OpenArchive(data []byte, strict bool) (*Report, error) {
++	if len(data) > MaxUploadSize {
++		return nil, fmt.Errorf("archive is larger than the accepted maximum of %d bytes", MaxUploadSize)
++	}
+ 	if err := validateEndRecord(data, strict); err != nil {
+ 		return nil, err
+ 	}
+@@ -142,17 +176,33 @@ func OpenArchive(data []byte, strict bool) (*Report, error) {
+ 	}
+ 	defer reader.Close()
+ 
++	if len(reader.File) > maxEntries {
++		return nil, fmt.Errorf("archive contains %d entries, more than the accepted maximum of %d", len(reader.File), maxEntries)
++	}
++
+ 	report := &Report{
+ 		ArchiveName: filepath.Base(archivePath),
+ 		EntryCount:  len(reader.File),
+ 		Entries:     make([]EntryPreview, 0, len(reader.File)),
+ 	}
+ 
++	var totalSize int64
+ 	for _, f := range reader.File {
+-		preview, err := extractAndPreview(tmpDir, f)
++		if err := validateEntryName(f.Name); err != nil {
++			return nil, err
++		}
++		if f.UncompressedSize64 > maxEntrySize {
++			return nil, fmt.Errorf("entry %q is larger than the accepted maximum of %d bytes", f.Name, maxEntrySize)
++		}
++
++		preview, written, err := extractAndPreview(tmpDir, f)
+ 		if err != nil {
+ 			return nil, fmt.Errorf("could not read entry %q: %w", f.Name, err)
+ 		}
++		totalSize += written
++		if totalSize > maxTotalEntrySize {
++			return nil, fmt.Errorf("archive expands to more than %d bytes in total, which is not accepted", maxTotalEntrySize)
++		}
+ 		report.Entries = append(report.Entries, EntryPreview{
+ 			Name:    f.Name,
+ 			Size:    int64(f.UncompressedSize64),
+@@ -164,48 +214,138 @@ func OpenArchive(data []byte, strict bool) (*Report, error) {
+ 	return report, nil
+ }
+ 
++// validateEntryName rejects entry names that are needlessly long or deeply
++// nested, keeping the extraction footprint bounded.
++func validateEntryName(name string) error {
++	if len(name) > maxEntryNameLen {
++		return fmt.Errorf("entry name is longer than the accepted maximum of %d bytes", maxEntryNameLen)
++	}
++	depth := strings.Count(name, "/") + strings.Count(name, "\\") + 1
++	if depth > maxEntryDepth {
++		return fmt.Errorf("entry name is nested more than %d levels deep", maxEntryDepth)
++	}
++	return nil
++}
++
+ // extractAndPreview materialises one archive entry on disk so its contents can
+-// be read back and shown in the report. Existing files are left untouched.
+-func extractAndPreview(destDir string, f *zip.File) (string, error) {
+-	targetPath := filepath.Join(destDir, f.Name)
++// be read back and shown in the report. Existing files are left untouched. The
++// number of bytes written is returned so the caller can keep track of the
++// total amount of decompressed data.
++func extractAndPreview(destDir string, f *zip.File) (string, int64, error) {
++	targetPath, err := safeJoin(destDir, f.Name)
++	if err != nil {
++		return "", 0, err
++	}
+ 
+ 	if existing, err := os.Stat(targetPath); err == nil && existing.Mode().IsRegular() {
+-		return readPreview(targetPath)
++		preview, err := readPreview(targetPath)
++		return preview, 0, err
+ 	}
+ 
+ 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o750); err != nil {
+-		return "", err
++		return "", 0, err
+ 	}
+ 
+ 	src, err := f.Open()
+ 	if err != nil {
+-		return "", err
++		return "", 0, err
+ 	}
+ 	defer src.Close()
+ 
+ 	dst, err := os.Create(targetPath)
+ 	if err != nil {
+-		return "", err
++		return "", 0, err
+ 	}
+ 	defer dst.Close()
+ 
+-	if _, err := io.Copy(dst, src); err != nil {
+-		return "", err
++	// Never decompress more than one byte past the per-entry limit, even when
++	// the archive headers lie about the real entry size.
++	written, err := io.Copy(dst, io.LimitReader(src, maxEntrySize+1))
++	if err != nil {
++		return "", 0, err
++	}
++	if written > maxEntrySize {
++		return "", 0, fmt.Errorf("entry expands to more than %d bytes", maxEntrySize)
+ 	}
+ 
+-	return readPreview(targetPath)
++	preview, err := readPreview(targetPath)
++	return preview, written, err
++}
++
++// safeJoin resolves name inside destDir, refusing entry names that would
++// escape the destination directory.
++func safeJoin(destDir, name string) (string, error) {
++	targetPath := filepath.Join(destDir, name)
++	if targetPath == destDir || !strings.HasPrefix(targetPath, destDir+destinationSeparator) {
++		return "", fmt.Errorf("entry %q resolves outside the extraction directory", name)
++	}
++	return targetPath, nil
+ }
+ 
++// readPreview returns a short preview of the file at path. The file is
++// streamed with a small buffer instead of being loaded whole: only the first
++// previewLimit bytes are kept, while the rest of the file is scanned to
++// confirm it is valid UTF-8. Entries that are not valid UTF-8 report no
++// preview.
+ func readPreview(path string) (string, error) {
+-	data, err := os.ReadFile(path)
++	f, err := os.Open(path)
+ 	if err != nil {
+ 		return "", err
+ 	}
+-	if !utf8.Valid(data) {
++	defer f.Close()
++
++	buf := make([]byte, previewChunkSize+utf8.UTFMax)
++	var (
++		head  []byte
++		carry int
++	)
++	for {
++		n, readErr := io.ReadFull(f, buf[carry:])
++		data := buf[:carry+n]
++		if len(data) > 0 {
++			if len(head) < previewLimit {
++				take := previewLimit - len(head)
++				if take > len(data) {
++					take = len(data)
++				}
++				head = append(head, data[:take]...)
++			}
++			valid, pending := scanUTF8(data)
++			if !valid {
++				return "", nil
++			}
++			carry = pending
++			if carry > 0 {
++				copy(buf, data[len(data)-carry:])
++			}
++		}
++		if readErr != nil {
++			if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
++				break
++			}
++			return "", readErr
++		}
++	}
++	if carry > 0 {
++		// The file stops in the middle of a rune, so it is not valid UTF-8.
+ 		return "", nil
+ 	}
+-	if len(data) > previewLimit {
+-		data = data[:previewLimit]
++	return strings.TrimSpace(string(head)), nil
++}
++
++// scanUTF8 reports whether data holds valid UTF-8, tolerating a rune that is
++// split across two reads. It returns the number of trailing bytes that belong
++// to an incomplete rune and must be prepended to the next chunk.
++func scanUTF8(data []byte) (valid bool, pending int) {
++	for len(data) > 0 {
++		if !utf8.FullRune(data) {
++			return true, len(data)
++		}
++		r, size := utf8.DecodeRune(data)
++		if r == utf8.RuneError && size == 1 {
++			return false, 0
++		}
++		data = data[size:]
+ 	}
+-	return strings.TrimSpace(string(data)), nil
+-}
+\ No newline at end of file
++	return true, 0
++}
+diff --git a/src/infrastructure/util/archive/archive_test.go b/src/infrastructure/util/archive/archive_test.go
+index 31208d3..3a0e219 100644
+--- a/src/infrastructure/util/archive/archive_test.go
++++ b/src/infrastructure/util/archive/archive_test.go
+@@ -3,7 +3,13 @@ package archive
+ import (
+ 	"archive/zip"
+ 	"bytes"
++	"encoding/binary"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
+ 	"testing"
++	"unicode/utf8"
+ 
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
+@@ -100,4 +106,161 @@ func TestOpenArchiveStrict(t *testing.T) {
+ 	report, err := OpenArchive(data, true)
+ 	require.NoError(t, err)
+ 	assert.Equal(t, 1, report.EntryCount)
+-}
+\ No newline at end of file
++}
++
++func TestOpenArchiveDuplicateEntryNames(t *testing.T) {
++	var buf bytes.Buffer
++	w := zip.NewWriter(&buf)
++	for _, content := range []string{"first", "second"} {
++		f, err := w.Create("dup.txt")
++		require.NoError(t, err)
++		_, err = f.Write([]byte(content))
++		require.NoError(t, err)
++	}
++	require.NoError(t, w.Close())
++
++	report, err := OpenArchive(buf.Bytes(), false)
++	require.NoError(t, err)
++	require.Len(t, report.Entries, 2)
++	// The first extraction wins; the duplicate reuses the existing file.
++	assert.Contains(t, report.Entries[0].Preview, "first")
++	assert.Contains(t, report.Entries[1].Preview, "first")
++}
++
++func TestOpenArchiveRejectsOversizedBlob(t *testing.T) {
++	blob := bytes.Repeat([]byte{0}, MaxUploadSize+1)
++
++	_, err := OpenArchive(blob, false)
++	require.Error(t, err)
++	assert.Contains(t, err.Error(), "larger than the accepted maximum")
++}
++
++func TestOpenArchiveRejectsTooManyEntries(t *testing.T) {
++	var buf bytes.Buffer
++	w := zip.NewWriter(&buf)
++	for i := 0; i <= maxEntries; i++ {
++		f, err := w.Create(fmt.Sprintf("f%d.txt", i))
++		require.NoError(t, err)
++		_, err = f.Write([]byte("x"))
++		require.NoError(t, err)
++	}
++	require.NoError(t, w.Close())
++
++	_, err := OpenArchive(buf.Bytes(), false)
++	require.Error(t, err)
++	assert.Contains(t, err.Error(), "more than the accepted maximum")
++}
++
++// centralDirectoryOffset returns the offset of the first central directory
++// record of a zip blob produced by archive/zip.
++func centralDirectoryOffset(data []byte) int {
++	eocd := len(data) - eocdLen
++	return int(binary.LittleEndian.Uint32(data[eocd+16:]))
++}
++
++func TestOpenArchiveRejectsOversizedDeclaredEntry(t *testing.T) {
++	data := buildZip(t, map[string]string{"small.txt": "hi"})
++
++	// Lie in the central directory: claim the entry is far larger than the
++	// accepted per-entry limit.
++	binary.LittleEndian.PutUint32(data[centralDirectoryOffset(data)+24:], 100<<20)
++
++	_, err := OpenArchive(data, false)
++	require.Error(t, err)
++	assert.Contains(t, err.Error(), "larger than the accepted maximum")
++}
++
++func TestOpenArchiveRejectsZipBomb(t *testing.T) {
++	// Build an entry that really decompresses past the per-entry limit. It is
++	// written in small chunks so the test itself stays light on memory.
++	chunk := bytes.Repeat([]byte{0}, 512*1024)
++	var buf bytes.Buffer
++	w := zip.NewWriter(&buf)
++	f, err := w.Create("bomb.txt")
++	require.NoError(t, err)
++	for total := int64(0); total <= maxEntrySize; total += int64(len(chunk)) {
++		_, err = f.Write(chunk)
++		require.NoError(t, err)
++	}
++	require.NoError(t, w.Close())
++
++	// The headers claim a tiny entry, so only the hard copy limit can stop
++	// the decompression.
++	data := buf.Bytes()
++	binary.LittleEndian.PutUint32(data[centralDirectoryOffset(data)+24:], 64)
++
++	_, err = OpenArchive(data, false)
++	require.Error(t, err)
++	assert.Contains(t, err.Error(), "expands to more than")
++}
++
++func TestOpenArchiveRejectsEscapingEntry(t *testing.T) {
++	data := buildZip(t, map[string]string{"../evil.txt": "nope"})
++
++	_, err := OpenArchive(data, false)
++	require.Error(t, err)
++	assert.Contains(t, err.Error(), "outside the extraction directory")
++}
++
++func TestOpenArchiveRejectsDeeplyNestedEntry(t *testing.T) {
++	name := strings.Repeat("a/", maxEntryDepth) + "f.txt"
++	data := buildZip(t, map[string]string{name: "x"})
++
++	_, err := OpenArchive(data, false)
++	require.Error(t, err)
++	assert.Contains(t, err.Error(), "levels deep")
++}
++
++// referencePreview mirrors the original whole-file preview logic and is used
++// to prove the streaming implementation behaves identically.
++func referencePreview(data []byte) string {
++	if !utf8.Valid(data) {
++		return ""
++	}
++	if len(data) > previewLimit {
++		data = data[:previewLimit]
++	}
++	return strings.TrimSpace(string(data))
++}
++
++func TestReadPreviewMatchesWholeFileValidation(t *testing.T) {
++	cases := map[string][]byte{
++		"empty":             {},
++		"small text":        []byte("  hello world  \n"),
++		"exactly limit":     bytes.Repeat([]byte("a"), previewLimit),
++		"over limit":        bytes.Repeat([]byte("b"), previewLimit+128),
++		"multibyte":         []byte(strings.Repeat("é", 400)),
++		"invalid early":     {0xFF, 'a', 'b'},
++		"invalid late":      append(bytes.Repeat([]byte("c"), previewLimit+16), 0xFF),
++		"trailing partial":  append(bytes.Repeat([]byte("d"), 64), 0xC3),
++		"chunk boundary":    append(bytes.Repeat([]byte("e"), previewChunkSize+1), []byte("éé")...),
++		"invalid in chunk2": append(bytes.Repeat([]byte("f"), previewChunkSize+utf8.UTFMax), 0xFF),
++	}
++	for label, content := range cases {
++		t.Run(label, func(t *testing.T) {
++			path := filepath.Join(t.TempDir(), "entry")
++			require.NoError(t, os.WriteFile(path, content, 0o600))
++
++			preview, err := readPreview(path)
++			require.NoError(t, err)
++			assert.Equal(t, referencePreview(content), preview)
++		})
++	}
++}
++
++func TestScanUTF8AcrossChunkBoundary(t *testing.T) {
++	valid, pending := scanUTF8([]byte("ab"))
++	require.True(t, valid)
++	assert.Equal(t, 0, pending)
++
++	valid, pending = scanUTF8([]byte("a\xc3"))
++	require.True(t, valid)
++	assert.Equal(t, 1, pending)
++
++	valid, pending = scanUTF8([]byte{0xc3, 0xa9})
++	require.True(t, valid)
++	assert.Equal(t, 0, pending)
++
++	valid, _ = scanUTF8([]byte{0xff})
++	assert.False(t, valid)
++}

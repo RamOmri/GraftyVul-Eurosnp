@@ -1,0 +1,202 @@
+diff --git a/app/api/routes/decode.py b/app/api/routes/decode.py
+index 726699c..6d34514 100644
+--- a/app/api/routes/decode.py
++++ b/app/api/routes/decode.py
+@@ -1,10 +1,6 @@
+ from fastapi import APIRouter
+ from pydantic import BaseModel, Field
+-from sqlalchemy import select
+ 
+-from app.db.session import SessionLocalRo
+-from app.models.event import Event
+-from app.models.user import User
+ from app.utils.json_text import decode_preview
+ 
+ router = APIRouter()
+@@ -24,38 +20,6 @@ class DecodePreviewResponse(BaseModel):
+     values_count: int
+ 
+ 
+-async def activity_snapshot(limit: int = 8) -> str:
+-    """Render a short plain-text trailer of recent activity events.
+-
+-    The trailer is appended after the previewed snippet so a decode of the
+-    preview buffer shows the snippet in the context of recent activity.
+-    """
+-    async with SessionLocalRo() as db:
+-        rows = await db.scalars(
+-            select(Event).order_by(Event.created_at.desc(), Event.id.desc()).limit(limit)
+-        )
+-        lines = []
+-        for row in rows:
+-            fields = [str(row.event_type)]
+-            payload = dict(row.payload or {})
+-            for key in sorted(payload):
+-                fields.append(f"{key}={payload[key]}")
+-            if row.origin:
+-                fields.append(f"origin={row.origin}")
+-            lines.append(" ".join(fields))
+-        accounts = await db.scalars(
+-            select(User).order_by(User.created_at.desc(), User.id.desc()).limit(4)
+-        )
+-        for account in accounts:
+-            fields = [str(account.name)]
+-            if account.email:
+-                fields.append(f"email={account.email}")
+-            if account.bio:
+-                fields.append(f"bio={account.bio}")
+-            lines.append(" ".join(fields))
+-    return "\n".join(lines) or "no recent activity"
+-
+-
+ @router.post(
+     "/decode",
+     operation_id="DecodePreview",
+@@ -64,9 +28,10 @@ async def activity_snapshot(limit: int = 8) -> str:
+     response_model=DecodePreviewResponse,
+ )
+ async def decode_preview_route(body: PreviewRequest) -> DecodePreviewResponse:
++    # Only the bytes the caller submitted are decoded. Nothing from the
++    # database (or any other source the caller cannot see) is mixed into
++    # the preview buffer, so the decoded values can never expose it.
+     snippet = body.source.encode("utf-8", "surrogatepass")
+-    snapshot = await activity_snapshot()
+-    raw = snippet + snapshot.encode("utf-8", "surrogatepass")
+-    decoded = decode_preview(raw, limit=len(snippet))
++    decoded = decode_preview(snippet, limit=len(snippet))
+     values = [DecodedValue(value=item["value"], position=item["position"]) for item in decoded]
+-    return DecodePreviewResponse(values=values, values_count=len(values))
+\ No newline at end of file
++    return DecodePreviewResponse(values=values, values_count=len(values))
+diff --git a/app/utils/json_text.py b/app/utils/json_text.py
+index 85566ab..661333d 100644
+--- a/app/utils/json_text.py
++++ b/app/utils/json_text.py
+@@ -45,13 +45,14 @@ def utf32_to_utf8(codepoint: int) -> bytes:
+ def tokenize_string(raw: bytes, pos: int, limit: int | None = None) -> tuple[bytes, int] | None:
+     """Locate the next quoted string token starting at pos.
+ 
+-    The opening quote is looked for within the first limit bytes (the
+-    snippet region of a preview buffer); the closing quote may appear
+-    later, since escaped content can run past the region the caller
+-    vouched for.
++    When limit is given, the whole token -- opening quote, content and
++    closing quote -- must fit within the first limit bytes of raw: those
++    are the only bytes the caller vouched for. A token that is still
++    open at the region boundary is truncated there, so a token can never
++    run past the region and pull in bytes the caller did not submit.
+ 
+     Returns the raw token content slice (without quotes) and the index
+-    after the closing quote, or None when no string token is present.
++    after the token, or None when no string token is present.
+     """
+     end = pos
+     n = len(raw) if limit is None else min(len(raw), limit)
+@@ -61,7 +62,6 @@ def tokenize_string(raw: bytes, pos: int, limit: int | None = None) -> tuple[byt
+         return None
+     beg = end + 1
+     end = beg
+-    n = len(raw)
+     while end < n:
+         if raw[end] == BACKSLASH:
+             end += 2
+@@ -81,15 +81,20 @@ def decode_string_token(
+     """Decode the escape sequences of a string token into its text bytes.
+ 
+     raw holds the whole buffer; token_start/token_len delimit the token
+-    content that has been validated by the lexer.
++    content that has been validated by the lexer. Only bytes inside the
++    token are ever read: an escape sequence that is truncated at the
++    token edge decodes to a placeholder instead of reading bytes past
++    the token, and every access is bounds checked so malformed input can
++    never raise or reach data the caller did not vouch for.
+     """
++    bound = min(token_start + token_len, len(raw))
+     out = bytearray()
+     beg = token_start
+     end = token_start
+-    while end < token_start + token_len:
++    while end < bound:
+         if raw[end] == BACKSLASH:
+             out += raw[beg:end]
+-            esc = raw[end + 1] if end + 1 < len(raw) else None
++            esc = raw[end + 1] if end + 1 < bound else None
+             if esc == 0x72:  # r
+                 unescaped = b"\r"
+                 end += 2
+@@ -115,27 +120,32 @@ def decode_string_token(
+                 unescaped = b"\t"
+                 end += 2
+             elif esc == 0x75:  # u
+-                codepoint = hex_to_digit(raw[end + 2 : end + 6])
+-                end += 6
+-                if (codepoint & 0xFC00) == 0xD800:
+-                    if raw[end] == BACKSLASH and raw[end + 1] == 0x75:
+-                        surrogate = hex_to_digit(raw[end + 2 : end + 6])
+-                        codepoint = (
+-                            ((codepoint & 0x3F) << 10)
+-                            | ((((codepoint >> 6) & 0xF) + 1) << 16)
+-                            | (surrogate & 0x3FF)
+-                        )
+-                        end += 6
+-                    else:
+-                        unescaped = b"?"
+-                        out += unescaped
++                if end + 6 > bound:
++                    # Escape sequence cut short at the token edge.
++                    unescaped = b"?"
++                    end += 2
++                else:
++                    codepoint = hex_to_digit(raw[end + 2 : end + 6])
++                    end += 6
++                    if (codepoint & 0xFC00) == 0xD800:
++                        if end + 6 <= bound and raw[end] == BACKSLASH and raw[end + 1] == 0x75:
++                            surrogate = hex_to_digit(raw[end + 2 : end + 6])
++                            codepoint = (
++                                ((codepoint & 0x3F) << 10)
++                                | ((((codepoint >> 6) & 0xF) + 1) << 16)
++                                | (surrogate & 0x3FF)
++                            )
++                            end += 6
++                        else:
++                            unescaped = b"?"
++                            out += unescaped
++                            beg = end
++                            continue
++                    unescaped = utf32_to_utf8(codepoint)
++                    if codepoint == 0:
++                        out += unescaped[:1]
+                         beg = end
+                         continue
+-                unescaped = utf32_to_utf8(codepoint)
+-                if codepoint == 0:
+-                    out += unescaped[:1]
+-                    beg = end
+-                    continue
+             else:
+                 unescaped = b"?"
+                 end += 2
+@@ -143,7 +153,7 @@ def decode_string_token(
+             beg = end
+         else:
+             end += 1
+-    out += raw[beg : token_start + token_len]
++    out += raw[beg:bound]
+     decoded = bytes(out)
+     if on_value is not None:
+         on_value(decoded)
+@@ -153,9 +163,11 @@ def decode_string_token(
+ def decode_preview(raw: bytes, limit: int | None = None) -> list[dict]:
+     """Decode every string token (values and keys) found in raw.
+ 
+-    When limit is given, only tokens that start within the first limit
+-    bytes of raw are collected; the decoder still walks the whole
+-    buffer so escaped tokens that run long are handled uniformly.
++    When limit is given, only the bytes within the first limit bytes of
++    raw -- the region the caller vouched for -- are decoded and
++    returned: tokens are only collected while they start inside the
++    region, and a token still open at the region edge is truncated
++    there instead of running on into the rest of the buffer.
+     """
+     values: list[dict] = []
+     pos = 0

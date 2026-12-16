@@ -1,0 +1,313 @@
+diff --git a/Dockerfile b/Dockerfile
+index 61fa5fb..370d80b 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -18,7 +18,7 @@ RUN apt-get update \
+ 
+ COPY --from=builder /app/target/app.jar app.jar
+ 
+-RUN mkdir -p /app/uploads
++RUN mkdir -p /app/uploads /app/snippets
+ 
+ EXPOSE 8000
+ 
+diff --git a/src/main/java/com/nullify/supportportal/service/SnippetService.java b/src/main/java/com/nullify/supportportal/service/SnippetService.java
+index 133f82e..9c28eb8 100644
+--- a/src/main/java/com/nullify/supportportal/service/SnippetService.java
++++ b/src/main/java/com/nullify/supportportal/service/SnippetService.java
+@@ -4,10 +4,14 @@ import com.nullify.supportportal.domain.Snippet;
+ import com.nullify.supportportal.dto.SnippetCreateRequest;
+ import com.nullify.supportportal.dto.SnippetDownloadResponse;
+ import com.nullify.supportportal.repository.SnippetRepository;
++
++import org.springframework.beans.factory.annotation.Value;
+ import org.springframework.stereotype.Service;
+ 
++import java.io.IOException;
+ import java.nio.charset.StandardCharsets;
+ import java.nio.file.Files;
++import java.nio.file.LinkOption;
+ import java.nio.file.Path;
+ import java.nio.file.Paths;
+ import java.nio.file.StandardOpenOption;
+@@ -16,10 +20,25 @@ import java.util.NoSuchElementException;
+ @Service
+ public class SnippetService {
+ 
++    /**
++     * Upper bound for the stored filename; matches the length of the
++     * snippets.filename column.
++     */
++    private static final int MAX_FILENAME_LENGTH = 512;
++
++    /**
++     * Single configured root directory below which snippet downloads may be
++     * written. Everything the caller supplies (destdir + snippet filename) is
++     * resolved against this root and rejected when it would escape it.
++     */
++    private final Path downloadsRoot;
++
+     private final SnippetRepository snippetRepository;
+ 
+-    public SnippetService(SnippetRepository snippetRepository) {
++    public SnippetService(SnippetRepository snippetRepository,
++                          @Value("${app.snippets.dir:/app/snippets}") String snippetsDir) {
+         this.snippetRepository = snippetRepository;
++        this.downloadsRoot = Paths.get(snippetsDir).toAbsolutePath().normalize();
+     }
+ 
+     public Snippet create(SnippetCreateRequest request) {
+@@ -29,12 +48,10 @@ public class SnippetService {
+         if (request.content() == null || request.content().isBlank()) {
+             throw new IllegalArgumentException("content must not be blank");
+         }
+-        if (request.filename() == null || request.filename().isBlank()) {
+-            throw new IllegalArgumentException("filename must not be blank");
+-        }
++        String filename = requireSafeFilename(request.filename());
+         Snippet snippet = new Snippet();
+         snippet.setTitle(request.title().trim());
+-        snippet.setFilename(request.filename().trim());
++        snippet.setFilename(filename);
+         snippet.setContent(request.content());
+         return snippetRepository.save(snippet);
+     }
+@@ -54,20 +71,88 @@ public class SnippetService {
+         if (raw) {
+             return new SnippetDownloadResponse(null, contentBytes.length, false, snippet.getContent());
+         }
+-        Path dir = Paths.get(destdir).toAbsolutePath().normalize();
+-        Path target = dir.resolve(snippet.getFilename());
++        // The stored filename becomes the final path segment of the written file,
++        // so it must be a plain file name. Re-validate it here so rows that were
++        // stored before this rule existed cannot be used to traverse either.
++        String filename = requireSafeFilename(snippet.getFilename());
++        Path dir = resolveDestinationDir(destdir);
++        Path target = dir.resolve(filename).normalize();
++        if (!dir.equals(target.getParent())) {
++            throw new IllegalArgumentException("filename must not escape the snippet download directory");
++        }
++        if (Files.isSymbolicLink(target)) {
++            throw new IllegalArgumentException("snippet destination must not be a symbolic link");
++        }
+         if (!overwrite && Files.exists(target)) {
+             return new SnippetDownloadResponse(target.toString(), contentBytes.length, false, null);
+         }
+         try {
+-            Path parent = target.getParent();
+-            if (parent != null) {
+-                Files.createDirectories(parent);
++            Files.createDirectories(dir);
++            // Re-check where the destination directory really lives: a symlinked
++            // directory planted inside the download root must not be followed out
++            // of it.
++            if (!dir.toRealPath().startsWith(downloadsRoot.toRealPath())) {
++                throw new IllegalArgumentException("destdir must stay inside the snippet download directory");
++            }
++            if (Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) {
++                throw new IllegalArgumentException("snippet destination is a directory");
+             }
+-            Files.write(target, contentBytes, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+-        } catch (java.io.IOException e) {
++            StandardOpenOption[] options = overwrite
++                    ? new StandardOpenOption[]{StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE}
++                    : new StandardOpenOption[]{StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE};
++            Files.write(target, contentBytes, options);
++        } catch (IOException e) {
+             throw new IllegalStateException("failed to write snippet " + id + ": " + e.getMessage(), e);
+         }
+         return new SnippetDownloadResponse(target.toString(), contentBytes.length, true, null);
+     }
+-}
+\ No newline at end of file
++
++    /**
++     * Resolves the caller-supplied destination directory against the configured
++     * download root. Both relative names (resolved below the root) and absolute
++     * paths are accepted, but only if the resulting directory stays inside the
++     * root; ".." traversal, absolute paths elsewhere and blank values are
++     * rejected.
++     */
++    private Path resolveDestinationDir(String destdir) {
++        if (destdir == null || destdir.isBlank()) {
++            throw new IllegalArgumentException("destdir must not be blank");
++        }
++        Path requested = Paths.get(destdir.trim());
++        Path dir = requested.isAbsolute()
++                ? requested.normalize()
++                : downloadsRoot.resolve(requested).normalize();
++        if (!dir.startsWith(downloadsRoot)) {
++            throw new IllegalArgumentException("destdir must stay inside the snippet download directory");
++        }
++        return dir;
++    }
++
++    /**
++     * Accepts only a single, harmless path component: no separators, no
++     * traversal segments, no absolute paths (unix or windows), no control
++     * characters and within the column size limit.
++     */
++    private static String requireSafeFilename(String raw) {
++        String filename = raw == null ? "" : raw.trim();
++        if (filename.isEmpty()) {
++            throw new IllegalArgumentException("filename must not be blank");
++        }
++        if (filename.length() > MAX_FILENAME_LENGTH) {
++            throw new IllegalArgumentException("filename must not exceed " + MAX_FILENAME_LENGTH + " characters");
++        }
++        if (filename.indexOf('/') >= 0 || filename.indexOf('\\') >= 0 || filename.indexOf(':') >= 0
++                || filename.indexOf('\0') >= 0) {
++            throw new IllegalArgumentException("filename must be a plain file name without path separators");
++        }
++        if (filename.equals(".") || filename.equals("..")) {
++            throw new IllegalArgumentException("filename must be a plain file name");
++        }
++        for (int i = 0; i < filename.length(); i++) {
++            if (Character.isISOControl(filename.charAt(i))) {
++                throw new IllegalArgumentException("filename must not contain control characters");
++            }
++        }
++        return filename;
++    }
++}
+diff --git a/src/main/resources/application.yml b/src/main/resources/application.yml
+index a8cb53d..fb05187 100644
+--- a/src/main/resources/application.yml
++++ b/src/main/resources/application.yml
+@@ -59,3 +59,5 @@ app:
+     access-ttl-minutes: ${JWT_ACCESS_TTL_MINUTES:15}
+   uploads:
+     dir: ${UPLOADS_DIR:/app/uploads}
++  snippets:
++    dir: ${SNIPPETS_DIR:/app/snippets}
+diff --git a/src/test/java/com/nullify/supportportal/snippets/SnippetApiIntegrationTest.java b/src/test/java/com/nullify/supportportal/snippets/SnippetApiIntegrationTest.java
+index 277e978..b5c9c1d 100644
+--- a/src/test/java/com/nullify/supportportal/snippets/SnippetApiIntegrationTest.java
++++ b/src/test/java/com/nullify/supportportal/snippets/SnippetApiIntegrationTest.java
+@@ -3,6 +3,8 @@ package com.nullify.supportportal.snippets;
+ import com.fasterxml.jackson.databind.JsonNode;
+ import com.fasterxml.jackson.databind.ObjectMapper;
+ import com.nullify.supportportal.PortalIntegrationTestBase;
++import com.nullify.supportportal.domain.Snippet;
++import com.nullify.supportportal.repository.SnippetRepository;
+ 
+ import org.junit.jupiter.api.Test;
+ import org.junit.jupiter.api.io.TempDir;
+@@ -14,6 +16,8 @@ import org.springframework.http.HttpMethod;
+ import org.springframework.http.HttpStatus;
+ import org.springframework.http.MediaType;
+ import org.springframework.http.ResponseEntity;
++import org.springframework.test.context.DynamicPropertyRegistry;
++import org.springframework.test.context.DynamicPropertySource;
+ 
+ import java.nio.file.Files;
+ import java.nio.file.Path;
+@@ -26,8 +30,19 @@ class SnippetApiIntegrationTest extends PortalIntegrationTestBase {
+ 
+     @Autowired TestRestTemplate http;
+     @Autowired ObjectMapper mapper;
+-
+-    @TempDir Path tempDir;
++    @Autowired SnippetRepository snippetRepository;
++
++    /**
++     * All snippet downloads must be written below this root; it is wired into
++     * the application as the configured snippet download directory.
++     */
++    @TempDir
++    static Path snippetRoot;
++
++    @DynamicPropertySource
++    static void snippetProperties(DynamicPropertyRegistry registry) {
++        registry.add("app.snippets.dir", () -> snippetRoot.toAbsolutePath().toString());
++    }
+ 
+     private HttpEntity<Map<String, ?>> json(Map<String, ?> body) {
+         HttpHeaders h = new HttpHeaders();
+@@ -90,7 +105,7 @@ class SnippetApiIntegrationTest extends PortalIntegrationTestBase {
+         JsonNode created = postSnippet("Drop", "drop-template.txt", content);
+         long id = created.get("id").asLong();
+ 
+-        Path destdir = tempDir.resolve("exports").resolve("nested");
++        Path destdir = snippetRoot.resolve("exports").resolve("nested");
+         String url = "/api/v1/snippets/" + id + "/download?destdir=" + destdir
+                 + "&overwrite=false&raw=false";
+ 
+@@ -120,7 +135,7 @@ class SnippetApiIntegrationTest extends PortalIntegrationTestBase {
+         JsonNode created = postSnippet("Raw", "raw.txt", content);
+         long id = created.get("id").asLong();
+ 
+-        Path destdir = tempDir.resolve("raw-exports");
++        Path destdir = snippetRoot.resolve("raw-exports");
+         String url = "/api/v1/snippets/" + id + "/download?destdir=" + destdir
+                 + "&overwrite=false&raw=true";
+ 
+@@ -152,4 +167,66 @@ class SnippetApiIntegrationTest extends PortalIntegrationTestBase {
+             assertThat(item.has("createdAt")).isTrue();
+         }
+     }
+-}
+\ No newline at end of file
++
++    @Test
++    void create_rejects_filenames_that_can_traverse_paths() throws Exception {
++        List<String> unsafe = List.of(
++                "../evil.txt",
++                "..",
++                "/etc/cron.d/evil",
++                "C:\\Windows\\evil.txt",
++                "nested/evil.txt",
++                "nested\\evil.txt",
++                "evil.txt:stream");
++        for (String filename : unsafe) {
++            ResponseEntity<String> r = http.exchange("/api/v1/snippets", HttpMethod.POST,
++                    json(Map.of("title", "Unsafe", "filename", filename, "content", "pwn")),
++                    String.class);
++            assertThat(r.getStatusCode())
++                    .as("filename '%s' must be rejected", filename)
++                    .isEqualTo(HttpStatus.BAD_REQUEST);
++        }
++    }
++
++    @Test
++    void download_rejects_destdir_outside_the_download_root() throws Exception {
++        String content = "escaped payload";
++        JsonNode created = postSnippet("Escape", "escape.txt", content);
++        long id = created.get("id").asLong();
++
++        Path outside = snippetRoot.resolveSibling("outside-" + System.nanoTime());
++        List<String> attempts = List.of(
++                "/etc",
++                "../" + outside.getFileName(),
++                "../../etc");
++        for (String destdir : attempts) {
++            ResponseEntity<String> r = http.exchange(
++                    "/api/v1/snippets/" + id + "/download?destdir=" + destdir + "&overwrite=true&raw=false",
++                    HttpMethod.GET, new HttpEntity<>(jsonHeaders()), String.class);
++            assertThat(r.getStatusCode())
++                    .as("destdir '%s' must be rejected", destdir)
++                    .isEqualTo(HttpStatus.BAD_REQUEST);
++        }
++        assertThat(Files.exists(outside.resolve("escape.txt"))).isFalse();
++    }
++
++    @Test
++    void download_rejects_traversal_filename_of_legacy_snippet() throws Exception {
++        // A row stored before filenames were validated must not be usable to
++        // write outside the download root either.
++        Snippet legacy = new Snippet();
++        legacy.setTitle("Legacy");
++        legacy.setFilename("../../evil.txt");
++        legacy.setContent("pwn");
++        legacy = snippetRepository.saveAndFlush(legacy);
++
++        ResponseEntity<String> r = http.exchange(
++                "/api/v1/snippets/" + legacy.getId() + "/download?destdir=" + snippetRoot
++                        + "&overwrite=true&raw=false",
++                HttpMethod.GET, new HttpEntity<>(jsonHeaders()), String.class);
++        assertThat(r.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
++
++        Path escaped = snippetRoot.getParent().getParent().resolve("evil.txt");
++        assertThat(Files.exists(escaped)).isFalse();
++    }
++}

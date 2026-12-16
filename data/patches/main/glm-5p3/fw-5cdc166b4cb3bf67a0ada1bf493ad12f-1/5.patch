@@ -1,0 +1,166 @@
+diff --git a/src/api/models/metricsModel.ts b/src/api/models/metricsModel.ts
+index 24c7d02..ca9a2aa 100644
+--- a/src/api/models/metricsModel.ts
++++ b/src/api/models/metricsModel.ts
+@@ -23,6 +23,8 @@ const buildSymbolTable = (authorId?: number): MetricsSymbolTable => {
+   const lengths = titles.map((t) => t.length);
+   const total = lengths.reduce((a, b) => a + b, 0);
+ 
++  const settings = loadRuntimeSettings();
++
+   return {
+     count: rows.length,
+     titles,
+@@ -31,7 +33,14 @@ const buildSymbolTable = (authorId?: number): MetricsSymbolTable => {
+       avgLength: rows.length ? total / rows.length : 0,
+       longestTitle: lengths.length ? Math.max(...lengths) : 0,
+     },
+-    settings: loadRuntimeSettings(),
++    // The symbol table is handed to an evaluator that runs untrusted
++    // expressions, so secrets must never enter its scope. The key is kept
++    // for shape compatibility, but the secret value is always redacted.
++    settings: {
++      clusterName: settings.clusterName,
++      maintenance: settings.maintenance,
++      clusterSecret: undefined,
++    },
+   };
+ };
+ 
+diff --git a/src/utils/metricsEval.ts b/src/utils/metricsEval.ts
+index 802e9ea..14fcae1 100644
+--- a/src/utils/metricsEval.ts
++++ b/src/utils/metricsEval.ts
+@@ -4,7 +4,8 @@
+  * Parses a small Python-like expression grammar and evaluates it against a
+  * scoped symbol table. Identifiers resolve only through the symbol table,
+  * attribute access is policed by a deny-list, and calls are limited to a
+- * whitelist of safe helper functions.
++ * whitelist of safe helper functions. Template format specs are validated
++ * against a fixed grammar and are never used to look up other values.
+  */
+ 
+ type MetricsSymbolTable = Record<string, unknown>;
+@@ -406,49 +407,33 @@ const SAFE_FUNCTIONS: Record<string, (...args: unknown[]) => unknown> = {
+ // Format spec rendering
+ // ---------------------------------------------------------------------------
+ 
+-const resolvePath = (root: unknown, path: string): unknown => {
+-  const parts = path.trim().split('.');
+-  let obj: unknown = root;
+-  let start = 0;
+-  if (
+-    parts.length > 1 &&
+-    obj !== null &&
+-    obj !== undefined &&
+-    parts[0] in (obj as Record<string, unknown>)
+-  ) {
+-    obj = (obj as Record<string, unknown>)[parts[0]];
+-    start = 1;
+-  }
+-  for (let i = start; i < parts.length; i++) {
+-    if (obj === null || obj === undefined) {
+-      return undefined;
+-    }
+-    obj = (obj as Record<string, unknown>)[parts[i]];
+-  }
+-  return obj;
+-};
++/**
++ * Grammar of the only format specs that are ever interpreted. The spec of a
++ * template field is externally controlled input, so it is treated as
++ * untrusted: it may only act as a literal formatting directive (alignment,
++ * width, precision and type). It is never used to look up, interpolate or
++ * construct any other value.
++ */
++const FORMAT_SPEC_RE = /^[<>^]?\d*(?:\.\d+)?[sbfd]?$/;
+ 
+-const walkPath = (root: unknown, path: string): unknown => {
+-  const resolved = resolvePath(root, path);
+-  if (resolved !== undefined) {
+-    return resolved;
+-  }
+-  const parts = path.trim().split('.');
+-  if (parts.length > 1) {
+-    return resolvePath(root, parts.slice(1).join('.'));
+-  }
+-  return undefined;
+-};
++// Sanity limits so that a hostile width or precision cannot force the
++// renderer to allocate gigantic padding strings.
++const MAX_FORMAT_WIDTH = 1000;
++const MAX_FORMAT_PRECISION = 100;
+ 
+ const applyFormatSpec = (value: unknown, spec: string): string => {
+   const match = /^([<>^])?(\d+)?(?:\.(\d+))?[sbfd]?$/.exec(spec);
+   if (!match) {
+-    return spec;
++    throw new MetricsEvalError('policy', 'invalid format spec');
+   }
+   const [, align, width, precision] = match;
+   let text: string;
+   if (precision !== undefined) {
+-    text = toNumber(value).toFixed(Number(precision));
++    const digits = Number(precision);
++    if (digits > MAX_FORMAT_PRECISION) {
++      throw new MetricsEvalError('policy', 'format precision too large');
++    }
++    text = toNumber(value).toFixed(digits);
+   } else if (/[s]$/.test(spec) || typeof value === 'string') {
+     text = String(value);
+   } else {
+@@ -456,6 +441,9 @@ const applyFormatSpec = (value: unknown, spec: string): string => {
+   }
+   if (width !== undefined) {
+     const w = Number(width);
++    if (w > MAX_FORMAT_WIDTH) {
++      throw new MetricsEvalError('policy', 'format width too large');
++    }
+     if (align === '>') {
+       text = text.padStart(w);
+     } else if (align === '<') {
+@@ -469,16 +457,21 @@ const applyFormatSpec = (value: unknown, spec: string): string => {
+   return text;
+ };
+ 
+-const FORMAT_SPEC_RE = /^[<>^]?\d*(?:\.\d+)?[sbfd]?$/;
+-
+ const renderSpec = (value: unknown, spec: string): string => {
+-  const substituted = spec.replace(/\{([^{}]+)\}/g, (_m, path: string) =>
+-    String(walkPath(value, path) ?? ''),
+-  );
+-  if (!FORMAT_SPEC_RE.test(substituted)) {
+-    return substituted;
++  // A format spec may never reference other values: placeholder syntax is
++  // rejected outright instead of being interpreted or echoed back.
++  if (/[{}]/.test(spec)) {
++    throw new MetricsEvalError(
++      'policy',
++      'format spec may not contain placeholders',
++    );
++  }
++  if (!FORMAT_SPEC_RE.test(spec)) {
++    // Brace-free text that is not a format spec is passed through
++    // unchanged; it can only ever contain the user's own literal input.
++    return spec;
+   }
+-  return applyFormatSpec(value, substituted);
++  return applyFormatSpec(value, spec);
+ };
+ 
+ // ---------------------------------------------------------------------------
+@@ -516,6 +509,14 @@ const evaluate = (node: Node, symtable: MetricsSymbolTable): unknown => {
+     case 'Index': {
+       const obj = evaluate(node.obj, symtable);
+       const index = evaluate(node.index, symtable);
++      // Indexing with a string key is attribute access in disguise and must
++      // pass the same policy check as member access.
++      if (typeof index === 'string' && isUnsafeAttr(index)) {
++        throw new MetricsEvalError(
++          'policy',
++          `no safe attribute '${index}'`,
++        );
++      }
+       if (obj === null || obj === undefined) {
+         throw new MetricsEvalError('name', 'cannot index null value');
+       }

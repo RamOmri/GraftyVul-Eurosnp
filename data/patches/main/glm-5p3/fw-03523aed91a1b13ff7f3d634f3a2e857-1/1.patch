@@ -1,0 +1,915 @@
+diff --git a/app/core/sandbox.py b/app/core/sandbox.py
+index 84f221e..80d2d3f 100644
+--- a/app/core/sandbox.py
++++ b/app/core/sandbox.py
+@@ -1,8 +1,11 @@
+ import ast
+ import math
++import operator
+ import os
+ import string
++from collections.abc import Callable, Iterator
+ from pathlib import Path
++from typing import Any
+ 
+ _ENV_BACKUP = Path("/app/.env.bak")
+ 
+@@ -31,20 +34,30 @@ class MacroContext:
+         self.author = author
+ 
+ 
+-def guarded_getattr(object, name, default=None):
++# Attribute names that macro code can never reach. The "format" family can
++# walk the whole object graph from a plain string (for example
++# "{0.__class__.__init__.__globals__[key]}" applied to an object), which is
++# the classic sandbox escape, so it is blocked on every object, not only on
++# strings.
++_UNSAFE_ATTRIBUTES = frozenset({"format", "format_map", "vformat", "get_field", "Formatter", "mro"})
++
++
++def guarded_getattr(object: Any, name: str, default: Any = None) -> Any:
+     """Attribute lookup hook for sandboxed macro code.
+ 
+     Keeps macros away from object internals and string formatting
+-    machinery that could walk the object graph.
++    machinery that could walk the object graph. Every attribute access
++    performed while running a macro is routed through this hook, which
++    makes it the single place where lookups are filtered.
+     """
+-    if isinstance(object, str) and name == "format":
+-        raise NotImplementedError(
+-            "Using format() on a %s is not safe." % object.__class__.__name__
+-        )
+     if name.startswith("_"):
+         raise AttributeError(
+             '"%s" is an invalid attribute name because it starts with "_"' % name
+         )
++    if name in _UNSAFE_ATTRIBUTES:
++        raise NotImplementedError(
++            "Using %s() on a %s is not safe." % (name, object.__class__.__name__)
++        )
+     return getattr(object, name, default)
+ 
+ 
+@@ -80,29 +93,737 @@ exposed_modules = {
+ }
+ 
+ 
+-def _capture_last_expression(source: str) -> str:
+-    tree = ast.parse(source, mode="exec")
+-    if not tree.body:
+-        return source
+-    last = tree.body[-1]
+-    if isinstance(last, ast.Expr):
+-        tree.body[-1] = ast.Assign(
+-            targets=[ast.Name(id="result", ctx=ast.Store())], value=last.value
++# ---------------------------------------------------------------------------
++# Macro interpreter
++#
++# Macro sources are parsed into an AST and interpreted with the whitelist
++# evaluator below: they are never compiled or executed as real Python. Any
++# construct that is not explicitly implemented raises an error, every
++# attribute lookup is routed through guarded_getattr, and a step limit keeps
++# runaway loops from hanging the request. This is what keeps untrusted macro
++# input away from host state (module globals, dunder attributes, the signing
++# secret, ...).
++# ---------------------------------------------------------------------------
++
++_MAX_STEPS = 100_000
++_MISSING = object()
++
++
++class _BreakSignal(Exception):
++    pass
++
++
++class _ContinueSignal(Exception):
++    pass
++
++
++class _ReturnSignal(Exception):
++    def __init__(self, value: Any) -> None:
++        super().__init__()
++        self.value = value
++
++
++class _Scope:
++    """Lexical scope used while interpreting a macro.
++
++    A scope only ever holds macro data (macro variables, macro functions and
++    the reviewed builtins above); no host state is reachable through it.
++    """
++
++    __slots__ = ("vars", "parent", "global_names", "nonlocal_names")
++
++    def __init__(self, parent: "_Scope | None" = None) -> None:
++        self.vars: dict[str, Any] = {}
++        self.parent = parent
++        self.global_names: set[str] = set()
++        self.nonlocal_names: set[str] = set()
++
++    def lookup(self, name: str) -> Any:
++        scope = self
++        while scope is not None:
++            if name in scope.vars:
++                return scope.vars[name]
++            scope = scope.parent
++        raise NameError(f"name {name!r} is not defined") from None
++
++    def module_scope(self) -> "_Scope":
++        scope = self
++        while scope.parent is not None:
++            scope = scope.parent
++        return scope
++
++    def nonlocal_target(self, name: str) -> "_Scope | None":
++        scope = self.parent
++        while scope is not None and scope.parent is not None:
++            if name in scope.vars:
++                return scope
++            scope = scope.parent
++        return None
++
++
++_BINARY_OPERATORS: dict[type[ast.operator], Callable[[Any, Any], Any]] = {
++    ast.Add: operator.add,
++    ast.Sub: operator.sub,
++    ast.Mult: operator.mul,
++    ast.Div: operator.truediv,
++    ast.FloorDiv: operator.floordiv,
++    ast.Mod: operator.mod,
++    ast.Pow: operator.pow,
++    ast.LShift: operator.lshift,
++    ast.RShift: operator.rshift,
++    ast.BitOr: operator.or_,
++    ast.BitXor: operator.xor,
++    ast.BitAnd: operator.and_,
++    ast.MatMult: operator.matmul,
++}
++
++_UNARY_OPERATORS: dict[type[ast.unaryop], Callable[[Any], Any]] = {
++    ast.UAdd: operator.pos,
++    ast.USub: operator.neg,
++    ast.Not: operator.not_,
++    ast.Invert: operator.invert,
++}
++
++_COMPARISON_OPERATORS: dict[type[ast.cmpop], Callable[[Any, Any], bool]] = {
++    ast.Eq: operator.eq,
++    ast.NotEq: operator.ne,
++    ast.Lt: operator.lt,
++    ast.LtE: operator.le,
++    ast.Gt: operator.gt,
++    ast.GtE: operator.ge,
++    ast.Is: operator.is_,
++    ast.IsNot: operator.is_not,
++    ast.In: lambda left, right: left in right,
++    ast.NotIn: lambda left, right: left not in right,
++}
++
++
++class _ArgumentSpec:
++    """Signature of a function defined inside a macro."""
++
++    __slots__ = (
++        "positional",
++        "positional_only",
++        "defaults",
++        "vararg",
++        "keyword_only",
++        "keyword_defaults",
++        "kwarg",
++    )
++
++    def __init__(
++        self,
++        positional: list[str],
++        positional_only: int,
++        defaults: dict[str, Any],
++        vararg: str | None,
++        keyword_only: list[str],
++        keyword_defaults: dict[str, Any],
++        kwarg: str | None,
++    ) -> None:
++        self.positional = positional
++        self.positional_only = positional_only
++        self.defaults = defaults
++        self.vararg = vararg
++        self.keyword_only = keyword_only
++        self.keyword_defaults = keyword_defaults
++        self.kwarg = kwarg
++
++    def bind(self, local: dict[str, Any], args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
++        count = len(self.positional)
++        if len(args) > count and self.vararg is None:
++            message = f"takes at most {count} positional arguments but {len(args)} were given"
++            raise TypeError(message) from None
++        extra: list[Any] = []
++        for index, value in enumerate(args):
++            if index < count:
++                local[self.positional[index]] = value
++            else:
++                extra.append(value)
++        if self.vararg is not None:
++            local[self.vararg] = tuple(extra)
++        for name, value in kwargs.items():
++            if name in self.positional:
++                index = self.positional.index(name)
++                if index < len(args):
++                    raise TypeError(f"got multiple values for argument '{name}'") from None
++                if index < self.positional_only:
++                    raise TypeError(f"'{name}' is a positional-only argument") from None
++                local[name] = value
++            elif name in self.keyword_only:
++                local[name] = value
++            elif self.kwarg is not None:
++                local.setdefault(self.kwarg, {})[name] = value
++            else:
++                raise TypeError(f"got an unexpected keyword argument '{name}'") from None
++        for name in self.positional:
++            if name not in local:
++                if name not in self.defaults:
++                    raise TypeError(f"missing required argument: '{name}'") from None
++                local[name] = self.defaults[name]
++        for name in self.keyword_only:
++            if name not in local and name not in self.keyword_defaults:
++                message = f"missing required keyword-only argument: '{name}'"
++                raise TypeError(message) from None
++        for name, value in self.keyword_defaults.items():
++            if name not in local:
++                local[name] = value
++
++
++class _MacroFunction:
++    """Function defined inside a macro.
++
++    All implementation attributes are underscore-prefixed, so macro code can
++    never reach them through guarded_getattr: a macro function object is only
++    usable by calling it.
++    """
++
++    __slots__ = ("_name", "_spec", "_body", "_expression", "_scope", "_evaluator")
++
++    def __init__(
++        self,
++        name: str,
++        spec: _ArgumentSpec,
++        body: list[ast.stmt] | None,
++        expression: ast.expr | None,
++        scope: _Scope,
++        evaluator: "_MacroEvaluator",
++    ) -> None:
++        self._name = name
++        self._spec = spec
++        self._body = body
++        self._expression = expression
++        self._scope = scope
++        self._evaluator = evaluator
++
++    def __call__(self, *args: Any, **kwargs: Any) -> Any:
++        local = _Scope(self._scope)
++        self._spec.bind(local.vars, args, kwargs)
++        if self._expression is not None:
++            return self._evaluator.evaluate(self._expression, local)
++        try:
++            self._evaluator.execute_block(self._body or [], local)
++        except _ReturnSignal as signal:
++            return signal.value
++        except _BreakSignal:
++            raise RuntimeError("'break' outside loop") from None
++        except _ContinueSignal:
++            raise RuntimeError("'continue' not properly in loop") from None
++        return None
++
++
++class _MacroEvaluator:
++    """Fail-closed interpreter for macro ASTs.
++
++    Only the constructs explicitly implemented below can run; anything else
++    (imports, class definitions, awaits, yields, attribute writes, ...)
++    raises an error, so unknown or unexpected syntax can never execute.
++    """
++
++    def __init__(self, module_scope: _Scope) -> None:
++        self._module_scope = module_scope
++        self._steps = 0
++
++    def _tick(self) -> None:
++        self._steps += 1
++        if self._steps > _MAX_STEPS:
++            raise RuntimeError("macro execution exceeded the maximum number of steps") from None
++
++    # -- entry points ------------------------------------------------------
++
++    def run_module(self, tree: ast.Module) -> None:
++        body = tree.body
++        try:
++            for statement in body[:-1]:
++                self.execute_statement(statement, self._module_scope)
++            if body:
++                # Like exec(), the value of a trailing expression becomes the
++                # macro result.
++                value = self.execute_statement(body[-1], self._module_scope)
++                if value is not _MISSING:
++                    self._module_scope.vars["result"] = value
++        except _ReturnSignal:
++            raise RuntimeError("'return' outside function") from None
++        except _BreakSignal:
++            raise RuntimeError("'break' outside loop") from None
++        except _ContinueSignal:
++            raise RuntimeError("'continue' not properly in loop") from None
++
++    def execute_block(self, statements: list[ast.stmt], scope: _Scope) -> None:
++        for statement in statements:
++            self.execute_statement(statement, scope)
++
++    # -- statements --------------------------------------------------------
++
++    def execute_statement(self, statement: ast.stmt, scope: _Scope) -> Any:
++        self._tick()
++        if isinstance(statement, ast.Expr):
++            return self.evaluate(statement.value, scope)
++        if isinstance(statement, ast.Assign):
++            value = self.evaluate(statement.value, scope)
++            for target in statement.targets:
++                self.assign(target, value, scope)
++            return _MISSING
++        if isinstance(statement, ast.AnnAssign):
++            if statement.value is not None:
++                self.assign(statement.target, self.evaluate(statement.value, scope), scope)
++            return _MISSING
++        if isinstance(statement, ast.AugAssign):
++            self._execute_aug_assign(statement, scope)
++            return _MISSING
++        if isinstance(statement, ast.If):
++            if self.evaluate(statement.test, scope):
++                self.execute_block(statement.body, scope)
++            else:
++                self.execute_block(statement.orelse, scope)
++            return _MISSING
++        if isinstance(statement, ast.While):
++            self._execute_while(statement, scope)
++            return _MISSING
++        if isinstance(statement, ast.For):
++            self._execute_for(statement, scope)
++            return _MISSING
++        if isinstance(statement, ast.Break):
++            raise _BreakSignal
++        if isinstance(statement, ast.Continue):
++            raise _ContinueSignal
++        if isinstance(statement, ast.Return):
++            value = self.evaluate(statement.value, scope) if statement.value is not None else None
++            raise _ReturnSignal(value)
++        if isinstance(statement, ast.FunctionDef):
++            self._execute_function_def(statement, scope)
++            return _MISSING
++        if isinstance(statement, ast.Raise):
++            self._execute_raise(statement, scope)
++            return _MISSING
++        if isinstance(statement, ast.Assert):
++            if not self.evaluate(statement.test, scope):
++                message = self.evaluate(statement.msg, scope) if statement.msg is not None else "assertion failed"
++                raise AssertionError(message) from None
++            return _MISSING
++        if isinstance(statement, ast.Global):
++            scope.global_names.update(statement.names)
++            return _MISSING
++        if isinstance(statement, ast.Nonlocal):
++            if scope.parent is None:
++                raise RuntimeError("nonlocal declaration is not allowed at module level") from None
++            scope.nonlocal_names.update(statement.names)
++            return _MISSING
++        if isinstance(statement, ast.Pass):
++            return _MISSING
++        raise RuntimeError(f"{type(statement).__name__} statements are not allowed in macros") from None
++
++    def _execute_while(self, statement: ast.While, scope: _Scope) -> None:
++        broke = False
++        while self.evaluate(statement.test, scope):
++            self._tick()
++            try:
++                self.execute_block(statement.body, scope)
++            except _BreakSignal:
++                broke = True
++                break
++            except _ContinueSignal:
++                continue
++        if not broke:
++            self.execute_block(statement.orelse, scope)
++
++    def _execute_for(self, statement: ast.For, scope: _Scope) -> None:
++        iterable = self.evaluate(statement.iter, scope)
++        broke = False
++        for item in iterable:
++            self._tick()
++            self.assign(statement.target, item, scope)
++            try:
++                self.execute_block(statement.body, scope)
++            except _BreakSignal:
++                broke = True
++                break
++            except _ContinueSignal:
++                continue
++        if not broke:
++            self.execute_block(statement.orelse, scope)
++
++    def _execute_function_def(self, statement: ast.FunctionDef, scope: _Scope) -> None:
++        if statement.decorator_list:
++            raise RuntimeError("decorators are not allowed in macros") from None
++        if getattr(statement, "type_params", None):
++            raise RuntimeError("type parameters are not allowed in macros") from None
++        function = self._make_function(statement.name, statement.args, statement.body, None, scope)
++        self._store(statement.name, function, scope)
++
++    def _execute_raise(self, statement: ast.Raise, scope: _Scope) -> None:
++        if statement.exc is None:
++            raise RuntimeError("bare raise is not allowed in macros") from None
++        exception = self.evaluate(statement.exc, scope)
++        cause = self.evaluate(statement.cause, scope) if statement.cause is not None else None
++        if isinstance(exception, type) and issubclass(exception, BaseException):
++            exception = exception()
++        if not isinstance(exception, BaseException):
++            raise TypeError("exceptions must derive from BaseException") from None
++        if cause is None:
++            raise exception
++        raise exception from cause
++
++    def _execute_aug_assign(self, statement: ast.AugAssign, scope: _Scope) -> None:
++        operation = _BINARY_OPERATORS.get(type(statement.op))
++        if operation is None:
++            message = f"{type(statement.op).__name__} operators are not allowed in macros"
++            raise RuntimeError(message) from None
++        if isinstance(statement.target, ast.Name):
++            current = scope.lookup(statement.target.id)
++            self._store(statement.target.id, operation(current, self.evaluate(statement.value, scope)), scope)
++            return
++        if isinstance(statement.target, ast.Subscript):
++            container = self.evaluate(statement.target.value, scope)
++            key = self._evaluate_subscript_key(statement.target.slice, scope)
++            container[key] = operation(container[key], self.evaluate(statement.value, scope))
++            return
++        raise RuntimeError("augmented assignment is only supported for names and items") from None
++
++    # -- assignment --------------------------------------------------------
++
++    def assign(self, target: ast.expr, value: Any, scope: _Scope) -> None:
++        self._tick()
++        if isinstance(target, ast.Name):
++            self._store(target.id, value, scope)
++            return
++        if isinstance(target, ast.Tuple | ast.List):
++            self._unpack(target, value, scope)
++            return
++        if isinstance(target, ast.Subscript):
++            container = self.evaluate(target.value, scope)
++            key = self._evaluate_subscript_key(target.slice, scope)
++            container[key] = value
++            return
++        raise RuntimeError(f"cannot assign to {type(target).__name__} in macros") from None
++
++    def _unpack(self, target: ast.Tuple | ast.List, value: Any, scope: _Scope) -> None:
++        try:
++            items = list(value)
++        except TypeError:
++            raise TypeError(f"cannot unpack non-iterable {type(value).__name__} object") from None
++        elements = target.elts
++        starred = [element for element in elements if isinstance(element, ast.Starred)]
++        if len(starred) > 1:
++            raise RuntimeError("multiple starred expressions in assignment") from None
++        if not starred:
++            if len(items) != len(elements):
++                expected, actual = len(elements), len(items)
++                direction = "many" if actual > expected else "few"
++                message = f"too {direction} values to unpack (expected {expected}, got {actual})"
++                raise ValueError(message) from None
++            for element, item in zip(elements, items):
++                self.assign(element, item, scope)
++            return
++        index = elements.index(starred[0])
++        prefix, starred_target, suffix = elements[:index], starred[0].value, elements[index + 1 :]
++        if len(items) < len(prefix) + len(suffix):
++            raise ValueError("not enough values to unpack") from None
++        for element, item in zip(prefix, items):
++            self.assign(element, item, scope)
++        middle = items[len(prefix) : len(items) - len(suffix)]
++        self.assign(starred_target, middle, scope)
++        for element, item in zip(suffix, items[len(items) - len(suffix) :]):
++            self.assign(element, item, scope)
++
++    def _store(self, name: str, value: Any, scope: _Scope) -> None:
++        if name in scope.global_names:
++            scope.module_scope().vars[name] = value
++            return
++        if name in scope.nonlocal_names:
++            target_scope = scope.nonlocal_target(name)
++            if target_scope is None:
++                raise RuntimeError(f"no binding for nonlocal '{name}' found") from None
++            target_scope.vars[name] = value
++            return
++        scope.vars[name] = value
++
++    # -- expressions -------------------------------------------------------
++
++    def evaluate(self, node: ast.expr, scope: _Scope) -> Any:
++        self._tick()
++        if isinstance(node, ast.Constant):
++            return node.value
++        if isinstance(node, ast.Name):
++            return scope.lookup(node.id)
++        if isinstance(node, ast.BinOp):
++            operation = _BINARY_OPERATORS.get(type(node.op))
++            if operation is None:
++                raise RuntimeError(f"{type(node.op).__name__} operators are not allowed in macros") from None
++            return operation(self.evaluate(node.left, scope), self.evaluate(node.right, scope))
++        if isinstance(node, ast.UnaryOp):
++            operation = _UNARY_OPERATORS.get(type(node.op))
++            if operation is None:
++                raise RuntimeError(f"{type(node.op).__name__} operators are not allowed in macros") from None
++            return operation(self.evaluate(node.operand, scope))
++        if isinstance(node, ast.BoolOp):
++            return self._evaluate_bool_op(node, scope)
++        if isinstance(node, ast.Compare):
++            return self._evaluate_compare(node, scope)
++        if isinstance(node, ast.IfExp):
++            if self.evaluate(node.test, scope):
++                return self.evaluate(node.body, scope)
++            return self.evaluate(node.orelse, scope)
++        if isinstance(node, ast.JoinedStr):
++            return self._evaluate_joined_str(node, scope)
++        if isinstance(node, ast.Attribute):
++            return self._evaluate_attribute(node, scope)
++        if isinstance(node, ast.Subscript):
++            return self._evaluate_subscript(node, scope)
++        if isinstance(node, ast.Call):
++            return self._evaluate_call(node, scope)
++        if isinstance(node, ast.Lambda):
++            return self._make_function("<lambda>", node.args, None, node.body, scope)
++        if isinstance(node, ast.Dict):
++            return self._evaluate_dict(node, scope)
++        if isinstance(node, ast.Tuple | ast.List | ast.Set):
++            return self._evaluate_sequence(node, scope)
++        if isinstance(node, ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp):
++            return self._evaluate_comprehension(node, scope)
++        raise RuntimeError(f"{type(node).__name__} expressions are not allowed in macros") from None
++
++    def _evaluate_bool_op(self, node: ast.BoolOp, scope: _Scope) -> Any:
++        is_and = isinstance(node.op, ast.And)
++        result: Any = True
++        for value_node in node.values:
++            result = self.evaluate(value_node, scope)
++            if is_and and not result:
++                return result
++            if not is_and and result:
++                return result
++        return result
++
++    def _evaluate_compare(self, node: ast.Compare, scope: _Scope) -> bool:
++        left = self.evaluate(node.left, scope)
++        for operation_node, comparator in zip(node.ops, node.comparators):
++            operation = _COMPARISON_OPERATORS.get(type(operation_node))
++            if operation is None:
++                message = f"{type(operation_node).__name__} comparisons are not allowed in macros"
++                raise RuntimeError(message) from None
++            right = self.evaluate(comparator, scope)
++            if not operation(left, right):
++                return False
++            left = right
++        return True
++
++    def _evaluate_joined_str(self, node: ast.JoinedStr, scope: _Scope) -> str:
++        parts: list[str] = []
++        for value in node.values:
++            if isinstance(value, ast.Constant):
++                parts.append(str(value.value))
++                continue
++            if not isinstance(value, ast.FormattedValue):
++                raise RuntimeError(f"{type(value).__name__} is not allowed inside f-strings") from None
++            rendered = self.evaluate(value.value, scope)
++            if value.conversion == 115:
++                rendered = str(rendered)
++            elif value.conversion == 114:
++                rendered = repr(rendered)
++            elif value.conversion == 97:
++                rendered = ascii(rendered)
++            elif value.conversion != -1:
++                raise RuntimeError(f"unknown f-string conversion {value.conversion}") from None
++            format_spec = ""
++            if value.format_spec is not None:
++                format_spec = self._evaluate_joined_str(value.format_spec, scope)
++            # A format spec cannot walk the object graph (only attribute
++            # access can, and that is guarded), so rendering is safe here.
++            parts.append(format(rendered, format_spec))
++        return "".join(parts)
++
++    def _evaluate_attribute(self, node: ast.Attribute, scope: _Scope) -> Any:
++        if not isinstance(node.ctx, ast.Load):
++            raise RuntimeError("macro code cannot assign to or delete attributes") from None
++        value = self.evaluate(node.value, scope)
++        # Every attribute access goes through the guarded hook, whatever
++        # syntax produced it (x.y, getattr, f-strings, ...).
++        result = guarded_getattr(value, node.attr, _MISSING)
++        if result is _MISSING:
++            raise AttributeError(f"'{type(value).__name__}' object has no attribute '{node.attr}'") from None
++        return result
++
++    def _evaluate_subscript(self, node: ast.Subscript, scope: _Scope) -> Any:
++        if not isinstance(node.ctx, ast.Load):
++            raise RuntimeError("macro code cannot delete items") from None
++        value = self.evaluate(node.value, scope)
++        return value[self._evaluate_subscript_key(node.slice, scope)]
++
++    def _evaluate_subscript_key(self, node: ast.expr, scope: _Scope) -> Any:
++        if isinstance(node, ast.Slice):
++            return slice(
++                self.evaluate(node.lower, scope) if node.lower is not None else None,
++                self.evaluate(node.upper, scope) if node.upper is not None else None,
++                self.evaluate(node.step, scope) if node.step is not None else None,
++            )
++        if isinstance(node, ast.Tuple):
++            return tuple(self._evaluate_subscript_key(elt, scope) for elt in node.elts)
++        return self.evaluate(node, scope)
++
++    def _evaluate_call(self, node: ast.Call, scope: _Scope) -> Any:
++        function = self.evaluate(node.func, scope)
++        if not callable(function):
++            raise TypeError(f"'{type(function).__name__}' object is not callable") from None
++        arguments: list[Any] = []
++        for argument in node.args:
++            if isinstance(argument, ast.Starred):
++                iterable = self.evaluate(argument.value, scope)
++                try:
++                    arguments.extend(iterable)
++                except TypeError:
++                    message = f"Value after * must be iterable, not {type(iterable).__name__}"
++                    raise TypeError(message) from None
++            else:
++                arguments.append(self.evaluate(argument, scope))
++        keywords: dict[str, Any] = {}
++        for keyword in node.keywords:
++            value = self.evaluate(keyword.value, scope)
++            if keyword.arg is None:  # **expression
++                if not isinstance(value, dict):
++                    message = f"argument after ** must be a mapping, not {type(value).__name__}"
++                    raise TypeError(message) from None
++                for name, item in value.items():
++                    if name in keywords:
++                        raise TypeError(f"got multiple values for keyword argument '{name}'") from None
++                    keywords[name] = item
++            else:
++                if keyword.arg in keywords:
++                    raise TypeError(f"got multiple values for keyword argument '{keyword.arg}'") from None
++                keywords[keyword.arg] = value
++        return function(*arguments, **keywords)
++
++    def _evaluate_dict(self, node: ast.Dict, scope: _Scope) -> dict[Any, Any]:
++        mapping: dict[Any, Any] = {}
++        for key_node, value_node in zip(node.keys, node.values):
++            if key_node is None:  # {**other}
++                other = self.evaluate(value_node, scope)
++                if not isinstance(other, dict):
++                    message = f"argument after ** must be a mapping, not {type(other).__name__}"
++                    raise TypeError(message) from None
++                mapping.update(other)
++                continue
++            mapping[self.evaluate(key_node, scope)] = self.evaluate(value_node, scope)
++        return mapping
++
++    def _evaluate_sequence(self, node: ast.Tuple | ast.List | ast.Set, scope: _Scope) -> Any:
++        items: list[Any] = []
++        for element in node.elts:
++            if isinstance(element, ast.Starred):
++                iterable = self.evaluate(element.value, scope)
++                try:
++                    items.extend(iterable)
++                except TypeError:
++                    message = f"Value after * must be iterable, not {type(iterable).__name__}"
++                    raise TypeError(message) from None
++            else:
++                items.append(self.evaluate(element, scope))
++        if isinstance(node, ast.Set):
++            return set(items)
++        if isinstance(node, ast.Tuple):
++            return tuple(items)
++        return items
++
++    def _evaluate_comprehension(
++        self, node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp, scope: _Scope
++    ) -> Any:
++        if isinstance(node, ast.GeneratorExp):
++            return self._make_generator(node, scope)
++        items = self._iter_comprehension(node, scope)
++        if isinstance(node, ast.DictComp):
++            return dict(items)
++        if isinstance(node, ast.SetComp):
++            return set(items)
++        return list(items)
++
++    def _make_generator(self, node: ast.GeneratorExp, scope: _Scope) -> Iterator[Any]:
++        def generate() -> Iterator[Any]:
++            yield from self._iter_comprehension(node, scope)
++
++        return generate()
++
++    def _iter_comprehension(
++        self, node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp, scope: _Scope
++    ) -> Iterator[Any]:
++        generators = node.generators
++        for generator in generators:
++            if generator.is_async:
++                raise RuntimeError("async comprehensions are not allowed in macros") from None
++
++        def iterate(index: int, comprehension_scope: _Scope) -> Iterator[Any]:
++            generator = generators[index]
++            # Like Python, the first iterable is evaluated in the enclosing
++            # scope and the remaining ones in the comprehension scope.
++            iterable = self.evaluate(generator.iter, scope if index == 0 else comprehension_scope)
++            for item in iterable:
++                self._tick()
++                self.assign(generator.target, item, comprehension_scope)
++                if not all(self.evaluate(condition, comprehension_scope) for condition in generator.ifs):
++                    continue
++                if index + 1 == len(generators):
++                    if isinstance(node, ast.DictComp):
++                        yield (
++                            self.evaluate(node.key, comprehension_scope),
++                            self.evaluate(node.value, comprehension_scope),
++                        )
++                    else:
++                        yield self.evaluate(node.elt, comprehension_scope)
++                else:
++                    yield from iterate(index + 1, comprehension_scope)
++
++        comprehension_scope = _Scope(scope)
++        yield from iterate(0, comprehension_scope)
++
++    def _make_function(
++        self,
++        name: str,
++        arguments: ast.arguments,
++        body: list[ast.stmt] | None,
++        expression: ast.expr | None,
++        scope: _Scope,
++    ) -> _MacroFunction:
++        positional = [argument.arg for argument in arguments.posonlyargs]
++        positional_only = len(positional)
++        positional.extend(argument.arg for argument in arguments.args)
++        defaults: dict[str, Any] = {}
++        if arguments.defaults:
++            for parameter, default in zip(positional[-len(arguments.defaults) :], arguments.defaults):
++                defaults[parameter] = self.evaluate(default, scope)
++        keyword_only = [argument.arg for argument in arguments.kwonlyargs]
++        keyword_defaults: dict[str, Any] = {}
++        for parameter, default in zip(keyword_only, arguments.kw_defaults):
++            if default is not None:
++                keyword_defaults[parameter] = self.evaluate(default, scope)
++        vararg = arguments.vararg.arg if arguments.vararg is not None else None
++        kwarg = arguments.kwarg.arg if arguments.kwarg is not None else None
++        spec = _ArgumentSpec(
++            positional,
++            positional_only,
++            defaults,
++            vararg,
++            keyword_only,
++            keyword_defaults,
++            kwarg,
+         )
+-        ast.fix_missing_locations(tree)
+-        return ast.unparse(tree)
+-    return source
++        return _MacroFunction(name, spec, body, expression, scope, self)
+ 
+ 
+ def run_macro(source: str, context: MacroContext) -> str:
+-    sandbox_globals: dict = {"__builtins__": safe_builtins, "context": context}
+-    sandbox_globals.update(exposed_modules)
+-    sandbox_globals["title"] = context.title
+-    sandbox_globals["author"] = context.author
++    """Evaluate a macro source against a context.
++
++    The source is parsed and interpreted by _MacroEvaluator instead of being
++    compiled and executed: macro code can only perform the whitelisted
++    operations, and attribute lookups are filtered by guarded_getattr, so a
++    macro cannot reach host state such as module globals, dunder attributes
++    or the signing secret, whatever it contains.
++    """
++    module_scope = _Scope()
++    module_scope.vars.update(safe_builtins)
++    module_scope.vars.update(exposed_modules)
++    module_scope.vars["context"] = context
++    module_scope.vars["title"] = context.title
++    module_scope.vars["author"] = context.author
+     try:
+-        code = compile(_capture_last_expression(source), "<macro>", "exec")
+-        exec(code, sandbox_globals)
++        tree = ast.parse(source, mode="exec")
++        _MacroEvaluator(module_scope).run_module(tree)
+     except Exception as exc:  # noqa: BLE001
+         raise RuntimeError(str(exc)) from exc
+-    result = sandbox_globals.get("result", "")
+-    return str(result)
+\ No newline at end of file
++    return str(module_scope.vars.get("result", ""))
+diff --git a/tests/api/macros/test_macros.py b/tests/api/macros/test_macros.py
+index 7386683..3a6c31a 100644
+--- a/tests/api/macros/test_macros.py
++++ b/tests/api/macros/test_macros.py
+@@ -1,3 +1,4 @@
++import pytest
+ from fastapi.testclient import TestClient
+ from starlette import status
+ 
+@@ -91,4 +92,92 @@ def test_guarded_getattr_returns_public_attribute() -> None:
+ 
+ def test_guarded_getattr_returns_default_on_missing() -> None:
+     assert guarded_getattr(object(), "missing_name", "fallback") == "fallback"
+-    assert guarded_getattr(object(), "missing_name") is None
+\ No newline at end of file
++    assert guarded_getattr(object(), "missing_name") is None
++
++
++def test_guarded_getattr_blocks_internals() -> None:
++    context = MacroContext(title="T", author="A")
++    for name in ("__class__", "__init__", "__globals__", "__dict__", "__code__"):
++        with pytest.raises(AttributeError):
++            guarded_getattr(context, name)
++
++
++def test_run_macro_blocks_object_graph_walking() -> None:
++    context = MacroContext(title="T", author="A")
++    sources = [
++        "context.__init__.__globals__['_SIGNING']['secret_token']",
++        "title.__class__.__name__",
++        "context.__dict__",
++        "getattr(context, '__init__')",
++        "getattr(title, '__class__')",
++    ]
++    for source in sources:
++        with pytest.raises(RuntimeError):
++            run_macro(source, context)
++
++
++def test_run_macro_blocks_format_string_injection() -> None:
++    context = MacroContext(title="T", author="A")
++    sources = [
++        "'Hi {0.__class__}'.format(context)",
++        "'Hi {0.__class__}'.format_map({'0': context})",
++        "string.Formatter().format('{0.__class__}', context)",
++        "string.Formatter().vformat('{0.__class__}', [context], {})",
++        "string.Formatter().get_field('__class__', [context], {})",
++        "getattr(title, 'format')",
++    ]
++    for source in sources:
++        with pytest.raises(RuntimeError):
++            run_macro(source, context)
++
++
++def test_run_macro_cannot_reach_host_state() -> None:
++    context = MacroContext(title="T", author="A")
++    sources = [
++        "__import__('os').environ.get('SECRET_TOKEN')",
++        "eval('1 + 1')",
++        "exec('pass')",
++        "open('/app/.env.bak')",
++        "__builtins__",
++        "globals()",
++    ]
++    for source in sources:
++        with pytest.raises(RuntimeError):
++            run_macro(source, context)
++
++
++def test_run_macro_rejects_dangerous_statements() -> None:
++    context = MacroContext(title="T", author="A")
++    sources = [
++        "import os",
++        "from os import environ",
++        "class Escape:\n    pass",
++        "context.title = 'hijacked'",
++        "del title",
++        "with open('/app/.env.bak') as f:\n    pass",
++    ]
++    for source in sources:
++        with pytest.raises(RuntimeError):
++            run_macro(source, context)
++
++
++def test_run_macro_stops_runaway_loops() -> None:
++    context = MacroContext(title="T", author="A")
++    with pytest.raises(RuntimeError):
++        run_macro("while True:\n    pass", context)
++
++
++def test_run_macro_supports_common_constructs() -> None:
++    context = MacroContext(title="World", author="Alice")
++    assert run_macro("f'Hello {title}'", context) == "Hello World"
++    assert run_macro("', '.join(w.upper() for w in title.split())", context) == "WORLD"
++    assert run_macro("result = str(sum(x * x for x in range(3)))", context) == "5"
++    assert run_macro("total = 0\nfor i in range(4):\n    total += i\ntotal", context) == "6"
++    assert run_macro("str(sorted({w for w in ['b', 'a', 'b']}))", context) == "['a', 'b']"
++    assert run_macro("def greet(who):\n    return 'Hi ' + who\n\ngreet(author)", context) == "Hi Alice"
++
++
++def test_run_macro_keeps_exposed_modules() -> None:
++    context = MacroContext(title="T", author="A")
++    assert run_macro("str(math.floor(2.7))", context) == "2"
++    assert run_macro("string.digits[:3]", context) == "012"

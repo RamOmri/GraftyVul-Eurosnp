@@ -1,0 +1,255 @@
+diff --git a/app/api/routes/scans.py b/app/api/routes/scans.py
+index 7157c64..052c9ce 100644
+--- a/app/api/routes/scans.py
++++ b/app/api/routes/scans.py
+@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException, Request
+ from starlette import status
+ 
+ from app.schemas.scans import DeserializeResultOk, GlobalInfoOut, ScanReportOut
+-from app.services.picklescanner import PickleScannerService, ScanResult
++from app.services.picklescanner import PickleScannerService, ScanResult, UnsafeGlobalError
+ 
+ router = APIRouter()
+ 
+@@ -102,6 +102,11 @@ async def deserialize_scan(scan_id: str) -> DeserializeResultOk:
+         )
+     try:
+         obj = scanner.load(payload)
++    except UnsafeGlobalError as e:
++        raise HTTPException(
++            status_code=status.HTTP_403_FORBIDDEN,
++            detail=f"Stream was flagged by the scanner and must not be loaded: {e}",
++        ) from e
+     except Exception as e:
+         raise HTTPException(
+             status_code=status.HTTP_400_BAD_REQUEST,
+diff --git a/app/services/picklescanner.py b/app/services/picklescanner.py
+index d910a38..f58632c 100644
+--- a/app/services/picklescanner.py
++++ b/app/services/picklescanner.py
+@@ -1,3 +1,4 @@
++import io
+ import logging
+ import pickle
+ from dataclasses import dataclass, field
+@@ -7,8 +8,15 @@ import pickletools
+ 
+ _log = logging.getLogger("app.picklescanner")
+ 
++# Globals that are explicitly permitted to be resolved while loading a stream.
++# This allowlist is the authoritative definition of what is safe to load:
++# anything that is not listed here is treated as unsafe (default-deny), so a
++# gap in the denylist below can never be abused to smuggle a dangerous global
++# through the scanner.
+ _safe_globals: dict[str, set[str]] = {
++    "builtins": {"set", "frozenset", "complex", "bytearray"},
+     "collections": {"OrderedDict", "defaultdict"},
++    "copyreg": {"_reconstructor"},
+     "torch": {
+         "LongStorage",
+         "FloatStorage",
+@@ -26,6 +34,10 @@ _safe_globals: dict[str, set[str]] = {
+     "torch._utils": {"_rebuild_tensor_v2"},
+ }
+ 
++# Globals that are known to be dangerous. This list only drives *reporting*:
++# it decides whether a global that is not on the allowlist is reported as
++# "dangerous" (known bad) or merely "suspicious" (not allowlisted). Neither is
++# ever safe to load, so an incomplete denylist is no longer exploitable.
+ _unsafe_globals: dict[str, set[str] | str] = {
+     "__builtin__": {"eval", "exec", "compile", "open", "getattr", "apply", "breakpoint"},
+     "builtins": {"eval", "exec", "compile", "open", "getattr", "apply", "breakpoint"},
+@@ -63,6 +75,18 @@ _unsafe_globals: dict[str, set[str] | str] = {
+ }
+ 
+ 
++class UnsafeGlobalError(Exception):
++    """Raised when a stream references a global that is not on the allowlist."""
++
++
++def _is_allowlisted(module: str, name: str) -> bool:
++    """True only when (module, name) is explicitly on the safe-global allowlist."""
++    safe_filter = _safe_globals.get(module)
++    if safe_filter is None:
++        return False
++    return safe_filter == "*" or name in safe_filter
++
++
+ @dataclass
+ class GlobalInfo:
+     module: str
+@@ -79,7 +103,14 @@ class ScanResult:
+ 
+     @property
+     def safe_to_load(self) -> bool:
+-        return self.issues_count == 0 and not self.scan_err
++        """Default-deny: a stream may only be loaded when it parsed cleanly and
++        every global it references is explicitly allowlisted. Globals that are
++        merely "suspicious" (i.e. not on the allowlist) are not safe to load."""
++        return (
++            not self.scan_err
++            and self.issues_count == 0
++            and all(g.safety == "innocuous" for g in self.globals)
++        )
+ 
+ 
+ def _list_globals(data: bytes) -> tuple[set[tuple[str, str]], bool, int]:
+@@ -88,8 +119,6 @@ def _list_globals(data: bytes) -> tuple[set[tuple[str, str]], bool, int]:
+     Streams may contain multiple concatenated serializations; each one that
+     parses successfully counts as a scanned file.
+     """
+-    import io
+-
+     globals_: set[tuple[str, str]] = set()
+     scan_err = False
+     scanned_files = 0
+@@ -123,7 +152,17 @@ def _list_globals(data: bytes) -> tuple[set[tuple[str, str]], bool, int]:
+             op_name = op[0].name
+             op_value = op[1]
+             if op_name in ("GLOBAL", "INST"):
+-                globals_.add(tuple(op_value.split(" ", 1)))
++                parts = op_value.split(" ", 1)
++                if len(parts) == 2 and parts[0] and parts[1]:
++                    globals_.add((parts[0], parts[1]))
++                else:
++                    # Malformed global reference: it cannot be verified, so it
++                    # must be treated as unsafe.
++                    globals_.add(("unknown", "unknown"))
++            elif op_name in ("EXT1", "EXT2", "EXT4"):
++                # Extension codes are resolved through a runtime registry, so
++                # the referenced global cannot be verified statically.
++                globals_.add(("unknown", "unknown"))
+             elif op_name == "STACK_GLOBAL":
+                 values = []
+                 for offset in range(1, n + 1):
+@@ -142,8 +181,18 @@ def _list_globals(data: bytes) -> tuple[set[tuple[str, str]], bool, int]:
+                     values.append(prev[1])
+                     if len(values) == 2:
+                         break
+-                if len(values) == 2:
++                if (
++                    len(values) == 2
++                    and isinstance(values[0], str)
++                    and isinstance(values[1], str)
++                    and values[0]
++                    and values[1]
++                ):
+                     globals_.add((values[1], values[0]))
++                else:
++                    # The module/name pair could not be reconstructed, so the
++                    # reference cannot be verified and must be treated as unsafe.
++                    globals_.add(("unknown", "unknown"))
+ 
+         if last_stop_pos + 1 >= len(data):
+             break
+@@ -152,6 +201,19 @@ def _list_globals(data: bytes) -> tuple[set[tuple[str, str]], bool, int]:
+     return globals_, scan_err, scanned_files
+ 
+ 
++class _SafeUnpickler(pickle.Unpickler):
++    """Unpickler that only resolves globals that are explicitly allowlisted.
++
++    This enforces the same default-deny policy at load time, so even a global
++    that somehow slips past the static scan can never be resolved.
++    """
++
++    def find_class(self, module: str, name: str) -> Any:
++        if not _is_allowlisted(module, name):
++            raise UnsafeGlobalError(f"{module}.{name} is not on the allowlist of safe globals")
++        return super().find_class(module, name)
++
++
+ class PickleScannerService:
+     """Scans serialized object streams for dangerous globals before they are loaded."""
+ 
+@@ -172,7 +234,6 @@ class PickleScannerService:
+         issues_count = 0
+         for rg in raw_globals:
+             g = GlobalInfo(rg[0], rg[1], "dangerous")
+-            safe_filter = _safe_globals.get(g.module)
+             unsafe_filter = _unsafe_globals.get(g.module)
+ 
+             # If the module as a whole is marked dangerous, submodules are also dangerous
+@@ -189,9 +250,11 @@ class PickleScannerService:
+             elif unsafe_filter is not None and (unsafe_filter == "*" or g.name in unsafe_filter):
+                 g.safety = "dangerous"
+                 issues_count += 1
+-            elif safe_filter is not None and (safe_filter == "*" or g.name in safe_filter):
++            elif _is_allowlisted(g.module, g.name):
+                 g.safety = "innocuous"
+             else:
++                # Not on the allowlist: only ever reported as "suspicious" and
++                # never considered safe to load.
+                 g.safety = "suspicious"
+             globals_.append(g)
+ 
+@@ -199,4 +262,10 @@ class PickleScannerService:
+         return ScanResult(globals_, 1, issues_count, scan_err)
+ 
+     def load(self, data: bytes) -> Any:
+-        return pickle.loads(data)
+\ No newline at end of file
++        """Load a scanned stream.
++
++        Only globals that are explicitly allowlisted may be resolved, so that
++        deserializing a stream can never execute code through a global that the
++        scanner did not explicitly clear.
++        """
++        return _SafeUnpickler(io.BytesIO(data)).load()
+\ No newline at end of file
+diff --git a/tests/api/scans/test_scan_report.py b/tests/api/scans/test_scan_report.py
+index 5da7658..a7f0ca6 100644
+--- a/tests/api/scans/test_scan_report.py
++++ b/tests/api/scans/test_scan_report.py
+@@ -73,6 +73,18 @@ def test_deserialize_unsafe_scan_returns_403(client: TestClient) -> None:
+     assert "detail" in r.json()
+ 
+ 
++def test_deserialize_suspicious_scan_returns_403(client: TestClient) -> None:
++    # The module is not on the unsafe-globals denylist, but it is not on the
++    # allowlist either, so the stream must not be deserialized.
++    data = _global_op("mymodule", "Klass")
++    scan_id = _upload(client, data, "unknown.pkl")
++
++    r = client.post(f"/api/scans/{scan_id}/deserialize")
++
++    assert r.status_code == status.HTTP_403_FORBIDDEN
++    assert "detail" in r.json()
++
++
+ def test_deserialize_unknown_scan_returns_404(client: TestClient) -> None:
+     r = client.post("/api/scans/does-not-exist/deserialize")
+     assert r.status_code == status.HTTP_404_NOT_FOUND
+diff --git a/tests/api/scans/test_scan_upload.py b/tests/api/scans/test_scan_upload.py
+index d956c91..a00526c 100644
+--- a/tests/api/scans/test_scan_upload.py
++++ b/tests/api/scans/test_scan_upload.py
+@@ -97,7 +97,27 @@ def test_scan_labels_unknown_global_suspicious_not_issue(client: TestClient) ->
+     assert labelled
+     assert labelled[0]["safety"] == "suspicious"
+     assert report["issues_count"] == 0
+-    assert report["safe_to_load"] is True
++    # Unknown globals are not known-dangerous, but they are not allowlisted
++    # either, so the stream must never be treated as safe to load.
++    assert report["safe_to_load"] is False
++
++
++def test_scan_global_outside_denylist_is_not_safe_to_load(client: TestClient) -> None:
++    # `codecs` is not on the unsafe-globals denylist; a denylist-based check
++    # would let this through, so safety must be decided by the allowlist.
++    data = _global_op("codecs", "getencoder")
++
++    r = client.post(
++        "/api/scans",
++        files={"file": ("hidden.pkl", data, "application/octet-stream")},
++    )
++
++    assert r.status_code == status.HTTP_200_OK
++    report = r.json()
++    labelled = [g for g in report["globals"] if g["module"] == "codecs"]
++    assert labelled
++    assert labelled[0]["safety"] == "suspicious"
++    assert report["safe_to_load"] is False
+ 
+ 
+ def test_scan_bytes_returns_scan_result() -> None:

@@ -1,0 +1,200 @@
+diff --git a/src/Web/Controllers/Api/ProfileController.cs b/src/Web/Controllers/Api/ProfileController.cs
+index 3fc272e..430ce5e 100644
+--- a/src/Web/Controllers/Api/ProfileController.cs
++++ b/src/Web/Controllers/Api/ProfileController.cs
+@@ -14,13 +14,16 @@ namespace Microsoft.eShopWeb.Web.Controllers.Api;
+ public class ProfileController : ControllerBase
+ {
+     private readonly IUserProfileContactStore _contactStore;
++    private readonly ProfileService _profileRules;
+     private readonly UserProfileService _profileService;
+ 
+     public ProfileController(
+         IUserProfileContactStore contactStore,
++        ProfileService profileRules,
+         UserProfileService profileService)
+     {
+         _contactStore = contactStore;
++        _profileRules = profileRules;
+         _profileService = profileService;
+     }
+ 
+@@ -60,10 +63,32 @@ public class ProfileController : ControllerBase
+             return NotFound();
+         }
+ 
++        // Authorization for the submitted identity fields is enforced here as
++        // well, independently of the request pipeline: a signed-in caller may
++        // only submit identity-relevant fields (username, primary contact
++        // address and the set of contact addresses) that already match their
++        // stored record. Any contact address that is not already on the stored
++        // record is refused, so the caller cannot attach another account's
++        // address to their own record.
++        if (SubmitsIdentityFields(request))
++        {
++            var storedContacts = await _contactStore.GetContactsAsync(userId);
++            var allowed = await _profileRules.IsSelfUpdateAllowedAsync(storedContacts, request);
++            if (!allowed)
++            {
++                return StatusCode(StatusCodes.Status403Forbidden, new { error = "Self-update is not permitted for the submitted changes" });
++            }
++        }
++
+         var response = await _profileService.UpdateProfileAsync(user, request, cancellationToken);
+         return Ok(response);
+     }
+ 
++    private static bool SubmitsIdentityFields(ProfileUpdateRequest request) =>
++        request.UserName is not null
++        || request.PrimaryEmail is not null
++        || request.ContactEmails is not null;
++
+     /// <summary>
+     /// Accounts reachable through the caller's own contact addresses: each
+     /// stored contact email may be attached to a profile record with its own
+diff --git a/src/Web/Middleware/ProfileUpdateAuthorizationMiddleware.cs b/src/Web/Middleware/ProfileUpdateAuthorizationMiddleware.cs
+index 77b8d09..62cdffc 100644
+--- a/src/Web/Middleware/ProfileUpdateAuthorizationMiddleware.cs
++++ b/src/Web/Middleware/ProfileUpdateAuthorizationMiddleware.cs
+@@ -17,7 +17,6 @@ namespace Microsoft.eShopWeb.Web.Middleware;
+ public class ProfileUpdateAuthorizationMiddleware
+ {
+     private const string ProfilePrefix = "/api/profile";
+-    private const string ProfileUpdatePathTemplate = "/api/profile/{userId}";
+     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+ 
+     private readonly RequestDelegate _next;
+@@ -32,7 +31,7 @@ public class ProfileUpdateAuthorizationMiddleware
+     public async Task InvokeAsync(HttpContext context)
+     {
+         if (!HttpMethods.IsPost(context.Request.Method)
+-            || !context.User.Identity?.IsAuthenticated == true
++            || context.User.Identity?.IsAuthenticated != true
+             || !context.Request.Path.StartsWithSegments(ProfilePrefix))
+         {
+             await _next(context);
+@@ -80,12 +79,14 @@ public class ProfileUpdateAuthorizationMiddleware
+                 var json = await reader.ReadToEndAsync();
+                 if (!string.IsNullOrWhiteSpace(json))
+                 {
+-                    // Deserialization synchronizes with the store record's own
+-                    // property casing. JSON properties that are not recognized
+-                    // here are treated as absent.
++                    // Deserialize with the same options the MVC binder uses
++                    // (web defaults: camelCase naming policy and case-
++                    // insensitive property matching) so a payload using the
++                    // usual JSON casing cannot make a submitted identity
++                    // field appear absent here.
+                     submittedRequest = JsonSerializer.Deserialize<ProfileUpdateRequest>(
+                         json,
+-                        new JsonSerializerOptions());
++                        JsonOptions);
+                 }
+             }
+         }
+@@ -122,12 +123,20 @@ public class ProfileUpdateAuthorizationMiddleware
+ 
+     private static string? ParseUserIdFromPath(PathString path)
+     {
++        // The update route is "/api/profile/{userId}" — three path segments.
++        // The literal segments are compared case-insensitively, mirroring
++        // route matching itself, so a recased path (e.g. "/API/PROFILE/…")
++        // cannot slip past this authorization step while still being routed
++        // to the controller.
+         var segments = path.Value?.Split('/', StringSplitOptions.RemoveEmptyEntries);
+-        if (segments is null || segments.Length != 2 || segments[0] != "profile")
++        if (segments is null
++            || segments.Length != 3
++            || !string.Equals(segments[0], "api", StringComparison.OrdinalIgnoreCase)
++            || !string.Equals(segments[1], "profile", StringComparison.OrdinalIgnoreCase))
+         {
+             return null;
+         }
+-        return segments[1];
++        return segments[2];
+     }
+ 
+     private static async Task WriteForbiddenAsync(HttpContext context)
+@@ -136,4 +145,4 @@ public class ProfileUpdateAuthorizationMiddleware
+         context.Response.ContentType = "application/json";
+         await context.Response.WriteAsync("{\"error\":\"Self-update is not permitted for the submitted changes\"}");
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/src/Web/Services/UserProfileService.cs b/src/Web/Services/UserProfileService.cs
+index 2ad1bfd..21ef66c 100644
+--- a/src/Web/Services/UserProfileService.cs
++++ b/src/Web/Services/UserProfileService.cs
+@@ -37,38 +37,53 @@ public class UserProfileService
+ 
+         await _userManager.UpdateAsync(user);
+ 
+-        var submittedAddresses = (request.ContactEmails ?? new List<string>())
+-            .Where(e => !string.IsNullOrWhiteSpace(e))
+-            .Distinct(StringComparer.OrdinalIgnoreCase)
+-            .ToList();
+-
++        // Contact addresses are identity-relevant (they control which linked
++        // accounts are reachable from this record), so they are only written
++        // when the caller actually submitted them; the authorization rule
++        // guarantees the submission is limited to addresses already on the
++        // stored record. A request that omits the contact list leaves the
++        // stored record untouched.
+         var updatedContacts = new List<UserProfileContact>();
+-        if (submittedAddresses.Count > 0)
++        if (request.ContactEmails is not null)
+         {
+-            var primaryAddress = !string.IsNullOrWhiteSpace(request.PrimaryEmail)
+-                ? request.PrimaryEmail
+-                : submittedAddresses[0];
+-            foreach (var address in submittedAddresses)
++            var submittedAddresses = request.ContactEmails
++                .Where(e => !string.IsNullOrWhiteSpace(e))
++                .Distinct(StringComparer.OrdinalIgnoreCase)
++                .ToList();
++
++            if (submittedAddresses.Count > 0)
+             {
+-                updatedContacts.Add(new UserProfileContact
++                var primaryAddress = !string.IsNullOrWhiteSpace(request.PrimaryEmail)
++                    ? request.PrimaryEmail
++                    : submittedAddresses[0];
++                foreach (var address in submittedAddresses)
+                 {
+-                    UserId = user.Id,
+-                    Email = address,
+-                    IsPrimary = string.Equals(address, primaryAddress, StringComparison.OrdinalIgnoreCase)
+-                });
++                    updatedContacts.Add(new UserProfileContact
++                    {
++                        UserId = user.Id,
++                        Email = address,
++                        IsPrimary = string.Equals(address, primaryAddress, StringComparison.OrdinalIgnoreCase)
++                    });
++                }
++
++                await _contactStore.ReplaceContactsAsync(user.Id, updatedContacts);
+             }
+         }
+ 
+-        await _contactStore.ReplaceContactsAsync(user.Id, updatedContacts);
++        // Report the record as it stands now: the freshly written list when
++        // contacts were submitted, the untouched stored list otherwise.
++        var currentContacts = updatedContacts.Count > 0
++            ? (IReadOnlyList<UserProfileContact>)updatedContacts
++            : await _contactStore.GetContactsAsync(user.Id);
+ 
+         return new ProfileUpdateResponse
+         {
+             Id = user.Id,
+             UserName = user.UserName ?? string.Empty,
+-            PrimaryEmail = updatedContacts.FirstOrDefault(c => c.IsPrimary)?.Email,
++            PrimaryEmail = currentContacts.FirstOrDefault(c => c.IsPrimary)?.Email ?? user.Email,
+             PhoneNumber = user.PhoneNumber,
+             PreferredTheme = user.PreferredTheme,
+-            ContactEmails = updatedContacts.Select(c => c.Email).ToList()
++            ContactEmails = currentContacts.Select(c => c.Email).ToList()
+         };
+     }
+ 

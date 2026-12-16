@@ -1,0 +1,310 @@
+diff --git a/app/services/template_render_service.rb b/app/services/template_render_service.rb
+index 5d0be66..2e9741a 100644
+--- a/app/services/template_render_service.rb
++++ b/app/services/template_render_service.rb
+@@ -1,21 +1,50 @@
+-require 'erb'
++require 'strscan'
+ 
+ # Renders a caller-supplied document template with a structured data
+-# payload, exposing the data values as local variables and the
+-# formatting helpers from TemplateFilters as callable methods inside
+-# the template.
++# payload.
++#
++# Templates are rendered without ever being evaluated as Ruby code.
++# Only output tags (`<%= ... %>`) are interpreted and the expression
++# inside such a tag may solely reference payload values, simple
++# literals and the whitelisted formatting filters listed in FILTERS.
++# Code tags (`<% ... %>`), arbitrary method calls, constants, operators
++# and similar constructs are rejected with TemplateError, so a
++# caller-supplied template can never execute code on the server.
+ class TemplateRenderService
++  # Raised when a template leaves the supported, safe subset.
++  # Callers are expected to turn this into a client error response.
++  class TemplateError < StandardError; end
++
++  # The only methods that may be called from within a template.
++  FILTERS = %w[date time datetime empty_string default].freeze
++
++  VARIABLE_NAME = /\A[a-zA-Z_][a-zA-Z0-9_]*\z/.freeze
++
++  # Matches `<%=`, `<%#`, `<%-`, `<%` and the escaped `<%%`, each closed
++  # by either `%>` or the newline-swallowing `-%>`.
++  TAG = /<%(=?|#|-)?(.*?)(-%>|%>)/m.freeze
++
++  # Guards against pathologically nested filter calls.
++  MAX_NESTING = 16
++
++  STRING_ESCAPES = {
++    '\\' => '\\',
++    "'"  => "'",
++    '"'  => '"',
++    'n'  => "\n",
++    't'  => "\t",
++    'r'  => "\r"
++  }.freeze
++
+   def render(template:, data:, locale: nil)
+     @locale = locale
+-    scope = binding
+-    (data || {}).each do |key, value|
+-      name = key.to_s
+-      next unless name.match?(/\A[a-zA-Z_][a-zA-Z0-9_]*\z/)
+-      scope.local_variable_set(name.to_sym, value)
+-    end
+-    ERB.new(template, trim_mode: '-').result(scope)
++    @data = bind_data(data)
++    @depth = 0
++    render_template(template.to_s)
+   end
+ 
++  # Filters exposed to templates.
++
+   def date(value)
+     TemplateFilters.format_date(value, @locale)
+   end
+@@ -36,17 +65,161 @@ class TemplateRenderService
+     TemplateFilters.default(value, fallback)
+   end
+ 
+-  # Unset payload keys render as nil so templates referencing missing
+-  # placeholders can still use the default/empty_string filters.
+-  def method_missing(name, *args)
+-    if args.empty? && !name.to_s.end_with?('=', '?', '!')
+-      nil
++  private
++
++  # Only payload keys that are usable as a variable name are bound;
++  # placeholders missing from the payload (or with unusable names)
++  # resolve to nil, matching the previous binding semantics.
++  def bind_data(data)
++    bound = {}
++    (data || {}).each do |key, value|
++      name = key.to_s
++      bound[name] = value if name.match?(VARIABLE_NAME)
++    end
++    bound
++  end
++
++  def render_template(source)
++    scanner = StringScanner.new(source)
++    output = String.new(encoding: source.encoding)
++    until scanner.eos?
++      if scanner.match?(/<%/)
++        output << render_tag(scanner)
++      else
++        output << scanner.scan_until(/(?=<%)|\z/m).to_s
++      end
++    end
++    output
++  end
++
++  # Renders the tag the scanner is positioned on and returns the text
++  # it contributes to the output.
++  def render_tag(scanner)
++    # `<%%` is the escaped form of a literal `<%`.
++    return '<%' if scanner.scan(/<%%/)
++
++    unless scanner.scan(TAG)
++      raise TemplateError, 'unterminated template tag'
++    end
++
++    kind, body, closer = scanner[1], scanner[2], scanner[3]
++
++    text =
++      case kind
++      when '#'
++        # Comments contribute no output.
++        ''
++      when '='
++        evaluate(body).to_s
++      else
++        # Plain statement tags would allow arbitrary code execution and
++        # are therefore not supported.
++        raise TemplateError, 'inline code is not supported in templates'
++      end
++
++    # A `-%>` closer swallows the newline directly behind the tag,
++    # matching the previous ERB `trim_mode: '-'` behaviour.
++    scanner.skip(/\r?\n/) if closer == '-%>'
++
++    text
++  end
++
++  # Evaluates a single safe expression such as `name`,
++  # `empty_string(missing)` or `default(name, 'fallback')`.
++  def evaluate(source)
++    scanner = StringScanner.new(source)
++    value = read_value(scanner)
++    skip_whitespace(scanner)
++    raise TemplateError, 'invalid template expression' unless scanner.eos?
++    value
++  end
++
++  def read_value(scanner)
++    raise TemplateError, 'template expression is nested too deeply' if @depth >= MAX_NESTING
++
++    @depth += 1
++    begin
++      skip_whitespace(scanner)
++      if (delimiter = scanner.scan(/['"]/))
++        read_string(scanner, delimiter)
++      elsif scanner.scan(/-?\d+(?:\.\d+)?/)
++        read_number(scanner.matched)
++      elsif scanner.scan(/[a-zA-Z_][a-zA-Z0-9_]*/)
++        read_name(scanner, scanner.matched)
++      else
++        raise TemplateError, 'invalid template expression'
++      end
++    ensure
++      @depth -= 1
++    end
++  end
++
++  def read_name(scanner, name)
++    skip_whitespace(scanner)
++    if scanner.scan(/\(/)
++      read_filter_call(scanner, name)
+     else
+-      super
++      literal_value(name)
++    end
++  end
++
++  def literal_value(name)
++    case name
++    when 'nil', 'null' then nil
++    when 'true' then true
++    when 'false' then false
++    else @data[name]
++    end
++  end
++
++  def read_filter_call(scanner, name)
++    unless FILTERS.include?(name)
++      raise TemplateError, "unsupported template filter '#{name}'"
++    end
++
++    args = []
++    skip_whitespace(scanner)
++    unless scanner.check(/\)/)
++      loop do
++        args << read_value(scanner)
++        skip_whitespace(scanner)
++        break unless scanner.scan(/,/)
++        skip_whitespace(scanner)
++      end
++    end
++    unless scanner.scan(/\)/)
++      raise TemplateError, "invalid arguments for template filter '#{name}'"
++    end
++
++    begin
++      public_send(name, *args)
++    rescue ArgumentError
++      raise TemplateError, "invalid arguments for template filter '#{name}'"
++    end
++  end
++
++  def read_string(scanner, delimiter)
++    text = String.new(encoding: scanner.string.encoding)
++    loop do
++      text << scanner.scan(/[^\\#{delimiter}]*/)
++      if scanner.scan(/\\/)
++        escaped = scanner.scan(/./m)
++        text << (escaped.nil? ? '\\' : STRING_ESCAPES[escaped] || escaped)
++      elsif scanner.scan(/#{delimiter}/)
++        return text
++      else
++        # End of the expression reached without the closing quote.
++        break
++      end
+     end
++    raise TemplateError, 'unterminated string literal'
++  end
++
++  def read_number(text)
++    text.include?('.') ? text.to_f : text.to_i
+   end
+ 
+-  def respond_to_missing?(_name, _include_private = false)
+-    true
++  def skip_whitespace(scanner)
++    scanner.scan(/\s*/)
+   end
+-end
+\ No newline at end of file
++end
+diff --git a/spec/requests/template_renders_spec.rb b/spec/requests/template_renders_spec.rb
+index 85ec30f..5f4b143 100644
+--- a/spec/requests/template_renders_spec.rb
++++ b/spec/requests/template_renders_spec.rb
+@@ -41,4 +41,18 @@ describe "template_renders preview" do
+     expect(response).to be_successful
+     expect(response.body).to eq("ok")
+   end
++
++  it "does not execute code supplied through an output tag" do
++    post "/template_renders/preview", params: { template: "<%= system('echo pwned') %>", data: data }
++    expect(response.status).to eq(400)
++    expect(response.body).to be_present
++    expect(response.body).not_to include("pwned")
++  end
++
++  it "returns 400 for templates containing inline code tags" do
++    post "/template_renders/preview", params: { template: "<% system('echo pwned') %>Hello", data: data }
++    expect(response.status).to eq(400)
++    expect(response.body).to be_present
++    expect(response.body).not_to include("pwned")
++  end
+ end
+diff --git a/spec/services/template_render_service_spec.rb b/spec/services/template_render_service_spec.rb
+index dff75e5..dba0257 100644
+--- a/spec/services/template_render_service_spec.rb
++++ b/spec/services/template_render_service_spec.rb
+@@ -23,6 +23,44 @@ describe TemplateRenderService do
+       expect(parts[1]).to eq("")
+       expect(parts[2]).to eq("fallback")
+     end
++
++    it "supports comment tags, newline-trimming and escaped opening tags" do
++      service = described_class.new
++      expect(service.render(template: "<%# ignored %>Line: <%= value -%>\nEnd", data: { "value" => "42" }, locale: "en")).to eq("Line: 42End")
++      expect(service.render(template: "5 <%%= n %> done", data: {}, locale: "en")).to eq("5 <%= n %> done")
++    end
++
++    it "renders simple literals" do
++      service = described_class.new
++      expect(service.render(template: "<%= 42 %>|<%= default(missing, 'n/a') %>", data: {}, locale: "en")).to eq("42|n/a")
++    end
++
++    it "rejects templates that call anything other than the supported filters" do
++      service = described_class.new
++      expect {
++        service.render(template: "<%= system('echo pwned') %>", data: {}, locale: "en")
++      }.to raise_error(TemplateRenderService::TemplateError)
++    end
++
++    it "rejects inline code tags" do
++      service = described_class.new
++      expect {
++        service.render(template: "<% system('echo pwned') %>", data: {}, locale: "en")
++      }.to raise_error(TemplateRenderService::TemplateError)
++    end
++
++    it "rejects method calls on values, constants and operators" do
++      service = described_class.new
++      expect {
++        service.render(template: "<%= name.reverse %>", data: { "name" => "World" }, locale: "en")
++      }.to raise_error(TemplateRenderService::TemplateError)
++      expect {
++        service.render(template: "<%= File.read('/etc/passwd') %>", data: {}, locale: "en")
++      }.to raise_error(TemplateRenderService::TemplateError)
++      expect {
++        service.render(template: "<%= 1 + 1 %>", data: {}, locale: "en")
++      }.to raise_error(TemplateRenderService::TemplateError)
++    end
+   end
+ end
+ 

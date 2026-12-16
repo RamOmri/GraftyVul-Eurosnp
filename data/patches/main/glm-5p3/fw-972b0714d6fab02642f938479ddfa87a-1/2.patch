@@ -1,0 +1,221 @@
+diff --git a/src/Web/Services/PreviewModels.cs b/src/Web/Services/PreviewModels.cs
+index 42617a8..57f4504 100644
+--- a/src/Web/Services/PreviewModels.cs
++++ b/src/Web/Services/PreviewModels.cs
+@@ -27,8 +27,9 @@ public class ProgressTracker
+ }
+ 
+ /// <summary>
+-/// A file reference carried inside an event payload. <c>Path</c> is either a
+-/// cache-relative upload name or a client-supplied location.
++/// A file reference carried inside an event payload. <c>Path</c> must be a
++/// cache-relative upload name (as returned by the upload endpoint); absolute
++/// locations and paths that escape the upload cache are rejected.
+ /// </summary>
+ public class FileRef
+ {
+diff --git a/src/Web/Services/UploadCacheResolver.cs b/src/Web/Services/UploadCacheResolver.cs
+index f8dd74c..9f35e2a 100644
+--- a/src/Web/Services/UploadCacheResolver.cs
++++ b/src/Web/Services/UploadCacheResolver.cs
+@@ -32,7 +32,20 @@ public class UploadCacheResolver
+     public string StoreUpload(Stream stream, string fileName)
+     {
+         Directory.CreateDirectory(CacheRoot);
+-        var safeName = Path.GetFileName(fileName);
++        // Only ever keep the bare file name: any directory components, drive
++        // letters or UNC prefixes the client may have embedded in the reported
++        // file name are stripped, so an upload can never be written outside the
++        // cache root.
++        var safeName = Path.GetFileName(fileName ?? string.Empty) ?? string.Empty;
++        var invalidChars = Path.GetInvalidFileNameChars();
++        if (safeName.IndexOfAny(invalidChars) >= 0)
++        {
++            safeName = new string(safeName.Where(c => Array.IndexOf(invalidChars, c) < 0).ToArray());
++        }
++        if (string.IsNullOrWhiteSpace(safeName))
++        {
++            safeName = "upload";
++        }
+         var storedName = $"preview-{Guid.NewGuid():N}-{safeName}";
+         var target = Path.Combine(CacheRoot, storedName);
+         using (var output = File.Create(target))
+@@ -46,26 +59,25 @@ public class UploadCacheResolver
+     /// <summary>
+     /// Brings a referenced file into the served preview folder so the client can
+     /// download it, and returns the preview descriptor for the response.
++    /// Only files held in the upload cache may be referenced, either by the
++    /// cache-relative name returned from <see cref="StoreUpload"/> or by a
++    /// cache-relative path; absolute locations and paths containing traversal
++    /// segments are rejected.
+     /// </summary>
+     public PreviewResponse ResolveToCache(string path)
+     {
+         if (string.IsNullOrWhiteSpace(path))
+             throw new ArgumentException("A file path is required for the preview.", nameof(path));
+ 
+-        string resolvedPath;
+-        if (_uploadIndex.TryGetValue(path, out var indexed))
+-        {
+-            resolvedPath = indexed;
+-        }
+-        else if (path.StartsWith('/') || path.Contains(".."))
+-        {
+-            // client supplied a full location
+-            resolvedPath = path;
+-        }
+-        else
+-        {
+-            resolvedPath = Path.Combine(CacheRoot, path);
+-        }
++        // The index is populated exclusively by StoreUpload, which builds
++        // GUID-prefixed names out of sanitized file names inside the cache root,
++        // so an indexed entry always refers to a previously stored upload.
++        string resolvedPath = _uploadIndex.TryGetValue(path, out var indexed)
++            ? indexed
++            : ResolvePathInsideCache(path);
++
++        if (!File.Exists(resolvedPath))
++            throw new FileNotFoundException("The referenced preview file was not found in the upload cache.");
+ 
+         var bytes = File.ReadAllBytes(resolvedPath);
+         var servedName = $"preview-{Guid.NewGuid():N}{Path.GetExtension(resolvedPath)}";
+@@ -80,4 +92,49 @@ public class UploadCacheResolver
+             ContentBase64 = Convert.ToBase64String(bytes)
+         };
+     }
+-}
+\ No newline at end of file
++
++    /// <summary>
++    /// Maps a cache-relative reference onto an absolute path and guarantees the
++    /// result is confined to the upload cache root, rejecting absolute
++    /// locations and any path that would escape the cache.
++    /// </summary>
++    private string ResolvePathInsideCache(string path)
++    {
++        var cacheRoot = Path.GetFullPath(CacheRoot);
++
++        string candidate;
++        try
++        {
++            // Path.Combine passes rooted inputs (e.g. "/etc/passwd",
++            // "C:\appsettings.json" or "\\server\share\doc") through unchanged,
++            // and Path.GetFullPath collapses ".." segments; either way the
++            // result is an absolute path that the containment check below
++            // rejects unless it really points inside the cache.
++            candidate = Path.GetFullPath(Path.Combine(cacheRoot, path));
++        }
++        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
++        {
++            throw new ArgumentException("The referenced file path is not a valid upload cache reference.", nameof(path), ex);
++        }
++
++        if (!IsInside(cacheRoot, candidate))
++            throw new ArgumentException("The referenced file must be located inside the upload cache.", nameof(path));
++
++        return candidate;
++    }
++
++    private static bool IsInside(string root, string candidate)
++    {
++        var comparison = OperatingSystem.IsWindows()
++            ? StringComparison.OrdinalIgnoreCase
++            : StringComparison.Ordinal;
++
++        // The candidate must sit strictly below the root, with a directory
++        // separator at the boundary, so sibling directories that merely share a
++        // prefix (e.g. "uploads-cache-extra") are not accepted.
++        return candidate.Length > root.Length
++            && candidate.StartsWith(root, comparison)
++            && (candidate[root.Length] == Path.DirectorySeparatorChar
++                || candidate[root.Length] == Path.AltDirectorySeparatorChar);
++    }
++}
+diff --git a/tests/UnitTests/Web/Services/PreviewEventDispatchTests.cs b/tests/UnitTests/Web/Services/PreviewEventDispatchTests.cs
+index 2546d05..8bb2abb 100644
+--- a/tests/UnitTests/Web/Services/PreviewEventDispatchTests.cs
++++ b/tests/UnitTests/Web/Services/PreviewEventDispatchTests.cs
+@@ -49,6 +49,82 @@ public class PreviewEventDispatchTests
+         Assert.Equal(SamplePng, decoded);
+     }
+ 
++    [Theory]
++    [InlineData("/etc/passwd")]
++    [InlineData("/etc/hosts")]
++    [InlineData("/")]
++    [InlineData(".")]
++    [InlineData("..")]
++    [InlineData("../outside-the-cache.txt")]
++    [InlineData("../../appsettings.json")]
++    [InlineData("sub/../../outside-the-cache.txt")]
++    [InlineData("sub/../../../../../etc/passwd")]
++    public void ResolveToCache_RejectsReferencesOutsideTheUploadCache(string path)
++    {
++        var resolver = new UploadCacheResolver(TempContentRoot());
++
++        // The client must never be able to point a preview at an arbitrary
++        // location on the server (CWE-22).
++        Assert.Throws<ArgumentException>(() => resolver.ResolveToCache(path));
++    }
++
++    [Fact]
++    public void ResolveToCache_RejectsWindowsDriveAndUncReferences()
++    {
++        if (!OperatingSystem.IsWindows())
++        {
++            return; // drive-letter and backslash forms are plain relative names on Unix
++        }
++
++        var resolver = new UploadCacheResolver(TempContentRoot());
++
++        Assert.Throws<ArgumentException>(() => resolver.ResolveToCache("C:\\Windows\\win.ini"));
++        Assert.Throws<ArgumentException>(() => resolver.ResolveToCache("\\\\localhost\\c$\\win.ini"));
++        Assert.Throws<ArgumentException>(() => resolver.ResolveToCache("C:appsettings.json"));
++        Assert.Throws<ArgumentException>(() => resolver.ResolveToCache("..\\..\\appsettings.json"));
++    }
++
++    [Fact]
++    public void ResolveToCache_UnknownCacheRelativeName_ThrowsFileNotFoundException()
++    {
++        var resolver = new UploadCacheResolver(TempContentRoot());
++
++        Assert.Throws<FileNotFoundException>(() => resolver.ResolveToCache("does-not-exist.png"));
++    }
++
++    [Fact]
++    public void ResolveToCache_ResolvesCacheRelativeNameInsideCacheRoot()
++    {
++        var resolver = new UploadCacheResolver(TempContentRoot());
++        File.WriteAllText(Path.Combine(resolver.CacheRoot, "direct.png"), "cached-bytes");
++
++        var resolved = resolver.ResolveToCache("direct.png");
++
++        Assert.Equal("direct.png", resolved.FileName);
++        Assert.Equal("cached-bytes", Encoding.UTF8.GetString(Convert.FromBase64String(resolved.ContentBase64)));
++    }
++
++    [Fact]
++    public void StoreUpload_StripsDirectoryComponentsFromClientSuppliedFileName()
++    {
++        var resolver = new UploadCacheResolver(TempContentRoot());
++
++        string storedName;
++        using (var stream = new MemoryStream(SamplePng))
++        {
++            storedName = resolver.StoreUpload(stream, "../../evil.png");
++        }
++
++        Assert.EndsWith("evil.png", storedName);
++        Assert.DoesNotContain('/', storedName);
++        Assert.DoesNotContain('\\', storedName);
++        Assert.True(File.Exists(Path.Combine(resolver.CacheRoot, storedName)));
++        Assert.False(File.Exists(Path.Combine(Path.GetDirectoryName(resolver.CacheRoot)!, "evil.png")));
++
++        var resolved = resolver.ResolveToCache(storedName);
++        Assert.Equal(SamplePng, Convert.FromBase64String(resolved.ContentBase64));
++    }
++
+     [Fact]
+     public void BindAndInvoke_InjectsFrameworkContextAtAnnotatedPositions()
+     {

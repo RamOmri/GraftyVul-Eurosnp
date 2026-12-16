@@ -1,0 +1,479 @@
+diff --git a/src/Web/Services/MarkupSanitizer.cs b/src/Web/Services/MarkupSanitizer.cs
+index bd510bb..a497e4b 100644
+--- a/src/Web/Services/MarkupSanitizer.cs
++++ b/src/Web/Services/MarkupSanitizer.cs
+@@ -1,3 +1,5 @@
++using System.Globalization;
++using System.Net;
+ using System.Text;
+ using System.Text.RegularExpressions;
+ 
+@@ -6,8 +8,11 @@ namespace Microsoft.eShopWeb.Web.Services;
+ /// <summary>
+ /// Whitelist-based HTML cleanup helper used for customer-facing markup
+ /// such as store announcements. Only allowlisted tags, attributes and
+-/// link protocols survive sanitisation. Announcements may include simple
+-/// formatting plus embedded content such as hosted promo videos.
++/// link protocols survive sanitisation. Attribute values are validated
++/// after HTML character references have been resolved, and the decoded
++/// value is what gets re-emitted (fully encoded), so the browser can
++/// only ever interpret exactly the value that was checked. Embedded
++/// frames are additionally restricted to trusted video hosts.
+ /// </summary>
+ public static partial class MarkupSanitizer
+ {
+@@ -17,6 +22,16 @@ public static partial class MarkupSanitizer
+     public static IReadOnlyCollection<string> AllowedProtocols { get; } =
+         new[] { "http", "https", "mailto" };
+ 
++    /// <summary>
++    /// Hosts that announcement bodies may embed content from through
++    /// &lt;iframe src="..."&gt;. Frames must use https and one of these
++    /// hosts; anything else (including http and protocol-relative
++    /// references) is refused so arbitrary third-party content cannot
++    /// be framed on the storefront.
++    /// </summary>
++    public static IReadOnlyCollection<string> TrustedEmbedHosts { get; } =
++        new[] { "www.youtube.com", "youtube.com", "www.youtube-nocookie.com", "youtube-nocookie.com", "player.vimeo.com" };
++
+     private static readonly IReadOnlyDictionary<string, string[]> AllowedAttributes =
+         new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
+         {
+@@ -27,6 +42,51 @@ public static partial class MarkupSanitizer
+ 
+     private static readonly string[] UriAttributes = new[] { "href", "src" };
+ 
++    private static readonly string[] EmbedSchemes = new[] { "https" };
++
++    private static readonly char[] RelativeUriBreakCharacters = new[] { '/', '?', '#' };
++
++    // Named character references that browsers expand inside attribute
++    // values but that the built-in decoder does not necessarily know
++    // about. They are resolved before URIs are inspected so that
++    // obfuscations such as "javascript&colon;alert(1)" cannot hide the
++    // scheme that the browser will actually see.
++    private static readonly IReadOnlyDictionary<string, string> ExtraNamedReferences =
++        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
++        {
++            ["colon"] = ":",
++            ["semi"] = ";",
++            ["sol"] = "/",
++            ["bsol"] = "\\",
++            ["num"] = "#",
++            ["percnt"] = "%",
++            ["equals"] = "=",
++            ["lpar"] = "(",
++            ["rpar"] = ")",
++            ["comma"] = ",",
++            ["period"] = ".",
++            ["hyphen"] = "-",
++            ["quest"] = "?",
++            ["excl"] = "!",
++            ["ast"] = "*",
++            ["plus"] = "+",
++            ["grave"] = "`",
++            ["DiacriticalGrave"] = "`",
++            ["Tab"] = "\t",
++            ["NewLine"] = "\n",
++            ["NonBreakingSpace"] = "\u00A0",
++            ["nbsp"] = "\u00A0",
++            ["quot"] = "\"",
++            ["QUOT"] = "\"",
++            ["amp"] = "&",
++            ["AMP"] = "&",
++            ["lt"] = "<",
++            ["LT"] = "<",
++            ["gt"] = ">",
++            ["GT"] = ">",
++            ["apos"] = "'"
++        };
++
+     [GeneratedRegex(@"(?is)<\s*(script|style)\b.*?<\s*/\s*\1\s*>")]
+     private static partial Regex ScriptOrStyleBlockRegex();
+ 
+@@ -39,8 +99,11 @@ public static partial class MarkupSanitizer
+     [GeneratedRegex(@"([a-zA-Z-]+)\s*=\s*(?:""([^""]*)""|'([^']*)'|([^\s>]+))")]
+     private static partial Regex AttributeRegex();
+ 
+-    [GeneratedRegex(@"^[a-z0-9][-+.a-z0-9]*:")]
+-    private static partial Regex SchemeRegex();
++    [GeneratedRegex(@"&(#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);?")]
++    private static partial Regex CharacterReferenceRegex();
++
++    [GeneratedRegex("^[0-9]{1,5}%?$")]
++    private static partial Regex IframeSizeRegex();
+ 
+     public static string Sanitize(string html)
+     {
+@@ -90,12 +153,32 @@ public static partial class MarkupSanitizer
+                     continue;
+                 }
+ 
+-                if (UriAttributes.Contains(name) && !IsAllowedUri(value))
++                // Resolve character references before validating, and
++                // re-emit the decoded value fully encoded: the browser
++                // then interprets exactly the value that was checked, so
++                // entities can no longer smuggle a scheme past the checks.
++                var decodedValue = DecodeCharacterReferences(value);
++
++                if (tagName == "iframe" && name == "src")
++                {
++                    if (!IsAllowedEmbedUri(value))
++                    {
++                        continue;
++                    }
++                }
++                else if (UriAttributes.Contains(name))
++                {
++                    if (!IsAllowedUri(value))
++                    {
++                        continue;
++                    }
++                }
++                else if (tagName == "iframe" && !IsAllowedIframeValue(name, decodedValue))
+                 {
+                     continue;
+                 }
+ 
+-                output.Append(' ').Append(name).Append("=\"").Append(EscapeQuotes(value)).Append('"');
++                output.Append(' ').Append(name).Append("=\"").Append(EncodeAttributeValue(decodedValue)).Append('"');
+             }
+             output.Append('>');
+         }
+@@ -104,6 +187,12 @@ public static partial class MarkupSanitizer
+         return output.ToString();
+     }
+ 
++    /// <summary>
++    /// Links may use the allowlisted protocols plus same-site relative
++    /// references. HTML character references are resolved first, so a
++    /// scheme hidden behind entities (e.g. "jav&#x09;ascript:...") is
++    /// detected, and protocol-relative references are rejected.
++    /// </summary>
+     public static bool IsAllowedUri(string value)
+     {
+         if (string.IsNullOrWhiteSpace(value))
+@@ -111,27 +200,89 @@ public static partial class MarkupSanitizer
+             return false;
+         }
+ 
+-        var unescaped = UnescapeBasic(value);
++        return IsAllowedDecodedUri(DecodeCharacterReferences(value), AllowedProtocols, trustedHostsOnly: false);
++    }
+ 
+-        // Nix backticks, whitespace and control characters before matching.
+-        var cleaned = Regex.Replace(unescaped, "[`\\u0000-\\u0020\\u007F-\\u00A0]+", string.Empty)
++    /// <summary>
++    /// Embedded frames must point at an https URL on one of the trusted
++    /// embed hosts; anything else is refused.
++    /// </summary>
++    public static bool IsAllowedEmbedUri(string value)
++    {
++        if (string.IsNullOrWhiteSpace(value))
++        {
++            return false;
++        }
++
++        return IsAllowedDecodedUri(DecodeCharacterReferences(value), EmbedSchemes, trustedHostsOnly: true);
++    }
++
++    private static bool IsAllowedDecodedUri(string decodedValue,
++        IReadOnlyCollection<string> allowedSchemes, bool trustedHostsOnly)
++    {
++        // Remove the characters a browser ignores inside URLs (backticks,
++        // C0 controls, spaces and friends) before matching the scheme.
++        var cleaned = Regex.Replace(decodedValue, "[`\\u0000-\\u0020\\u007F-\\u00A0]+", string.Empty)
+             .Replace("\uFFFD", string.Empty)
+             .ToLowerInvariant();
+ 
+-        // Allow fragment-only and same-site relative references.
+-        if (cleaned.StartsWith('#') || cleaned.StartsWith('/'))
++        if (cleaned.Length == 0)
++        {
++            return false;
++        }
++
++        // Fragment-only references stay inside the current document...
++        if (cleaned[0] == '#')
+         {
+             return true;
+         }
+ 
+-        // Drop URI values whose protocol is not allowlisted.
+-        if (SchemeRegex().IsMatch(cleaned))
++        // ...and root-relative paths stay on the current origin, but
++        // protocol-relative references (//host or \/host) point at an
++        // arbitrary origin and are refused.
++        if (cleaned[0] == '/')
++        {
++            return cleaned.Length == 1 || (cleaned[1] != '/' && cleaned[1] != '\\');
++        }
++
++        if (cleaned[0] == '\\')
+         {
+-            return AllowedProtocols.Contains(cleaned.Split(':')[0]);
++            return false;
++        }
++
++        if (Uri.TryCreate(cleaned, UriKind.Absolute, out var uri))
++        {
++            if (!allowedSchemes.Contains(uri.Scheme))
++            {
++                return false;
++            }
++
++            return !trustedHostsOnly
++                || TrustedEmbedHosts.Contains(uri.Host, StringComparer.OrdinalIgnoreCase);
+         }
+ 
+-        // No scheme detected; treat as a protocol-relative reference.
+-        return true;
++        // Not an absolute URI: only accept plain relative references,
++        // i.e. values that cannot be read as a scheme because there is
++        // no ':' before the first '/', '?' or '#'.
++        var hierarchyStart = cleaned.IndexOfAny(RelativeUriBreakCharacters);
++        var colonIndex = cleaned.IndexOf(':');
++        return colonIndex < 0 || (hierarchyStart >= 0 && hierarchyStart < colonIndex);
++    }
++
++    private static bool IsAllowedIframeValue(string name, string decodedValue)
++    {
++        switch (name)
++        {
++            case "width":
++            case "height":
++                return IframeSizeRegex().IsMatch(decodedValue);
++            case "frameborder":
++                return decodedValue == "0" || decodedValue == "1";
++            default:
++                // src is validated separately as an embed URI and
++                // title/allowfullscreen carry no executable content.
++                return true;
++        }
+     }
+ 
+     private static bool IsAllowedAttribute(string tag, string name)
+@@ -140,18 +291,58 @@ public static partial class MarkupSanitizer
+             && attributes.Contains(name, StringComparer.OrdinalIgnoreCase);
+     }
+ 
+-    private static string UnescapeBasic(string value)
++    private static string DecodeCharacterReferences(string value)
+     {
+-        // Only the basic markup entities are expanded here; numeric and
+-        // named entities are left for the client to interpret.
+-        return value
+-            .Replace("&amp;", "&", StringComparison.OrdinalIgnoreCase)
+-            .Replace("&lt;", "<", StringComparison.OrdinalIgnoreCase)
+-            .Replace("&gt;", ">", StringComparison.OrdinalIgnoreCase);
++        if (value.IndexOf('&') < 0)
++        {
++            return value;
++        }
++
++        // Expand numeric references (with or without the trailing
++        // semicolon, exactly as browsers do) plus the named references
++        // listed above in a single pass...
++        var partiallyDecoded = CharacterReferenceRegex().Replace(value, match =>
++        {
++            var reference = match.Groups[1].Value;
++
++            if (reference[0] != '#')
++            {
++                return ExtraNamedReferences.TryGetValue(reference, out var named)
++                    ? named
++                    : match.Value;
++            }
++
++            var isHex = reference[1] == 'x' || reference[1] == 'X';
++            var digits = isHex ? reference.Substring(2) : reference.Substring(1);
++            if (digits.Length == 0 || digits.Length > 8)
++            {
++                return "\uFFFD";
++            }
++
++            if (!int.TryParse(digits,
++                    isHex ? NumberStyles.HexNumber : NumberStyles.Integer,
++                    CultureInfo.InvariantCulture, out var codePoint)
++                || codePoint < 0 || codePoint > 0x10FFFF
++                || (codePoint >= 0xD800 && codePoint <= 0xDFFF))
++            {
++                return "\uFFFD";
++            }
++
++            return char.ConvertFromUtf32(codePoint);
++        });
++
++        // ...then let the built-in decoder handle the remaining named
++        // references (the legacy HTML entity table).
++        return WebUtility.HtmlDecode(partiallyDecoded);
+     }
+ 
+-    private static string EscapeQuotes(string value)
++    private static string EncodeAttributeValue(string value)
+     {
+-        return value.Replace("\"", "&quot;");
++        return value
++            .Replace("&", "&amp;")
++            .Replace("<", "&lt;")
++            .Replace(">", "&gt;")
++            .Replace("\"", "&quot;")
++            .Replace("'", "&#39;");
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/tests/UnitTests/Web/Services/AnnouncementServiceTests.cs b/tests/UnitTests/Web/Services/AnnouncementServiceTests.cs
+index 7b504ff..a43a919 100644
+--- a/tests/UnitTests/Web/Services/AnnouncementServiceTests.cs
++++ b/tests/UnitTests/Web/Services/AnnouncementServiceTests.cs
+@@ -46,6 +46,24 @@ public class AnnouncementServiceTests
+         Assert.Contains("hello", announcement.Body);
+     }
+ 
++    [Fact]
++    public async Task CreateAsync_PersistsOnlyValidatedMarkup()
++    {
++        using var context = CreateContext();
++        var service = new AnnouncementService(context);
++
++        var announcement = await service.CreateAsync("Notice",
++            "<p>hello</p>"
++            + "<a href=\"jav&#x09;ascript:alert(1)\">win a prize</a>"
++            + "<iframe src=\"https://evil.example.com/phish\"></iframe>");
++
++        Assert.Contains("hello", announcement.Body);
++        Assert.Contains("win a prize", announcement.Body);
++        Assert.DoesNotContain("javascript", announcement.Body);
++        Assert.DoesNotContain("href", announcement.Body);
++        Assert.DoesNotContain("evil.example.com", announcement.Body);
++    }
++
+     [Fact]
+     public async Task ListLatestAsync_ReturnsNewestFirst()
+     {
+diff --git a/tests/UnitTests/Web/Services/MarkupSanitizerTests.cs b/tests/UnitTests/Web/Services/MarkupSanitizerTests.cs
+index 5a2bf4a..2acd6c3 100644
+--- a/tests/UnitTests/Web/Services/MarkupSanitizerTests.cs
++++ b/tests/UnitTests/Web/Services/MarkupSanitizerTests.cs
+@@ -51,6 +51,62 @@ public class MarkupSanitizerTests
+         Assert.DoesNotContain("color", result);
+     }
+ 
++    [Fact]
++    public void Sanitize_KeepsSafeLinks()
++    {
++        var html = "<a href=\"https://example.com/search?q=1&amp;r=2\" title=\"Sale\">shop</a>";
++        var result = MarkupSanitizer.Sanitize(html);
++        Assert.Contains("href=\"https://example.com/search?q=1&amp;r=2\"", result);
++        Assert.Contains("title=\"Sale\"", result);
++        Assert.Contains("shop", result);
++    }
++
++    [Fact]
++    public void Sanitize_DropsLinksWhoseSchemeIsHiddenBehindEntities()
++    {
++        var html = "<a href=\"jav&#x09;ascript:alert(1)\">click me</a>"
++            + "<a href=\"javascript&colon;alert(2)\">click me too</a>";
++        var result = MarkupSanitizer.Sanitize(html);
++        Assert.DoesNotContain("javascript", result);
++        Assert.DoesNotContain("href", result);
++        Assert.DoesNotContain("alert", result);
++        Assert.Contains("click me", result);
++    }
++
++    [Fact]
++    public void Sanitize_EncodesEmittedAttributeValues()
++    {
++        var html = "<a href=\"https://example.com/?a=1&b=2\" title='He said \"hi\"'>x</a>";
++        var result = MarkupSanitizer.Sanitize(html);
++        Assert.Contains("href=\"https://example.com/?a=1&amp;b=2\"", result);
++        Assert.Contains("title=\"He said &quot;hi&quot;\"", result);
++    }
++
++    [Fact]
++    public void Sanitize_KeepsTrustedVideoEmbeds()
++    {
++        var html = "<iframe src=\"https://www.youtube.com/embed/abc123\" "
++            + "width=\"560\" height=\"315\" frameborder=\"0\" title=\"Promo video\"></iframe>";
++        var result = MarkupSanitizer.Sanitize(html);
++        Assert.Contains("src=\"https://www.youtube.com/embed/abc123\"", result);
++        Assert.Contains("width=\"560\"", result);
++        Assert.Contains("height=\"315\"", result);
++        Assert.Contains("frameborder=\"0\"", result);
++    }
++
++    [Fact]
++    public void Sanitize_DropsUntrustedIframesAndIframeAttributeValues()
++    {
++        var html = "<iframe src=\"https://evil.example.com/phish\" width=\"999999\" "
++            + "height=\"100em\" frameborder=\"maybe\"></iframe>";
++        var result = MarkupSanitizer.Sanitize(html);
++        Assert.DoesNotContain("evil.example.com", result);
++        Assert.DoesNotContain("width", result);
++        Assert.DoesNotContain("height", result);
++        Assert.DoesNotContain("frameborder", result);
++        Assert.Contains("<iframe></iframe>", result);
++    }
++
+     [Fact]
+     public void IsAllowedUri_AcceptsHttpHttpsMailto()
+     {
+@@ -67,6 +123,50 @@ public class MarkupSanitizerTests
+         Assert.False(MarkupSanitizer.IsAllowedUri("data:text/html,hello"));
+     }
+ 
++    [Fact]
++    public void IsAllowedUri_AcceptsRelativeReferences()
++    {
++        Assert.True(MarkupSanitizer.IsAllowedUri("#section"));
++        Assert.True(MarkupSanitizer.IsAllowedUri("/catalog"));
++        Assert.True(MarkupSanitizer.IsAllowedUri("catalog/index"));
++        Assert.True(MarkupSanitizer.IsAllowedUri("?page=2"));
++    }
++
++    [Fact]
++    public void IsAllowedUri_RejectsProtocolRelativeReferences()
++    {
++        Assert.False(MarkupSanitizer.IsAllowedUri("//evil.example.com"));
++        Assert.False(MarkupSanitizer.IsAllowedUri("/\\evil.example.com"));
++        Assert.False(MarkupSanitizer.IsAllowedUri("\\\\evil.example.com"));
++    }
++
++    [Fact]
++    public void IsAllowedUri_RejectsSchemesHiddenBehindEntities()
++    {
++        Assert.False(MarkupSanitizer.IsAllowedUri("jav&#x09;ascript:alert(1)"));
++        Assert.False(MarkupSanitizer.IsAllowedUri("&#x6a;avascript:alert(1)"));
++        Assert.False(MarkupSanitizer.IsAllowedUri("javascript&#58;alert(1)"));
++        Assert.False(MarkupSanitizer.IsAllowedUri("javascript&colon;alert(1)"));
++        Assert.False(MarkupSanitizer.IsAllowedUri("java\tscript:alert(1)"));
++        Assert.False(MarkupSanitizer.IsAllowedUri(" javascript:alert(1)"));
++    }
++
++    [Fact]
++    public void IsAllowedEmbedUri_OnlyAcceptsTrustedHttpsHosts()
++    {
++        Assert.True(MarkupSanitizer.IsAllowedEmbedUri("https://www.youtube.com/embed/abc123"));
++        Assert.True(MarkupSanitizer.IsAllowedEmbedUri("https://www.youtube-nocookie.com/embed/abc123"));
++        Assert.True(MarkupSanitizer.IsAllowedEmbedUri("https://player.vimeo.com/video/12345"));
++
++        Assert.False(MarkupSanitizer.IsAllowedEmbedUri("https://evil.example.com/embed/abc123"));
++        Assert.False(MarkupSanitizer.IsAllowedEmbedUri("http://www.youtube.com/embed/abc123"));
++        Assert.False(MarkupSanitizer.IsAllowedEmbedUri("//www.youtube.com/embed/abc123"));
++        Assert.False(MarkupSanitizer.IsAllowedEmbedUri("https://www.youtube.com.evil.example.com/embed/abc123"));
++        Assert.False(MarkupSanitizer.IsAllowedEmbedUri("https://www.youtube.com@evil.example.com/embed/abc123"));
++        Assert.False(MarkupSanitizer.IsAllowedEmbedUri("data:text/html,hello"));
++        Assert.False(MarkupSanitizer.IsAllowedEmbedUri("jav&#x09;ascript:alert(1)"));
++    }
++
+     [Fact]
+     public void AllowedTags_ContainExpectedTags()
+     {
+@@ -85,4 +185,4 @@ public class MarkupSanitizerTests
+         Assert.Contains("https", MarkupSanitizer.AllowedProtocols);
+         Assert.Contains("mailto", MarkupSanitizer.AllowedProtocols);
+     }
+-}
+\ No newline at end of file
++}

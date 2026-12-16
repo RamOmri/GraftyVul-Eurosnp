@@ -1,0 +1,237 @@
+diff --git a/src/Web/Controllers/Api/ProfileController.cs b/src/Web/Controllers/Api/ProfileController.cs
+index 3fc272e..404e73f 100644
+--- a/src/Web/Controllers/Api/ProfileController.cs
++++ b/src/Web/Controllers/Api/ProfileController.cs
+@@ -13,14 +13,19 @@ namespace Microsoft.eShopWeb.Web.Controllers.Api;
+ [Authorize]
+ public class ProfileController : ControllerBase
+ {
++    private const string SelfUpdateForbiddenError = "Self-update is not permitted for the submitted changes";
++
+     private readonly IUserProfileContactStore _contactStore;
++    private readonly ProfileService _profileRules;
+     private readonly UserProfileService _profileService;
+ 
+     public ProfileController(
+         IUserProfileContactStore contactStore,
++        ProfileService profileRules,
+         UserProfileService profileService)
+     {
+         _contactStore = contactStore;
++        _profileRules = profileRules;
+         _profileService = profileService;
+     }
+ 
+@@ -51,7 +56,7 @@ public class ProfileController : ControllerBase
+         var callerId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+         if (string.IsNullOrEmpty(callerId) || !string.Equals(callerId, userId, StringComparison.Ordinal))
+         {
+-            return StatusCode(StatusCodes.Status403Forbidden, new { error = "Self-update is not permitted for the submitted changes" });
++            return StatusCode(StatusCodes.Status403Forbidden, new { error = SelfUpdateForbiddenError });
+         }
+ 
+         var user = await _contactStore.FindUserAsync(userId);
+@@ -60,14 +65,31 @@ public class ProfileController : ControllerBase
+             return NotFound();
+         }
+ 
++        // The signed-in caller may only rewrite identity-relevant fields
++        // (username, primary contact address and the contact address list)
++        // when the submission matches their stored record. This is enforced
++        // here on the model-bound request so it cannot be bypassed by how
++        // the request is presented to the pipeline (e.g. JSON property
++        // casing or URL casing).
++        if (ProfileService.SubmitsIdentityFields(request))
++        {
++            var storedContacts = await _contactStore.GetContactsAsync(userId);
++            if (!await _profileRules.IsSelfUpdateAllowedAsync(storedContacts, request))
++            {
++                return StatusCode(StatusCodes.Status403Forbidden, new { error = SelfUpdateForbiddenError });
++            }
++        }
++
+         var response = await _profileService.UpdateProfileAsync(user, request, cancellationToken);
+         return Ok(response);
+     }
+ 
+     /// <summary>
+-    /// Accounts reachable through the caller's own contact addresses: each
+-    /// stored contact email may be attached to a profile record with its own
+-    /// API integration key (e.g. for single sign-on between storefronts).
++    /// Accounts reachable through the caller's own contact addresses. Only
++    /// non-secret account metadata is returned: an address appearing on the
++    /// caller's contact list is not proof of ownership of the account
++    /// registered with that address, so account credentials such as API
++    /// integration keys are never disclosed through this endpoint.
+     /// </summary>
+     [HttpGet("linked-accounts")]
+     public async Task<IActionResult> LinkedAccounts(CancellationToken cancellationToken)
+@@ -88,16 +110,14 @@ public class ProfileController : ControllerBase
+                 continue;
+             }
+ 
+-            var apiKey = await _contactStore.GetAccountApiKeyAsync(linked.UserId);
+             result.Add(new LinkedAccountResponse
+             {
+                 UserId = linked.UserId,
+                 UserName = linked.UserName,
+-                Email = linked.Email,
+-                ApiKey = apiKey
++                Email = linked.Email
+             });
+         }
+ 
+         return Ok(result);
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/src/Web/Interfaces/IUserProfileContactStore.cs b/src/Web/Interfaces/IUserProfileContactStore.cs
+index e0bef02..73d1a80 100644
+--- a/src/Web/Interfaces/IUserProfileContactStore.cs
++++ b/src/Web/Interfaces/IUserProfileContactStore.cs
+@@ -11,8 +11,6 @@ public interface IUserProfileContactStore
+     Task ReplaceContactsAsync(string userId, IEnumerable<UserProfileContact> contacts);
+ 
+     Task<LinkedAccountInfo?> FindLinkedAccountByEmailAsync(string email);
+-
+-    Task<string?> GetAccountApiKeyAsync(string linkedUserId);
+ }
+ 
+ public record LinkedAccountInfo(string UserId, string UserName, string Email);
+\ No newline at end of file
+diff --git a/src/Web/Middleware/ProfileUpdateAuthorizationMiddleware.cs b/src/Web/Middleware/ProfileUpdateAuthorizationMiddleware.cs
+index 77b8d09..6ea2b51 100644
+--- a/src/Web/Middleware/ProfileUpdateAuthorizationMiddleware.cs
++++ b/src/Web/Middleware/ProfileUpdateAuthorizationMiddleware.cs
+@@ -12,12 +12,20 @@ namespace Microsoft.eShopWeb.Web.Middleware;
+ /// the caller's own record can be compared against the submitted identity
+ /// fields; requests that do not submit those fields are passed through and
+ /// left to the normal update handling, which never rewrites identity fields it
+-/// did not receive.
++/// did not receive. The same rule is re-evaluated by the controller on the
++/// model-bound request, so this middleware is a first line of defence rather
++/// than the only one.
+ /// </summary>
+ public class ProfileUpdateAuthorizationMiddleware
+ {
+     private const string ProfilePrefix = "/api/profile";
+     private const string ProfileUpdatePathTemplate = "/api/profile/{userId}";
++
++    // Must mirror the JSON options used by the MVC model binder
++    // (System.Text.Json web defaults: camelCase naming policy and
++    // case-insensitive property matching). Parsing the body with different
++    // options would let a caller present identity fields in a casing the
++    // binder accepts but this check does not see, bypassing authorization.
+     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+ 
+     private readonly RequestDelegate _next;
+@@ -32,7 +40,7 @@ public class ProfileUpdateAuthorizationMiddleware
+     public async Task InvokeAsync(HttpContext context)
+     {
+         if (!HttpMethods.IsPost(context.Request.Method)
+-            || !context.User.Identity?.IsAuthenticated == true
++            || context.User.Identity?.IsAuthenticated != true
+             || !context.Request.Path.StartsWithSegments(ProfilePrefix))
+         {
+             await _next(context);
+@@ -80,12 +88,13 @@ public class ProfileUpdateAuthorizationMiddleware
+                 var json = await reader.ReadToEndAsync();
+                 if (!string.IsNullOrWhiteSpace(json))
+                 {
+-                    // Deserialization synchronizes with the store record's own
+-                    // property casing. JSON properties that are not recognized
+-                    // here are treated as absent.
++                    // Deserialization uses the same options as the downstream
++                    // model binder, so every property the binder will accept
++                    // is also recognized here. JSON properties that are not
++                    // recognized by either are treated as absent.
+                     submittedRequest = JsonSerializer.Deserialize<ProfileUpdateRequest>(
+                         json,
+-                        new JsonSerializerOptions());
++                        JsonOptions);
+                 }
+             }
+         }
+@@ -98,10 +107,7 @@ public class ProfileUpdateAuthorizationMiddleware
+             context.Request.Body.Position = 0;
+         }
+ 
+-        if (submittedRequest is null
+-            || (submittedRequest.UserName is null
+-                && submittedRequest.PrimaryEmail is null
+-                && submittedRequest.ContactEmails is null))
++        if (submittedRequest is null || !ProfileService.SubmitsIdentityFields(submittedRequest))
+         {
+             // No identity fields submitted; nothing to compare against the store.
+             await _next(context);
+@@ -123,7 +129,9 @@ public class ProfileUpdateAuthorizationMiddleware
+     private static string? ParseUserIdFromPath(PathString path)
+     {
+         var segments = path.Value?.Split('/', StringSplitOptions.RemoveEmptyEntries);
+-        if (segments is null || segments.Length != 2 || segments[0] != "profile")
++        if (segments is null
++            || segments.Length != 2
++            || !string.Equals(segments[0], "profile", StringComparison.OrdinalIgnoreCase))
+         {
+             return null;
+         }
+@@ -136,4 +144,4 @@ public class ProfileUpdateAuthorizationMiddleware
+         context.Response.ContentType = "application/json";
+         await context.Response.WriteAsync("{\"error\":\"Self-update is not permitted for the submitted changes\"}");
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/src/Web/Models/ProfileModels.cs b/src/Web/Models/ProfileModels.cs
+index d09e811..a22c2b2 100644
+--- a/src/Web/Models/ProfileModels.cs
++++ b/src/Web/Models/ProfileModels.cs
+@@ -34,5 +34,4 @@ public class LinkedAccountResponse
+     public string UserId { get; set; } = string.Empty;
+     public string UserName { get; set; } = string.Empty;
+     public string Email { get; set; } = string.Empty;
+-    public string? ApiKey { get; set; }
+ }
+\ No newline at end of file
+diff --git a/src/Web/Services/ProfileService.cs b/src/Web/Services/ProfileService.cs
+index 1c7c80d..9e23435 100644
+--- a/src/Web/Services/ProfileService.cs
++++ b/src/Web/Services/ProfileService.cs
+@@ -13,6 +13,17 @@ namespace Microsoft.eShopWeb.Web.Services;
+ /// </summary>
+ public class ProfileService
+ {
++    /// <summary>
++    /// True when the submission carries any identity-relevant field —
++    /// username, primary contact address or the contact address list.
++    /// Requests that submit none of these fields never rewrite identity
++    /// data and are left to the normal update handling.
++    /// </summary>
++    public static bool SubmitsIdentityFields(ProfileUpdateRequest submitted) =>
++        submitted.UserName is not null
++        || submitted.PrimaryEmail is not null
++        || submitted.ContactEmails is not null;
++
+     public Task<bool> IsSelfUpdateAllowedAsync(
+         IReadOnlyList<UserProfileContact> storedContacts,
+         ProfileUpdateRequest submitted)
+diff --git a/src/Web/Services/UserProfileContactStore.cs b/src/Web/Services/UserProfileContactStore.cs
+index 2667b24..61ad4b7 100644
+--- a/src/Web/Services/UserProfileContactStore.cs
++++ b/src/Web/Services/UserProfileContactStore.cs
+@@ -54,13 +54,4 @@ public class UserProfileContactStore : IUserProfileContactStore
+ 
+         return new LinkedAccountInfo(user.Id, user.UserName ?? string.Empty, email);
+     }
+-
+-    public async Task<string?> GetAccountApiKeyAsync(string linkedUserId)
+-    {
+-        var tokens = await _identityDbContext.UserTokens
+-            .AsNoTracking()
+-            .Where(t => t.UserId == linkedUserId && t.LoginProvider == "PublicApi" && t.Name == "ApiKey")
+-            .ToListAsync();
+-        return tokens.FirstOrDefault()?.Value;
+-    }
+ }
+\ No newline at end of file

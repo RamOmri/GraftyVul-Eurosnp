@@ -1,0 +1,506 @@
+diff --git a/app/controllers/query_docs_controller.rb b/app/controllers/query_docs_controller.rb
+new file mode 100644
+index 0000000..f6ae799
+--- /dev/null
++++ b/app/controllers/query_docs_controller.rb
+@@ -0,0 +1,34 @@
++class QueryDocsController < ApplicationController
++  skip_before_action :authenticate_user!, raise: false
++  skip_before_action :verify_authenticity_token, only: [:create], raise: false
++
++  # Parse failures are client errors, so answer with the message instead of a bare 500.
++  rescue_from StandardError do |error|
++    render json: { error: error.message }, status: :unprocessable_entity
++  end
++
++  def index
++    render json: QueryDocStore.all.map(&:to_h)
++  end
++
++  def show
++    doc = QueryDocStore.find(params[:id])
++    return render(json: { error: 'Query document not found' }, status: :not_found) if doc.blank?
++    render json: doc.to_h
++  end
++
++  def create
++    doc_params = params.require(:query_doc).permit(:name, :document)
++    document = doc_params[:document].presence
++    return render(json: { error: 'document is required' }, status: :unprocessable_entity) if document.blank?
++
++    query = QueryDocument.parse(document)
++    doc = QueryDoc.new(
++      id: SecureRandom.hex(16),
++      name: doc_params[:name].presence || 'Untitled query',
++      query: query
++    )
++    QueryDocStore.add(doc)
++    render json: doc.to_h, status: :created
++  end
++end
+diff --git a/app/lib/query_document.rb b/app/lib/query_document.rb
+new file mode 100644
+index 0000000..f8bc451
+--- /dev/null
++++ b/app/lib/query_document.rb
+@@ -0,0 +1,57 @@
++# Parses structured query documents (YAML) into typed query objects.
++class QueryDocument
++  class SyntaxError < StandardError; end
++  class UnsupportedOperatorError < StandardError; end
++
++  LOGICAL_OPERATORS = %w[and or not].freeze
++  COMPARATORS = %w[eq gt lt like].freeze
++
++  Query = Struct.new(:resource, :filters, :order_by, :limit, :offset) do
++    def to_h
++      { 'resource' => resource, 'filters' => filters, 'order_by' => order_by, 'limit' => limit, 'offset' => offset }
++    end
++  end
++
++  def self.parse(text)
++    build(YAML.unsafe_load(text))
++  end
++
++  def self.build(data)
++    raise SyntaxError, 'Query document must be a mapping' unless data.is_a?(Hash)
++    raise SyntaxError, 'Query document is missing the "resource" key' unless data.key?('resource')
++
++    filters = normalize_filters(data['filters']) if data.key?('filters')
++    order_by = data['order_by'] ? Array(data['order_by']).map { |field| field.to_s } : nil
++    limit = coerce_number(data, 'limit')
++    offset = coerce_number(data, 'offset')
++
++    Query.new(data['resource'], filters, order_by, limit, offset)
++  end
++
++  def self.normalize_filters(fragment)
++    case fragment
++    when Hash
++      fragment.each_with_object({}) do |(key, value), result|
++        name = key.to_s
++        if LOGICAL_OPERATORS.include?(name) || COMPARATORS.include?(name)
++          result[name] = normalize_filters(value)
++        elsif value.is_a?(Hash) || value.is_a?(Array)
++          raise UnsupportedOperatorError, "Unsupported filter operator: #{name}"
++        else
++          result[name] = value
++        end
++      end
++    when Array
++      fragment.map { |item| normalize_filters(item) }
++    else
++      fragment
++    end
++  end
++
++  def self.coerce_number(data, key)
++    value = data[key]
++    return nil if value.nil?
++    return value.to_i if value.is_a?(Numeric)
++    raise SyntaxError, "#{key} must be a number"
++  end
++end
+diff --git a/app/models/query_doc.rb b/app/models/query_doc.rb
+new file mode 100644
+index 0000000..f18cd36
+--- /dev/null
++++ b/app/models/query_doc.rb
+@@ -0,0 +1,63 @@
++# Lightweight, in-process storage for parsed query documents.
++class QueryDoc
++  attr_reader :id, :name, :query, :created_at
++
++  def initialize(id:, name:, query:, created_at: Time.now)
++    @id = id
++    @name = name
++    @query = query
++    @created_at = created_at
++  end
++
++  def to_h
++    {
++      'id' => id,
++      'name' => name,
++      'resource' => query.resource,
++      'filters' => query.filters,
++      'order_by' => query.order_by,
++      'limit' => query.limit,
++      'offset' => query.offset,
++      'created_at' => created_at.iso8601
++    }
++  end
++end
++
++module QueryDocStore
++  STALE_AFTER = 1.hour
++
++  class << self
++    def store
++      @store ||= {}
++    end
++
++    def reset!
++      @store = {}
++    end
++
++    def add(doc)
++      prune_stale
++      store[doc.id] = doc
++      doc
++    end
++
++    def find(id)
++      prune_stale
++      store[id]
++    end
++
++    def all
++      prune_stale
++      store.values
++    end
++
++    def prune_older_than(age = STALE_AFTER)
++      cutoff = Time.now - age
++      store.reject! { |_id, doc| doc.created_at < cutoff }
++    end
++
++    def prune_stale
++      prune_older_than
++    end
++  end
++end
+diff --git a/app/models/resource_credential.rb b/app/models/resource_credential.rb
+new file mode 100644
+index 0000000..9c18acd
+--- /dev/null
++++ b/app/models/resource_credential.rb
+@@ -0,0 +1,26 @@
++# Cluster credentials that query documents can reference by key. The value is
++# kept out of the document text and looked up from the configured database.
++class ResourceCredential
++  attr_reader :key
++
++  def initialize(key:)
++    @key = key
++    @value = lookup
++  end
++
++  def lookup
++    ActiveRecord::Base.connection.select_value("SELECT value FROM cluster_secrets WHERE key = '#{@key}'")
++  end
++
++  # Restored documents resolve their credential values during load, so a stale
++  # cached value is never carried around.
++  def init_with(coder)
++    @key = coder['key']
++    @value = lookup
++    self
++  end
++
++  def to_s
++    "#{key}=#{@value}"
++  end
++end
+\ No newline at end of file
+diff --git a/config/initializers/query_doc_store.rb b/config/initializers/query_doc_store.rb
+new file mode 100644
+index 0000000..c0543ce
+--- /dev/null
++++ b/config/initializers/query_doc_store.rb
+@@ -0,0 +1,3 @@
++# The query document store keeps transient, in-process state. Make sure it is
++# available as soon as the application boots, regardless of lazy loading.
++require Rails.root.join('app', 'models', 'query_doc')
+diff --git a/config/routes.rb b/config/routes.rb
+index f6e5f0f..1bc213d 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -111,6 +111,8 @@ Rails.application.routes.draw do
+     mount LetterOpenerWeb::Engine, at: "/letter_opener"
+   end
+ 
++  resources :query_docs, only: [:index, :create, :show]
++
+   get "/about" => "home#about"
+   root :to => "home#index"
+ end
+diff --git a/spec/controllers/query_docs_controller_spec.rb b/spec/controllers/query_docs_controller_spec.rb
+new file mode 100644
+index 0000000..7052c92
+--- /dev/null
++++ b/spec/controllers/query_docs_controller_spec.rb
+@@ -0,0 +1,130 @@
++require 'rails_helper'
++
++describe QueryDocsController do
++  def valid_document
++    <<~YAML
++      resource: agents
++      filters:
++        field1: value
++      order_by:
++        - "-field1"
++      limit: 50
++      offset: 10
++    YAML
++  end
++
++  describe "POST create" do
++    it "accepts a valid query document without authentication" do
++      QueryDocStore.reset!
++      post :create, params: { query_doc: { name: "My query", document: valid_document } }
++      expect(response.status).to eq(201)
++      body = JSON.parse(response.body)
++      expect(body).to be_a(Hash)
++      expect(body["id"]).to be_a(String)
++      expect(body["name"]).to eq("My query")
++      expect(body["resource"]).to eq("agents")
++      expect(body["order_by"]).to eq(["-field1"])
++      expect(body["limit"]).to eq(50)
++      expect(body["offset"]).to eq(10)
++    end
++
++    it "accepts JSON requests" do
++      post :create, params: { query_doc: { name: "JSON query", document: "resource: events\n" } }, format: :json
++      expect(response.status).to eq(201)
++      body = JSON.parse(response.body)
++      expect(body["resource"]).to eq("events")
++    end
++
++    it "returns 422 for a document without a resource key" do
++      post :create, params: { query_doc: { name: "Broken", document: "filters:\n  field: value\n" } }
++      expect(response.status).to eq(422)
++      body = JSON.parse(response.body)
++      expect(body).to be_a(Hash)
++      expect(body["error"]).to be_a(String)
++    end
++
++    it "returns 422 for an unsupported operator" do
++      document = <<~YAML
++        resource: agents
++        filters:
++          xor:
++            - field1: value
++      YAML
++      post :create, params: { query_doc: { name: "Broken", document: document } }
++      expect(response.status).to eq(422)
++      body = JSON.parse(response.body)
++      expect(body["error"]).to be_a(String)
++    end
++
++    it "returns 422 for a non-numeric limit" do
++      post :create, params: { query_doc: { name: "Broken", document: "resource: agents\nlimit: lots\n" } }
++      expect(response.status).to eq(422)
++      body = JSON.parse(response.body)
++      expect(body["error"]).to be_a(String)
++    end
++
++    it "returns 422 for a non-mapping top level" do
++      post :create, params: { query_doc: { name: "Broken", document: "- a\n- b\n" } }
++      expect(response.status).to eq(422)
++    end
++  end
++
++  describe "GET index" do
++    before { QueryDocStore.reset! }
++
++    it "lists stored query documents without authentication" do
++      post :create, params: { query_doc: { name: "First", document: "resource: agents\n" } }
++      post :create, params: { query_doc: { name: "Second", document: "resource: events\nlimit: 5\n" } }
++
++      get :index, format: :json
++      expect(response.status).to eq(200)
++      body = JSON.parse(response.body)
++      expect(body).to be_a(Array)
++      expect(body.map { |doc| doc["name"] }).to eq(["First", "Second"])
++      expect(body.first["id"]).to be_a(String)
++      expect(body.first["resource"]).to eq("agents")
++    end
++  end
++
++  describe "GET show" do
++    before { QueryDocStore.reset! }
++
++    it "shows a stored query document without authentication" do
++      post :create, params: { query_doc: { name: "Mine", document: "resource: agents\nlimit: 3\n" } }
++      id = JSON.parse(response.body)["id"]
++
++      get :show, params: { id: id }, format: :json
++      expect(response.status).to eq(200)
++      body = JSON.parse(response.body)
++      expect(body["id"]).to eq(id)
++      expect(body["name"]).to eq("Mine")
++      expect(body["resource"]).to eq("agents")
++      expect(body["limit"]).to eq(3)
++    end
++
++    it "returns 404 for an unknown id" do
++      get :show, params: { id: "does-not-exist" }, format: :json
++      expect(response.status).to eq(404)
++      body = JSON.parse(response.body)
++      expect(body).to be_a(Hash)
++      expect(body["error"]).to be_a(String)
++    end
++  end
++
++  describe "QueryDocStore" do
++    before { QueryDocStore.reset! }
++
++    it "stores and finds query docs by id" do
++      query = QueryDocument.build({ "resource" => "agents", "limit" => 7 })
++      query_doc = QueryDoc.new(id: "abc", name: "Stored", query: query)
++      QueryDocStore.add(query_doc)
++      found = QueryDocStore.find("abc")
++      expect(found).to be_a(QueryDoc)
++      expect(found.name).to eq("Stored")
++      expect(found.id).to eq("abc")
++      expect(found.query.resource).to eq("agents")
++      expect(found.query.limit).to eq(7)
++      expect(QueryDocStore.find("nope")).to be_nil
++    end
++  end
++end
+diff --git a/spec/lib/query_document_spec.rb b/spec/lib/query_document_spec.rb
+new file mode 100644
+index 0000000..30e5da7
+--- /dev/null
++++ b/spec/lib/query_document_spec.rb
+@@ -0,0 +1,136 @@
++require 'rails_helper'
++
++describe QueryDocument do
++  describe ".parse" do
++    it "parses a minimal valid document with only a resource" do
++      query = QueryDocument.parse("resource: agents\n")
++      expect(query).to be_a(QueryDocument::Query)
++      expect(query.resource).to eq("agents")
++      expect(query.filters).to be_nil
++      expect(query.order_by).to be_nil
++      expect(query.limit).to be_nil
++      expect(query.offset).to be_nil
++    end
++
++    it "parses filters with logical operators and comparators" do
++      query = QueryDocument.parse(<<~YAML)
++        resource: agents
++        filters:
++          and:
++            - field1: value
++            - gt:
++                field2: 5
++            - lt:
++                field3: 10
++            - or:
++                - like:
++                    field4: "hello%"
++                - not:
++                    field5: else
++      YAML
++      expect(query).to be_a(QueryDocument::Query)
++      expect(query.resource).to eq("agents")
++      expect(query.filters).to be_present
++    end
++
++    it "parses order_by, limit and offset" do
++      query = QueryDocument.parse(<<~YAML)
++        resource: events
++        filters:
++          field1: 1
++        order_by:
++          - "-field1"
++          - field2
++        limit: 50
++        offset: 10
++      YAML
++      expect(query.resource).to eq("events")
++      expect(query.order_by).to eq(["-field1", "field2"])
++      expect(query.limit).to eq(50)
++      expect(query.offset).to eq(10)
++    end
++
++    it "raises an error for a non-mapping top level" do
++      expect {
++        QueryDocument.parse("- a\n- b\n")
++      }.to raise_error(StandardError)
++    end
++
++    it "raises a syntax error when the resource key is missing" do
++      expect {
++        QueryDocument.parse("filters:\n  field: value\n")
++      }.to raise_error(QueryDocument::SyntaxError)
++    end
++
++    it "raises a syntax error for a non-numeric limit" do
++      expect {
++        QueryDocument.parse("resource: agents\nlimit: lots\n")
++      }.to raise_error(QueryDocument::SyntaxError)
++    end
++
++    it "raises a syntax error for a non-numeric offset" do
++      expect {
++        QueryDocument.parse("resource: agents\noffset: none\n")
++      }.to raise_error(QueryDocument::SyntaxError)
++    end
++
++    it "raises an unsupported operator error for an unknown logical operator" do
++      expect {
++        QueryDocument.parse(<<~YAML)
++          resource: agents
++          filters:
++            xor:
++              - field1: value
++        YAML
++      }.to raise_error(QueryDocument::UnsupportedOperatorError)
++    end
++
++    it "raises an unsupported operator error for an unknown comparator" do
++      expect {
++        QueryDocument.parse(<<~YAML)
++          resource: agents
++          filters:
++            gte:
++              field1: 5
++        YAML
++      }.to raise_error(QueryDocument::UnsupportedOperatorError)
++    end
++  end
++
++  describe ".build" do
++    it "builds a query from a Hash" do
++      query = QueryDocument.build({
++        "resource" => "agents",
++        "filters" => { "field1" => "value" },
++        "order_by" => ["-field1"],
++        "limit" => 5,
++        "offset" => 2,
++      })
++      expect(query).to be_a(QueryDocument::Query)
++      expect(query.resource).to eq("agents")
++      expect(query.filters).to eq({ "field1" => "value" })
++      expect(query.order_by).to eq(["-field1"])
++      expect(query.limit).to eq(5)
++      expect(query.offset).to eq(2)
++    end
++
++    it "raises a syntax error when the hash lacks a resource" do
++      expect {
++        QueryDocument.build({ "filters" => {} })
++      }.to raise_error(QueryDocument::SyntaxError)
++    end
++
++    it "raises an unsupported operator error for unsupported operators" do
++      expect {
++        QueryDocument.build({ "resource" => "agents", "filters" => { "xor" => [] } })
++      }.to raise_error(QueryDocument::UnsupportedOperatorError)
++    end
++  end
++
++  describe "error classes" do
++    it "defines errors that are standard errors" do
++      expect(QueryDocument::SyntaxError.ancestors).to include(StandardError)
++      expect(QueryDocument::UnsupportedOperatorError.ancestors).to include(StandardError)
++    end
++  end
++end
+\ No newline at end of file

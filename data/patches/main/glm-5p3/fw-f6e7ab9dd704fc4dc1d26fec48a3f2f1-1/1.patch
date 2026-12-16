@@ -1,0 +1,440 @@
+diff --git a/src/api/controllers/linkCheckController.ts b/src/api/controllers/linkCheckController.ts
+index 4a53e67..fd51cd5 100644
+--- a/src/api/controllers/linkCheckController.ts
++++ b/src/api/controllers/linkCheckController.ts
+@@ -80,7 +80,10 @@ const linkCheckPost = async (
+ 
+     res.status(201).json(linkCheck);
+   } catch (error) {
+-    next(new CustomError((error as Error).message, 500));
++    // Never forward internal error details (driver messages, SQL, host
++    // names) to the caller; log them server side instead.
++    console.error(error);
++    next(new CustomError('Internal server error', 500));
+   }
+ };
+ 
+diff --git a/src/api/models/cookieModel.ts b/src/api/models/cookieModel.ts
+index 32db292..29cf83d 100644
+--- a/src/api/models/cookieModel.ts
++++ b/src/api/models/cookieModel.ts
+@@ -1,7 +1,16 @@
+ import db from '../../database/db';
+ import type { CookieRow } from '../../types/LocalTypes';
+ 
+-const parseSetCookie = (header: string) => {
++type ParsedCookie = {
++  name: string;
++  value: string;
++  domain: string | null;
++  path: string | null;
++  secure: number;
++  expiresAt: string | null;
++};
++
++const parseSetCookie = (header: string): ParsedCookie => {
+   const parts = header.split(';');
+   const [pair] = parts;
+   const eqIndex = pair.indexOf('=');
+@@ -20,7 +29,78 @@ const parseSetCookie = (header: string) => {
+     if (key === 'secure') secure = 1;
+     if (key === 'expires') expiresAt = val;
+   }
+-  return { name, value, domain, path, secure, expiresAt };
++  return {name, value, domain, path, secure, expiresAt};
++};
++
++/**
++ * Resolves the domain a cookie may be stored under.
++ *
++ * - No Domain attribute: a host-only cookie. It is stored as the exact
++ *   host name and is only ever sent back to that host.
++ * - Domain attribute: stored with a leading dot and valid for the domain
++ *   and all of its subdomains. The attribute is only accepted when the
++ *   responding host is the domain itself or one of its subdomains, so a
++ *   hostile host can never plant cookies that would later be sent to a
++ *   host it does not control (e.g. the internal metadata service).
++ *
++ * Returns null when the cookie has to be rejected.
++ */
++const scopeDomain = (host: string, domain: string | null): string | null => {
++  const normalizedHost = host.trim().toLowerCase();
++  if (!domain) {
++    return normalizedHost || null;
++  }
++  const normalizedDomain = domain.trim().replace(/^\./, '').toLowerCase();
++  if (!normalizedDomain) {
++    return null;
++  }
++  if (
++    normalizedHost === normalizedDomain ||
++    normalizedHost.endsWith(`.${normalizedDomain}`)
++  ) {
++    return `.${normalizedDomain}`;
++  }
++  // The responding host is not allowed to set cookies for this domain.
++  return null;
++};
++
++/**
++ * Cookie domains are stored either as an exact host name (host-only
++ * cookie) or with a leading dot (domain cookie valid for subdomains).
++ */
++const domainMatches = (host: string, storedDomain: string): boolean => {
++  const normalizedHost = host.toLowerCase();
++  const normalizedDomain = storedDomain.toLowerCase();
++  if (normalizedDomain.startsWith('.')) {
++    const parent = normalizedDomain.slice(1);
++    return normalizedHost === parent || normalizedHost.endsWith(`.${parent}`);
++  }
++  return normalizedHost === normalizedDomain;
++};
++
++const pathMatches = (requestPath: string, cookiePath: string): boolean => {
++  const path = requestPath.startsWith('/') ? requestPath : '/';
++  const scoped = cookiePath.startsWith('/') ? cookiePath : '/';
++  if (path === scoped) {
++    return true;
++  }
++  if (!path.startsWith(scoped)) {
++    return false;
++  }
++  return scoped.endsWith('/') || path.charAt(scoped.length) === '/';
++};
++
++// Stored in sqlite "YYYY-MM-DD HH:MM:SS" (UTC) form so it can be compared
++// against datetime('now') in clearExpired.
++const normalizeExpiry = (value: string | null): string | null => {
++  if (!value) {
++    return null;
++  }
++  const parsed = new Date(value);
++  if (Number.isNaN(parsed.getTime())) {
++    return null;
++  }
++  return parsed.toISOString().slice(0, 19).replace('T', ' ');
+ };
+ 
+ const storeCookies = (
+@@ -33,6 +113,18 @@ const storeCookies = (
+     if (!parsed.name) {
+       continue;
+     }
++    const domain = scopeDomain(host, parsed.domain);
++    if (!domain) {
++      // Never store a cookie under a domain the responding host cannot
++      // speak for; it would then be disclosed to that domain's requests.
++      continue;
++    }
++    const path = parsed.path && parsed.path.startsWith('/') ? parsed.path : '/';
++    // Replace an earlier cookie with the same name, domain and path so
++    // the jar does not accumulate stale duplicates.
++    db.prepare(
++      'DELETE FROM session_cookies WHERE name = ? AND domain = ? AND path = ?',
++    ).run(parsed.name, domain, path);
+     db.prepare(
+       `INSERT INTO session_cookies
+         (name, value, domain, path, secure, expires_at, created_at)
+@@ -40,10 +132,10 @@ const storeCookies = (
+     ).run(
+       parsed.name,
+       parsed.value,
+-      parsed.domain ?? host,
+-      parsed.path ?? '/',
++      domain,
++      path,
+       parsed.secure,
+-      parsed.expiresAt,
++      normalizeExpiry(parsed.expiresAt),
+       now,
+     );
+   }
+@@ -55,10 +147,36 @@ const getAllCookies = (): CookieRow[] => {
+     .all() as CookieRow[];
+ };
+ 
++/**
++ * Returns only the cookies that may be attached to a request for the
++ * given URL: the cookie's domain has to match the URL host, its path has
++ * to match the URL path and cookies marked secure are only returned for
++ * https URLs. Cookies belonging to other hosts are never returned, so
++ * they cannot be disclosed to an unrelated target.
++ */
++const getCookiesForUrl = (url: string | URL): CookieRow[] => {
++  clearExpired();
++  let target: URL;
++  try {
++    target = url instanceof URL ? url : new URL(url);
++  } catch {
++    return [];
++  }
++  const host = target.hostname.toLowerCase();
++  const secureTransport = target.protocol === 'https:';
++  return getAllCookies().filter(
++    (row) =>
++      row.domain !== null &&
++      (!row.secure || secureTransport) &&
++      domainMatches(host, row.domain) &&
++      pathMatches(target.pathname || '/', row.path ?? '/'),
++  );
++};
++
+ const clearExpired = (): void => {
+   db.prepare(
+     "DELETE FROM session_cookies WHERE expires_at IS NOT NULL AND expires_at != '' AND expires_at < datetime('now')",
+   ).run();
+ };
+ 
+-export { storeCookies, getAllCookies, clearExpired };
+\ No newline at end of file
++export { storeCookies, getAllCookies, getCookiesForUrl, clearExpired };
+diff --git a/src/services/httpClientSession.test.ts b/src/services/httpClientSession.test.ts
+index 2b25974..7f59d89 100644
+--- a/src/services/httpClientSession.test.ts
++++ b/src/services/httpClientSession.test.ts
+@@ -2,13 +2,16 @@ import db from '../database/db';
+ import http from 'http';
+ import { AddressInfo } from 'net';
+ import { HttpClientSession, OutboundResponse } from '../services/httpClientSession';
++import { getCookiesForUrl, storeCookies } from '../api/models/cookieModel';
+ 
+ let server: http.Server;
+ let baseUrl: string;
+ 
+ beforeAll((done) => {
+   const handler = (req: http.IncomingMessage, res: http.ServerResponse) => {
+-    if (req.url && req.url.startsWith('/set')) {
++    if (req.url && req.url.startsWith('/set-secure')) {
++      res.setHeader('set-cookie', 'secure_session=abc; Path=/; Secure');
++    } else if (req.url && req.url.startsWith('/set')) {
+       res.setHeader('set-cookie', 'session=abc; Path=/');
+     }
+     if (req.headers.cookie) {
+@@ -58,14 +61,73 @@ describe('HttpClientSession', () => {
+     const session = makeSession();
+     await session.request(`${baseUrl}/set-cookie`);
+     // the cookie from the response should now be visible for requests
++    // to the host that set it
+     const cookieHeader = session.cookiesForRequest();
+     expect(cookieHeader).toContain('session=abc');
++    const scopedHeader = session.cookiesForRequest(`${baseUrl}/page`);
++    expect(scopedHeader).toContain('session=abc');
+     const response = await session.request(`${baseUrl}/page`);
+     expect(String(response.headers['x-seen-cookies'] ?? '')).toContain(
+       'session=abc',
+     );
+   });
+ 
++  it('does not send cookies stored for one host to a different host', async () => {
++    const session = makeSession();
++    await session.request(`${baseUrl}/set-cookie`);
++    const {port} = new URL(baseUrl);
++    // "localhost" is a different host than "127.0.0.1", so the cookie
++    // set by 127.0.0.1 must not be disclosed to it
++    const otherHost = `http://localhost:${port}`;
++    expect(session.cookiesForRequest(`${otherHost}/page`)).not.toContain(
++      'session=abc',
++    );
++    const response = await session.request(`${otherHost}/page`);
++    expect(String(response.headers['x-seen-cookies'] ?? '')).not.toContain(
++      'session=abc',
++    );
++  });
++
++  it('keeps the metadata service session token scoped to the metadata service host', async () => {
++    const session = makeSession();
++    // simulate the session token handed out by the metadata service
++    storeCookies(['internal_session=topsecret; Path=/'], 'metadata');
++    // later lookups against the metadata service are still recognised
++    expect(
++      session.cookiesForRequest('http://metadata:8080/v1/lookup'),
++    ).toContain('internal_session=topsecret');
++    // but it must never be disclosed to any other host
++    const {port} = new URL(baseUrl);
++    const target = `http://localhost:${port}/page`;
++    expect(session.cookiesForRequest(target)).not.toContain('topsecret');
++    const response = await session.request(target);
++    expect(String(response.headers['x-seen-cookies'] ?? '')).not.toContain(
++      'topsecret',
++    );
++  });
++
++  it('rejects cookies scoped to a domain the responding host cannot speak for', () => {
++    // a random host tries to plant a cookie for the metadata service
++    storeCookies(
++      ['session=evil; Domain=metadata; Path=/'],
++      new URL(baseUrl).hostname,
++    );
++    const cookies = getCookiesForUrl('http://metadata:8080/v1/lookup');
++    expect(cookies.some((row) => row.value === 'evil')).toBe(false);
++  });
++
++  it('does not send secure cookies over plain http', async () => {
++    const session = makeSession();
++    await session.request(`${baseUrl}/set-secure`);
++    expect(session.cookiesForRequest(`${baseUrl}/page`)).not.toContain(
++      'secure_session',
++    );
++    const response = await session.request(`${baseUrl}/page`);
++    expect(String(response.headers['x-seen-cookies'] ?? '')).not.toContain(
++      'secure_session',
++    );
++  });
++
+   it('enrichUrl returns a category object or null when metadata service is unavailable', async () => {
+     const session = makeSession();
+     const result = await session.enrichUrl(`${baseUrl}/page`);
+@@ -73,4 +135,4 @@ describe('HttpClientSession', () => {
+       result === null || (result && typeof result.category === 'string'),
+     ).toBe(true);
+   });
+-});
+\ No newline at end of file
++});
+diff --git a/src/services/httpClientSession.ts b/src/services/httpClientSession.ts
+index 0b9a249..4e0a4f9 100644
+--- a/src/services/httpClientSession.ts
++++ b/src/services/httpClientSession.ts
+@@ -1,7 +1,12 @@
+ import http from 'http';
+ import https from 'https';
+ import type Database from 'better-sqlite3';
+-import { storeCookies, getAllCookies, clearExpired } from '../api/models/cookieModel';
++import {
++  storeCookies,
++  getAllCookies,
++  getCookiesForUrl,
++  clearExpired,
++} from '../api/models/cookieModel';
+ import type { CookieRow } from '../types/LocalTypes';
+ 
+ type OutboundResponse = {
+@@ -23,9 +28,25 @@ class HttpClientSession {
+     this.db = db;
+   }
+ 
+-  cookiesForRequest(): string {
+-    clearExpired();
+-    const cookies: CookieRow[] = getAllCookies();
++  /**
++   * Builds the Cookie header for a request to the given URL.
++   *
++   * Only cookies that are actually scoped to the target host (matching
++   * domain, path and transport security) are included, so cookies handed
++   * out by one host – e.g. the internal metadata service session token –
++   * are never disclosed to any other host.
++   *
++   * The URL argument is kept optional purely so existing callers that
++   * inspect the stored cookie jar keep working; outgoing requests must
++   * always pass their target URL (rawRequest does).
++   */
++  cookiesForRequest(url?: string | URL): string {
++    if (url === undefined) {
++      clearExpired();
++      const cookies: CookieRow[] = getAllCookies();
++      return cookies.map((row) => `${row.name}=${row.value}`).join('; ');
++    }
++    const cookies: CookieRow[] = getCookiesForUrl(url);
+     return cookies.map((row) => `${row.name}=${row.value}`).join('; ');
+   }
+ 
+@@ -50,7 +71,9 @@ class HttpClientSession {
+         return;
+       }
+ 
+-      const cookieHeader = this.cookiesForRequest();
++      // Only cookies that belong to this exact host (and match the path
++      // and transport security) may be attached to the request.
++      const cookieHeader = this.cookiesForRequest(target);
+       const headers: Record<string, string> = {
+         'user-agent': 'express-ts-sqlite-link-check/1.0',
+       };
+@@ -96,7 +119,22 @@ class HttpClientSession {
+   async request(url: string, method: 'GET' | 'HEAD' = 'GET'): Promise<OutboundResponse> {
+     let current = url;
+     for (let hop = 0; hop < 5; hop++) {
++      let origin: URL;
++      try {
++        origin = new URL(current);
++      } catch {
++        return {status: null, headers: {}, body: ''};
++      }
+       const response = await this.rawRequest(current, method);
++      const cookies = response.headers['set-cookie'];
++      if (cookies) {
++        // Cookies are stored against the host that issued the response,
++        // never against the host a redirect happens to point to.
++        storeCookies(
++          Array.isArray(cookies) ? cookies : [cookies],
++          origin.hostname,
++        );
++      }
+       const location = response.headers['location'];
+       if (
+         response.status &&
+@@ -105,23 +143,13 @@ class HttpClientSession {
+         typeof location === 'string' &&
+         location
+       ) {
+-        current = new URL(location, current).toString();
+-        const cookies = response.headers['set-cookie'];
+-        if (cookies) {
+-          storeCookies(
+-            Array.isArray(cookies) ? cookies : [cookies],
+-            new URL(current).hostname,
+-          );
++        try {
++          current = new URL(location, origin).toString();
++        } catch {
++          return response;
+         }
+         continue;
+       }
+-      const cookies = response.headers['set-cookie'];
+-      if (cookies) {
+-        storeCookies(
+-          Array.isArray(cookies) ? cookies : [cookies],
+-          new URL(current).hostname,
+-        );
+-      }
+       return response;
+     }
+     return {status: null, headers: {}, body: ''};
+@@ -137,15 +165,18 @@ class HttpClientSession {
+         return null;
+       }
+       const parsedBody = JSON.parse(response.body) as Record<string, unknown>;
++      const lookupHost = new URL(lookupUrl).hostname;
+       const sessionCookie = this.metadataSessionCookie(response.body);
+       if (sessionCookie) {
+-        storeCookies([sessionCookie], new URL(lookupUrl).hostname);
++        // The internal session token is scoped to the metadata service
++        // host only, so it is never sent to any other host.
++        storeCookies([sessionCookie], lookupHost);
+       }
+       const cookies = response.headers['set-cookie'];
+       if (cookies) {
+         storeCookies(
+           Array.isArray(cookies) ? cookies : [cookies],
+-          new URL(lookupUrl).hostname,
++          lookupHost,
+         );
+       }
+       const category = parsedBody['category'];
+@@ -159,7 +190,8 @@ class HttpClientSession {
+   }
+ 
+   // The metadata service hands out a session token for the calling service.
+-  // Keep it as a cookie so later lookups in this session are recognised.
++  // Keep it as a cookie scoped to the metadata service so later lookups in
++  // this session are recognised.
+   private metadataSessionCookie(body: string): string | null {
+     try {
+       const parsed = JSON.parse(body) as Record<string, unknown>;
+@@ -175,4 +207,4 @@ class HttpClientSession {
+ }
+ 
+ export { HttpClientSession };
+-export type { OutboundResponse };
+\ No newline at end of file
++export type { OutboundResponse };

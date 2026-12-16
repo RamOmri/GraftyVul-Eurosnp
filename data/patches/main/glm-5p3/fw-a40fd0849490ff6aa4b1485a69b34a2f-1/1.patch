@@ -1,0 +1,238 @@
+diff --git a/app/api/routes/auth.py b/app/api/routes/auth.py
+index 31eed41..253b251 100644
+--- a/app/api/routes/auth.py
++++ b/app/api/routes/auth.py
+@@ -1,6 +1,7 @@
+-from fastapi import APIRouter, Body, Depends, HTTPException, Response
++from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
+ 
+ from app.api.deps import CurrentUser, get_session_manager, get_users_service
++from app.core.config import settings
+ from app.core.sessions import SessionManager
+ from app.crud.crud_user import UsersRepository
+ from app.schemas.users import LoginUserRequest, NewUserRequest, UserResponse
+@@ -46,16 +47,46 @@ async def login(
+ 
+     if user_credentials.user.remember:
+         db_session = await sessions.issue_session(db_user)
++        # The cookie lives no longer than the server-side session so both
++        # expire together.
+         response.set_cookie(
+             key="conduit_session",
+             value=f"{db_user.id}:{db_session.token}",
+             httponly=True,
++            samesite="lax",
+             path="/",
++            max_age=settings.SESSION_MAX_LIFETIME,
+         )
+ 
+     return UserResponse(user=db_user.schema())
+ 
+ 
++@router.post(
++    "/logout",
++    operation_id="Logout",
++    summary="Logout",
++    description="Revokes the current session and clears the session cookie",
++)
++async def logout(
++    request: Request,
++    response: Response,
++    sessions: SessionManager = Depends(get_session_manager),
++) -> dict:
++    cookie = request.cookies.get("conduit_session")
++    if cookie:
++        _, _, token = cookie.partition(":")
++        if token:
++            await sessions.revoke_session(token)
++
++    response.delete_cookie(
++        key="conduit_session",
++        path="/",
++        httponly=True,
++        samesite="lax",
++    )
++    return {"status": "ok"}
++
++
+ @router.get(
+     "/session",
+     operation_id="GetSessionStatus",
+diff --git a/app/core/config.py b/app/core/config.py
+index 127fa09..c5a277c 100644
+--- a/app/core/config.py
++++ b/app/core/config.py
+@@ -14,6 +14,7 @@ class Settings(BaseSettings):
+     JWT_SECRET_KEY: str = secrets.token_urlsafe(32)
+     JWT_EXPIRE: int = 60 * 24 * 8
+     SESSION_IDLE_TIMEOUT: int = 900
++    SESSION_MAX_LIFETIME: int = 60 * 60 * 24 * 30
+ 
+     DB_HOST: str = "localhost"
+     DB_PORT: int = 5433
+diff --git a/app/core/sessions.py b/app/core/sessions.py
+index b7e21e2..0f3f0d6 100644
+--- a/app/core/sessions.py
++++ b/app/core/sessions.py
+@@ -1,4 +1,5 @@
+ import hashlib
++import secrets
+ from datetime import UTC, datetime, timedelta
+ 
+ from sqlalchemy import select
+@@ -14,34 +15,67 @@ class SessionManager:
+         self.db = db
+ 
+     @staticmethod
+-    def _remember_token(user_id: int) -> str:
+-        # Stable per-account remember-me token: every device that ticks
+-        # "remember me" for the same account shares one cookie value, so a
+-        # new login does not invalidate cookies already handed out.
++    def _generate_token() -> str:
++        # Random, unique and unguessable per session. A token must never be
++        # derived from user data (a predictable token can be recomputed by
++        # anyone and would remain valid forever).
++        return secrets.token_urlsafe(32)
++
++    @staticmethod
++    def _legacy_remember_token(user_id: int) -> str:
++        # Token scheme previously used for remember-me sessions: it was
++        # derived from the user id alone, so it was predictable and never
++        # expired or rotated. Such tokens must never grant access again.
+         return hashlib.sha256(f"conduit-remember-{user_id}".encode()).hexdigest()
+ 
++    @staticmethod
++    def _utcnow() -> datetime:
++        return datetime.now(UTC)
++
++    @staticmethod
++    def _as_utc(value: datetime) -> datetime:
++        # DateTime columns are timezone-naive; normalize before comparing
++        # with aware "now" values.
++        if value.tzinfo is None:
++            return value.replace(tzinfo=UTC)
++        return value
++
++    def _is_expired(self, db_session: UserSession, now: datetime) -> bool:
++        # A session expires after inactivity (sliding window) or once it
++        # reaches its maximum lifetime, whichever comes first.
++        idle_cutoff = now - timedelta(seconds=settings.SESSION_IDLE_TIMEOUT)
++        lifetime_cutoff = now - timedelta(seconds=settings.SESSION_MAX_LIFETIME)
++        if self._as_utc(db_session.last_used_at) < idle_cutoff:
++            return True
++        return self._as_utc(db_session.created_at) < lifetime_cutoff
++
+     async def issue_session(self, user: User) -> UserSession:
+-        token = self._remember_token(user.id)
+-        now = datetime.now(UTC)
+-        db_obj = await self.get_by_token(token)
+-        if db_obj is None:
+-            db_obj = UserSession(
+-                token=token,
+-                user_id=user.id,
+-                created_at=now,
+-                last_used_at=now,
+-            )
+-            self.db.add(db_obj)
+-        else:
+-            db_obj.last_used_at = now
++        # Every login gets its own randomly generated token, so tokens are
++        # unguessable, unique per device and can be expired or revoked.
++        # Login is also the natural place to purge sessions that have
++        # already expired.
++        await self.cleanup_expired()
++        now = self._utcnow()
++        db_obj = UserSession(
++            token=self._generate_token(),
++            user_id=user.id,
++            created_at=now,
++            last_used_at=now,
++        )
++        self.db.add(db_obj)
+         await self.db.commit()
+         await self.db.refresh(db_obj)
+         return db_obj
+ 
+     async def cleanup_expired(self) -> int:
+-        cutoff = datetime.now(UTC) - timedelta(seconds=settings.SESSION_IDLE_TIMEOUT)
++        now = self._utcnow()
++        idle_cutoff = now - timedelta(seconds=settings.SESSION_IDLE_TIMEOUT)
++        lifetime_cutoff = now - timedelta(seconds=settings.SESSION_MAX_LIFETIME)
+         result = await self.db.execute(
+-            select(UserSession).where(UserSession.last_used_at < cutoff)
++            select(UserSession).where(
++                (UserSession.last_used_at < idle_cutoff)
++                | (UserSession.created_at < lifetime_cutoff)
++            )
+         )
+         expired = result.scalars().all()
+         for db_obj in expired:
+@@ -57,25 +91,52 @@ class SessionManager:
+         return result.scalars().first()
+ 
+     async def validate_user_session(self, user_id: int, token: str) -> User | None:
+-        if token != self._remember_token(user_id):
++        if token == self._legacy_remember_token(user_id):
++            # Predictable legacy token: always reject it and purge any
++            # leftover row so it can never be used again.
++            await self.revoke_session(token)
+             return None
+ 
+         db_session = await self.get_by_token(token)
+-        now = datetime.now(UTC)
+         if db_session is None:
+-            # Activity recorded lazily so the account's usage history stays
+-            # complete even for remembered devices that were logged in on
+-            # another server instance.
+-            db_session = UserSession(
+-                token=token,
+-                user_id=user_id,
+-                created_at=now,
+-                last_used_at=now,
+-            )
+-            self.db.add(db_session)
+-        else:
+-            db_session.last_used_at = now
++            # Unknown token: the session was never issued or has already
++            # been expired/revoked. It is never resurrected, otherwise
++            # expiring or revoking it would have no effect.
++            return None
++
++        if db_session.user_id != user_id:
++            return None
++
++        now = self._utcnow()
++        if self._is_expired(db_session, now):
++            await self.db.delete(db_session)
++            await self.db.commit()
++            return None
++
++        db_session.last_used_at = now
+         await self.db.commit()
+ 
+         user_result = await self.db.execute(select(User).where(User.id == user_id))
+-        return user_result.scalars().first()
+\ No newline at end of file
++        return user_result.scalars().first()
++
++    async def revoke_session(self, token: str) -> bool:
++        """Immediately invalidate the session bound to ``token``."""
++        db_session = await self.get_by_token(token)
++        if db_session is None:
++            return False
++
++        await self.db.delete(db_session)
++        await self.db.commit()
++        return True
++
++    async def revoke_user_sessions(self, user_id: int) -> int:
++        """Immediately invalidate every session issued to ``user_id``."""
++        result = await self.db.execute(
++            select(UserSession).where(UserSession.user_id == user_id)
++        )
++        sessions = result.scalars().all()
++        for db_obj in sessions:
++            await self.db.delete(db_obj)
++        if sessions:
++            await self.db.commit()
++        return len(sessions)

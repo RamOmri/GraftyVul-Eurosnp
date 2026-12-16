@@ -1,0 +1,1088 @@
+diff --git a/app/core/sandbox.py b/app/core/sandbox.py
+index 84f221e..241b06c 100644
+--- a/app/core/sandbox.py
++++ b/app/core/sandbox.py
+@@ -1,8 +1,29 @@
++"""Sandboxed macro evaluation.
++
++Macro sources supplied by users are never compiled or executed as Python
++code. They are parsed into an AST and interpreted by a restricted walker
++(`_MacroInterpreter`) which only supports a small, explicitly whitelisted
++subset of statements and expressions.
++
++Every attribute lookup performed on behalf of a macro is routed through
++`_safe_getattr`, which exposes only a per-type whitelist of safe, public
++members. Combined with the refusal to `exec()` anything, this removes the
++injection vector that allowed macro sources to walk the object graph
++(dunder attributes, `str.format`, module internals, ...) and reach
++host-internal state.
++"""
++
++from __future__ import annotations
++
+ import ast
+ import math
++import operator
+ import os
++import re
+ import string
++from collections.abc import Callable, Iterator
+ from pathlib import Path
++from typing import Any
+ 
+ _ENV_BACKUP = Path("/app/.env.bak")
+ 
+@@ -31,16 +52,20 @@ class MacroContext:
+         self.author = author
+ 
+ 
+-def guarded_getattr(object, name, default=None):
+-    """Attribute lookup hook for sandboxed macro code.
++def guarded_getattr(object: Any, name: str, default: Any = None) -> Any:
++    """Backwards-compatible attribute lookup helper.
+ 
+-    Keeps macros away from object internals and string formatting
+-    machinery that could walk the object graph.
++    Refuses underscore-prefixed names and the string formatting machinery
++    that could walk the object graph. Note that the macro interpreter does
++    not use this permissive helper: it routes every lookup through the much
++    stricter `_safe_getattr` below.
+     """
+-    if isinstance(object, str) and name == "format":
++    if isinstance(object, str) and name in ("format", "format_map"):
+         raise NotImplementedError(
+             "Using format() on a %s is not safe." % object.__class__.__name__
+         )
++    if object is str and name in ("format", "format_map"):
++        raise NotImplementedError("Using format() on a str is not safe.")
+     if name.startswith("_"):
+         raise AttributeError(
+             '"%s" is an invalid attribute name because it starts with "_"' % name
+@@ -48,7 +73,278 @@ def guarded_getattr(object, name, default=None):
+     return getattr(object, name, default)
+ 
+ 
+-safe_builtins = {
++# --------------------------------------------------------------------------
++# Interpreter limits (defence in depth against resource exhaustion).
++# --------------------------------------------------------------------------
++_MAX_SOURCE_CHARS = 20_000
++_MAX_STEPS = 200_000
++_MAX_ITER_ITEMS = 100_000
++_MAX_INT_EXPONENT = 4_096
++_MAX_SEQUENCE_ITEMS = 100_000
++_MAX_RESULT_CHARS = 20_000
++
++_ADDRESS_RE = re.compile(r" at 0x[0-9a-fA-F]+")
++
++
++# --------------------------------------------------------------------------
++# Attribute whitelists used by `_safe_getattr`.
++# --------------------------------------------------------------------------
++_STR_MEMBERS = frozenset(
++    {
++        "capitalize",
++        "casefold",
++        "center",
++        "count",
++        "encode",
++        "endswith",
++        "expandtabs",
++        "find",
++        "index",
++        "isalnum",
++        "isalpha",
++        "isascii",
++        "isdecimal",
++        "isdigit",
++        "isidentifier",
++        "islower",
++        "isnumeric",
++        "isprintable",
++        "isspace",
++        "istitle",
++        "isupper",
++        "join",
++        "ljust",
++        "lower",
++        "lstrip",
++        "partition",
++        "removeprefix",
++        "removesuffix",
++        "replace",
++        "rfind",
++        "rindex",
++        "rjust",
++        "rpartition",
++        "rsplit",
++        "rstrip",
++        "split",
++        "splitlines",
++        "startswith",
++        "strip",
++        "swapcase",
++        "title",
++        "translate",
++        "upper",
++        "zfill",
++    }
++)
++_NUMBER_MEMBERS = frozenset(
++    {
++        "real",
++        "imag",
++        "numerator",
++        "denominator",
++        "bit_length",
++        "as_integer_ratio",
++        "is_integer",
++        "conjugate",
++        "hex",
++    }
++)
++_LIST_MEMBERS = frozenset(
++    {"append", "clear", "copy", "count", "extend", "index", "insert", "pop", "remove", "reverse", "sort"}
++)
++_TUPLE_MEMBERS = frozenset({"count", "index"})
++_DICT_MEMBERS = frozenset(
++    {"clear", "copy", "get", "items", "keys", "pop", "popitem", "setdefault", "update", "values"}
++)
++_SET_MEMBERS = frozenset(
++    {
++        "add",
++        "clear",
++        "copy",
++        "difference",
++        "difference_update",
++        "discard",
++        "intersection",
++        "intersection_update",
++        "isdisjoint",
++        "issubset",
++        "issuperset",
++        "pop",
++        "remove",
++        "symmetric_difference",
++        "symmetric_difference_update",
++        "union",
++        "update",
++    }
++)
++_RANGE_MEMBERS = frozenset({"start", "stop", "step", "count", "index"})
++_BYTES_MEMBERS = frozenset({"decode", "hex"})
++_CONTEXT_MEMBERS = frozenset({"title", "author"})
++
++
++class _ModuleView:
++    """Read-only view exposing a whitelist of module members to macros."""
++
++    __slots__ = ("_members",)
++
++    def __init__(self, members: dict[str, Any]) -> None:
++        self._members = dict(members)
++
++    def __repr__(self) -> str:
++        return "<macro module>"
++
++
++_MATH_MEMBERS: dict[str, Any] = {
++    "pi": math.pi,
++    "e": math.e,
++    "tau": math.tau,
++    "inf": math.inf,
++    "nan": math.nan,
++    "sqrt": math.sqrt,
++    "isqrt": math.isqrt,
++    "cbrt": math.cbrt,
++    "floor": math.floor,
++    "ceil": math.ceil,
++    "trunc": math.trunc,
++    "fabs": math.fabs,
++    "fmod": math.fmod,
++    "remainder": math.remainder,
++    "hypot": math.hypot,
++    "dist": math.dist,
++    "pow": math.pow,
++    "exp": math.exp,
++    "expm1": math.expm1,
++    "log": math.log,
++    "log1p": math.log1p,
++    "log2": math.log2,
++    "log10": math.log10,
++    "sin": math.sin,
++    "cos": math.cos,
++    "tan": math.tan,
++    "asin": math.asin,
++    "acos": math.acos,
++    "atan": math.atan,
++    "atan2": math.atan2,
++    "sinh": math.sinh,
++    "cosh": math.cosh,
++    "tanh": math.tanh,
++    "asinh": math.asinh,
++    "acosh": math.acosh,
++    "atanh": math.atanh,
++    "degrees": math.degrees,
++    "radians": math.radians,
++    "factorial": math.factorial,
++    "gcd": math.gcd,
++    "lcm": math.lcm,
++    "comb": math.comb,
++    "perm": math.perm,
++    "copysign": math.copysign,
++    "fsum": math.fsum,
++    "prod": math.prod,
++    "isfinite": math.isfinite,
++    "isinf": math.isinf,
++    "isnan": math.isnan,
++    "isclose": math.isclose,
++}
++
++_STRING_MEMBERS: dict[str, Any] = {
++    "ascii_letters": string.ascii_letters,
++    "ascii_lowercase": string.ascii_lowercase,
++    "ascii_uppercase": string.ascii_uppercase,
++    "digits": string.digits,
++    "hexdigits": string.hexdigits,
++    "octdigits": string.octdigits,
++    "punctuation": string.punctuation,
++    "printable": string.printable,
++    "whitespace": string.whitespace,
++    "capwords": string.capwords,
++}
++
++# Whitelisted namespaces made available to macros. Only the members listed
++# above are reachable; no real module object ever enters the sandbox.
++exposed_modules: dict[str, _ModuleView] = {
++    "string": _ModuleView(_STRING_MEMBERS),
++    "math": _ModuleView(_MATH_MEMBERS),
++}
++
++
++def _safe_getattr(obj: Any, name: Any) -> Any:
++    """Attribute lookup used by the macro interpreter.
++
++    Only a per-type whitelist of safe, public members is reachable. Anything
++    else - dunder/private names, type objects, string formatting machinery,
++    module internals - is refused.
++    """
++    if not isinstance(name, str):
++        raise TypeError("attribute name must be a string")
++    if name.startswith("_"):
++        raise AttributeError(
++            '"%s" is an invalid attribute name because it starts with "_"' % name
++        )
++    if isinstance(obj, str):
++        if name in ("format", "format_map"):
++            raise NotImplementedError("Using format() on a str is not safe.")
++        if name in _STR_MEMBERS:
++            return getattr(obj, name)
++        raise AttributeError(f"str has no safe attribute {name!r}")
++    if isinstance(obj, type):
++        if obj in (str, int, float, bool) and name in ("format", "format_map"):
++            raise NotImplementedError("Using format() on a str is not safe.")
++        raise AttributeError("type objects cannot be accessed in macros")
++    if isinstance(obj, bool | int | float | complex):
++        if name in _NUMBER_MEMBERS:
++            return getattr(obj, name)
++        raise AttributeError(f"{type(obj).__name__} has no safe attribute {name!r}")
++    if isinstance(obj, MacroContext):
++        if name in _CONTEXT_MEMBERS:
++            return getattr(obj, name)
++        raise AttributeError(f"MacroContext has no safe attribute {name!r}")
++    if isinstance(obj, _ModuleView):
++        if name in obj._members:
++            return obj._members[name]
++        raise AttributeError(f"module has no safe attribute {name!r}")
++    if isinstance(obj, list):
++        if name in _LIST_MEMBERS:
++            return getattr(obj, name)
++        raise AttributeError(f"list has no safe attribute {name!r}")
++    if isinstance(obj, tuple):
++        if name in _TUPLE_MEMBERS:
++            return getattr(obj, name)
++        raise AttributeError(f"tuple has no safe attribute {name!r}")
++    if isinstance(obj, dict):
++        if name in _DICT_MEMBERS:
++            return getattr(obj, name)
++        raise AttributeError(f"dict has no safe attribute {name!r}")
++    if isinstance(obj, set | frozenset):
++        if name in _SET_MEMBERS:
++            return getattr(obj, name)
++        raise AttributeError(f"set has no safe attribute {name!r}")
++    if isinstance(obj, range):
++        if name in _RANGE_MEMBERS:
++            return getattr(obj, name)
++        raise AttributeError(f"range has no safe attribute {name!r}")
++    if isinstance(obj, bytes | bytearray):
++        if name in _BYTES_MEMBERS:
++            return getattr(obj, name)
++        raise AttributeError(f"bytes has no safe attribute {name!r}")
++    raise AttributeError(f"{type(obj).__name__} has no safe attribute {name!r}")
++
++
++def _sandbox_getattr(obj: Any, name: Any, default: Any = None) -> Any:
++    """`getattr()` implementation exposed to macro code."""
++    try:
++        return _safe_getattr(obj, name)
++    except AttributeError:
++        return default
++
++
++def _safe_sorted(iterable: Any, *, key: Any = None, reverse: Any = False) -> list[Any]:
++    """`sorted()` that refuses to materialise oversized iterables."""
++    return sorted(_iterate(iterable), key=key, reverse=reverse)
++
++
++safe_builtins: dict[str, Any] = {
+     "str": str,
+     "int": int,
+     "float": float,
+@@ -58,7 +354,7 @@ safe_builtins = {
+     "min": min,
+     "max": max,
+     "round": round,
+-    "sorted": sorted,
++    "sorted": _safe_sorted,
+     "sum": sum,
+     "range": range,
+     "enumerate": enumerate,
+@@ -71,38 +367,645 @@ safe_builtins = {
+     "TypeError": TypeError,
+     "KeyError": KeyError,
+     "AttributeError": AttributeError,
+-    "getattr": guarded_getattr,
++    "getattr": _sandbox_getattr,
+ }
+ 
+-exposed_modules = {
+-    "string": string,
+-    "math": math,
++
++_BINARY_OPERATORS: dict[type[ast.operator], Callable[[Any, Any], Any]] = {
++    ast.Add: operator.add,
++    ast.Sub: operator.sub,
++    ast.Mult: operator.mul,
++    ast.Div: operator.truediv,
++    ast.FloorDiv: operator.floordiv,
++    ast.Mod: operator.mod,
++    ast.LShift: operator.lshift,
++    ast.RShift: operator.rshift,
++    ast.BitOr: operator.or_,
++    ast.BitAnd: operator.and_,
++    ast.BitXor: operator.xor,
+ }
+ 
++_UNARY_OPERATORS: dict[type[ast.unaryop], Callable[[Any], Any]] = {
++    ast.Not: operator.not_,
++    ast.USub: operator.neg,
++    ast.UAdd: operator.pos,
++    ast.Invert: operator.invert,
++}
++
++_COMPARE_OPERATORS: dict[type[ast.cmpop], Callable[[Any, Any], bool]] = {
++    ast.Eq: operator.eq,
++    ast.NotEq: operator.ne,
++    ast.Lt: operator.lt,
++    ast.LtE: operator.le,
++    ast.Gt: operator.gt,
++    ast.GtE: operator.ge,
++    ast.Is: operator.is_,
++    ast.IsNot: operator.is_not,
++    ast.In: lambda left, right: left in right,
++    ast.NotIn: lambda left, right: left not in right,
++}
++
++
++class _Break(Exception):
++    """Signal raised by `break` statements inside macro loops."""
++
++
++class _Continue(Exception):
++    """Signal raised by `continue` statements inside macro loops."""
++
++
++class _Return(Exception):
++    """Signal raised by `return` statements inside macro functions."""
++
++    def __init__(self, value: Any) -> None:
++        super().__init__()
++        self.value = value
++
++
++class _Env:
++    """Lexical scope chain used by the macro interpreter."""
+ 
+-def _capture_last_expression(source: str) -> str:
+-    tree = ast.parse(source, mode="exec")
+-    if not tree.body:
+-        return source
+-    last = tree.body[-1]
+-    if isinstance(last, ast.Expr):
+-        tree.body[-1] = ast.Assign(
+-            targets=[ast.Name(id="result", ctx=ast.Store())], value=last.value
++    __slots__ = ("_vars", "_parent")
++
++    def __init__(self, parent: _Env | None = None) -> None:
++        self._vars: dict[str, Any] = {}
++        self._parent = parent
++
++    def lookup(self, name: str) -> Any:
++        env: _Env | None = self
++        while env is not None:
++            if name in env._vars:
++                return env._vars[name]
++            env = env._parent
++        raise NameError(f"name {name!r} is not defined")
++
++    def assign(self, name: str, value: Any) -> None:
++        self._vars[name] = value
++
++    def contains(self, name: str) -> bool:
++        env: _Env | None = self
++        while env is not None:
++            if name in env._vars:
++                return True
++            env = env._parent
++        return False
++
++
++class _UserFunction:
++    """A function or lambda defined inside a macro."""
++
++    __slots__ = (
++        "_name",
++        "_pos_params",
++        "_defaults",
++        "_vararg",
++        "_kwonly_params",
++        "_kwdefaults",
++        "_kwarg",
++        "_body",
++        "_is_lambda",
++        "_env",
++        "_interpreter",
++    )
++
++    def __init__(
++        self,
++        name: str,
++        pos_params: list[str],
++        defaults: dict[str, Any],
++        vararg: str | None,
++        kwonly_params: list[str],
++        kwdefaults: dict[str, Any],
++        kwarg: str | None,
++        body: Any,
++        is_lambda: bool,
++        env: _Env,
++        interpreter: _MacroInterpreter,
++    ) -> None:
++        self._name = name
++        self._pos_params = pos_params
++        self._defaults = defaults
++        self._vararg = vararg
++        self._kwonly_params = kwonly_params
++        self._kwdefaults = kwdefaults
++        self._kwarg = kwarg
++        self._body = body
++        self._is_lambda = is_lambda
++        self._env = env
++        self._interpreter = interpreter
++
++    def __repr__(self) -> str:
++        return f"<macro function {self._name!r}>"
++
++    def __call__(self, *args: Any, **kwargs: Any) -> Any:
++        local = _Env(parent=self._env)
++        positional = list(args)
++        keywords = dict(kwargs)
++        for index, param in enumerate(self._pos_params):
++            if index < len(positional):
++                if param in keywords:
++                    raise TypeError(f"{self._name}() got multiple values for argument {param!r}")
++                local.assign(param, positional[index])
++            elif param in keywords:
++                local.assign(param, keywords.pop(param))
++            elif param in self._defaults:
++                local.assign(param, self._defaults[param])
++            else:
++                raise TypeError(f"{self._name}() missing required argument: {param!r}")
++        if len(positional) > len(self._pos_params):
++            if self._vararg is None:
++                raise TypeError(
++                    f"{self._name}() takes {len(self._pos_params)} positional arguments"
++                    f" but {len(positional)} were given"
++                )
++            local.assign(self._vararg, tuple(positional[len(self._pos_params) :]))
++        elif self._vararg is not None:
++            local.assign(self._vararg, ())
++        for param in self._kwonly_params:
++            if param in keywords:
++                local.assign(param, keywords.pop(param))
++            elif param in self._kwdefaults:
++                local.assign(param, self._kwdefaults[param])
++            else:
++                raise TypeError(f"{self._name}() missing required keyword-only argument: {param!r}")
++        if self._kwarg is not None:
++            local.assign(self._kwarg, dict(keywords))
++        elif keywords:
++            unexpected = ", ".join(sorted(keywords))
++            raise TypeError(f"{self._name}() got unexpected keyword argument(s): {unexpected}")
++        if self._is_lambda:
++            return self._interpreter.eval(self._body, local)
++        try:
++            self._interpreter.execute(self._body, local)
++        except _Return as returned:
++            return returned.value
++        except _Break:
++            raise RuntimeError("'break' outside loop in macro") from None
++        except _Continue:
++            raise RuntimeError("'continue' outside loop in macro") from None
++        return None
++
++
++def _iterate(value: Any) -> Iterator[Any]:
++    """Iterate over `value` with a hard cap on the number of items."""
++    if isinstance(value, str | bytes | list | tuple | dict | set | frozenset | range):
++        if len(value) > _MAX_ITER_ITEMS:
++            raise RuntimeError("too many items to iterate over in macro")
++        yield from value
++        return
++    count = 0
++    for item in iter(value):
++        count += 1
++        if count > _MAX_ITER_ITEMS:
++            raise RuntimeError("too many items to iterate over in macro")
++        yield item
++
++
++def _guard_sequence_repeat(left: Any, right: Any) -> None:
++    sequence, count = (left, right) if isinstance(left, str | bytes | list | tuple) else (right, left)
++    if isinstance(sequence, str | bytes | list | tuple) and isinstance(count, int):
++        if len(sequence) * abs(count) > _MAX_SEQUENCE_ITEMS:
++            raise RuntimeError("sequence repetition too large in macro")
++
++
++def _stringify_result(value: Any) -> str:
++    text = value if isinstance(value, str) else str(value)
++    # Never leak memory addresses from default reprs of sandbox objects.
++    return _ADDRESS_RE.sub(" at <redacted>", text)
++
++
++class _MacroInterpreter:
++    """Walks a parsed macro AST and evaluates a safe subset of Python."""
++
++    def __init__(self) -> None:
++        self._steps = 0
++
++    def _tick(self) -> None:
++        self._steps += 1
++        if self._steps > _MAX_STEPS:
++            raise RuntimeError("macro exceeded the execution step limit")
++
++    # -- statements --------------------------------------------------------
++
++    def execute(self, statements: list[ast.stmt], env: _Env) -> Any:
++        """Run statements; return the value of the final expression statement."""
++        total = len(statements)
++        for index, stmt in enumerate(statements):
++            value = self.exec_stmt(stmt, env)
++            if index == total - 1 and isinstance(stmt, ast.Expr):
++                return value
++        return None
++
++    def exec_block(self, statements: list[ast.stmt], env: _Env) -> None:
++        for stmt in statements:
++            self.exec_stmt(stmt, env)
++
++    def exec_stmt(self, stmt: ast.stmt, env: _Env) -> Any:
++        self._tick()
++        if isinstance(stmt, ast.Expr):
++            return self.eval(stmt.value, env)
++        if isinstance(stmt, ast.Assign):
++            value = self.eval(stmt.value, env)
++            for target in stmt.targets:
++                self.assign_target(target, value, env)
++            return None
++        if isinstance(stmt, ast.AnnAssign):
++            if stmt.value is not None:
++                self.assign_target(stmt.target, self.eval(stmt.value, env), env)
++            return None
++        if isinstance(stmt, ast.AugAssign):
++            self.exec_augassign(stmt, env)
++            return None
++        if isinstance(stmt, ast.If):
++            branch = stmt.body if self.eval(stmt.test, env) else stmt.orelse
++            self.exec_block(branch, env)
++            return None
++        if isinstance(stmt, ast.For | ast.While):
++            self.exec_loop(stmt, env)
++            return None
++        if isinstance(stmt, ast.Pass):
++            return None
++        if isinstance(stmt, ast.Break):
++            raise _Break()
++        if isinstance(stmt, ast.Continue):
++            raise _Continue()
++        if isinstance(stmt, ast.Return):
++            raise _Return(None if stmt.value is None else self.eval(stmt.value, env))
++        if isinstance(stmt, ast.FunctionDef):
++            if stmt.decorator_list:
++                raise RuntimeError("decorators are not allowed in macros")
++            env.assign(stmt.name, self.make_function(stmt, env))
++            return None
++        if isinstance(stmt, ast.Import | ast.ImportFrom):
++            raise RuntimeError("imports are not allowed in macros")
++        raise RuntimeError(f"unsupported statement in macro: {type(stmt).__name__}")
++
++    def exec_loop(self, stmt: ast.For | ast.While, env: _Env) -> None:
++        broken = False
++        if isinstance(stmt, ast.For):
++            for item in _iterate(self.eval(stmt.iter, env)):
++                self._tick()
++                self.assign_target(stmt.target, item, env)
++                try:
++                    self.exec_block(stmt.body, env)
++                except _Break:
++                    broken = True
++                    break
++                except _Continue:
++                    continue
++        else:
++            while self.eval(stmt.test, env):
++                self._tick()
++                try:
++                    self.exec_block(stmt.body, env)
++                except _Break:
++                    broken = True
++                    break
++                except _Continue:
++                    continue
++        if not broken:
++            self.exec_block(stmt.orelse, env)
++
++    def exec_augassign(self, stmt: ast.AugAssign, env: _Env) -> None:
++        if isinstance(stmt.target, ast.Name):
++            current = env.lookup(stmt.target.id)
++            updated = self.apply_binop(type(stmt.op), current, self.eval(stmt.value, env))
++            env.assign(stmt.target.id, updated)
++            return
++        if isinstance(stmt.target, ast.Subscript):
++            container = self.eval(stmt.target.value, env)
++            key = self.eval_subscript_key(stmt.target.slice, env)
++            container[key] = self.apply_binop(type(stmt.op), container[key], self.eval(stmt.value, env))
++            return
++        raise RuntimeError("unsupported augmented assignment target in macro")
++
++    def assign_target(self, target: ast.expr, value: Any, env: _Env) -> None:
++        self._tick()
++        if isinstance(target, ast.Name):
++            env.assign(target.id, value)
++            return
++        if isinstance(target, ast.Subscript):
++            container = self.eval(target.value, env)
++            key = self.eval_subscript_key(target.slice, env)
++            container[key] = value
++            return
++        if isinstance(target, ast.Attribute):
++            raise RuntimeError("attribute assignment is not allowed in macros")
++        if isinstance(target, ast.Tuple | ast.List):
++            items = list(_iterate(value))
++            starred_index = None
++            for index, element in enumerate(target.elts):
++                if isinstance(element, ast.Starred):
++                    if starred_index is not None:
++                        raise RuntimeError("multiple starred expressions in assignment target")
++                    starred_index = index
++            if starred_index is None:
++                if len(items) != len(target.elts):
++                    raise ValueError(
++                        f"cannot unpack {len(items)} values into {len(target.elts)} targets"
++                    )
++                for element, item in zip(target.elts, items):
++                    self.assign_target(element, item, env)
++                return
++            before = target.elts[:starred_index]
++            after = target.elts[starred_index + 1 :]
++            if len(items) < len(before) + len(after):
++                raise ValueError("not enough values to unpack in assignment target")
++            for element, item in zip(before, items):
++                self.assign_target(element, item, env)
++            middle = items[len(before) : len(items) - len(after)]
++            self.assign_target(target.elts[starred_index].value, list(middle), env)
++            for element, item in zip(after, items[len(items) - len(after) :]):
++                self.assign_target(element, item, env)
++            return
++        raise RuntimeError(f"unsupported assignment target in macro: {type(target).__name__}")
++
++    # -- expressions -------------------------------------------------------
++
++    def eval(self, node: ast.expr, env: _Env) -> Any:
++        self._tick()
++        if isinstance(node, ast.Constant):
++            if node.value is None or isinstance(node.value, str | bytes | bool | int | float | complex):
++                return node.value
++            raise RuntimeError("unsupported literal in macro")
++        if isinstance(node, ast.Name):
++            return env.lookup(node.id)
++        if isinstance(node, ast.Attribute):
++            return _safe_getattr(self.eval(node.value, env), node.attr)
++        if isinstance(node, ast.Subscript):
++            return self.eval(node.value, env)[self.eval_subscript_key(node.slice, env)]
++        if isinstance(node, ast.Call):
++            return self.eval_call(node, env)
++        if isinstance(node, ast.BinOp):
++            return self.apply_binop(
++                type(node.op), self.eval(node.left, env), self.eval(node.right, env)
++            )
++        if isinstance(node, ast.UnaryOp):
++            op = _UNARY_OPERATORS.get(type(node.op))
++            if op is None:
++                raise RuntimeError(f"unsupported operator in macro: {type(node.op).__name__}")
++            return op(self.eval(node.operand, env))
++        if isinstance(node, ast.BoolOp):
++            return self.eval_boolop(node, env)
++        if isinstance(node, ast.Compare):
++            return self.eval_compare(node, env)
++        if isinstance(node, ast.IfExp):
++            return self.eval(node.body if self.eval(node.test, env) else node.orelse, env)
++        if isinstance(node, ast.JoinedStr):
++            return self.eval_joined_str(node, env)
++        if isinstance(node, ast.FormattedValue):
++            return self.eval_formatted_value(node, env)
++        if isinstance(node, ast.List):
++            return self.eval_elements(node.elts, env)
++        if isinstance(node, ast.Tuple):
++            return tuple(self.eval_elements(node.elts, env))
++        if isinstance(node, ast.Set):
++            return set(self.eval_elements(node.elts, env))
++        if isinstance(node, ast.Dict):
++            return self.eval_dict(node, env)
++        if isinstance(node, ast.ListComp | ast.SetComp | ast.GeneratorExp | ast.DictComp):
++            return self.eval_comprehension(node, env)
++        if isinstance(node, ast.Lambda):
++            return self.make_function(node, env)
++        if isinstance(node, ast.NamedExpr):
++            value = self.eval(node.value, env)
++            self.assign_target(node.target, value, env)
++            return value
++        raise RuntimeError(f"unsupported expression in macro: {type(node).__name__}")
++
++    def apply_binop(self, op_type: type[ast.operator], left: Any, right: Any) -> Any:
++        if op_type is ast.Pow:
++            if isinstance(left, int) and isinstance(right, int) and abs(right) > _MAX_INT_EXPONENT:
++                raise RuntimeError("integer exponent too large in macro")
++            return left**right
++        if op_type is ast.MatMult:
++            raise RuntimeError("@ is not allowed in macros")
++        if op_type is ast.Mult:
++            _guard_sequence_repeat(left, right)
++        op = _BINARY_OPERATORS.get(op_type)
++        if op is None:
++            raise RuntimeError(f"unsupported operator in macro: {op_type.__name__}")
++        return op(left, right)
++
++    def eval_boolop(self, node: ast.BoolOp, env: _Env) -> Any:
++        is_and = isinstance(node.op, ast.And)
++        result: Any = True if is_and else False
++        for value_node in node.values:
++            result = self.eval(value_node, env)
++            if is_and and not result:
++                return result
++            if not is_and and result:
++                return result
++        return result
++
++    def eval_compare(self, node: ast.Compare, env: _Env) -> bool:
++        left = self.eval(node.left, env)
++        for op_node, comparator in zip(node.ops, node.comparators):
++            op = _COMPARE_OPERATORS.get(type(op_node))
++            if op is None:
++                raise RuntimeError(f"unsupported comparison in macro: {type(op_node).__name__}")
++            right = self.eval(comparator, env)
++            if not op(left, right):
++                return False
++            left = right
++        return True
++
++    def eval_call(self, node: ast.Call, env: _Env) -> Any:
++        func = self.eval(node.func, env)
++        if not callable(func):
++            raise TypeError(f"'{type(func).__name__}' object is not callable")
++        args: list[Any] = []
++        for arg in node.args:
++            if isinstance(arg, ast.Starred):
++                args.extend(_iterate(self.eval(arg.value, env)))
++            else:
++                args.append(self.eval(arg, env))
++        keywords: dict[str, Any] = {}
++        for keyword in node.keywords:
++            if keyword.arg is None:
++                mapping = self.eval(keyword.value, env)
++                if not isinstance(mapping, dict):
++                    raise TypeError("argument after ** must be a mapping")
++                keywords.update(mapping)
++            else:
++                keywords[keyword.arg] = self.eval(keyword.value, env)
++        return func(*args, **keywords)
++
++    def eval_elements(self, elements: list[ast.expr], env: _Env) -> list[Any]:
++        values: list[Any] = []
++        for element in elements:
++            if isinstance(element, ast.Starred):
++                values.extend(_iterate(self.eval(element.value, env)))
++            else:
++                values.append(self.eval(element, env))
++        return values
++
++    def eval_dict(self, node: ast.Dict, env: _Env) -> dict[Any, Any]:
++        result: dict[Any, Any] = {}
++        for key_node, value_node in zip(node.keys, node.values):
++            if key_node is None:
++                mapping = self.eval(value_node, env)
++                if not isinstance(mapping, dict):
++                    raise TypeError("argument after ** must be a mapping")
++                result.update(mapping)
++            else:
++                result[self.eval(key_node, env)] = self.eval(value_node, env)
++        return result
++
++    def eval_joined_str(self, node: ast.JoinedStr, env: _Env) -> str:
++        parts: list[str] = []
++        for value_node in node.values:
++            if isinstance(value_node, ast.FormattedValue):
++                parts.append(self.eval_formatted_value(value_node, env))
++            else:
++                value = self.eval(value_node, env)
++                parts.append(value if isinstance(value, str) else str(value))
++        return "".join(parts)
++
++    def eval_formatted_value(self, node: ast.FormattedValue, env: _Env) -> str:
++        value = self.eval(node.value, env)
++        if node.conversion == ord("s"):
++            value = str(value)
++        elif node.conversion == ord("r"):
++            value = repr(value)
++        elif node.conversion == ord("a"):
++            value = ascii(value)
++        elif node.conversion != -1:
++            raise RuntimeError("unsupported f-string conversion in macro")
++        if node.format_spec is None:
++            spec = ""
++        elif isinstance(node.format_spec, ast.JoinedStr):
++            spec = self.eval_joined_str(node.format_spec, env)
++        else:
++            spec = str(self.eval(node.format_spec, env))
++        if not spec:
++            return value if isinstance(value, str) else str(value)
++        if not isinstance(value, str | bytes | bool | int | float | complex):
++            raise RuntimeError("unsupported f-string format target in macro")
++        return format(value, spec)
++
++    def eval_comprehension(
++        self, node: ast.ListComp | ast.SetComp | ast.GeneratorExp | ast.DictComp, env: _Env
++    ) -> Any:
++        def collect(generator_index: int, scope: _Env) -> list[Any]:
++            if generator_index == len(node.generators):
++                if isinstance(node, ast.DictComp):
++                    return [(self.eval(node.key, scope), self.eval(node.value, scope))]
++                return [self.eval(node.elt, scope)]
++            generator = node.generators[generator_index]
++            collected: list[Any] = []
++            for item in _iterate(self.eval(generator.iter, scope)):
++                self._tick()
++                inner = _Env(parent=scope)
++                self.assign_target(generator.target, item, inner)
++                if all(self.eval(condition, inner) for condition in generator.ifs):
++                    collected.extend(collect(generator_index + 1, inner))
++            return collected
++
++        collected = collect(0, env)
++        if isinstance(node, ast.DictComp):
++            return dict(collected)
++        if isinstance(node, ast.SetComp):
++            return set(collected)
++        return list(collected)
++
++    def eval_subscript_key(self, node: ast.expr, env: _Env) -> Any:
++        if isinstance(node, ast.Slice):
++            lower = self.eval(node.lower, env) if node.lower is not None else None
++            upper = self.eval(node.upper, env) if node.upper is not None else None
++            step = self.eval(node.step, env) if node.step is not None else None
++            return slice(lower, upper, step)
++        if isinstance(node, ast.Tuple):
++            return tuple(
++                self.eval_subscript_key(element, env)
++                if isinstance(element, ast.Slice)
++                else self.eval(element, env)
++                for element in node.elts
++            )
++        return self.eval(node, env)
++
++    def make_function(self, node: ast.FunctionDef | ast.Lambda, env: _Env) -> _UserFunction:
++        if isinstance(node, ast.FunctionDef):
++            name = node.name
++            body: Any = node.body
++            is_lambda = False
++        else:
++            name = "<lambda>"
++            body = node.body
++            is_lambda = True
++        arguments = node.args
++        pos_params = [a.arg for a in (*arguments.posonlyargs, *arguments.args)]
++        defaults: dict[str, Any] = {}
++        if arguments.defaults:
++            default_names = pos_params[-len(arguments.defaults) :]
++            for param_name, default_node in zip(default_names, arguments.defaults):
++                defaults[param_name] = self.eval(default_node, env)
++        kwonly_params = [a.arg for a in arguments.kwonlyargs]
++        kwdefaults: dict[str, Any] = {}
++        for param, default_node in zip(arguments.kwonlyargs, arguments.kw_defaults):
++            if default_node is not None:
++                kwdefaults[param.arg] = self.eval(default_node, env)
++        return _UserFunction(
++            name=name,
++            pos_params=pos_params,
++            defaults=defaults,
++            vararg=arguments.vararg.arg if arguments.vararg else None,
++            kwonly_params=kwonly_params,
++            kwdefaults=kwdefaults,
++            kwarg=arguments.kwarg.arg if arguments.kwarg else None,
++            body=body,
++            is_lambda=is_lambda,
++            env=env,
++            interpreter=self,
+         )
+-        ast.fix_missing_locations(tree)
+-        return ast.unparse(tree)
+-    return source
++
++
++def _base_env(context: MacroContext) -> _Env:
++    env = _Env()
++    for name, value in safe_builtins.items():
++        env.assign(name, value)
++    for name, view in exposed_modules.items():
++        env.assign(name, view)
++    env.assign("context", context)
++    env.assign("title", context.title)
++    env.assign("author", context.author)
++    return env
+ 
+ 
+ def run_macro(source: str, context: MacroContext) -> str:
+-    sandbox_globals: dict = {"__builtins__": safe_builtins, "context": context}
+-    sandbox_globals.update(exposed_modules)
+-    sandbox_globals["title"] = context.title
+-    sandbox_globals["author"] = context.author
++    """Evaluate a macro against `context` inside a restricted interpreter.
++
++    The source is parsed and walked by `_MacroInterpreter`; it is never
++    compiled or executed as Python code, so macro sources cannot escape the
++    sandbox through the object graph or the import system.
++    """
++    if len(source) > _MAX_SOURCE_CHARS:
++        raise RuntimeError("macro source is too large")
++    try:
++        tree = ast.parse(source, mode="exec")
++    except (SyntaxError, ValueError) as exc:
++        raise RuntimeError(str(exc)) from exc
++    env = _base_env(context)
++    interpreter = _MacroInterpreter()
+     try:
+-        code = compile(_capture_last_expression(source), "<macro>", "exec")
+-        exec(code, sandbox_globals)
++        last_value = interpreter.execute(tree.body, env)
++    except _Return:
++        raise RuntimeError("'return' outside function in macro") from None
++    except _Break:
++        raise RuntimeError("'break' outside loop in macro") from None
++    except _Continue:
++        raise RuntimeError("'continue' outside loop in macro") from None
++    except RecursionError as exc:
++        raise RuntimeError("macro is nested too deeply") from exc
+     except Exception as exc:  # noqa: BLE001
+         raise RuntimeError(str(exc)) from exc
+-    result = sandbox_globals.get("result", "")
+-    return str(result)
+\ No newline at end of file
++    if tree.body and isinstance(tree.body[-1], ast.Expr):
++        result: Any = last_value
++    elif env.contains("result"):
++        result = env.lookup("result")
++    else:
++        result = ""
++    text = _stringify_result(result)
++    if len(text) > _MAX_RESULT_CHARS:
++        raise RuntimeError("macro result is too large")
++    return text
+diff --git a/tests/api/macros/test_macros.py b/tests/api/macros/test_macros.py
+index 7386683..1749307 100644
+--- a/tests/api/macros/test_macros.py
++++ b/tests/api/macros/test_macros.py
+@@ -1,3 +1,4 @@
++import pytest
+ from fastapi.testclient import TestClient
+ from starlette import status
+ 
+@@ -82,6 +83,59 @@ def test_run_macro_arithmetic() -> None:
+     assert run_macro("str(2 + 3)", context) == "5"
+ 
+ 
++def test_run_macro_supports_safe_string_helpers() -> None:
++    context = MacroContext(title="Sandboxed macros", author="Alice")
++    assert run_macro("title.upper()", context) == "SANDBOXED MACROS"
++    assert run_macro('f"{title} by {author}"', context) == "Sandboxed macros by Alice"
++    assert run_macro('"-".join([title, author])', context) == "Sandboxed macros-Alice"
++
++
++def test_run_macro_supports_math_namespace() -> None:
++    context = MacroContext(title="T", author="A")
++    assert run_macro("str(math.floor(math.sqrt(16)))", context) == "4"
++
++
++def test_run_macro_blocks_object_graph_traversal() -> None:
++    context = MacroContext(title="T", author="A")
++    with pytest.raises(RuntimeError):
++        run_macro("context.__class__.__init__.__globals__", context)
++    with pytest.raises(RuntimeError):
++        run_macro("().__class__.__base__.__subclasses__()", context)
++    with pytest.raises(RuntimeError):
++        run_macro("f'{context.__class__}'", context)
++    with pytest.raises(RuntimeError):
++        run_macro("title.format('{0.__class__}', context)", context)
++
++
++def test_run_macro_blocks_imports_and_format_helpers() -> None:
++    context = MacroContext(title="T", author="A")
++    with pytest.raises(RuntimeError):
++        run_macro("import os", context)
++    with pytest.raises(RuntimeError):
++        run_macro("__import__('os').getcwd()", context)
++    with pytest.raises(RuntimeError):
++        run_macro("string.Formatter().format('{0.__class__}', context)", context)
++
++
++def test_preview_macro_rejects_sandbox_escape(client: TestClient) -> None:
++    r = client.post(
++        "/api/macros/preview",
++        json={
++            "macro": {
++                "name": "escape",
++                "source": "context.__class__.__init__.__globals__",
++                "context": {"title": "T", "author": "A"},
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()["macro"]
++    assert body["name"] == "escape"
++    assert body["status"] == "error"
++    assert body["result"] == ""
++    assert body["error"]
++
++
+ def test_guarded_getattr_returns_public_attribute() -> None:
+     class Obj:
+         value = 42

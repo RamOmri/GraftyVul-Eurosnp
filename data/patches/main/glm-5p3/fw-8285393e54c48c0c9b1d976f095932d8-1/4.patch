@@ -1,0 +1,228 @@
+diff --git a/app/api/routes/sql_lint.py b/app/api/routes/sql_lint.py
+index b228ee8..bc75411 100644
+--- a/app/api/routes/sql_lint.py
++++ b/app/api/routes/sql_lint.py
+@@ -7,11 +7,12 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
+ from app.crud.crud_sql_config import SqlConfigsRepository
+ from app.db.session import SessionLocal
+ from app.schemas.sql_lint import LintRequest, RegisterConfigRequest, RenderedReport, SqlConfigResponse
+-from app.services.sql_lint import SQLLintService
++from app.services.sql_lint import SQLLintService, workspace_dir
+ 
+ router = APIRouter()
+ 
+-ALLOWED_EXTENSIONS = re.compile(r"^\w+\.(py|sql|cfg)$")
++# \Z (instead of $) so a trailing newline can never sneak past the allow-list.
++ALLOWED_EXTENSIONS = re.compile(r"^\w+\.(py|sql|cfg)\Z")
+ 
+ 
+ async def _get_service() -> SQLLintService:
+@@ -59,7 +60,13 @@ async def upload_file(run_id: str, filename: str, request: Request) -> dict:
+     if os.path.basename(filename) != filename or not ALLOWED_EXTENSIONS.match(filename):
+         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="invalid filename")
+ 
+-    directory = f"/app/user_workspaces/{run_id}"
++    # run_id is interpolated into a filesystem path: only plain identifiers are
++    # accepted so an upload can never escape this run's workspace.
++    try:
++        directory = workspace_dir(run_id)
++    except ValueError as e:
++        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
++
+     os.makedirs(directory, exist_ok=True)
+ 
+     payload = await request.body()
+@@ -79,4 +86,6 @@ async def lint(request: LintRequest, service: SqlLintServiceDep) -> dict:
+     try:
+         return await service.lint(request.run_id, request.sql)
+     except LookupError as e:
+-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+\ No newline at end of file
++        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
++    except ValueError as e:
++        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+diff --git a/app/services/sql_lint.py b/app/services/sql_lint.py
+index ade20e0..e9e8cc4 100644
+--- a/app/services/sql_lint.py
++++ b/app/services/sql_lint.py
+@@ -1,12 +1,32 @@
++import importlib.machinery
+ import importlib.util
+ import os
+ import pkgutil
+ import re
++import types
+ 
+ from app.crud.crud_sql_config import RUN_ID_PATTERN, SqlConfigsRepository
+ 
+ EXPRESSION_PATTERN = re.compile(r"\{\{\s*([\w.]+)\s*\}\}")
+ 
++# Root directory holding the sandboxed workspace of every lint run.
++WORKSPACE_ROOT = "/app/user_workspaces"
++
++# Maximum number of nested macro expansions performed while rendering a template.
++MAX_RENDER_DEPTH = 10
++
++
++def workspace_dir(run_id: str) -> str:
++    """Return the sandboxed workspace directory of ``run_id``.
++
++    ``run_id`` is interpolated into filesystem paths, so anything other than a
++    plain ``[a-zA-Z0-9_-]`` identifier (path separators, ``..`` segments,
++    absolute paths, ...) is rejected before it can be injected into a path.
++    """
++    if not isinstance(run_id, str) or not RUN_ID_PATTERN.match(run_id):
++        raise ValueError("run_id must match ^[a-zA-Z0-9_-]{1,64}$")
++    return os.path.join(WORKSPACE_ROOT, run_id)
++
+ 
+ class SQLLintService:
+     """Renders SQL templates with project macros and helper libraries, then lints the result."""
+@@ -15,9 +35,12 @@ class SQLLintService:
+         self.configs = configs
+ 
+     async def register_config(self, run_id: str, config: dict) -> dict:
+-        if not RUN_ID_PATTERN.match(run_id):
+-            raise ValueError("run_id must match ^[a-zA-Z0-9_-]{1,64}$")
+-        os.makedirs(f"/app/user_workspaces/{run_id}", exist_ok=True)
++        workspace = workspace_dir(run_id)
++        module_dir = (config or {}).get("module_dir")
++        if module_dir:
++            # Reject library paths that escape the run workspace before storing them.
++            self._resolve_module_dir(workspace, module_dir)
++        os.makedirs(workspace, exist_ok=True)
+         row = await self.configs.register(run_id, config)
+         return row.schema()
+ 
+@@ -28,12 +51,13 @@ class SQLLintService:
+         return row.schema()
+ 
+     async def lint(self, run_id: str, sql: str) -> dict:
++        workspace = workspace_dir(run_id)
+         row = await self.configs.get_by_run(run_id)
+         if row is None:
+             raise LookupError(f"No config registered for run {run_id}")
+         config = row.config or {}
+         macros = self._load_macros_from_config(config)
+-        helpers = self._load_libraries_from_config(config)
++        helpers = self._load_libraries_from_config(workspace, config)
+         rendered = self._render(sql, helpers, macros)
+         violations = self._lint(rendered)
+         return {
+@@ -47,26 +71,42 @@ class SQLLintService:
+     def _load_macros_from_config(self, config: dict) -> dict[str, str]:
+         return dict(config.get("macros") or {})
+ 
+-    def _load_libraries_from_config(self, config: dict) -> dict:
++    def _load_libraries_from_config(self, workspace: str, config: dict) -> dict:
+         module_dir = config.get("module_dir")
+         if not module_dir:
+             return {}
+ 
++        module_dir = self._resolve_module_dir(workspace, module_dir)
++
+         libraries: dict = {}
+ 
+         is_library_module = os.path.exists(os.path.join(module_dir, "__init__.py"))
+         library_module_name = os.path.basename(module_dir)
+-        walk_path = os.path.join(module_dir, "..") if is_library_module else module_dir
++        walk_path = os.path.dirname(module_dir) if is_library_module else module_dir
++
++        if is_library_module and not self._is_within(walk_path, workspace):
++            # Walking the parent directory would leave the run's workspace (this
++            # happens when module_dir *is* the workspace root). Walk the package
++            # directory itself and load its __init__ module directly so the
++            # package's public helpers keep being exposed, without ever reading
++            # files that belong to another run or to the host.
++            walk_path = module_dir
++            prefix = None
++            init_spec = importlib.util.spec_from_file_location(
++                library_module_name, os.path.join(module_dir, "__init__.py")
++            )
++            init_module = self._exec_module_spec(init_spec, workspace)
++            if init_module is not None:
++                libraries[library_module_name] = init_module
++        else:
++            prefix = library_module_name if is_library_module else None
+ 
+         for module_finder, module_name, _ in pkgutil.walk_packages([walk_path]):
+-            if is_library_module and not module_name.startswith(library_module_name):
++            if prefix is not None and not module_name.startswith(prefix):
+                 continue
+-            spec = module_finder.find_spec(module_name)
+-            if spec is None or spec.loader is None:
+-                continue
+-            module = importlib.util.module_from_spec(spec)
+-            spec.loader.exec_module(module)
+-            libraries[module_name] = module
++            module = self._exec_module_spec(module_finder.find_spec(module_name), workspace)
++            if module is not None:
++                libraries[module_name] = module
+ 
+         # Expose public callables from each module for the template context.
+         helpers: dict = {}
+@@ -79,13 +119,55 @@ class SQLLintService:
+                     helpers[attr_name] = attr
+         return helpers
+ 
+-    def _render(self, sql: str, helpers: dict, macros: dict) -> str:
++    def _resolve_module_dir(self, workspace: str, module_dir: str) -> str:
++        """Resolve a configured ``module_dir`` inside the run's workspace.
++
++        Relative paths are interpreted against the run's workspace while
++        absolute paths are kept as-is; in both cases the canonicalized location
++        must stay inside the run's *own* workspace, so a configuration can
++        never point at - and execute code from - another run's files or any
++        other directory of the host filesystem.
++        """
++        if not isinstance(module_dir, str) or not module_dir.strip():
++            raise ValueError("module_dir must be a non-empty path inside the run workspace")
++
++        candidate = module_dir if os.path.isabs(module_dir) else os.path.join(workspace, module_dir)
++        candidate = os.path.realpath(candidate)
++
++        if not self._is_within(candidate, workspace):
++            raise ValueError("module_dir must resolve inside the run workspace")
++        return candidate
++
++    def _exec_module_spec(
++        self, spec: importlib.machinery.ModuleSpec | None, workspace: str
++    ) -> types.ModuleType | None:
++        """Execute a module spec, but only if its source file lives inside the workspace."""
++        if spec is None or spec.loader is None or not spec.origin:
++            return None
++        if not self._is_within(os.path.realpath(spec.origin), workspace):
++            return None
++        module = importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(module)
++        return module
++
++    @staticmethod
++    def _is_within(path: str, root: str) -> bool:
++        """True when ``path`` is ``root`` itself or located underneath it."""
++        path = os.path.realpath(path)
++        root = os.path.realpath(root)
++        return path == root or path.startswith(root + os.sep)
++
++    def _render(self, sql: str, helpers: dict, macros: dict, depth: int = 0) -> str:
+         # Minimal expression renderer: resolves simple {{ name }} references
+         # against the registered macros and helper values, leaving anything else untouched.
++        if depth > MAX_RENDER_DEPTH:
++            # Cyclic or runaway macro expansions stop here instead of recursing forever.
++            return sql
++
+         def replace(match: re.Match[str]) -> str:
+             name = match.group(1)
+             if name in macros:
+-                return self._render(macros[name], helpers, macros)
++                return self._render(macros[name], helpers, macros, depth + 1)
+             if name in helpers:
+                 value = helpers[name]
+                 return str(value) if not callable(value) else match.group(0)
+@@ -103,4 +185,4 @@ class SQLLintService:
+                 violations.append(f"L{idx}: avoid SELECT * usage")
+         if rendered.strip() and not rendered.strip().endswith(";"):
+             violations.append("missing trailing semicolon")
+-        return violations
+\ No newline at end of file
++        return violations

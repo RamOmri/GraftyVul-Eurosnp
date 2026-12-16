@@ -1,0 +1,250 @@
+diff --git a/.env.example b/.env.example
+index 5a3f383..5191bd5 100644
+--- a/.env.example
++++ b/.env.example
+@@ -7,3 +7,12 @@ DB_USERNAME=main
+ DB_PASSWORD=main
+ 
+ JWT_SECRET_KEY=secret
++
++# Host used to build links sent to users (e.g. the password reset link) when
++# the Host header of an incoming request is missing or cannot be trusted.
++SERVER_HOST=localhost
++
++# Comma separated list of host names that may be taken from the Host header of
++# incoming requests to build links sent to users. Set it to the public host(s)
++# this API is served from in production.
++ALLOWED_HOSTS=localhost,127.0.0.1,testserver
+diff --git a/.env.testing b/.env.testing
+index 38f03f1..3d6adcb 100644
+--- a/.env.testing
++++ b/.env.testing
+@@ -5,3 +5,6 @@ DB_USERNAME=main
+ DB_PASSWORD=main
+ 
+ JWT_SECRET_KEY="super secret token"
++
++SERVER_HOST=localhost
++ALLOWED_HOSTS=localhost,127.0.0.1,testserver
+diff --git a/app/api/routes/password_reset.py b/app/api/routes/password_reset.py
+index e843603..bfcadda 100644
+--- a/app/api/routes/password_reset.py
++++ b/app/api/routes/password_reset.py
+@@ -4,6 +4,8 @@ from pydantic import ValidationError
+ 
+ from app.api.deps import get_events_service, get_users_service
+ from app.core import security
++from app.core.config import settings
++from app.core.hosts import extract_hostname, parse_allowed_hosts
+ from app.crud.crud_event import EventsRepository
+ from app.crud.crud_user import UsersRepository
+ from app.schemas.users import (
+@@ -15,6 +17,23 @@ from app.schemas.users import (
+ 
+ router = APIRouter()
+ 
++RESET_LINK_PATH = "/api/users/password-reset/confirm"
++
++
++def trusted_host(request: Request) -> str:
++    """Return a host value that is safe to embed in a link sent to a user.
++
++    The Host header of a request is attacker controlled input: it is only used
++    after it has been validated, meaning it is syntactically valid and its host
++    name belongs to the configured allowlist. Any other value, including a
++    missing header, falls back to the configured server host so that links sent
++    to users can never be poisoned by a forged Host header.
++    """
++    host = request.headers.get("host")
++    if host is not None and extract_hostname(host) in parse_allowed_hosts(settings.ALLOWED_HOSTS):
++        return host
++    return settings.SERVER_HOST
++
+ 
+ @router.post(
+     "",
+@@ -32,8 +51,7 @@ async def reset(
+     db_user = await users.get_by_email(email=str(reset.user.email))
+     if db_user:
+         token = security.create_access_token(db_user.id)
+-        host = request.headers.get("host", "localhost")
+-        reset_link = f"http://{host}/api/users/password-reset/confirm?token={token}"
++        reset_link = f"http://{trusted_host(request)}{RESET_LINK_PATH}?token={token}"
+         await events.record(
+             event_type="password_reset_requested",
+             payload={
+@@ -63,7 +81,7 @@ async def confirm(
+             status_code=status.HTTP_403_FORBIDDEN,
+             detail="Could not validate credentials",
+         )
+-    if "sub" not in payload:
++    if "sub" not in payload or not isinstance(payload["sub"], str) or not payload["sub"].isdigit():
+         raise HTTPException(
+             status_code=status.HTTP_403_FORBIDDEN,
+             detail="Could not validate credentials",
+diff --git a/app/core/config.py b/app/core/config.py
+index d260d68..b6c1a4d 100644
+--- a/app/core/config.py
++++ b/app/core/config.py
+@@ -6,6 +6,8 @@ from pydantic import ValidationInfo, field_validator
+ from pydantic.networks import PostgresDsn
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
++from app.core.hosts import HOST_HEADER_RE, HOSTNAME_RE, parse_allowed_hosts
++
+ 
+ class Settings(BaseSettings):
+     DEBUG: bool = False
+@@ -14,6 +16,15 @@ class Settings(BaseSettings):
+     JWT_SECRET_KEY: str = secrets.token_urlsafe(32)
+     JWT_EXPIRE: int = 60 * 24 * 8
+ 
++    # Host used to build links sent to users (the password reset link for
++    # example) whenever the Host header of an incoming request is missing or
++    # cannot be trusted.
++    SERVER_HOST: str = "localhost"
++    # Comma separated list of host names that are trusted to build links sent
++    # to users. The Host header of an incoming request is only honoured when
++    # its host name belongs to this list.
++    ALLOWED_HOSTS: str = "localhost,127.0.0.1,testserver"
++
+     DB_HOST: str = "localhost"
+     DB_PORT: int = 5433
+     DB_DATABASE: str = "main"
+@@ -22,6 +33,21 @@ class Settings(BaseSettings):
+     DATABASE_URL: PostgresDsn | None = None
+     DATABASE_RO_URL: PostgresDsn | None = None
+ 
++    @field_validator("SERVER_HOST")
++    @classmethod
++    def validate_server_host(cls, v: str) -> str:
++        if HOST_HEADER_RE.match(v) is None:
++            raise ValueError("SERVER_HOST must be a valid host, optionally followed by a port")
++        return v
++
++    @field_validator("ALLOWED_HOSTS")
++    @classmethod
++    def validate_allowed_hosts(cls, v: str) -> str:
++        for host in parse_allowed_hosts(v):
++            if HOSTNAME_RE.match(host) is None:
++                raise ValueError(f"ALLOWED_HOSTS must only contain valid host names, got '{host}'")
++        return v
++
+     @field_validator("DATABASE_URL")
+     def assemble_db_connection(cls, v: str | None, info: ValidationInfo) -> Any:
+         if isinstance(v, str):
+diff --git a/app/core/hosts.py b/app/core/hosts.py
+new file mode 100644
+index 0000000..34a6f06
+--- /dev/null
++++ b/app/core/hosts.py
+@@ -0,0 +1,45 @@
++"""Helpers to validate the ``Host`` header of incoming requests.
++
++The ``Host`` header is attacker controlled input: it must never be used as-is
++to build URLs that are sent to users (the password reset link for instance)
++without being validated first, otherwise an attacker could poison those links
++and harvest the tokens they carry (host header injection).
++"""
++
++import re
++
++_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
++_IPV6_LITERAL = r"\[[0-9a-fA-F:.]+\]"
++
++# A host name, an IPv4 address or a bracketed IPv6 literal, without any port.
++HOSTNAME_RE = re.compile(rf"^(?:{_IPV6_LITERAL}|{_LABEL}(?:\.{_LABEL})*)$")
++
++# A syntactically valid ``Host`` header value: a host name, an IPv4 address or
++# a bracketed IPv6 literal, optionally followed by a numeric port. Any value
++# carrying characters usable to tamper with a URL (``@``, ``/``, ``?``, ``#``,
++# spaces, ...) is rejected.
++HOST_HEADER_RE = re.compile(rf"^(?P<host>{_IPV6_LITERAL}|{_LABEL}(?:\.{_LABEL})*)(?::(?P<port>[0-9]{{1,5}}))?$")
++
++MAX_PORT = 65535
++
++
++def parse_allowed_hosts(raw: str) -> frozenset[str]:
++    """Parse a comma separated list of host names into a lower cased allowlist."""
++    return frozenset(host.strip().lower() for host in raw.split(",") if host.strip())
++
++
++def extract_hostname(host_header: str) -> str | None:
++    """Return the host name of a ``Host`` header value, with its port stripped.
++
++    ``None`` is returned when the value is not a syntactically valid host, so
++    that an unvalidated value can never end up in a URL built for a user.
++    """
++    match = HOST_HEADER_RE.match(host_header)
++    if match is None:
++        return None
++
++    port = match.group("port")
++    if port is not None and int(port) > MAX_PORT:
++        return None
++
++    return match.group("host").lower()
+diff --git a/tests/api/users/test_password_reset.py b/tests/api/users/test_password_reset.py
+index b08909b..39aa573 100644
+--- a/tests/api/users/test_password_reset.py
++++ b/tests/api/users/test_password_reset.py
+@@ -4,7 +4,9 @@ from sqlalchemy import delete, select
+ from sqlalchemy.ext.asyncio import AsyncSession
+ from starlette import status
+ 
++from app.core.config import settings
+ from app.core.security import create_access_token, decode_access_token, get_password_hash, verify_password
++from app.main import app
+ from app.models.event import Event
+ from app.models.user import User
+ from tests.conftest import create_john_user
+@@ -54,6 +56,49 @@ async def test_registered_email_triggers_recovery_event(client: TestClient, db:
+     assert decode_access_token(token)["sub"] == str(user.id)
+ 
+ 
++async def test_reset_link_ignores_forged_host_header(db: AsyncSession) -> None:
++    await cleanup_events(db)
++    user = await create_john_user_with_password(db)
++
++    attacker_client = TestClient(app, base_url="http://attacker.example")
++
++    r = attacker_client.post(
++        "/api/users/password-reset",
++        json={"user": {"email": "john.doe@readwell.io"}},
++    )
++
++    assert r.status_code == status.HTTP_200_OK
++    assert isinstance(r.json()["message"], str)
++
++    events = (await db.execute(select(Event))).scalars().all()
++    assert len(events) == 1
++    reset_link = events[0].payload["reset_link"]
++    assert "attacker.example" not in reset_link
++    assert reset_link.startswith(f"http://{settings.SERVER_HOST}/api/users/password-reset/confirm?token=")
++
++    token = reset_link.split("token=", 1)[1]
++    assert decode_access_token(token)["sub"] == str(user.id)
++
++
++async def test_reset_link_keeps_allowed_host_with_its_port(db: AsyncSession) -> None:
++    await cleanup_events(db)
++    await create_john_user_with_password(db)
++
++    local_client = TestClient(app, base_url="http://localhost:9999")
++
++    r = local_client.post(
++        "/api/users/password-reset",
++        json={"user": {"email": "john.doe@readwell.io"}},
++    )
++
++    assert r.status_code == status.HTTP_200_OK
++
++    events = (await db.execute(select(Event))).scalars().all()
++    assert len(events) == 1
++    reset_link = events[0].payload["reset_link"]
++    assert reset_link.startswith("http://localhost:9999/api/users/password-reset/confirm?token=")
++
++
+ async def test_unknown_email_returns_identical_response(client: TestClient, db: AsyncSession) -> None:
+     await cleanup_events(db)
+     await create_john_user_with_password(db)

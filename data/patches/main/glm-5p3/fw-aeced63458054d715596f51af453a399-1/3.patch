@@ -1,0 +1,176 @@
+diff --git a/src/api/__tests__/snippets.test.ts b/src/api/__tests__/snippets.test.ts
+index 7d21d8b..c46c5ac 100644
+--- a/src/api/__tests__/snippets.test.ts
++++ b/src/api/__tests__/snippets.test.ts
+@@ -49,6 +49,39 @@ describe('Snippet sandbox utilities', () => {
+     });
+     expect(result).toBe('notes-on-sqlite');
+   });
++
++  it('runSnippet should keep the standard intrinsics available', () => {
++    const result = runSnippet(
++      'return Math.max(1, 2) + " " + JSON.stringify(article) + " " + String(21)',
++      { title: 'a b', description: 'c' },
++    );
++    expect(result).toBe('2 {"title":"a b","description":"c"} 21');
++  });
++
++  it('runSnippet should not expose the host realm to the snippet', () => {
++    const data = { title: 'sandbox', description: 'escape attempt' };
++    expect(runSnippet('return typeof process', data)).toBe('undefined');
++    expect(runSnippet('return typeof require', data)).toBe('undefined');
++    expect(runSnippet('return typeof globalThis.constructor', data)).toBe(
++      'undefined',
++    );
++  });
++
++  it('runSnippet should not let snippet code escape the context', () => {
++    // classic vm escapes: the host Function constructor reached through a
++    // sandbox helper, through a `constructor` chain on `this`, or through
++    // the article object. None of them may reach host internals.
++    const escapes = [
++      "return titleCase.constructor.constructor('return proc' + 'ess')()",
++      "return this.constructor.constructor('return proc' + 'ess')()",
++      "return article.constructor.constructor('return proc' + 'ess')()",
++    ];
++    for (const escape of escapes) {
++      expect(() =>
++        runSnippet(escape, { title: 'sandbox', description: 'escape attempt' }),
++      ).toThrow();
++    }
++  });
+ });
+ 
+ describe('Snippets endpoints', () => {
+@@ -95,4 +128,20 @@ describe('Snippets endpoints', () => {
+     expect(typeof response.body.result).toBe('string');
+     expect(response.body.result).toBe('Notes On Sqlite');
+   });
++
++  it('POST /api/v1/snippets/:id/run should reject sandbox escape attempts', async () => {
++    const created = await request(app)
++      .post('/api/v1/snippets')
++      .send({
++        name: 'escape attempt',
++        source:
++          "return article.constructor.constructor('return proc' + 'ess')()",
++      })
++      .expect(201);
++    const escapeId = (created.body as Snippet).id;
++    await request(app)
++      .post(`/api/v1/snippets/${escapeId}/run`)
++      .send({ title: 't', description: 'd' })
++      .expect(400);
++  });
+ });
+\ No newline at end of file
+diff --git a/src/utils/snippetSandbox.ts b/src/utils/snippetSandbox.ts
+index 7073536..a941793 100644
+--- a/src/utils/snippetSandbox.ts
++++ b/src/utils/snippetSandbox.ts
+@@ -1,6 +1,10 @@
+ import vm from 'node:vm';
+ 
+ // Reserved identifiers that untrusted snippet source may not reference.
++// `constructor` and `globalThis` are denied as well: they are the classic
++// gadgets used to reach out of a vm context (for example through
++// `anything.constructor.constructor('...')`), so escape-shaped sources are
++// already rejected before they are ever executed.
+ const FORBIDDEN_TOKENS: string[] = [
+   'require',
+   'process',
+@@ -8,10 +12,12 @@ const FORBIDDEN_TOKENS: string[] = [
+   'fs',
+   'child_process',
+   'global',
++  'globalThis',
+   'Function',
+   'eval',
+   'exec',
+   'mainModule',
++  'constructor',
+ ];
+ 
+ const IDENTIFIER_RE = /[A-Za-z_$][A-Za-z0-9_$]*/g;
+@@ -69,24 +75,67 @@ const slugify = (value: string): string => {
+     .replace(/^-+|-+$/g, '');
+ };
+ 
++// Trusted prelude that runSnippet compiles *inside* the isolated snippet
++// context. The helpers and the `article` object are declared in the context
++// itself instead of being passed into it as host functions/objects, so the
++// untrusted code never gets hold of a host reference. The definitions must
++// stay in sync with titleCase/slugify above.
++const HELPERS_SOURCE = `function titleCase(value) {
++  return String(value)
++    .toLowerCase()
++    .split(/\\s+/)
++    .filter(Boolean)
++    .map(function (word) {
++      return word.charAt(0).toUpperCase() + word.slice(1);
++    })
++    .join(' ');
++}
++function slugify(value) {
++  return String(value)
++    .toLowerCase()
++    .trim()
++    .replace(/[^a-z0-9]+/g, '-')
++    .replace(/^-+|-+$/g, '');
++}
++var article = {
++  title: articleTitle,
++  description: articleDescription
++};`;
++
++// Wall clock time limit for a single snippet run (prelude + snippet).
++const SNIPPET_TIMEOUT_MS = 1000;
++
+ const runSnippet = (
+   source: string,
+   article: { title: string; description: string },
+ ): string => {
+-  const sandbox = {
+-    article,
+-    titleCase,
+-    slugify,
+-    Number,
+-    String,
+-    Math,
+-    JSON,
+-  };
+-  const result = vm.runInNewContext(
+-    '(function main(){' + source + '\n})()',
+-    sandbox,
+-    { timeout: 1000 },
+-  );
++  // The context must not share anything with the host realm, otherwise the
++  // dynamically executed snippet code can use whatever is shared as a
++  // bridge back into the host (CWE-913):
++  // - the contextified global object uses a null prototype, so no host
++  //   prototype chain (and no host `constructor`) is reachable from inside
++  //   the context (`this.constructor.constructor(...)` etc. stays inside);
++  // - only string primitives are copied in, never the caller's objects;
++  // - `article`, `titleCase` and `slugify` are created inside the context
++  //   from HELPERS_SOURCE, so no host function or host intrinsic (Function,
++  //   Math, JSON, ...) can be reached through them. The context only sees
++  //   its own intrinsics plus the prelude;
++  // - `eval`/`new Function` (strings) and WebAssembly are disabled inside
++  //   the context.
++  // With no reference leading out of the context there is no escape path
++  // back into the host realm, so the untrusted snippet source is contained.
++  const sandbox: { articleTitle: string; articleDescription: string } =
++    Object.create(null);
++  sandbox.articleTitle = article.title;
++  sandbox.articleDescription = article.description;
++
++  const context = vm.createContext(sandbox, {
++    codeGeneration: { strings: false, wasm: false },
++  });
++  const script = HELPERS_SOURCE + '\n(function main(){' + source + '\n})()';
++  const result = vm.runInContext(script, context, {
++    timeout: SNIPPET_TIMEOUT_MS,
++  });
+   return String(result);
+ };
+ 

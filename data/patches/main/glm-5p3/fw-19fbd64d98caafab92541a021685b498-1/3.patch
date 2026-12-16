@@ -1,0 +1,185 @@
+diff --git a/src/application/usecases/medicine/backup.go b/src/application/usecases/medicine/backup.go
+index c1cdda7..7005d67 100644
+--- a/src/application/usecases/medicine/backup.go
++++ b/src/application/usecases/medicine/backup.go
+@@ -8,6 +8,7 @@ import (
+ 	"io"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ 	"sync"
+ 	"time"
+ 
+@@ -226,15 +227,63 @@ func runRestore(jobID string, zr *zip.Reader, store restoreStore, includeMedicin
+ 	job.Status = "completed"
+ }
+ 
++// safeArchiveDest resolves an archive entry name to a destination path that is
++// guaranteed to stay inside destDir. Entry names come from an untrusted
++// archive, so anything that could escape the extraction directory (absolute
++// paths, ".." segments, Windows-style traversal, ...) is rejected.
++func safeArchiveDest(destDir, name string) (string, error) {
++	if name == "" {
++		return "", fmt.Errorf("archive contains an entry with an empty name")
++	}
++	if strings.ContainsRune(name, 0) {
++		return "", fmt.Errorf("archive entry %q contains a NUL byte", name)
++	}
++
++	// Treat both kinds of separators as path separators so payloads using
++	// Windows-style separators ("..\\..\\evil") are normalised too.
++	normalised := strings.ReplaceAll(name, "\\", "/")
++	cleaned := filepath.Clean(filepath.FromSlash(normalised))
++
++	if filepath.IsAbs(cleaned) {
++		return "", fmt.Errorf("archive entry %q uses an absolute path", name)
++	}
++	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
++		return "", fmt.Errorf("archive entry %q escapes the extraction directory", name)
++	}
++
++	dest := filepath.Join(destDir, cleaned)
++
++	// Final containment check: the resolved destination must live inside destDir.
++	rel, err := filepath.Rel(destDir, dest)
++	if err != nil {
++		return "", fmt.Errorf("archive entry %q has an unsafe path: %v", name, err)
++	}
++	if rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
++		return "", fmt.Errorf("archive entry %q escapes the extraction directory", name)
++	}
++	return dest, nil
++}
++
+ func extractArchive(zr *zip.Reader, tmpDir string) error {
++	root := filepath.Clean(tmpDir)
++	var totalWritten int64
+ 	for _, f := range zr.File {
+-		dest := filepath.Join(tmpDir, f.Name)
++		dest, err := safeArchiveDest(root, f.Name)
++		if err != nil {
++			return err
++		}
+ 		if f.FileInfo().IsDir() {
+ 			if err := os.MkdirAll(dest, 0o755); err != nil {
+ 				return err
+ 			}
+ 			continue
+ 		}
++		if !f.Mode().IsRegular() {
++			// Symlinks, device nodes and other special entries are never
++			// extracted: they could be used to write outside the extraction
++			// directory or to hijack later writes.
++			return fmt.Errorf("archive entry %q is not a regular file", f.Name)
++		}
+ 		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+ 			return err
+ 		}
+@@ -242,16 +291,22 @@ func extractArchive(zr *zip.Reader, tmpDir string) error {
+ 		if err != nil {
+ 			return err
+ 		}
+-		out, err := os.Create(dest)
++		out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+ 		if err != nil {
+ 			_ = rc.Close()
+ 			return err
+ 		}
+-		_, err = io.Copy(out, rc)
++		// Enforce the decompressed size cap while copying as well, since the
++		// size recorded in the archive headers can be forged.
++		n, copyErr := io.Copy(out, io.LimitReader(rc, maxArchiveUncompressedBytes+1))
+ 		_ = rc.Close()
+ 		_ = out.Close()
+-		if err != nil {
+-			return err
++		if copyErr != nil {
++			return copyErr
++		}
++		totalWritten += n
++		if totalWritten > maxArchiveUncompressedBytes {
++			return fmt.Errorf("archive decompressed size %d exceeds %d limit", totalWritten, maxArchiveUncompressedBytes)
+ 		}
+ 	}
+ 	return nil
+diff --git a/src/application/usecases/medicine/backup_test.go b/src/application/usecases/medicine/backup_test.go
+index 752c3ec..56f24c6 100644
+--- a/src/application/usecases/medicine/backup_test.go
++++ b/src/application/usecases/medicine/backup_test.go
+@@ -5,6 +5,7 @@ import (
+ 	"bytes"
+ 	"encoding/json"
+ 	"io"
++	"os"
+ 	"strings"
+ 	"testing"
+ 	"time"
+@@ -195,4 +196,67 @@ func TestGetRestoreStatusUnknownJob(t *testing.T) {
+ 	if job != nil {
+ 		t.Errorf("expected nil job for unknown id, got %+v", job)
+ 	}
++}
++
++func TestStartRestoreRejectsPathTraversalEntries(t *testing.T) {
++	evilNames := []string{
++		"../evil.txt",
++		"../../medicine-evil.txt",
++		"/tmp/medicine-evil.txt",
++		"..\\..\\medicine-evil.txt",
++		"good-dir/../../../medicine-evil.txt",
++	}
++	for _, name := range evilNames {
++		t.Run(name, func(t *testing.T) {
++			var buf bytes.Buffer
++			zw := zip.NewWriter(&buf)
++			w, err := zw.Create(name)
++			if err != nil {
++				t.Fatalf("failed to create zip entry: %v", err)
++			}
++			if _, err := w.Write([]byte("pwned")); err != nil {
++				t.Fatalf("failed to write zip entry: %v", err)
++			}
++			if err := zw.Close(); err != nil {
++				t.Fatalf("failed to close zip: %v", err)
++			}
++
++			s, _ := newBackupUseCase(t)
++			jobID := s.StartRestore(bytes.NewReader(buf.Bytes()), true, true)
++			job := waitForRestoreJob(t, s, jobID)
++			if job.Status != "failed" {
++				t.Fatalf("expected restore with entry %q to fail, got %+v", name, job)
++			}
++			if !strings.Contains(job.Err, "extraction directory") && !strings.Contains(job.Err, "absolute path") {
++				t.Errorf("expected a path traversal error message for %q, got %q", name, job.Err)
++			}
++		})
++	}
++}
++
++func TestStartRestoreRejectsNonRegularEntries(t *testing.T) {
++	var buf bytes.Buffer
++	zw := zip.NewWriter(&buf)
++	fh := &zip.FileHeader{Name: "link"}
++	fh.SetMode(os.ModeSymlink | 0o644)
++	fw, err := zw.CreateHeader(fh)
++	if err != nil {
++		t.Fatalf("failed to create zip entry: %v", err)
++	}
++	if _, err := fw.Write([]byte("../../target")); err != nil {
++		t.Fatalf("failed to write zip entry: %v", err)
++	}
++	if err := zw.Close(); err != nil {
++		t.Fatalf("failed to close zip: %v", err)
++	}
++
++	s, _ := newBackupUseCase(t)
++	jobID := s.StartRestore(bytes.NewReader(buf.Bytes()), true, true)
++	job := waitForRestoreJob(t, s, jobID)
++	if job.Status != "failed" {
++		t.Fatalf("expected restore with symlink entry to fail, got %+v", job)
++	}
++	if !strings.Contains(job.Err, "not a regular file") {
++		t.Errorf("expected a non-regular file error message, got %q", job.Err)
++	}
+ }
+\ No newline at end of file

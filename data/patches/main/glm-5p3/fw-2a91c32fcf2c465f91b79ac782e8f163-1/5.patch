@@ -1,0 +1,191 @@
+diff --git a/app/api/routes/article_imports.py b/app/api/routes/article_imports.py
+index db41458..6019778 100644
+--- a/app/api/routes/article_imports.py
++++ b/app/api/routes/article_imports.py
+@@ -1,4 +1,5 @@
+ import os
++import re
+ import shutil
+ import tarfile
+ import tempfile
+@@ -14,6 +15,19 @@ import_router = APIRouter()
+ export_router = APIRouter()
+ 
+ 
++def _safe_filename(name: str | None, fallback: str = "archive.tar") -> str:
++    """Reduce a user-supplied filename to a value that is safe to store on disk.
++
++    Only the final path component is kept and every character that could be
++    used for path traversal (``/``, ``\\``, ``..``) or header injection is
++    replaced, so the resulting name always resolves inside the upload
++    directory.
++    """
++    cleaned = os.path.basename((name or fallback).replace("\\", "/"))
++    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", cleaned).strip("._")
++    return cleaned or fallback
++
++
+ def _parse_multipart(body: bytes, content_type: str) -> dict[str, tuple[str | None, bytes]]:
+     boundary = ""
+     for part in content_type.split(";"):
+@@ -67,7 +81,7 @@ async def import_archive(
+     selected = [entry for entry in select.split(",") if entry] or None
+ 
+     os.makedirs(UPLOAD_DIR, exist_ok=True)
+-    filename = f"upload-{current_user.id}-{archive_name or 'archive.tar'}"
++    filename = f"upload-{current_user.id}-{_safe_filename(archive_name)}"
+     upload_path = os.path.join(UPLOAD_DIR, filename)
+     with open(upload_path, "wb") as fh:
+         fh.write(archive_bytes)
+@@ -106,6 +120,7 @@ async def export_article(
+         raise HTTPException(status_code=404, detail="No article found")
+ 
+     os.makedirs(UPLOAD_DIR, exist_ok=True)
+-    export_path = os.path.join(UPLOAD_DIR, f"export-{slug}.tar")
++    safe_slug = _safe_filename(slug, fallback="article")
++    export_path = os.path.join(UPLOAD_DIR, f"export-{safe_slug}.tar")
+     await ArticleImportService.build_export_archive(db_article, articles, export_path)
+-    return FileResponse(export_path, media_type="application/x-tar", filename=f"{slug}.tar")
+\ No newline at end of file
++    return FileResponse(export_path, media_type="application/x-tar", filename=f"{safe_slug}.tar")
+\ No newline at end of file
+diff --git a/app/services/article_import.py b/app/services/article_import.py
+index 6e73e2c..fc04ada 100644
+--- a/app/services/article_import.py
++++ b/app/services/article_import.py
+@@ -2,6 +2,7 @@ import asyncio
+ import io
+ import json
+ import os
++import posixpath
+ import tarfile
+ from collections.abc import Sequence
+ 
+@@ -19,6 +20,32 @@ UPLOAD_DIR = "/app/uploads"
+ class ArticleImportService:
+     ENTRY_DIR = "articles/"
+ 
++    @staticmethod
++    def _safe_member_parts(name: str) -> list[str]:
++        """Split an archive member name into relative path components.
++
++        Archive member names are fully attacker-controlled, so they are never
++        trusted: absolute paths, ``..`` traversal segments or NUL bytes make the
++        archive invalid instead of being written outside the destination.
++
++        Returns the safe relative components, which may be empty for trivial
++        entries such as ``./``.
++        """
++        if "\x00" in name:
++            raise tarfile.TarError(f"Unsafe path in archive: {name!r}")
++        normalized = posixpath.normpath(name.replace("\\", "/"))
++        if posixpath.isabs(normalized) or any(part == ".." for part in normalized.split("/")):
++            raise tarfile.TarError(f"Unsafe path in archive: {name!r}")
++        return [part for part in normalized.split("/") if part and part != "."]
++
++    @staticmethod
++    def _is_within_root(root: str, path: str) -> bool:
++        """Tell whether ``path`` (with symlinks resolved) stays inside ``root``."""
++        try:
++            return os.path.commonpath([root, os.path.realpath(path)]) == root
++        except ValueError:
++            return False
++
+     @staticmethod
+     async def build_export_archive(article, articles_repo: ArticlesRepository, dest_path: str) -> str:
+         article_payload = {
+@@ -57,12 +84,19 @@ class ArticleImportService:
+         def _extract() -> int:
+             nonlocal extracted
+             count = 0
++            dest_root = os.path.realpath(dest)
+             with tarfile.open(archive_path, "r:") as tar:
+                 for member in tar.getmembers():
+                     name = member.name
+                     if selected and name not in selected and not any(name.startswith(d) for d in directories):
+                         continue
+-                    target_path = os.path.join(dest, name)
++                    parts = ArticleImportService._safe_member_parts(name)
++                    if not parts:
++                        # Trivial entries (e.g. "./") carry nothing to extract.
++                        continue
++                    target_path = os.path.join(dest, *parts)
++                    if not ArticleImportService._is_within_root(dest_root, target_path):
++                        raise tarfile.TarError(f"Unsafe path in archive: {name!r}")
+                     if member.isdir():
+                         os.makedirs(target_path, exist_ok=True)
+                     else:
+diff --git a/tests/api/articles/test_article_import.py b/tests/api/articles/test_article_import.py
+index d259da9..7002a8b 100644
+--- a/tests/api/articles/test_article_import.py
++++ b/tests/api/articles/test_article_import.py
+@@ -209,4 +209,66 @@ async def test_build_export_archive_and_import_articles_round_trip(
+     r = client.get("/api/articles", params={"author": "service-importer"})
+     assert r.status_code == status.HTTP_200_OK, r.text
+     slugs = [a["slug"] for a in r.json()["articles"]]
+-    assert slug in slugs
+\ No newline at end of file
++    assert slug in slugs
++
++
++async def test_extract_entries_rejects_members_escaping_dest(tmp_path) -> None:
++    dest = str(tmp_path / "staging-traversal")
++    os.makedirs(dest, exist_ok=True)
++    archive_path = str(tmp_path / "traversal.tar")
++
++    payload = {"title": "Evil", "description": "Ever wonder how?", "body": "Nope.", "tagList": []}
++    with tarfile.open(archive_path, "w") as tar:
++        for name in ("../escaped.json", "articles/article.json"):
++            data = json.dumps(payload).encode()
++            info = tarfile.TarInfo(name=name)
++            info.size = len(data)
++            tar.addfile(info, io.BytesIO(data))
++
++    with pytest.raises(tarfile.TarError):
++        await ArticleImportService.extract_entries(archive_path, dest)
++
++    assert not (tmp_path / "escaped.json").exists()
++    assert os.listdir(dest) == []
++
++
++async def test_import_rejects_archive_with_traversal_entries(
++    client: TestClient, db: AsyncSession, tmp_path
++) -> None:
++    _login(client, "importer-traversal")
++
++    archive_path = str(tmp_path / "traversal.tar")
++    payload = {"title": "Evil", "description": "Ever wonder how?", "body": "Nope.", "tagList": []}
++    with tarfile.open(archive_path, "w") as tar:
++        for name in ("articles/../../../escaped.txt", "articles/article.json"):
++            data = json.dumps(payload).encode()
++            info = tarfile.TarInfo(name=name)
++            info.size = len(data)
++            tar.addfile(info, io.BytesIO(data))
++    with open(archive_path, "rb") as fh:
++        tar_bytes = fh.read()
++
++    r = client.post(
++        "/api/articles/import",
++        files={"archive": ("../../traversal.tar", tar_bytes, "application/x-tar")},
++    )
++    assert r.status_code in (status.HTTP_400_BAD_REQUEST, status.HTTP_422_UNPROCESSABLE_ENTITY)
++
++
++async def test_import_sanitizes_traversal_upload_filename(
++    client: TestClient, db: AsyncSession, tmp_path
++) -> None:
++    _login(client, "importer-filename")
++    archive_path = _make_archive(str(tmp_path / "export.tar"))
++    with open(archive_path, "rb") as fh:
++        tar_bytes = fh.read()
++
++    r = client.post(
++        "/api/articles/import",
++        files={"archive": ("../../my archive.tar", tar_bytes, "application/x-tar")},
++    )
++    assert r.status_code == status.HTTP_201_CREATED, r.text
++    summary = r.json()["import"]
++    assert "/" not in summary["filename"]
++    assert ".." not in summary["filename"]
++    assert summary["filename"].endswith("my_archive.tar")
+\ No newline at end of file

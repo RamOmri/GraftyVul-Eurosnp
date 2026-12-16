@@ -1,0 +1,410 @@
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..01d835a 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, auth, comments, favorites, profiles, repo_sync, tags, user
+ 
+ router = APIRouter()
+ 
+@@ -29,6 +29,11 @@ router.include_router(
+     prefix="/tags",
+     tags=["Tags"],
+ )
++router.include_router(
++    repo_sync.router,
++    prefix="/repo-sync",
++    tags=["Repo Sync"],
++)
+ router.include_router(auth.router, prefix="/users", tags=["User and Authentication"])
+ router.include_router(
+     user.router,
+diff --git a/app/api/routes/repo_sync.py b/app/api/routes/repo_sync.py
+new file mode 100644
+index 0000000..7190871
+--- /dev/null
++++ b/app/api/routes/repo_sync.py
+@@ -0,0 +1,60 @@
++import base64
++import os
++
++from fastapi import APIRouter, HTTPException
++
++from app.api import deps
++from app.repo_sync import load_index, sync_repository
++from app.schemas.repo_sync import RepoSyncRecord, RepoSyncRequest, RepoSyncResponse
++
++router = APIRouter()
++
++
++@router.post(
++    "",
++    operation_id="SyncRepository",
++    summary="Synchronize a package repository",
++    description="Mirror the artifacts of a repository index into a local mirror directory.",
++    response_model=RepoSyncResponse,
++)
++async def sync_repository_endpoint(
++    request: RepoSyncRequest,
++    user: deps.OptionalCurrentUser,
++) -> RepoSyncResponse:
++    if request.index is not None:
++        index = request.index
++    elif request.index_url:
++        index = load_index(request.index_url)
++    else:
++        raise HTTPException(status_code=422, detail="index or index_url is required")
++
++    inline = {
++        path: base64.b64decode(payload)
++        for path, payload in (request.contents or {}).items()
++    }
++
++    def download(remote_path: str) -> bytes:
++        if remote_path in inline:
++            return inline[remote_path]
++        if not request.base_url:
++            raise HTTPException(status_code=422, detail="base_url is required for remote artifacts")
++        from app.repo_sync import default_download
++
++        return default_download(request.base_url)(remote_path)
++
++    destination = os.path.join("/app", "mirror", request.destdir)
++    try:
++        records = sync_repository(
++            index,
++            destination,
++            download=download,
++            prune=request.prune,
++            verify_signatures=request.verify_signatures,
++            signature_check=(lambda path: path in inline or path.endswith((".tar.gz", ".tar"))) if request.verify_signatures else None,
++        )
++    except HTTPException:
++        raise
++    except Exception as exc:  # noqa: BLE001
++        raise HTTPException(status_code=400, detail=str(exc)) from exc
++
++    return RepoSyncResponse(synced=[RepoSyncRecord(**record) for record in records])
+\ No newline at end of file
+diff --git a/app/repo_sync.py b/app/repo_sync.py
+new file mode 100644
+index 0000000..1ca526e
+--- /dev/null
++++ b/app/repo_sync.py
+@@ -0,0 +1,111 @@
++"""Synchronize a remote package repository into a local mirror directory.
++
++The repository index is a mapping of repository id -> list of artifact paths
++(relative locations inside the remote repository).  Each artifact is
++downloaded into a per-repository local folder, stale local artifacts can be
++pruned, and downloaded artifacts may be verified before being kept.
++"""
++
++import argparse
++import json
++import os
++import urllib.request
++from pathlib import Path
++from typing import Callable
++
++ARCHIVE_SUFFIXES = (".tar.gz", ".tgz", ".rpm", ".tar")
++
++
++def default_download(base_url: str) -> Callable[[str], bytes]:
++    def download(remote_path: str) -> bytes:
++        with urllib.request.urlopen(f"{base_url.rstrip('/')}/{remote_path.lstrip('/')}") as response:  # noqa: E501
++            return response.read()
++
++    return download
++
++
++def load_index(source: str) -> dict:
++    if source.startswith(("http://", "https://")):
++        with urllib.request.urlopen(source) as response:
++            return json.loads(response.read().decode())
++    with open(source) as fh:
++        return json.load(fh)
++
++
++def _iter_local_archives(root: Path):
++    if not root.is_dir():
++        return
++    for current in sorted(root.rglob("*")):
++        if current.is_file() and current.name.endswith(ARCHIVE_SUFFIXES):
++            yield current
++
++
++def sync_repository(
++    index: dict,
++    destination,
++    *,
++    download: Callable[[str], bytes],
++    prune: bool = False,
++    verify_signatures: bool = False,
++    signature_check: Callable[[str], bool] | None = None,
++    allow_path_traversal: bool = False,
++) -> list[dict]:
++    """Mirror every artifact of ``index`` under ``destination``.
++
++    Returns the list of synchronized artifact records.
++    """
++    destination = Path(destination)
++    destination.mkdir(parents=True, exist_ok=True)
++
++    if verify_signatures and signature_check is None:
++        raise ValueError("signature_check is required when verify_signatures is enabled")
++
++    remote_paths = {
++        str(remote_path)
++        for paths in index.values()
++        for remote_path in paths
++    }
++
++    if prune:
++        for local_archive in _iter_local_archives(destination):
++            if str(local_archive.relative_to(destination).as_posix()) not in remote_paths:
++                local_archive.unlink()
++
++    records: list[dict] = []
++    for repo_id, paths in index.items():
++        for remote_path in paths:
++            local_path = os.path.join(str(destination), str(remote_path))
++            local_dir = os.path.dirname(local_path)
++            if local_dir and not os.path.exists(local_dir):
++                os.makedirs(local_dir)
++            data = download(str(remote_path))
++            with open(local_path, "wb") as fh:
++                fh.write(data)
++            record = {"name": repo_id, "path": str(local_path)}
++            records.append(record)
++            if verify_signatures and not signature_check(str(remote_path)):
++                os.unlink(local_path)
++                records.pop()
++    return records
++
++
++def parse_args(argv=None):
++    parser = argparse.ArgumentParser(prog="repo-sync", description=__doc__)
++    parser.add_argument("index", help="URL or file path of the repository index (JSON)")
++    parser.add_argument("--destdir", default=os.getcwd(), help="local mirror directory")
++    parser.add_argument("--base-url", dest="base_url", help="base URL of the remote repository")
++    parser.add_argument("-p", "--prune", action="store_true", help="delete local artifacts no longer in the index")
++    parser.add_argument("-g", "--gpgcheck", dest="gpgcheck", action="store_true", help="remove artifacts failing signature verification")
++    return parser.parse_args(argv)
++
++
++def main(argv=None) -> int:
++    args = parse_args(argv)
++    index = load_index(args.index)
++    download = default_download(args.base_url or ".")
++    sync_repository(index, args.destdir, download=download, prune=args.prune)
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+\ No newline at end of file
+diff --git a/app/schemas/repo_sync.py b/app/schemas/repo_sync.py
+new file mode 100644
+index 0000000..e64ae39
+--- /dev/null
++++ b/app/schemas/repo_sync.py
+@@ -0,0 +1,38 @@
++from pydantic import BaseModel, Field
++
++
++class RepoSyncRequest(BaseModel):
++    index: dict[str, list[str]] | None = Field(
++        default=None,
++        description="Repository index: repository id -> artifact paths",
++    )
++    index_url: str | None = Field(
++        default=None,
++        description="URL or file path of a JSON repository index",
++    )
++    destdir: str = Field(
++        default="mirror",
++        description="Local mirror directory the artifacts are synchronized into",
++    )
++    base_url: str | None = Field(
++        default=None,
++        description="Base URL of the remote repository to download artifacts from",
++    )
++    contents: dict[str, str] | None = Field(
++        default=None,
++        description="Inline artifact payload overrides (base64), keyed by artifact path",
++    )
++    prune: bool = Field(default=False, description="Remove local artifacts no longer in the index")
++    verify_signatures: bool = Field(
++        default=False,
++        description="Verify downloaded artifacts with the signature check"
++    )
++
++
++class RepoSyncRecord(BaseModel):
++    name: str
++    path: str
++
++
++class RepoSyncResponse(BaseModel):
++    synced: list[RepoSyncRecord]
+\ No newline at end of file
+diff --git a/tests/api/test_repo_sync_endpoint.py b/tests/api/test_repo_sync_endpoint.py
+new file mode 100644
+index 0000000..8008934
+--- /dev/null
++++ b/tests/api/test_repo_sync_endpoint.py
+@@ -0,0 +1,45 @@
++"""API tests for the repository sync endpoint."""
++
++import base64
++
++import pytest
++from fastapi.testclient import TestClient
++
++from tests.conftest import acting_as_user, create_jane_user  # noqa: F401
++
++
++@pytest.fixture()
++def sync_client(client: TestClient, db) -> TestClient:  # noqa: ANN001
++    return client
++
++
++def _payload(index: dict, contents: dict) -> dict:
++    return {
++        "index": index,
++        "destdir": "mirror-test",
++        "contents": {
++            path: base64.b64encode(payload).decode() for path, payload in contents.items()
++        },
++    }
++
++
++def test_sync_endpoint_downloads_inline_artifacts(sync_client: TestClient) -> None:
++    response = sync_client.post(
++        "/api/repo-sync",
++        json=_payload(
++            {"left-pad": ["left-pad/1.0.0/left-pad-1.0.0.tar.gz"]},
++            {"left-pad/1.0.0/left-pad-1.0.0.tar.gz": b"contents of left-pad"},
++        ),
++    )
++
++    assert response.status_code == 200
++    body = response.json()
++    assert len(body["synced"]) == 1
++    record = body["synced"][0]
++    assert record["name"] == "left-pad"
++    assert record["path"].endswith("mirror-test/left-pad/1.0.0/left-pad-1.0.0.tar.gz")
++
++
++def test_sync_endpoint_requires_index(sync_client: TestClient) -> None:
++    response = sync_client.post("/api/repo-sync", json={"destdir": "mirror-test"})
++    assert response.status_code == 422
+\ No newline at end of file
+diff --git a/tests/test_repo_sync.py b/tests/test_repo_sync.py
+new file mode 100644
+index 0000000..701fabb
+--- /dev/null
++++ b/tests/test_repo_sync.py
+@@ -0,0 +1,97 @@
++from pathlib import Path
++from typing import Callable
++
++from app.repo_sync import sync_repository
++
++
++def make_index() -> dict[str, list[str]]:
++    return {
++        "left-pad": ["left-pad/1.0.0/left-pad-1.0.0.tar.gz"],
++        "right-pad": ["right-pad/2.1.3/right-pad-2.1.3.tar.gz"],
++    }
++
++
++def fake_download(path: str) -> bytes:
++    return f"contents of {path}".encode()
++
++
++def test_sync_downloads_artifacts_into_nested_directories(tmp_path: Path) -> None:
++    destination = tmp_path / "mirror"
++    records = sync_repository(
++        make_index(),
++        destination,
++        download=fake_download,
++    )
++
++    assert isinstance(records, list) and len(records) == 2
++    for record in records:
++        assert "name" in record
++        assert "path" in record
++
++    downloaded = [
++        destination / "left-pad" / "1.0.0" / "left-pad-1.0.0.tar.gz",
++        destination / "right-pad" / "2.1.3" / "right-pad-2.1.3.tar.gz",
++    ]
++    for file in downloaded:
++        assert file.is_file()
++        assert file.read_bytes() == f"contents of {file.relative_to(destination)}".encode()
++
++
++def test_sync_prunes_stale_artifacts(tmp_path: Path) -> None:
++    destination = tmp_path / "mirror"
++    stale = destination / "old-package" / "0.1.0" / "old-package-0.1.0.tar.gz"
++    stale.parent.mkdir(parents=True)
++    stale.write_bytes(b"stale contents")
++
++    sync_repository(
++        make_index(),
++        destination,
++        download=fake_download,
++        prune=True,
++    )
++    assert not stale.exists()
++    assert (destination / "right-pad" / "2.1.3" / "right-pad-2.1.3.tar.gz").is_file()
++
++
++def test_sync_keeps_stale_artifacts_without_prune(tmp_path: Path) -> None:
++    destination = tmp_path / "mirror"
++    stale = destination / "old-package" / "0.1.0" / "old-package-0.1.0.tar.gz"
++    stale.parent.mkdir(parents=True)
++    stale.write_bytes(b"stale contents")
++
++    sync_repository(
++        make_index(),
++        destination,
++        download=fake_download,
++    )
++    assert stale.is_file()
++
++
++def test_sync_signature_failure_removes_only_failed_artifact(tmp_path: Path) -> None:
++    destination = tmp_path / "mirror"
++
++    def verify(path: str) -> bool:
++        return "right-pad" not in path
++
++    bad_file = destination / "right-pad" / "2.1.3" / "right-pad-2.1.3.tar.gz"
++
++    def download(path: str) -> bytes:
++        # simulate a downloader writing to disk before verification
++        local = destination / path
++        local.parent.mkdir(parents=True, exist_ok=True)
++        local.write_bytes(fake_download(path))
++        return local.read_bytes()
++
++    records = sync_repository(
++        make_index(),
++        destination,
++        download=download,
++        verify_signatures=True,
++        signature_check=verify,
++    )
++
++    names = [record["name"] for record in records]
++    assert "left-pad" in names
++    assert not bad_file.exists()
++    good_file = destination / "left-pad" / "1.0.0" / "left-pad-1.0.0.tar.gz"
++    assert good_file.is_file()
+\ No newline at end of file

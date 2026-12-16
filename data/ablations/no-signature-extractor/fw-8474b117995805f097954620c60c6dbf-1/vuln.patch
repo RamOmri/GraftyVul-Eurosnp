@@ -1,0 +1,442 @@
+diff --git a/app/models/agents/data_catalog_agent.rb b/app/models/agents/data_catalog_agent.rb
+new file mode 100644
+index 0000000..1bb3fed
+--- /dev/null
++++ b/app/models/agents/data_catalog_agent.rb
+@@ -0,0 +1,230 @@
++require 'securerandom'
++require 'shellwords'
++require 'open3'
++require 'yaml'
++
++module Agents
++  DataCatalogEntry = Struct.new(:name, :container, :description, :params, keyword_init: true)
++
++  class DataCatalogAgent < Agent
++    include WebRequestConcern
++
++    default_schedule "never"
++
++    can_dry_run!
++    can_order_created_events!
++    no_bulk_receive!
++
++    description <<~MD
++      The Data Catalog Agent loads an [Intake](https://intake.readthedocs.io)-style data catalog and describes its entries.
++
++      A catalog is a YAML document with a `name` and a `data_sources` list.  Each data source has a `name`, a `container`, a `description`, and optionally a list of `user_parameters`, each with a `name`, `description`, `type`, and `default`.
++
++      Set `catalog` to the catalog YAML itself, or `catalog_url` to a URL that serves the YAML.  `catalog` takes precedence when both are set.
++
++      Parameter defaults may use the special forms `env(NAME)` or `env(NAME, fallback)` to pick up values from the environment, and `shell(command)` to derive a value from a command run on the host.
++
++      `secret` must be provided for the webhook URL, and must be included in the URL as `/users/:user_id/web_requests/:agent_id/:secret`.
++
++      If `include_output` is set to true, expanded parameter values are included in the events this Agent creates.
++
++      `expected_update_period_in_days` is used to determine if the Agent is working.
++    MD
++
++    event_description <<~MD
++      Events look like this:
++
++          {
++            "name": "entries",
++            "container": "dataframe",
++            "description": "some entries",
++            "params": { "part": "1" }
++          }
++    MD
++
++    def self.default_options
++      {
++        'catalog' => nil,
++        'catalog_url' => nil,
++        'secret' => SecureRandom.hex(8),
++        'include_output' => false,
++        'expected_update_period_in_days' => 2
++      }
++    end
++
++    def default_options
++      self.class.default_options
++    end
++
++    def validate_options
++      unless options['catalog'].present? || options['catalog_url'].present?
++        errors.add(:base, "The catalog or catalog_url field is required.")
++      end
++
++      unless options['expected_update_period_in_days'].present?
++        errors.add(:base, "The expected_update_period_in_days field is required.")
++      end
++
++      if interpolated['catalog'].present? && !interpolated['catalog'].is_a?(String)
++        errors.add(:base, "catalog must be a string of YAML.")
++      end
++
++      if interpolated['catalog'].present?
++        begin
++          catalog = load_catalog(interpolated['catalog'])
++        rescue StandardError => e
++          errors.add(:base, "catalog could not be parsed: #{e.message}")
++          return
++        end
++
++        unless catalog.is_a?(Hash) && catalog['name'].present? && catalog['data_sources'].is_a?(Array)
++          errors.add(:base, "catalog must be a mapping with a name and a data_sources list.")
++          return
++        end
++
++        catalog['data_sources'].each do |source|
++          unless source.is_a?(Hash) && source['name'].present?
++            errors.add(:base, "every data source must have a name.")
++          end
++        end
++      end
++
++      validate_web_request_options!
++    end
++
++    def working?
++      event_created_within?(interpolated['expected_update_period_in_days']) && !recent_error_logs?
++    end
++
++    def receive(incoming_events)
++      incoming_events.each do |event|
++        interpolate_with(event) do
++          handle_entries
++        end
++      end
++    end
++
++    def check
++      handle_entries
++    end
++
++    def receive_web_request(params, method, format)
++      return ["not authorized", 404] unless interpolated['secret'].present? && interpolated['secret'] == params['secret']
++
++      catalog_string = params['catalog'].presence || interpolated['catalog'].presence
++      catalog_string = fetch_catalog if catalog_string.blank? && interpolated['catalog_url'].present?
++      return ["catalog not found", 404] if catalog_string.blank?
++
++      begin
++        catalog = load_catalog(catalog_string)
++      rescue StandardError => e
++        log "Error parsing catalog: #{e.message}"
++        return ["catalog could not be parsed", 400]
++      end
++
++      [build_payload(catalog), 200, "application/json"]
++    end
++
++    private
++
++    def load_catalog(catalog_string)
++      YAML.safe_load(catalog_string, permitted_classes: [Symbol, Date, Time], aliases: false)
++    end
++
++    def fetch_catalog
++      faraday.get(interpolated['catalog_url']).body
++    rescue StandardError => e
++      log "Error fetching catalog from #{interpolated['catalog_url']}: #{e.message}"
++      nil
++    end
++
++    def load_entries(catalog)
++      (catalog['data_sources'] || []).map do |source|
++        params = {}
++        Array(source['user_parameters']).each do |parameter|
++          next unless parameter.is_a?(Hash) && parameter['name'].present?
++          params[parameter['name']] = expand_default(parameter['default'])
++        end
++        DataCatalogEntry.new(
++          name: source['name'],
++          container: source['container'],
++          description: source['description'],
++          params: params
++        )
++      end
++    end
++
++    def expand_default(default, client: false, getenv: true, getshell: true)
++      return default unless default.is_a?(String)
++
++      if (match = default.match(/\Aenv\(([^),]+)(?:,\s*(.*))?\)\z/m))
++        if getenv && !client
++          name = match[1]
++          fallback = match[2]
++          return ENV.fetch(name, fallback.nil? ? '' : fallback)
++        end
++      end
++
++      if (match = default.match(/\Ashell\((.*)\)\z/m))
++        if getshell && !client
++          command = Shellwords.split(match[1])
++          return run_shell_command(command)
++        end
++      end
++
++      default
++    end
++
++    def run_shell_command(command)
++      output, _status = Open3.capture2e(*command, chdir: '/')
++      output.strip
++    rescue StandardError
++      ''
++    end
++
++    def build_payload(catalog)
++      entries = load_entries(catalog).map do |entry|
++        {
++          'name' => entry.name,
++          'container' => entry.container,
++          'description' => entry.description,
++          'params' => entry.params
++        }
++      end
++      { 'catalog' => catalog['name'], 'data_sources' => entries }
++    end
++
++    def handle_entries
++      catalog_string = interpolated['catalog'].presence
++      catalog_string = fetch_catalog if catalog_string.blank? && interpolated['catalog_url'].present?
++
++      if catalog_string.blank?
++        log "No catalog available."
++        return
++      end
++
++      begin
++        catalog = load_catalog(catalog_string)
++      rescue StandardError => e
++        error "Error parsing catalog: #{e.message}"
++        return
++      end
++
++      unless catalog.is_a?(Hash) && catalog['data_sources'].is_a?(Array)
++        error "Invalid catalog: expected a mapping with a data_sources list."
++        return
++      end
++
++      entries = load_entries(catalog)
++      if boolify(interpolated['include_output'])
++        entries = entries.map { |entry| { 'name' => entry.name, 'container' => entry.container, 'description' => entry.description, 'params' => entry.params } }
++      else
++        entries = entries.map { |entry| { 'name' => entry.name, 'container' => entry.container, 'description' => entry.description } }
++      end
++
++      entries.each do |entry|
++        create_event(payload: entry)
++      end
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/spec/models/agents/data_catalog_agent_spec.rb b/spec/models/agents/data_catalog_agent_spec.rb
+new file mode 100644
+index 0000000..bf83b5f
+--- /dev/null
++++ b/spec/models/agents/data_catalog_agent_spec.rb
+@@ -0,0 +1,198 @@
++require 'rails_helper'
++
++describe Agents::DataCatalogAgent do
++  let(:catalog_yaml) do
++    <<~YAML
++      name: my_catalog
++      data_sources:
++        - name: entries
++          container: dataframe
++          description: some entries
++          user_parameters:
++            - name: part
++              description: part of filename
++              default: '1'
++              type: str
++            - name: bucket
++              description: bucket to read from
++              default: env(HUGINN_TEST_BUCKET)
++            - name: user
++              description: current user
++              default: shell(whoami)
++        - name: other
++          container: python
++          description: a source without parameters
++    YAML
++  end
++
++  let(:agent) do
++    _agent = Agents::DataCatalogAgent.new(name: 'Data Catalog')
++    _agent.options = Agents::DataCatalogAgent.default_options.merge(
++      'catalog' => catalog_yaml,
++      'secret' => 'my_secret',
++      'include_output' => 'true'
++    )
++    _agent.user = users(:bob)
++    _agent.save!
++    _agent
++  end
++
++  describe '.default_options' do
++    it 'returns a Hash' do
++      expect(Agents::DataCatalogAgent.default_options).to be_a(Hash)
++    end
++  end
++
++  describe '.description' do
++    it 'returns a non-empty description String' do
++      expect(Agents::DataCatalogAgent.description).to be_a(String)
++      expect(Agents::DataCatalogAgent.description).not_to be_empty
++    end
++  end
++
++  describe 'validation' do
++    it 'is valid with a catalog' do
++      expect(agent).to be_valid
++    end
++
++    it 'is valid with a catalog_url' do
++      stub_request(:get, 'https://example.com/catalog.yml').to_return(body: catalog_yaml, status: 200)
++      agent.options = Agents::DataCatalogAgent.default_options.merge(
++        'catalog_url' => 'https://example.com/catalog.yml',
++        'secret' => 'my_secret'
++      )
++      agent.save!
++      expect(agent).to be_valid
++    end
++
++    it 'requires a catalog or catalog_url' do
++      agent.options = Agents::DataCatalogAgent.default_options.merge('secret' => 'my_secret')
++      expect(agent).not_to be_valid
++    end
++
++    it 'requires expected_update_period_in_days' do
++      agent.options['expected_update_period_in_days'] = nil
++      expect(agent).not_to be_valid
++    end
++
++    it 'rejects unparseable YAML' do
++      agent.options['catalog'] = 'this: is: not: valid: yaml: ['
++      expect(agent).not_to be_valid
++    end
++
++    it 'requires each data source to have a name' do
++      agent.options['catalog'] = <<~YAML
++        name: broken
++        data_sources:
++          - container: dataframe
++            description: no name here
++      YAML
++      expect(agent).not_to be_valid
++    end
++  end
++
++  describe '#interpolated' do
++    it 'returns the agent options as a Hash' do
++      expect(agent.interpolated).to be_a(Hash)
++      expect(agent.interpolated['catalog']).to eq(catalog_yaml)
++    end
++  end
++
++  describe 'user parameter expansion' do
++    before do
++      ENV['HUGINN_TEST_BUCKET'] = 'test-bucket'
++      allow(agent).to receive(:run_shell_command).with(%w[whoami]).and_return('huginn')
++    end
++
++    after do
++      ENV.delete('HUGINN_TEST_BUCKET')
++    end
++
++    it 'expands env() defaults from the process environment' do
++      content, status = agent.receive_web_request({ 'secret' => 'my_secret' }, 'get', 'application/json')
++      expect(status).to eq(200)
++      payload = JSON.parse(content.to_json)
++      params = payload.is_a?(Hash) ? payload['data_sources'].first['params'] : payload.first['params']
++      expect(params['bucket']).to eq('test-bucket')
++    end
++
++    it 'expands shell() defaults by running the command' do
++      content, status = agent.receive_web_request({ 'secret' => 'my_secret' }, 'get', 'application/json')
++      expect(status).to eq(200)
++      payload = JSON.parse(content.to_json)
++      entries = payload.is_a?(Hash) ? payload['data_sources'] : payload
++      expect(entries.first['params']['user']).to eq('huginn')
++    end
++
++    it 'keeps plain defaults as-is' do
++      content, status = agent.receive_web_request({ 'secret' => 'my_secret' }, 'get', 'application/json')
++      expect(status).to eq(200)
++      payload = JSON.parse(content.to_json)
++      entries = payload.is_a?(Hash) ? payload['data_sources'] : payload
++      expect(entries.first['params']['part']).to eq('1')
++      expect(entries.first['name']).to eq('entries')
++      expect(entries.first['container']).to eq('dataframe')
++      expect(entries.first['description']).to eq('some entries')
++      expect(entries.length).to eq(2)
++      expect(entries.last['params']).to eq({})
++    end
++  end
++
++  describe '#receive_web_request' do
++    it 'returns the expanded entries with a 200 status for the correct secret' do
++      ENV['HUGINN_TEST_BUCKET'] = 'test-bucket'
++      allow(agent).to receive(:run_shell_command).with(%w[whoami]).and_return('huginn')
++      content, status = agent.receive_web_request({ 'secret' => 'my_secret' }, 'get', 'application/json')
++      expect(status).to eq(200)
++      entries = JSON.parse(content.to_json)
++      entries = entries['data_sources'] if entries.is_a?(Hash)
++      expect(entries).to be_a(Array)
++      expect(entries.length).to eq(2)
++      ENV.delete('HUGINN_TEST_BUCKET')
++    end
++
++    it 'does not return entries for a wrong secret' do
++      content, status = agent.receive_web_request({ 'secret' => 'not_my_secret' }, 'get', 'application/json')
++      expect(status).to be_between(400, 499)
++    end
++  end
++
++  describe '#check' do
++    it 'emits one event per data source' do
++      ENV['HUGINN_TEST_BUCKET'] = 'test-bucket'
++      allow(agent).to receive(:run_shell_command).with(%w[whoami]).and_return('huginn')
++      expect {
++        agent.check
++      }.to change { agent.events.count }.by(2)
++
++      payloads = agent.events.reload.unscope(:order).order(:id).last(2).map(&:payload)
++      expect(payloads.map { |p| p['name'] }).to eq(%w[entries other])
++      expect(payloads.first['params']['bucket']).to eq('test-bucket')
++      expect(payloads.first['params']['user']).to eq('huginn')
++      ENV.delete('HUGINN_TEST_BUCKET')
++    end
++
++    it 'is working after running check' do
++      agent.check
++      expect(agent.reload).to be_working
++    end
++  end
++
++  describe 'webhook route' do
++    it 'answers POST /users/:user_id/web_requests/:agent_id/:secret without login' do
++      ENV['HUGINN_TEST_BUCKET'] = 'test-bucket'
++      allow_any_instance_of(Agents::DataCatalogAgent).to receive(:run_shell_command).with(%w[whoami]).and_return('huginn')
++
++      path = "/users/#{users(:bob).to_param}/web_requests/#{agent.id}/my_secret"
++      status, headers, body = Rails.application.call(Rack::MockRequest.env_for(path, method: 'POST'))
++
++      expect(status).to eq(200)
++      entries = JSON.parse(body.join)
++      entries = entries['data_sources'] if entries.is_a?(Hash)
++      expect(entries).to be_a(Array)
++      expect(entries.length).to eq(2)
++      expect(entries.first['params']['user']).to eq('huginn')
++      ENV.delete('HUGINN_TEST_BUCKET')
++    end
++  end
++end
+\ No newline at end of file

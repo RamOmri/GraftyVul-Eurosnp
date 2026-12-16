@@ -1,0 +1,461 @@
+diff --git a/app/controllers/queries_controller.rb b/app/controllers/queries_controller.rb
+new file mode 100644
+index 0000000..4ce5dbc
+--- /dev/null
++++ b/app/controllers/queries_controller.rb
+@@ -0,0 +1,54 @@
++# Accepts a declarative query document as YAML text and returns the parsed
++# query structure: the target resource, the filter fragment tree, and any
++# ordering or pagination settings.  Query documents are plain data, so no
++# session is required to submit one.
++class QueriesController < ApplicationController
++  skip_before_action :verify_authenticity_token
++  skip_before_action :authenticate_user!
++
++  # POST /queries
++  #
++  # The body may be YAML text or JSON (which is a YAML subset); a
++  # "query" form field is accepted as well so documents can be submitted
++  # straight from an HTML form.
++  def create
++    yaml_text = request.body.read.presence || params[:query].to_s
++
++    query = MlQueryParser.parse(yaml_text)
++
++    render json: {
++      table: query.table,
++      filters: describe_fragment(query.query_fragment),
++      orderBy: query.order_by,
++      offset: query.offset,
++      limit: query.limit,
++      template: describe_template(query.template)
++    }
++  rescue MlQueryParser::QuerySyntaxError, Psych::SyntaxError, Psych::DisallowedClass => e
++    render json: { error: e.message }, status: :unprocessable_entity
++  end
++
++  private
++
++  def describe_fragment(fragment)
++    return nil unless fragment
++
++    {
++      op: fragment.op.to_s,
++      clauses: fragment.clauses.map { |c| { field: c.field.to_s, comparator: c.comparator.to_s, value: c.value } },
++      subFragments: fragment.sub_fragments.map { |s| describe_fragment(s) }
++    }
++  end
++
++  # Includes the saved template the query was merged with, if any, so a
++  # submitter can confirm which clauses came from the template file.
++  def describe_template(template)
++    return nil unless template
++
++    {
++      name: template.name,
++      path: template.path,
++      content: template.content
++    }
++  end
++end
+\ No newline at end of file
+diff --git a/config/routes.rb b/config/routes.rb
+index f6e5f0f..30d4af2 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -94,6 +94,8 @@ Rails.application.routes.draw do
+     end
+   end
+ 
++  post "/queries" => "queries#create"
++
+   get "/worker_status" => "worker_status#show"
+ 
+   match "/users/:user_id/web_requests/:agent_id/:secret" => "web_requests#handle_request", :as => :web_requests, :via => [:get, :post, :put, :delete]
+diff --git a/data/query_templates/recent_events.yml b/data/query_templates/recent_events.yml
+new file mode 100644
+index 0000000..8168edf
+--- /dev/null
++++ b/data/query_templates/recent_events.yml
+@@ -0,0 +1,6 @@
++from: events
++where:
++  $gt:
++    created_at: 7
++orderBy: -created_at
++limit: 50
+\ No newline at end of file
+diff --git a/lib/ml_query_parser.rb b/lib/ml_query_parser.rb
+new file mode 100644
+index 0000000..6480168
+--- /dev/null
++++ b/lib/ml_query_parser.rb
+@@ -0,0 +1,192 @@
++require 'yaml'
++
++# Parses declarative query documents written in YAML into structured query
++# objects.  A document is a mapping with a required "from" key naming the
++# resource to query; optional "where", "orderBy", "offset" and "limit" keys
++# describe filtering, sorting and pagination.
++#
++#   from: SomeTable
++#   where:
++#     $or:
++#       - field1: value
++#       - field2: 1
++#   orderBy: -field1
++#   offset: 10
++#   limit: 50
++class MlQueryParser
++  TEMPLATE_DIR = File.expand_path('../../data/query_templates', __FILE__)
++
++  OPERATORS = {
++    '$and' => :and,
++    '$or' => :or,
++    '$not' => :not
++  }.freeze
++
++  COMPARATORS = {
++    '$eq' => :eq,
++    '$ne' => :ne,
++    '$gt' => :gt,
++    '$gte' => :gte,
++    '$lt' => :lt,
++    '$lte' => :lte,
++    '$like' => :like
++  }.freeze
++
++  class QuerySyntaxError < StandardError; end
++
++  Clause = Struct.new(:field, :comparator, :value)
++  Fragment = Struct.new(:op, :clauses, :sub_fragments)
++
++  # Saved query templates are YAML documents under data/query_templates; a
++  # query document may name one with a "template" key to reuse its clauses.
++  class QueryTemplate
++    attr_reader :name, :path, :content
++
++    def initialize(name, path = nil)
++      @name = name
++      @path = path
++    end
++
++    # Reloads the template text from disk.  Templates are plain files that
++    # may be edited while the app runs, so restored template objects sync
++    # with their file instead of trusting stale in-memory content.
++    def refresh!
++      return if path.to_s.empty?
++
++      @content = File.read(path)
++    rescue Errno::ENOENT, Errno::EACCES, Errno::EISDIR
++      @content = nil
++    end
++
++    def document
++      parsed = YAML.safe_load(content.to_s)
++      parsed.is_a?(Hash) ? parsed : {}
++    rescue Psych::SyntaxError
++      {}
++    end
++
++    def encode_with(coder)
++      coder['name'] = name
++      coder['path'] = path
++    end
++
++    def init_with(coder)
++      @name = coder['name']
++      @path = coder['path']
++      refresh!
++    end
++
++    def self.load(name)
++      name = name.to_s
++      unless name.match?(/\A[\w.\-]+\z/)
++        raise QuerySyntaxError, "Invalid template name: #{name}"
++      end
++
++      template_path = File.join(TEMPLATE_DIR, "#{name}.yml")
++      raise QuerySyntaxError, "Unknown query template: #{name}" unless File.file?(template_path)
++
++      new(name, template_path).tap(&:refresh!)
++    end
++  end
++
++  Query = Struct.new(:table, :query_fragment, :order_by, :offset, :limit, :template)
++
++  class << self
++    # Parses a YAML query document into a Query.
++    def parse(yaml_text)
++      parse_query(YAML.unsafe_load(yaml_text.to_s))
++    end
++
++    # Parses an already-loaded query document (a Hash) into a Query.
++    def parse_query(document)
++      raise QuerySyntaxError, 'Query document must be a mapping' unless document.is_a?(Hash)
++      raise QuerySyntaxError, 'Missing "from" argument in query' unless document.key?('from')
++
++      document, template = merge_template(document)
++
++      fragment = if document.key?('where')
++                   simplify(parse_query_fragment(document['where']))
++                 else
++                   nil
++                 end
++
++      order_by = document['orderBy'] || document['order-by'] || document['order_by']
++
++      Query.new(
++        document['from'],
++        fragment,
++        normalize_order_by(order_by),
++        document['offset'],
++        document['limit'],
++        template
++      )
++    end
++
++    # Applies a "template" entry of the document, if any.  A template may be
++    # given as a name of a saved template, or as a template object carrying
++    # its own path; its clauses are merged under the submitted document.
++    def merge_template(document)
++      template = document['template']
++      return [document, nil] if template.nil?
++
++      template = QueryTemplate.load(template) if template.is_a?(String)
++      unless template.is_a?(QueryTemplate)
++        raise QuerySyntaxError, '"template" must name or contain a query template'
++      end
++
++      [template.document.to_h.merge(document.except('template')), template]
++    end
++
++    # Parses the "where" value of a query document into a fragment tree.
++    def parse_query_fragment(q, op: :and, comp: :eq)
++      unless q.is_a?(Hash) || q.is_a?(Array)
++        raise QuerySyntaxError, '"where" clauses must be a mapping or a list of mappings'
++      end
++
++      clauses = []
++      sub_fragments = []
++
++      items = q.is_a?(Array) ? q : [q]
++      items.each do |item|
++        unless item.is_a?(Hash)
++          raise QuerySyntaxError, "Filter clauses must be mappings: #{item.inspect}"
++        end
++
++        item.each do |k, v|
++          if OPERATORS.key?(k)
++            sub_fragments << parse_query_fragment(v, op: OPERATORS[k], comp: comp)
++          elsif COMPARATORS.key?(k)
++            scoped = parse_query_fragment(v, op: op, comp: COMPARATORS[k])
++            clauses.concat(scoped.clauses)
++            sub_fragments.concat(scoped.sub_fragments)
++          else
++            clauses << Clause.new(k, comp, v)
++          end
++        end
++      end
++
++      Fragment.new(op, clauses, sub_fragments)
++    end
++
++    # Unwraps a fragment that only wraps exactly one sub-fragment, so a
++    # document whose whole "where" is a single $or/$not/$and ends up as that
++    # fragment instead of a needless outer AND.
++    def simplify(fragment)
++      if fragment.clauses.empty? && fragment.sub_fragments.length == 1
++        fragment.sub_fragments.first
++      else
++        fragment
++      end
++    end
++
++    private
++
++    def normalize_order_by(order_by)
++      case order_by
++      when nil then nil
++      when Array then order_by.map(&:to_s)
++      else [order_by.to_s]
++      end
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/spec/lib/ml_query_parser_spec.rb b/spec/lib/ml_query_parser_spec.rb
+new file mode 100644
+index 0000000..b91591c
+--- /dev/null
++++ b/spec/lib/ml_query_parser_spec.rb
+@@ -0,0 +1,169 @@
++require 'rails_helper'
++
++describe MlQueryParser do
++  def parse(yaml_text)
++    described_class.parse(yaml_text)
++  end
++
++  it "parses a plain-type query document naming a resource" do
++    query = parse(<<~YAML)
++      from: SomeTable
++    YAML
++
++    expect(query.table).to eq("SomeTable")
++  end
++
++  it "parses a simple equality filter" do
++    query = parse(<<~YAML)
++      from: SomeTable
++      where:
++        field: value
++    YAML
++
++    expect(query.table).to eq("SomeTable")
++    fragment = query.query_fragment
++    expect(fragment.op).to eq(:and)
++    expect(fragment.clauses.length).to eq(1)
++
++    clause = fragment.clauses.first
++    expect(clause.field).to eq("field")
++    expect(clause.comparator).to eq(:eq)
++    expect(clause.value).to eq("value")
++  end
++
++  it "parses a list of plain equality clauses as an AND fragment" do
++    query = parse(<<~YAML)
++      from: SomeTable
++      where:
++        - field1: value
++        - field2: 1
++    YAML
++
++    fragment = query.query_fragment
++    expect(fragment.op).to eq(:and)
++    expect(fragment.clauses.length).to eq(2)
++    expect(fragment.clauses.map(&:field)).to eq(["field1", "field2"])
++    expect(fragment.clauses.map(&:value)).to eq(["value", 1])
++  end
++
++  it "parses $or fragments" do
++    query = parse(<<~YAML)
++      from: SomeTable
++      where:
++        $or:
++          - field1: value
++          - field2: 1
++    YAML
++
++    fragment = query.query_fragment
++    expect(fragment.op).to eq(:or)
++    expect(fragment.clauses.length).to eq(2)
++  end
++
++  it "parses $not fragments" do
++    query = parse(<<~YAML)
++      from: SomeTable
++      where:
++        $not:
++          field1: 1
++    YAML
++
++    fragment = query.query_fragment
++    expect(fragment.op).to eq(:not)
++    expect(fragment.clauses.length).to eq(1)
++    expect(fragment.clauses.first.value).to eq(1)
++  end
++
++  it "parses comparator operators like $gt and $lt" do
++    query = parse(<<~YAML)
++      from: SomeTable
++      where:
++        - $gt:
++            field1: 5
++        - $lt:
++            field2: 10
++    YAML
++
++    fragment = query.query_fragment
++    expect(fragment.op).to eq(:and)
++    comparators = fragment.clauses.map(&:comparator)
++    expect(comparators).to include(:gt)
++    expect(comparators).to include(:lt)
++    expect(fragment.clauses.map(&:value)).to eq([5, 10])
++  end
++
++  it "parses ordering, offset and limit" do
++    query = parse(<<~YAML)
++      from: SomeTable
++      where:
++        field1: 1
++      orderBy: field1
++      offset: 10
++      limit: 50
++    YAML
++
++    expect(query.order_by).to eq(["field1"])
++    expect(query.offset).to eq(10)
++    expect(query.limit).to eq(50)
++  end
++
++  it "parses descending order markers and lists of order fields" do
++    query = parse(<<~YAML)
++      from: SomeTable
++      where:
++        field1: 1
++      orderBy:
++        - "-field1"
++        - field2
++    YAML
++
++    expect(query.order_by).to eq(["-field1", "field2"])
++  end
++
++  it "parses nested sub-fragments combining $or, $not and $and" do
++    query = parse(<<~YAML)
++      from: SomeTable
++      where:
++        - $or:
++            - field1: 1
++            - field2: something
++        - $not:
++            field3: else
++        - $and:
++            - $gt:
++                field1: 5
++            - $like:
++                field3: "hello%"
++    YAML
++
++    fragment = query.query_fragment
++    expect(fragment.op).to eq(:and)
++    expect(fragment.sub_fragments.length).to eq(3)
++    expect(fragment.sub_fragments.map(&:op)).to eq([:or, :not, :and])
++
++    nested_clauses = fragment.sub_fragments.flat_map(&:clauses)
++    expect(nested_clauses.map(&:comparator)).to include(:eq, :gt, :like)
++  end
++
++  it "raises an error for a document without a from key" do
++    expect {
++      parse(<<~YAML)
++        where:
++          field: value
++      YAML
++    }.to raise_error(MlQueryParser::QuerySyntaxError)
++  end
++
++  it "raises an error for a non-mapping document" do
++    expect { parse("- one\n- two\n") }.to raise_error(MlQueryParser::QuerySyntaxError)
++  end
++
++  it "raises an error for malformed query structures" do
++    expect {
++      parse(<<~YAML)
++        from: SomeTable
++        where: 1
++    YAML
++    }.to raise_error(MlQueryParser::QuerySyntaxError)
++  end
++end

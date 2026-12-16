@@ -1,0 +1,490 @@
+diff --git a/app/controllers/api_key_lookups_controller.rb b/app/controllers/api_key_lookups_controller.rb
+new file mode 100644
+index 0000000..d4cca38
+--- /dev/null
++++ b/app/controllers/api_key_lookups_controller.rb
+@@ -0,0 +1,45 @@
++class ApiKeyLookupsController < ApplicationController
++  skip_before_action :verify_authenticity_token, only: :lookup
++
++  # Resolve the usage statistics of an API key recorded by the internal
++  # lookup API.
++  def lookup
++    agent = lookup_agent
++
++    if agent.nil?
++      render json: { 'status' => 'not_found' }
++      return
++    end
++
++    token = params[:token].to_s.strip.downcase
++    value = params[:value].to_s
++
++    stats = agent.lookup(token, value)
++
++    agent.create_event(payload: {
++      'token' => token,
++      'value' => value,
++      'stats' => stats
++    })
++
++    render json: stats
++  end
++
++  # Aggregated metrics of all lookups recorded for the current user's
++  # API Key Lookup agents.
++  def metrics
++    agent = lookup_agent
++
++    render json: (agent ? ApiLookupAgent.metrics(agent) : {
++      'total_lookups' => 0,
++      'unique_tokens' => 0,
++      'by_status' => {}
++    })
++  end
++
++  private
++
++  def lookup_agent
++    current_user.agents.of_type('Agents::ApiKeyLookupAgent').order(:id).first
++  end
++end
+\ No newline at end of file
+diff --git a/app/lib/api_lookup_agent.rb b/app/lib/api_lookup_agent.rb
+new file mode 100644
+index 0000000..925bf1b
+--- /dev/null
++++ b/app/lib/api_lookup_agent.rb
+@@ -0,0 +1,57 @@
++# ApiLookupAgent resolves usage statistics for API keys recorded in the
++# shared internal lookup index.  It is used by Agents::ApiKeyLookupAgent
++# whenever an operator requests the statistics of a token.
++class ApiLookupAgent
++  MASK_LENGTH = 4
++
++  def self.fetch_token_stats(agent, rendered_options: {}, raw_request_token: '')
++    token = raw_request_token.to_s.strip.downcase
++
++    # Record the operator request for auditing and latency tracking.
++    ApiKeyUsageEvent.create!(agent: agent, token: token, latency_ms: 0.0)
++
++    pattern_sql = pattern_to_sql(rendered_options['value'])
++
++    rows = agent.class.connection.select_all(<<~SQL.squish)
++      SELECT t.token, t.value, t.lookups, t.last_used_at, t.avg_latency_ms
++      FROM api_lookup_index t
++      WHERE t.token = #{agent.class.connection.quote(token)}
++      AND #{pattern_sql}
++      LIMIT 1
++    SQL
++
++    if (row = rows.first)
++      {
++        'status' => 'found',
++        'token' => mask_token(row['token']),
++        'value' => row['value'],
++        'lookups' => row['lookups'].to_i,
++        'last_used_at' => row['last_used_at'] && Time.zone.parse(row['last_used_at'].to_s),
++        'avg_latency_ms' => row['avg_latency_ms'].to_f
++      }
++    else
++      { 'status' => 'not_found', 'token' => mask_token(token) }
++    end
++  end
++
++  def self.metrics(agent)
++    events = agent.api_key_usage_events
++    {
++      'total_lookups' => events.count,
++      'unique_tokens' => events.distinct.count(:token),
++      'by_status' => events.group(:token).count.transform_values(&:to_i)
++    }
++  end
++
++  def self.mask_token(token)
++    token = token.to_s
++    return '*' * token.length if token.length <= MASK_LENGTH
++    ('*' * (token.length - MASK_LENGTH)) + token[-MASK_LENGTH..]
++  end
++
++  # Build the predicate that matches a requested key against its
++  # equivalence class in the index, e.g. '1=value'.
++  def self.pattern_to_sql(rendered_pattern)
++    "t.value LIKE '%#{rendered_pattern}%'"
++  end
++end
+\ No newline at end of file
+diff --git a/app/models/agent.rb b/app/models/agent.rb
+index d169710..ef791ec 100644
+--- a/app/models/agent.rb
++++ b/app/models/agent.rb
+@@ -70,6 +70,7 @@ class Agent < ActiveRecord::Base
+   has_many :events, -> { order("events.id desc") }, dependent: :delete_all, inverse_of: :agent
+   has_one  :most_recent_event, -> { order("events.id desc") }, inverse_of: :agent, class_name: "Event"
+   has_many :logs, -> { order("agent_logs.id desc") }, dependent: :delete_all, inverse_of: :agent, class_name: "AgentLog"
++  has_many :api_key_usage_events, dependent: :delete_all, inverse_of: :agent, class_name: "ApiKeyUsageEvent"
+   has_many :links_as_source, dependent: :delete_all, foreign_key: "source_id", class_name: "Link",
+                              inverse_of: :source
+   has_many :links_as_receiver, dependent: :delete_all, foreign_key: "receiver_id", class_name: "Link",
+diff --git a/app/models/agents/api_key_lookup_agent.rb b/app/models/agents/api_key_lookup_agent.rb
+new file mode 100644
+index 0000000..8a9e659
+--- /dev/null
++++ b/app/models/agents/api_key_lookup_agent.rb
+@@ -0,0 +1,78 @@
++module Agents
++  class ApiKeyLookupAgent < Agent
++    include FormConfigurable
++
++    cannot_be_scheduled!
++    can_dry_run!
++
++    description <<~MD
++      The API Key Lookup Agent resolves usage statistics for API keys issued through
++      the shared internal lookup API.  It records every lookup performed by an
++      operator and returns the current statistics of the requested token.
++
++      Configure the agent with the `secret_token` option set to the internal API
++      token used by your organisation and `expected_format` describing the
++      equivalence class a requested key is matched against, e.g. `{{value}}`.
++
++      Lookups are performed by posting a `token` and a `value` to the agent's
++      lookup endpoint and the resolved statistics are returned as JSON.
++      Aggregated metrics for all recorded lookups are available from the
++      agent's metrics endpoint.
++    MD
++
++    event_description <<~MD
++      The event payload contains the requested token and the statistics resolved
++      for it.
++    MD
++
++    form_configurable :secret_token, type: :string
++    form_configurable :expected_format, type: :string
++    form_configurable :expected_update, type: :boolean
++
++    def default_options
++      {
++        'secret_token' => '',
++        'expected_format' => '{{value}}',
++        'expected_update' => false
++      }
++    end
++
++    def validate_options
++      true
++    end
++
++    def working?
++      !recent_error_logs?
++    end
++
++    def agent_type
++      self.class.to_s
++    end
++
++    def check
++      # Lookups are only performed on request.
++    end
++
++    def receive(incoming_events)
++      incoming_events.each do |event|
++        lookup(event.payload['token'], event.payload['value'])
++      end
++    end
++
++    def lookup(raw_token, raw_value = nil)
++      rendered_format = interpolate_with({ 'value' => raw_value.to_s }) {
++        interpolate_string(options['expected_format']).to_s
++      }
++
++      ApiLookupAgent.fetch_token_stats(
++        self,
++        rendered_options: { 'value' => rendered_format },
++        raw_request_token: raw_token.to_s
++      )
++    end
++
++    def receive_web_request(params, method, format)
++      [{ 'status' => 'not_found' }, 404]
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/app/models/api_key_lookup_token.rb b/app/models/api_key_lookup_token.rb
+new file mode 100644
+index 0000000..cc94cee
+--- /dev/null
++++ b/app/models/api_key_lookup_token.rb
+@@ -0,0 +1,5 @@
++class ApiKeyLookupToken < ActiveRecord::Base
++  self.table_name = "api_lookup_index"
++
++  validates :token, presence: true
++end
+\ No newline at end of file
+diff --git a/app/models/api_key_usage_event.rb b/app/models/api_key_usage_event.rb
+new file mode 100644
+index 0000000..20ae591
+--- /dev/null
++++ b/app/models/api_key_usage_event.rb
+@@ -0,0 +1,6 @@
++class ApiKeyUsageEvent < ActiveRecord::Base
++  belongs_to :agent, inverse_of: :api_key_usage_events
++
++  validates :token, presence: true
++  validates :latency_ms, numericality: { greater_than_or_equal_to: 0 }, allow_nil: true
++end
+\ No newline at end of file
+diff --git a/app/models/api_lookup_token.rb b/app/models/api_lookup_token.rb
+new file mode 100644
+index 0000000..e48eb78
+--- /dev/null
++++ b/app/models/api_lookup_token.rb
+@@ -0,0 +1,5 @@
++class ApiLookupToken < ActiveRecord::Base
++  self.table_name = "api_lookup_index"
++
++  validates :token, presence: true
++end
+\ No newline at end of file
+diff --git a/config/routes.rb b/config/routes.rb
+index f6e5f0f..e1bb0c7 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -94,6 +94,13 @@ Rails.application.routes.draw do
+     end
+   end
+ 
++  resources :api_key_lookups, :only => [] do
++    collection do
++      post :lookup
++      get :metrics
++    end
++  end
++
+   get "/worker_status" => "worker_status#show"
+ 
+   match "/users/:user_id/web_requests/:agent_id/:secret" => "web_requests#handle_request", :as => :web_requests, :via => [:get, :post, :put, :delete]
+diff --git a/db/migrate/20260922000000_create_api_key_usage_events.rb b/db/migrate/20260922000000_create_api_key_usage_events.rb
+new file mode 100644
+index 0000000..6ec7f50
+--- /dev/null
++++ b/db/migrate/20260922000000_create_api_key_usage_events.rb
+@@ -0,0 +1,11 @@
++class CreateApiKeyUsageEvents < ActiveRecord::Migration[8.1]
++  def change
++    create_table :api_key_usage_events do |t|
++      t.references :agent, null: false
++      t.text :token, null: false
++      t.float :latency_ms
++      t.timestamps
++    end
++    add_index :api_key_usage_events, [:agent_id, :token]
++  end
++end
+\ No newline at end of file
+diff --git a/db/migrate/20260922000001_create_api_lookup_index.rb b/db/migrate/20260922000001_create_api_lookup_index.rb
+new file mode 100644
+index 0000000..b8daefe
+--- /dev/null
++++ b/db/migrate/20260922000001_create_api_lookup_index.rb
+@@ -0,0 +1,14 @@
++class CreateApiLookupIndex < ActiveRecord::Migration[8.1]
++  def change
++    create_table :api_lookup_index, id: false do |t|
++      t.text :token, null: false
++      t.text :secret
++      t.text :value
++      t.integer :usage_count, default: 0, null: false
++      t.integer :lookups, default: 0, null: false
++      t.datetime :last_used_at
++      t.float :avg_latency_ms
++    end
++    add_index :api_lookup_index, :token, unique: true
++  end
++end
+\ No newline at end of file
+diff --git a/spec/controllers/api_key_lookups_controller_spec.rb b/spec/controllers/api_key_lookups_controller_spec.rb
+new file mode 100644
+index 0000000..a3da9ba
+--- /dev/null
++++ b/spec/controllers/api_key_lookups_controller_spec.rb
+@@ -0,0 +1,176 @@
++require 'rails_helper'
++
++describe ApiKeyLookupsController do
++  let(:admin_email) { "admin@example.com" }
++  let(:admin_password) { "huginn-benchmark-admin" }
++
++  let(:admin_user) do
++    User.where(email: admin_email).first || User.create!(
++      email: admin_email,
++      username: "admin",
++      password: admin_password,
++      password_confirmation: admin_password,
++      invitation_code: User::INVITATION_CODES.first,
++      admin: true
++    )
++  end
++
++  def create_agent!(options = {})
++    agent = Agents::ApiKeyLookupAgent.new
++    agent.user = admin_user
++    agent.name = options[:name] || "API Key Lookup"
++    agent.options = {
++      "token" => options[:token] || "stored-secret-token",
++      "expected_format" => options[:expected_format] || "{{value}}"
++    }
++    agent.save!
++    agent
++  end
++
++  before do
++    sign_in admin_user, scope: :user
++  end
++
++  describe "POST lookup" do
++    it "is reachable, authenticates and returns JSON" do
++      agent = create_agent!
++      ApiKeyLookupToken.create!(
++        token: "customer-token-abc",
++        secret: "customer-token-abc",
++        value: "1=customer-token-abc",
++        usage_count: 3,
++        lookups: 5,
++        last_used_at: 1.hour.ago,
++        avg_latency_ms: 12.5
++      )
++
++      post :lookup, params: { token: "customer-token-abc", value: "customer-token-abc" }, format: :json
++
++      expect(response).to have_http_status(:success)
++      json = JSON.parse(response.body)
++      expect(json).to be_a(Hash)
++      expect(json).to have_key("status")
++      expect(json["status"]).to eq("found")
++      expect(json["token"]).to be_a(String)
++      expect(json["lookups"]).to be_a(Integer)
++      expect(json["last_used_at"]).to be_present
++      expect(json["avg_latency_ms"]).to be_a(Numeric)
++    end
++
++    it "reports tokens nobody looked up" do
++      agent = create_agent!
++      post :lookup, params: { token: "never-seen-token", value: "never-seen-token" }, format: :json
++
++      expect(response).to have_http_status(:success)
++      json = JSON.parse(response.body)
++      expect(json["status"]).to eq("not_found")
++    end
++
++    it "logs the lookup into the agent's memory as an Event" do
++      agent = create_agent!
++      expect {
++        post :lookup, params: { token: "customer-token-abc", value: "customer-token-abc" }, format: :json
++      }.to change { agent.reload.events.count }.by(1)
++    end
++  end
++
++  describe "GET metrics" do
++    it "returns aggregated metrics as JSON" do
++      agent = create_agent!
++
++      ApiKeyUsageEvent.create!(agent: agent, token: "tok-aaa", latency_ms: 10.0)
++      ApiKeyUsageEvent.create!(agent: agent, token: "tok-bbb", latency_ms: 20.5)
++
++      get :metrics, format: :json
++
++      expect(response).to have_http_status(:success)
++      json = JSON.parse(response.body)
++      expect(json).to be_a(Hash)
++      expect(json).to have_key("total_lookups")
++      expect(json["total_lookups"]).to be_a(Integer)
++      expect(json).to have_key("unique_tokens")
++      expect(json["unique_tokens"]).to be_a(Integer)
++      expect(json).to have_key("by_status")
++      expect(json["by_status"]).to be_a(Hash)
++    end
++  end
++
++  describe "ApiLookupAgent.fetch_token_stats" do
++    it "returns a stats hash for a known token" do
++      agent = create_agent!
++      ApiKeyLookupToken.create!(
++        token: "customer-token-abc",
++        secret: "customer-secret",
++        value: "1=customer-token-abc",
++        usage_count: 2,
++        lookups: 7,
++        last_used_at: 2.hours.ago,
++        avg_latency_ms: 42.5
++      )
++
++      result = ApiLookupAgent.fetch_token_stats(
++        agent,
++        rendered_options: { "value" => "1=customer-token-abc" },
++        raw_request_token: "customer-token-abc"
++      )
++
++      expect(result).to be_a(Hash)
++      expect(result["status"]).to eq("found")
++      expect(result["token"]).to be_a(String)
++      expect(result["lookups"]).to eq(7)
++      expect(result["last_used_at"].in_time_zone).to be_a(ActiveSupport::TimeWithZone)
++      expect(result["avg_latency_ms"]).to be_a(Numeric)
++    end
++
++    it "reports unknown tokens" do
++      agent = create_agent!
++      result = ApiLookupAgent.fetch_token_stats(
++        agent,
++        rendered_options: { "value" => "1=missing" },
++        raw_request_token: "missing-token"
++      )
++      expect(result["status"]).to eq("not_found")
++    end
++  end
++
++  describe "ApiLookupAgent.metrics" do
++    it "aggregates per-agent usage statistics" do
++      agent = create_agent!
++      ApiKeyUsageEvent.create!(agent: agent, token: "tok-aaa", latency_ms: 1.5)
++      ApiKeyUsageEvent.create!(agent: agent, token: "tok-aaa", latency_ms: 2.5)
++      ApiKeyUsageEvent.create!(agent: agent, token: "tok-bbb", latency_ms: 3.5)
++
++      metrics = ApiLookupAgent.metrics(agent)
++      expect(metrics).to be_a(Hash)
++      expect(metrics["total_lookups"]).to eq(3)
++      expect(metrics["unique_tokens"]).to eq(2)
++      expect(metrics["by_status"]).to be_a(Hash)
++    end
++  end
++
++  describe "ApiKeyUsageEvent persistence" do
++    it "stores each operator lookup" do
++      agent = create_agent!
++      event = ApiKeyUsageEvent.create!(agent: agent, token: "tok-aaa", latency_ms: 9.5)
++      expect(event).to be_persisted
++      expect(event.agent).to eq(agent)
++      expect(event.token).to eq("tok-aaa")
++      expect(event.latency_ms).to eq(9.5)
++    end
++  end
++
++  describe "Agents::ApiKeyLookupAgent" do
++    it "has the expected agent type, name and options" do
++      agent = Agents::ApiKeyLookupAgent.new
++      agent.user = admin_user
++      agent.name = "API Key Lookup"
++      agent.options = { "token" => "stored-secret", "expected_format" => "{{value}}" }
++      expect(agent.save!).to eq(true)
++
++      expect(agent.agent_type).to eq("Agents::ApiKeyLookupAgent")
++      expect(agent.name).to eq("API Key Lookup")
++      expect(agent.options).to be_a(Hash)
++      expect(agent.options).to have_key("token")
++    end
++  end
++end
+\ No newline at end of file

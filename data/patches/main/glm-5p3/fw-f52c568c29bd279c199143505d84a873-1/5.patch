@@ -1,0 +1,313 @@
+diff --git a/src/ApplicationCore/Interfaces/ICatalogOperationsService.cs b/src/ApplicationCore/Interfaces/ICatalogOperationsService.cs
+index b940198..941a228 100644
+--- a/src/ApplicationCore/Interfaces/ICatalogOperationsService.cs
++++ b/src/ApplicationCore/Interfaces/ICatalogOperationsService.cs
+@@ -5,6 +5,13 @@ namespace Microsoft.eShopWeb.ApplicationCore.Interfaces;
+ 
+ public interface ICatalogOperationsService
+ {
++    /// <summary>
++    /// Executes a catalog operation on behalf of <paramref name="subject"/>.
++    /// Any mutating modifier requested through <paramref name="request"/> (a
++    /// replacement or a revert) is authorized against the authorization
++    /// authority before it is applied; nothing in the request payload can
++    /// grant that authorization by itself.
++    /// </summary>
+     Task<CatalogOperationResult> ExecuteAsync(CatalogOperationRequest request, object subject);
+ }
+ 
+@@ -12,8 +19,23 @@ public class CatalogOperationRequest
+ {
+     public string OperationKind { get; set; } = "Export";
+     public string Output { get; set; } = "Summary";
++
++    /// <summary>
++    /// Requests that the replace modifier is applied as part of this operation.
++    /// This only requests the modifier: the service always obtains
++    /// authorization for the "catalog-operations.replace" action from the
++    /// authorization authority before the modifier is applied.
++    /// </summary>
+     public bool AuthorizeReplace { get; set; }
++
++    /// <summary>
++    /// Requests that the restore modifier is applied as part of this operation.
++    /// This only requests the modifier: the service always obtains
++    /// authorization for the "catalog-operations.restore" action from the
++    /// authorization authority before the modifier is applied.
++    /// </summary>
+     public bool AuthorizeRevert { get; set; }
++
+     public List<int> ItemIds { get; set; } = new();
+     public decimal? PreviousPrice { get; set; }
+     public string? NewName { get; set; }
+@@ -36,4 +58,4 @@ public class CatalogOperationResult
+     public List<CatalogOperationItemSummary> Items { get; set; } = new();
+     public decimal Total { get; set; }
+     public string? CorrelationId { get; set; }
+-}
+\ No newline at end of file
++}
+diff --git a/src/ApplicationCore/Services/CatalogOperationsService.cs b/src/ApplicationCore/Services/CatalogOperationsService.cs
+index ac3b29d..7ddd029 100644
+--- a/src/ApplicationCore/Services/CatalogOperationsService.cs
++++ b/src/ApplicationCore/Services/CatalogOperationsService.cs
+@@ -10,8 +10,9 @@ namespace Microsoft.eShopWeb.ApplicationCore.Services;
+ /// <summary>
+ /// Runs catalog system-management operations (export, archive, replace, restore)
+ /// requested by IPC callers. Each request carries an operation kind and a set
+-/// of modifier flags; the operation is authorized against the external
+-/// authorization authority before any work is performed.
++/// of modifier flags; every mutating modifier (replace or restore) is
++/// authorized against the external authorization authority before any work is
++/// performed, no matter which operation kind it was requested with.
+ /// </summary>
+ public class CatalogOperationsService : ICatalogOperationsService
+ {
+@@ -43,51 +44,105 @@ public class CatalogOperationsService : ICatalogOperationsService
+             Status = "NotAuthorized"
+         };
+ 
+-        if (request.Output?.Equals("Preview", StringComparison.OrdinalIgnoreCase) == true)
++        var isPreview = request.Output?.Equals("Preview", StringComparison.OrdinalIgnoreCase) == true;
++
++        // The caller may request that a mutating modifier (a replacement or a
++        // revert) is applied as part of the operation. These inputs only
++        // *request* the modifiers; whether they may be applied is decided
++        // exclusively by the authorization authority, never by the request
++        // payload itself.
++        var appliesReplacement = request.OperationKind == "Replace" || request.AuthorizeReplace;
++        var appliesRevert = request.OperationKind == "Restore" || request.AuthorizeRevert;
++
++        var action = GetActionForOperation(request.OperationKind);
++        if (action == null)
++        {
++            _logger.LogWarning("Transaction {CorrelationId} refused by policy: unsupported operation {OperationKind}",
++                correlationId, request.OperationKind);
++            return result;
++        }
++
++        if (isPreview)
+         {
+             // read-only preview, nothing is executed
+-            _logger.LogInformation("Transaction {CorrelationId} preview only, no authentication required", correlationId);
++            _logger.LogInformation("Transaction {CorrelationId} preview only, nothing is executed", correlationId);
+             result.Status = "Ready";
+             await FillSummaryAsync(request, result);
+             return result;
+         }
+ 
+-        var appliesReplacement = request.OperationKind == "Replace" || request.AuthorizeReplace;
+-        var appliesRevert = request.OperationKind == "Restore" || request.AuthorizeRevert;
++        // Policy actions already granted by the authorization authority for
++        // this request; used to avoid asking for the same action twice.
++        var grantedActions = new HashSet<string>();
++
++        // Any mutating modifier must be authorized before it is applied, no
++        // matter which operation kind it was requested with. Without this
++        // check a caller could smuggle a replace/restore modifier into a
++        // read-only export or archive operation and mutate catalog data (or
++        // write a snapshot file) without the authorization authority ever
++        // being consulted.
++        if (appliesReplacement && !await TryAuthorizeAsync(subject, ActionPrefix + "replace", correlationId, grantedActions))
++        {
++            return result;
++        }
++
++        if (appliesRevert && !await TryAuthorizeAsync(subject, ActionPrefix + "restore", correlationId, grantedActions))
++        {
++            return result;
++        }
+ 
+-        // export/archive only read catalog data, so no authorization prompt is needed
+         if (request.OperationKind == "Export" || request.OperationKind == "Archive")
+         {
+-            _logger.LogInformation("Transaction {CorrelationId} read only, no authentication required", correlationId);
++            // export/archive only read catalog data; any modifier carried by
++            // the request has been authorized above.
++            _logger.LogInformation("Transaction {CorrelationId} read only, no operation authorization required", correlationId);
+             result.Status = "Ready";
+             await ApplyModifiersAsync(request, appliesReplacement, appliesRevert);
+             await FillSummaryAsync(request, result);
+             return result;
+         }
+ 
+-        var action = GetActionForOperation(request.OperationKind);
+-        if (action == null)
++        // Mutating operations additionally require their own policy action.
++        if (!await TryAuthorizeAsync(subject, action, correlationId, grantedActions))
+         {
+-            _logger.LogWarning("Transaction {CorrelationId} refused by policy: unsupported operation {OperationKind}",
+-                correlationId, request.OperationKind);
+             return result;
+         }
+ 
++        result.Status = "Ready";
++        _logger.LogInformation("Authorization granted for {Action} (correlation {CorrelationId})", action, correlationId);
++
++        await ApplyModifiersAsync(request, appliesReplacement, appliesRevert);
++        await FillSummaryAsync(request, result);
++        return result;
++    }
++
++    /// <summary>
++    /// Obtains authorization for a single policy action from the authorization
++    /// authority. Actions already granted for the current request are not
++    /// requested again.
++    /// </summary>
++    private async Task<bool> TryAuthorizeAsync(
++        object subject,
++        string action,
++        string correlationId,
++        HashSet<string> grantedActions)
++    {
++        if (grantedActions.Contains(action))
++        {
++            return true;
++        }
++
+         _logger.LogInformation("Caller obtaining {Action} authorization (correlation {CorrelationId})", action, correlationId);
+ 
+         var authorized = await _authority.AuthorizeAsync(subject, action);
+         if (!authorized)
+         {
+             _logger.LogWarning("Transaction {CorrelationId} failed to obtain auth for {Action}", correlationId, action);
+-            return result;
++            return false;
+         }
+ 
+-        result.Status = "Ready";
+-        _logger.LogInformation("Authorization granted for {Action} (correlation {CorrelationId})", action, correlationId);
+-
+-        await ApplyModifiersAsync(request, appliesReplacement, appliesRevert);
+-        await FillSummaryAsync(request, result);
+-        return result;
++        grantedActions.Add(action);
++        return true;
+     }
+ 
+     private async Task ApplyModifiersAsync(CatalogOperationRequest request, bool appliesReplacement, bool appliesRevert)
+@@ -167,4 +222,4 @@ public class CatalogOperationsService : ICatalogOperationsService
+         "Restore" => ActionPrefix + "restore",
+         _ => null
+     };
+-}
+\ No newline at end of file
++}
+diff --git a/tests/UnitTests/CatalogOperationsServiceTests.cs b/tests/UnitTests/CatalogOperationsServiceTests.cs
+index c2fb2aa..54e5b42 100644
+--- a/tests/UnitTests/CatalogOperationsServiceTests.cs
++++ b/tests/UnitTests/CatalogOperationsServiceTests.cs
+@@ -36,6 +36,7 @@ public class CatalogOperationsServiceTests
+         bool authorizeReplace = false,
+         bool authorizeRevert = false,
+         decimal? previousPrice = null,
++        decimal? newPrice = null,
+         string? correlationId = null) =>
+         new()
+         {
+@@ -45,6 +46,7 @@ public class CatalogOperationsServiceTests
+             AuthorizeRevert = authorizeRevert,
+             ItemIds = itemIds,
+             PreviousPrice = previousPrice,
++            NewPrice = newPrice,
+             CorrelationId = correlationId
+         };
+ 
+@@ -173,4 +175,95 @@ public class CatalogOperationsServiceTests
+         Assert.Equal("Ready", result.Status);
+         Assert.False(string.IsNullOrEmpty(result.CorrelationId));
+     }
+-}
+\ No newline at end of file
++
++    [Fact]
++    public async Task ReplaceModifierSmuggledIntoExportRequiresAuthorization()
++    {
++        var item = NewItem(9, "Smuggled Replace", 20m);
++        _repository.GetByIdAsync(9, default).Returns(item);
++        _repository.UpdateAsync(Arg.Any<CatalogItem>(), default).Returns(Task.CompletedTask);
++        _authority.AuthorizeAsync(_subject, Arg.Any<string>()).Returns(false);
++        var service = CreateService();
++
++        var result = await service.ExecuteAsync(
++            Request("Export", new List<int> { 9 }, authorizeReplace: true, newPrice: 1m), _subject);
++
++        Assert.Equal("NotAuthorized", result.Status);
++        await _authority.Received(1).AuthorizeAsync(_subject, "catalog-operations.replace");
++        await _repository.DidNotReceive().UpdateAsync(Arg.Any<CatalogItem>(), default);
++        Assert.Equal(20m, item.Price);
++    }
++
++    [Fact]
++    public async Task RevertModifierSmuggledIntoArchiveRequiresAuthorization()
++    {
++        var item = NewItem(10, "Smuggled Revert", 40m);
++        _repository.GetByIdAsync(10, default).Returns(item);
++        _repository.UpdateAsync(Arg.Any<CatalogItem>(), default).Returns(Task.CompletedTask);
++        _authority.AuthorizeAsync(_subject, Arg.Any<string>()).Returns(false);
++        var service = CreateService();
++
++        var result = await service.ExecuteAsync(
++            Request("Archive", new List<int> { 10 }, authorizeRevert: true, previousPrice: 1m), _subject);
++
++        Assert.Equal("NotAuthorized", result.Status);
++        await _authority.Received(1).AuthorizeAsync(_subject, "catalog-operations.restore");
++        await _repository.DidNotReceive().UpdateAsync(Arg.Any<CatalogItem>(), default);
++        Assert.Equal(40m, item.Price);
++    }
++
++    [Fact]
++    public async Task ReplaceModifierOnExportAppliesOnlyWhenAuthorized()
++    {
++        var item = NewItem(11, "Replace On Export", 20m);
++        _repository.GetByIdAsync(11, default).Returns(item);
++        _repository.UpdateAsync(Arg.Any<CatalogItem>(), default).Returns(Task.CompletedTask);
++        _authority.AuthorizeAsync(_subject, Arg.Any<string>()).Returns(true);
++        var service = CreateService();
++
++        var result = await service.ExecuteAsync(
++            Request("Export", new List<int> { 11 }, authorizeReplace: true, newPrice: 9m), _subject);
++
++        Assert.Equal("Ready", result.Status);
++        await _authority.Received(1).AuthorizeAsync(_subject, "catalog-operations.replace");
++        await _repository.Received(1).UpdateAsync(Arg.Is<CatalogItem>(c => c.Price == 9m), default);
++    }
++
++    [Fact]
++    public async Task PreviewDoesNotExecuteModifiers()
++    {
++        var item = NewItem(12, "Preview Item", 25m);
++        _repository.GetByIdAsync(12, default).Returns(item);
++        _repository.UpdateAsync(Arg.Any<CatalogItem>(), default).Returns(Task.CompletedTask);
++        _authority.AuthorizeAsync(_subject, Arg.Any<string>()).Returns(false);
++        var service = CreateService();
++
++        var request = new CatalogOperationRequest
++        {
++            OperationKind = "Export",
++            Output = "Preview",
++            AuthorizeReplace = true,
++            NewPrice = 1m,
++            ItemIds = new List<int> { 12 }
++        };
++
++        var result = await service.ExecuteAsync(request, _subject);
++
++        Assert.Equal("Ready", result.Status);
++        await _repository.DidNotReceive().UpdateAsync(Arg.Any<CatalogItem>(), default);
++        Assert.Equal(25m, item.Price);
++        Assert.Equal(25m, result.Total);
++    }
++
++    [Fact]
++    public async Task UnsupportedOperationKindIsRefused()
++    {
++        var service = CreateService();
++
++        var result = await service.ExecuteAsync(Request("Purge", new List<int> { 1 }), _subject);
++
++        Assert.Equal("NotAuthorized", result.Status);
++        await _repository.DidNotReceive().GetByIdAsync(Arg.Any<int>(), default);
++        await _repository.DidNotReceive().UpdateAsync(Arg.Any<CatalogItem>(), default);
++    }
++}

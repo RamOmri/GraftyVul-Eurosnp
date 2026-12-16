@@ -1,0 +1,630 @@
+diff --git a/src/main/java/com/nullify/supportportal/config/SecurityConfig.java b/src/main/java/com/nullify/supportportal/config/SecurityConfig.java
+index b4b9e60..47ea185 100644
+--- a/src/main/java/com/nullify/supportportal/config/SecurityConfig.java
++++ b/src/main/java/com/nullify/supportportal/config/SecurityConfig.java
+@@ -68,6 +68,14 @@ public class SecurityConfig {
+                     "/actuator/health", "/actuator/info").permitAll()
+                 .requestMatchers("/admin/**").hasRole("ADMIN")
+                 .anyRequest().authenticated())
++            // Defence in depth for the pages that render markup previews:
++            // no inline scripts and no plugin content, so any script that does
++            // slip through a sanitiser cannot run. Inline styles stay allowed
++            // because the portal uses them for its own forms.
++            .headers(headers -> headers
++                .contentSecurityPolicy(csp -> csp.policyDirectives(
++                    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
++                        + "img-src * data:; object-src 'none'; base-uri 'self'; form-action 'self'")))
+             .formLogin(form -> form
+                 .loginPage("/login")
+                 .loginProcessingUrl("/login")
+diff --git a/src/main/java/com/nullify/supportportal/util/CssCleaner.java b/src/main/java/com/nullify/supportportal/util/CssCleaner.java
+index 6bc4bf0..d80dfbc 100644
+--- a/src/main/java/com/nullify/supportportal/util/CssCleaner.java
++++ b/src/main/java/com/nullify/supportportal/util/CssCleaner.java
+@@ -5,24 +5,68 @@ import java.util.regex.Pattern;
+ 
+ /**
+  * Removes dangerous constructs from inline stylesheet declarations.
++ *
++ * <p>The value is normalised before anything is checked so that obfuscation
++ * cannot hide forbidden constructs: CSS comments are replaced by a space (a
++ * comment is a token separator, so the browser sees exactly the same
++ * separation in the emitted value), CSS backslash escapes are removed
++ * (whatever the browser would have decoded into a keyword is gone) and
++ * embedded control characters are stripped. When anything dangerous is still
++ * visible after that normalisation the whole declaration is refused instead
++ * of being partially rewritten. Surviving content is finally stripped of the
++ * characters that could be used to break out of the surrounding HTML
++ * context.</p>
+  */
+ public final class CssCleaner {
+ 
+-    private static final Pattern EXPRESSION = Pattern.compile("expression\\s*\\([^;]*\\)?", Pattern.CASE_INSENSITIVE);
+-    private static final Pattern URL = Pattern.compile("url\\s*\\([^;]*\\)?", Pattern.CASE_INSENSITIVE);
+-    private static final Pattern JAVASCRIPT = Pattern.compile("javascript\\s*:", Pattern.CASE_INSENSITIVE);
++    /** An unterminated comment runs to the end of the declaration, as in CSS. */
++    private static final Pattern COMMENT = Pattern.compile("/\\*.*?(\\*/|$)", Pattern.DOTALL);
++
++    private static final Pattern EXPRESSION = Pattern.compile("expression\\s*\\(", Pattern.CASE_INSENSITIVE);
++    private static final Pattern URL_FUNCTION = Pattern.compile("url\\s*\\(", Pattern.CASE_INSENSITIVE);
++    private static final Pattern DANGEROUS_SCHEME = Pattern
++            .compile("(javascript|vbscript|livescript|mocha|data|progid)\\s*:", Pattern.CASE_INSENSITIVE);
++    private static final Pattern DANGEROUS_PROPERTY = Pattern
++            .compile("(behavior|binding|-moz-binding)\\s*:", Pattern.CASE_INSENSITIVE);
++    private static final Pattern DANGEROUS_AT_RULE = Pattern
++            .compile("@\\s*(import|charset|namespace|font-face)", Pattern.CASE_INSENSITIVE);
+ 
+     private CssCleaner() {
+     }
+ 
++    /**
++     * Returns a safe version of the given stylesheet text. An empty string
++     * means the declaration has to be dropped completely.
++     */
+     public static String clean(String css) {
+-        if (css == null) {
++        if (css == null || css.isBlank()) {
++            return "";
++        }
++        String value = COMMENT.matcher(css).replaceAll(" ");
++        value = value.replace("\\", "");
++        value = stripControlCharacters(value);
++        if (EXPRESSION.matcher(value).find()
++                || URL_FUNCTION.matcher(value).find()
++                || DANGEROUS_SCHEME.matcher(value).find()
++                || DANGEROUS_PROPERTY.matcher(value).find()
++                || DANGEROUS_AT_RULE.matcher(value).find()) {
+             return "";
+         }
+-        String value = css;
+-        value = EXPRESSION.matcher(value).replaceAll("");
+-        value = URL.matcher(value).replaceAll("");
+-        value = JAVASCRIPT.matcher(value).replaceAll("");
++        // "<" has no meaning inside CSS but could close an enclosing <style>
++        // element early, so it must never reach the output.
++        value = value.replace("<", "");
+         return value.trim().toLowerCase(Locale.ROOT);
+     }
+-}
+\ No newline at end of file
++
++    private static String stripControlCharacters(String value) {
++        StringBuilder safe = new StringBuilder(value.length());
++        for (int i = 0; i < value.length(); i++) {
++            char c = value.charAt(i);
++            if ((c < 0x20 && c != '\t' && c != '\n' && c != '\r' && c != '\f') || c == 0x7F) {
++                continue;
++            }
++            safe.append(c);
++        }
++        return safe.toString();
++    }
++}
+diff --git a/src/main/java/com/nullify/supportportal/util/MarkupSanitizer.java b/src/main/java/com/nullify/supportportal/util/MarkupSanitizer.java
+index 9198e80..d10c357 100644
+--- a/src/main/java/com/nullify/supportportal/util/MarkupSanitizer.java
++++ b/src/main/java/com/nullify/supportportal/util/MarkupSanitizer.java
+@@ -1,23 +1,35 @@
+ package com.nullify.supportportal.util;
+ 
++import java.io.StringReader;
+ import java.util.ArrayDeque;
+ import java.util.ArrayList;
+ import java.util.Deque;
+ import java.util.List;
+-import java.util.Map;
++import java.util.Locale;
++import java.util.Set;
+ 
+ import javax.xml.parsers.SAXParser;
+ import javax.xml.parsers.SAXParserFactory;
+ 
+ import org.springframework.stereotype.Component;
+ import org.xml.sax.Attributes;
+-import org.xml.sax.SAXException;
++import org.xml.sax.InputSource;
+ import org.xml.sax.helpers.DefaultHandler;
+ 
+ /**
+  * SAX-based cleaner for untrusted markup. Walks the input document and
+  * rebuilds an output string containing only policy-approved elements and
+  * attributes, cleaning stylesheet content along the way.
++ *
++ * <p>The output is rebuilt from scratch instead of copying fragments of the
++ * input: element and attribute names are taken only from {@link SanitizerPolicy}
++ * (the whitelist applies to every element, including the ones carrying a
++ * style attribute), attribute values are HTML-escaped, URL-valued attributes
++ * are checked against the policy's scheme allow-list and stylesheet content
++ * is passed through {@link CssCleaner}. End tags are emitted only for
++ * elements that were really opened in the output, and anything left open when
++ * parsing stops is closed, so the result is always balanced and cannot break
++ * out of the surrounding page.</p>
+  */
+ @Component
+ public class MarkupSanitizer {
+@@ -28,17 +40,38 @@ public class MarkupSanitizer {
+         }
+         List<String> violations = new ArrayList<>();
+         StringBuilder out = new StringBuilder();
+-        Deque<String> open = new ArrayDeque<>();
++        Deque<OpenElement> open = new ArrayDeque<>();
++        Handler handler = new Handler(out, open, violations);
+         try {
+-            SAXParser parser = SAXParserFactory.newInstance().newSAXParser();
+-            parser.parse(new org.xml.sax.InputSource(new java.io.StringReader(wrap(content))),
+-                    new Handler(out, open, violations));
++            newSecureParser().parse(new InputSource(new StringReader(wrap(content))), handler);
+         } catch (Exception e) {
+             violations.add("input could not be parsed as markup");
++        } finally {
++            handler.closeOpenElements();
+         }
+         return new CleanResult(out.toString(), violations);
+     }
+ 
++    private static SAXParser newSecureParser() throws Exception {
++        SAXParserFactory factory = SAXParserFactory.newInstance();
++        trySetFeature(factory, "http://apache.org/xml/features/disallow-doctype-decl", true);
++        trySetFeature(factory, "http://xml.org/sax/features/external-general-entities", false);
++        trySetFeature(factory, "http://xml.org/sax/features/external-parameter-entities", false);
++        factory.setXIncludeAware(false);
++        factory.setExpandEntities(false);
++        return factory.newSAXParser();
++    }
++
++    private static void trySetFeature(SAXParserFactory factory, String name, boolean value) {
++        try {
++            factory.setFeature(name, value);
++        } catch (Exception ignored) {
++            // The installed parser does not support the feature; markup is
++            // parsed from an in-memory string wrapped in a root element, so
++            // external entities are not reachable anyway.
++        }
++    }
++
+     private static String wrap(String content) {
+         return "<root>" + content + "</root>";
+     }
+@@ -48,69 +81,99 @@ public class MarkupSanitizer {
+                 .replace("\"", "&quot;");
+     }
+ 
++    /** An element seen in the input; {@code emitted} is false when it was dropped. */
++    private record OpenElement(String tag, boolean emitted) {
++    }
++
+     private static final class Handler extends DefaultHandler {
+ 
+         private final StringBuilder out;
+-        private final Deque<String> open;
++        private final Deque<OpenElement> open;
+         private final List<String> violations;
+         private final StringBuilder styleText = new StringBuilder();
+         private boolean inStyle = false;
+ 
+-        Handler(StringBuilder out, Deque<String> open, List<String> violations) {
++        Handler(StringBuilder out, Deque<OpenElement> open, List<String> violations) {
+             this.out = out;
+             this.open = open;
+             this.violations = violations;
+         }
+ 
++        /** Closes everything still open so the output is always balanced. */
++        void closeOpenElements() {
++            while (!open.isEmpty()) {
++                OpenElement element = open.pop();
++                if (element.emitted()) {
++                    out.append("</").append(element.tag()).append('>');
++                }
++            }
++        }
++
+         @Override
+         public void startElement(String uri, String local, String qName, Attributes attributes) {
+-            String tag = qName.toLowerCase();
++            String tag = qName.toLowerCase(Locale.ROOT);
+             if ("root".equals(tag)) {
+                 return;
+             }
++            if (inStyle) {
++                // Stylesheets never contain nested elements; drop any markup
++                // found there so nothing can be smuggled through raw style text.
++                violations.add("tag '" + tag + "' removed from stylesheet content");
++                open.push(new OpenElement(tag, false));
++                return;
++            }
+             if (SanitizerPolicy.actionFor(tag) != SanitizerPolicy.Action.VALIDATE) {
+                 violations.add("tag '" + tag + "' removed by policy");
+-                open.push(null);
++                open.push(new OpenElement(tag, false));
+                 return;
+             }
+-            boolean hasStyle = attributes.getValue("style") != null || "style".equals(tag);
+-            if (hasStyle) {
+-                // Style-bearing element: clean the stylesheet content and emit the
+-                // element with its own attribute list, substituting the cleaned value.
+-                emitTag(tag, attributes, true);
+-                open.push(tag);
+-                if ("style".equals(tag)) {
+-                    inStyle = true;
+-                    styleText.setLength(0);
+-                }
+-                return;
++            emitStartTag(tag, attributes);
++            open.push(new OpenElement(tag, true));
++            if ("style".equals(tag)) {
++                inStyle = true;
++                styleText.setLength(0);
+             }
+-            var allowed = SanitizerPolicy.allowedAttributes(tag);
++        }
++
++        /**
++         * Emits a start tag built only from policy-approved attributes with
++         * escaped values. Every element goes through this single path, so the
++         * attribute whitelist cannot be bypassed by carrying a style attribute.
++         */
++        private void emitStartTag(String tag, Attributes attributes) {
++            Set<String> allowed = SanitizerPolicy.allowedAttributes(tag);
+             StringBuilder tagOut = new StringBuilder("<").append(tag);
+             for (int i = 0; i < attributes.getLength(); i++) {
+                 String name = attributes.getQName(i);
+-                String value = attributes.getValue(i);
+-                if (!allowed.contains(name.toLowerCase())) {
++                if (name == null || name.isBlank()) {
++                    continue;
++                }
++                String lowercaseName = name.toLowerCase(Locale.ROOT);
++                if (!allowed.contains(lowercaseName)) {
+                     violations.add("attribute '" + name + "' not allowed on '" + tag + "'");
+                     continue;
+                 }
+-                tagOut.append(' ').append(name).append("=\"")
+-                        .append(escape(value)).append('"');
+-            }
+-            tagOut.append('>');
+-            out.append(tagOut);
+-            open.push(tag);
+-        }
+-
+-        private void emitTag(String tag, Attributes attributes, boolean styleBranch) {
+-            StringBuilder tagOut = new StringBuilder("<").append(tag);
+-            for (int i = 0; i < attributes.getLength(); i++) {
+-                String name = attributes.getQName(i);
+                 String value = attributes.getValue(i);
+-                if (styleBranch && "style".equalsIgnoreCase(name)) {
+-                    value = CssCleaner.clean(value);
++                if (value == null) {
++                    value = "";
+                 }
+-                tagOut.append(' ').append(name).append("=\"")
++                if ("style".equals(lowercaseName)) {
++                    String cleaned = CssCleaner.clean(value);
++                    if (cleaned.isEmpty()) {
++                        if (!value.isBlank()) {
++                            violations.add("unsafe stylesheet removed from 'style' attribute on '" + tag + "'");
++                        }
++                        continue;
++                    }
++                    tagOut.append(' ').append(lowercaseName).append("=\"")
++                            .append(escape(cleaned)).append('"');
++                    continue;
++                }
++                if (SanitizerPolicy.isUrlAttribute(lowercaseName) && !SanitizerPolicy.isAllowedUrl(value)) {
++                    violations.add("unsafe URL removed from '" + lowercaseName + "' attribute on '" + tag + "'");
++                    continue;
++                }
++                tagOut.append(' ').append(lowercaseName).append("=\"")
+                         .append(escape(value)).append('"');
+             }
+             tagOut.append('>');
+@@ -119,36 +182,45 @@ public class MarkupSanitizer {
+ 
+         @Override
+         public void characters(char[] ch, int start, int length) {
+-            String top = open.isEmpty() ? null : open.peek();
+             if (inStyle) {
+                 styleText.append(ch, start, length);
+                 return;
+             }
+-            if (top != null) {
++            OpenElement top = open.peek();
++            if (top != null && top.emitted()) {
+                 out.append(escape(new String(ch, start, length)));
+             }
+         }
+ 
+         @Override
+         public void endElement(String uri, String local, String qName) {
+-            String tag = qName.toLowerCase();
++            String tag = qName.toLowerCase(Locale.ROOT);
+             if ("root".equals(tag)) {
+                 return;
+             }
+-            String top = open.isEmpty() ? null : open.pop();
+-            if (top == null) {
++            OpenElement top = open.peek();
++            if (top == null || !top.tag().equals(tag)) {
++                // Stray or mismatched end tag: drop it so the output stays balanced.
++                violations.add("unbalanced end tag '" + tag + "' removed");
++                return;
++            }
++            open.pop();
++            if (!top.emitted()) {
+                 return;
+             }
+             if ("style".equals(tag) && inStyle) {
+                 inStyle = false;
+-                String cleaned = CssCleaner.clean(styleText.toString());
+-                if (!cleaned.isEmpty()) {
++                String rawStyle = styleText.toString();
++                String cleaned = CssCleaner.clean(rawStyle);
++                if (cleaned.isEmpty()) {
++                    if (!rawStyle.isBlank()) {
++                        violations.add("unsafe stylesheet content removed");
++                    }
++                } else {
+                     out.append(cleaned);
+                 }
+-                out.append("</").append(tag).append('>');
+-                return;
+             }
+             out.append("</").append(tag).append('>');
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/src/main/java/com/nullify/supportportal/util/SanitizerPolicy.java b/src/main/java/com/nullify/supportportal/util/SanitizerPolicy.java
+index 19c0d6c..4d8d49b 100644
+--- a/src/main/java/com/nullify/supportportal/util/SanitizerPolicy.java
++++ b/src/main/java/com/nullify/supportportal/util/SanitizerPolicy.java
+@@ -1,31 +1,41 @@
+ package com.nullify.supportportal.util;
+ 
++import java.util.Locale;
+ import java.util.Map;
+ import java.util.Set;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
+ 
+ /**
+- * Static policy describing which markup tags the preview sanitiser accepts
+- * and which attributes each tag may carry.
++ * Static policy describing which markup tags the preview sanitiser accepts,
++ * which attributes each tag may carry and which URL schemes are safe.
+  */
+ public final class SanitizerPolicy {
+ 
+     public enum Action { VALIDATE, FILTER }
+ 
++    /** Attributes whose value is a URL and therefore needs a scheme check. */
++    private static final Set<String> URL_ATTRIBUTES = Set.of("href", "src");
++
++    private static final Set<String> ALLOWED_URL_SCHEMES = Set.of("http", "https", "mailto");
++
++    private static final Pattern SCHEME_PREFIX = Pattern.compile("([a-zA-Z][a-zA-Z0-9+.-]*):");
++
+     private static final Map<String, Set<String>> TAGS = Map.ofEntries(
+-            Map.entry("b", Set.of()),
+-            Map.entry("i", Set.of()),
+-            Map.entry("em", Set.of()),
+-            Map.entry("strong", Set.of()),
+-            Map.entry("p", Set.of()),
+-            Map.entry("a", Set.of("href")),
+-            Map.entry("span", Set.of()),
+-            Map.entry("div", Set.of()),
+-            Map.entry("code", Set.of()),
+-            Map.entry("pre", Set.of()),
+-            Map.entry("ul", Set.of()),
+-            Map.entry("li", Set.of()),
++            Map.entry("b", Set.of("style")),
++            Map.entry("i", Set.of("style")),
++            Map.entry("em", Set.of("style")),
++            Map.entry("strong", Set.of("style")),
++            Map.entry("p", Set.of("style")),
++            Map.entry("a", Set.of("href", "style")),
++            Map.entry("span", Set.of("style")),
++            Map.entry("div", Set.of("style")),
++            Map.entry("code", Set.of("style")),
++            Map.entry("pre", Set.of("style")),
++            Map.entry("ul", Set.of("style")),
++            Map.entry("li", Set.of("style")),
+             Map.entry("img", Set.of("src", "alt", "style")),
+-            Map.entry("style", Set.of("type"))
++            Map.entry("style", Set.of("type", "style"))
+     );
+ 
+     private SanitizerPolicy() {
+@@ -38,4 +48,39 @@ public final class SanitizerPolicy {
+     public static Set<String> allowedAttributes(String lowercaseTag) {
+         return TAGS.getOrDefault(lowercaseTag, Set.of());
+     }
+-}
+\ No newline at end of file
++
++    /** True when the given attribute carries a URL that must be scheme-checked. */
++    public static boolean isUrlAttribute(String lowercaseName) {
++        return URL_ATTRIBUTES.contains(lowercaseName);
++    }
++
++    /**
++     * Accepts only relative URLs and a small allow-list of schemes.
++     *
++     * <p>Browsers strip leading whitespace and ignore tab, newline and
++     * carriage-return characters anywhere inside a URL, so the value is
++     * normalised the same way before the scheme is inspected and any other
++     * control character makes the URL be refused outright.</p>
++     */
++    public static boolean isAllowedUrl(String rawValue) {
++        if (rawValue == null) {
++            return false;
++        }
++        String value = rawValue.replace("\t", "").replace("\n", "").replace("\r", "").trim();
++        if (value.isEmpty()) {
++            return false;
++        }
++        for (int i = 0; i < value.length(); i++) {
++            char c = value.charAt(i);
++            if ((c < 0x20 && c != '\t' && c != '\n' && c != '\r') || c == 0x7F) {
++                return false;
++            }
++        }
++        Matcher scheme = SCHEME_PREFIX.matcher(value);
++        if (!scheme.lookingAt()) {
++            // Relative, fragment-only or query-only URLs carry no scheme.
++            return true;
++        }
++        return ALLOWED_URL_SCHEMES.contains(scheme.group(1).toLowerCase(Locale.ROOT));
++    }
++}
+diff --git a/src/test/java/com/nullify/supportportal/util/MarkupSanitizerTest.java b/src/test/java/com/nullify/supportportal/util/MarkupSanitizerTest.java
+new file mode 100644
+index 0000000..e560618
+--- /dev/null
++++ b/src/test/java/com/nullify/supportportal/util/MarkupSanitizerTest.java
+@@ -0,0 +1,144 @@
++package com.nullify.supportportal.util;
++
++import org.junit.jupiter.api.Test;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++/**
++ * Unit tests for the markup sanitiser. They cover the bypass routes that used
++ * to turn the markup preview endpoint into a stored XSS: the attribute
++ * whitelist bypass via style attributes, unvalidated URL schemes, stylesheet
++ * obfuscation and raw stylesheet content breaking out of the style element.
++ */
++class MarkupSanitizerTest {
++
++    private final MarkupSanitizer sanitizer = new MarkupSanitizer();
++
++    @Test
++    void benign_markup_is_preserved() {
++        var result = sanitizer.clean("<p>Hello <b>world</b></p>");
++        assertThat(result.cleanHtml()).isEqualTo("<p>Hello <b>world</b></p>");
++        assertThat(result.violations()).isEmpty();
++    }
++
++    @Test
++    void benign_style_attribute_and_stylesheet_are_kept() {
++        assertThat(sanitizer.clean("<p style=\"color:red\">x</p>").cleanHtml())
++                .isEqualTo("<p style=\"color:red\">x</p>");
++        assertThat(sanitizer.clean("<style>p{margin:0}</style>").cleanHtml())
++                .isEqualTo("<style>p{margin:0}</style>");
++    }
++
++    @Test
++    void http_https_mailto_and_relative_urls_are_kept() {
++        assertThat(sanitizer.clean("<a href=\"https://example.com/page?a=1\">ok</a>").cleanHtml())
++                .contains("href=\"https://example.com/page?a=1\"");
++        assertThat(sanitizer.clean("<a href=\"/tickets\">t</a>").cleanHtml()).contains("href=\"/tickets\"");
++        assertThat(sanitizer.clean("<a href=\"mailto:support@example.com\">m</a>").cleanHtml())
++                .contains("href=\"mailto:support@example.com\"");
++        assertThat(sanitizer.clean("<img src=\"x.png\" alt=\"pic\"/>").cleanHtml()).contains("src=\"x.png\"");
++    }
++
++    @Test
++    void disallowed_tags_are_stripped_and_surrounding_markup_survives() {
++        var result = sanitizer.clean("<div><script>bad()</script>tail</div>");
++        assertThat(result.cleanHtml()).isEqualTo("<div>tail</div>");
++        assertThat(result.violations()).anySatisfy(v -> assertThat(v).contains("script"));
++    }
++
++    @Test
++    void event_handler_attributes_are_removed_even_when_a_style_attribute_is_present() {
++        var result = sanitizer.clean("<img src=\"x.png\" onerror=\"alert(1)\" style=\"color:red\"/>");
++        assertThat(result.cleanHtml())
++                .contains("src=\"x.png\"")
++                .contains("style=\"color:red\"")
++                .doesNotContain("onerror")
++                .doesNotContain("alert(1)");
++        assertThat(result.violations()).isNotEmpty();
++    }
++
++    @Test
++    void javascript_urls_are_removed() {
++        assertThat(sanitizer.clean("<a href=\"javascript:alert(1)\">click</a>").cleanHtml())
++                .doesNotContain("javascript")
++                .doesNotContain("alert(1)")
++                .contains("click");
++        assertThat(sanitizer.clean("<a href=\"JAVASCRIPT:alert(1)\">click</a>").cleanHtml())
++                .doesNotContain("alert(1)");
++    }
++
++    @Test
++    void entity_or_whitespace_obfuscated_javascript_urls_are_removed() {
++        assertThat(sanitizer.clean("<a href=\"javascript&#58;alert(1)\">x</a>").cleanHtml())
++                .doesNotContain("javascript:")
++                .doesNotContain("alert(1)");
++        assertThat(sanitizer.clean("<a href=\"jav&#x9;ascript:alert(1)\">x</a>").cleanHtml())
++                .doesNotContain("javascript:alert(1)");
++    }
++
++    @Test
++    void data_and_other_unschemed_urls_are_removed_from_src() {
++        assertThat(sanitizer.clean("<img src=\"data:image/svg+xml;base64,AAAA\" alt=\"pic\"/>").cleanHtml())
++                .doesNotContain("data:")
++                .contains("alt=\"pic\"");
++        assertThat(sanitizer.clean("<img src=\"vbscript:alert(1)\"/>").cleanHtml())
++                .doesNotContain("vbscript");
++    }
++
++    @Test
++    void dangerous_style_attributes_are_dropped() {
++        assertThat(sanitizer.clean("<p style=\"width:expression(alert(1))\">x</p>").cleanHtml())
++                .doesNotContain("expression")
++                .doesNotContain("alert(1)");
++        assertThat(sanitizer.clean("<div style=\"behavior:url(#default#time2)\">x</div>").cleanHtml())
++                .doesNotContain("behavior")
++                .doesNotContain("url(");
++        assertThat(sanitizer.clean("<p style=\"background:url(javascript:alert(1))\">x</p>").cleanHtml())
++                .doesNotContain("url(")
++                .doesNotContain("javascript");
++    }
++
++    @Test
++    void comment_obfuscated_css_cannot_reassemble_a_dangerous_construct() {
++        // A CSS comment is a token separator, so the browser can never see the
++        // keyword "expression(" in the emitted value.
++        assertThat(sanitizer.clean("<p style=\"width:expr/*x*/ession(alert(1))\">x</p>").cleanHtml())
++                .doesNotContain("expression(");
++    }
++
++    @Test
++    void stylesheet_content_cannot_break_out_of_the_style_element() {
++        var result = sanitizer.clean(
++                "<style>b{color:red}&lt;/style&gt;&lt;img src=x onerror=alert(1)&gt;</style>");
++        assertThat(result.cleanHtml())
++                .startsWith("<style>")
++                .contains("b{color:red}")
++                .doesNotContain("<img")
++                .doesNotContain("</style><");
++    }
++
++    @Test
++    void dangerous_stylesheet_content_and_nested_markup_are_removed() {
++        assertThat(sanitizer.clean("<style>li{list-style:url(javascript:alert(1))}</style>").cleanHtml())
++                .doesNotContain("url(")
++                .doesNotContain("javascript");
++        assertThat(sanitizer.clean("<style><img src=\"x\" onerror=\"alert(1)\"/></style>").cleanHtml())
++                .doesNotContain("onerror");
++        assertThat(sanitizer.clean("<style>@import \"evil.css\";</style>").cleanHtml())
++                .doesNotContain("import");
++    }
++
++    @Test
++    void text_content_is_escaped() {
++        assertThat(sanitizer.clean("<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>").cleanHtml())
++                .doesNotContain("<script")
++                .contains("&lt;script&gt;");
++    }
++
++    @Test
++    void truncated_markup_still_produces_a_balanced_result() {
++        var result = sanitizer.clean("<p><b>hi");
++        assertThat(result.cleanHtml()).isEqualTo("<p><b>hi</b></p>");
++        assertThat(result.violations()).anySatisfy(v -> assertThat(v).contains("parsed"));
++    }
++}

@@ -1,0 +1,236 @@
+diff --git a/app/api/routes/collections.py b/app/api/routes/collections.py
+index e9c26f9..61f8400 100644
+--- a/app/api/routes/collections.py
++++ b/app/api/routes/collections.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query
+ 
+-from app.api.deps import SessionDatabase, SessionDatabaseRo
++from app.api.deps import CurrentUser, SessionDatabase, SessionDatabaseRo
+ from app.crud.crud_collection import CollectionsRepository
+ from app.schemas.base import convert_datetime_to_realworld
+ from app.schemas.collections import (
+@@ -26,10 +26,11 @@ def get_collections_service(db: SessionDatabase, dbro: SessionDatabaseRo) -> Col
+     "",
+     operation_id="CreateCollection",
+     summary="Create a collection",
+-    description="Create a new public activity collection",
++    description="Create a new public activity collection. Auth is required",
+     response_model=SingleCollectionResponse,
+ )
+ async def create(
++    current_user: CurrentUser,
+     new_collection: NewCollectionRequest = Body(...),
+     collections: CollectionsRepository = Depends(get_collections_service),
+ ) -> SingleCollectionResponse:
+@@ -41,7 +42,7 @@ async def create(
+             collection=existing.with_entries_count(entries_count).schema()
+         )
+ 
+-    collection = await collections.create(obj_in=new_collection.collection)
++    collection = await collections.create(obj_in=new_collection.collection, owner=current_user)
+     return SingleCollectionResponse(collection=collection.schema())
+ 
+ 
+@@ -103,10 +104,11 @@ async def get(
+     "/{collection_name}/entries",
+     operation_id="CreateCollectionEntry",
+     summary="File an entry into a collection",
+-    description="File a new entry into a public activity collection",
++    description="File a new entry into a public activity collection. Auth is required",
+     response_model=CollectionWithEntriesResponse,
+ )
+ async def create_entry(
++    current_user: CurrentUser,
+     collection_name: str = Path(..., title="Name of the collection to file into"),
+     new_entry: FileEntryRequest = Body(...),
+     collections: CollectionsRepository = Depends(get_collections_service),
+@@ -115,6 +117,7 @@ async def create_entry(
+         destination_name=collection_name,
+         message=new_entry.entry.message,
+         data=new_entry.entry.data,
++        user=current_user,
+     )
+     if not filed:
+         raise HTTPException(status_code=404, detail="No collection found")
+diff --git a/app/crud/crud_collection.py b/app/crud/crud_collection.py
+index 2a27a33..fffef97 100644
+--- a/app/crud/crud_collection.py
++++ b/app/crud/crud_collection.py
+@@ -47,11 +47,12 @@ class CollectionsRepository:
+             result.append(collection.with_entries_count(count_entries))
+         return result, count or 0
+ 
+-    async def create(self, *, obj_in: NewCollection) -> CollectionWithCount:
++    async def create(self, *, obj_in: NewCollection, owner: User) -> CollectionWithCount:
+         db_obj = Collection(
+             name=obj_in.name.strip().lower(),
+             event_type=obj_in.event_type.strip().lower(),
+             description=obj_in.description,
++            owner_id=owner.id,
+         )
+         self.db.add(db_obj)
+         await self.db.commit()
+@@ -105,12 +106,18 @@ class CollectionsRepository:
+         await self.db.commit()
+ 
+     async def file_entry(
+-        self, *, destination_name: str, message: str, data: dict | None
++        self, *, destination_name: str, message: str, data: dict | None, user: User
+     ) -> tuple[Collection, list[Event]] | None:
+         destination = await self._get_destination_collection(destination_name)
+         if not destination:
+             return None
+ 
++        # Only the owner of a collection is allowed to file entries into it.
++        # Collections without an owner (created before ownership was tracked)
++        # stay open to any authenticated user.
++        if destination.owner_id is not None and destination.owner_id != user.id:
++            return None
++
+         payload = {"message": message, "data": data}
+         await self._link_entry(destination, payload)
+ 
+diff --git a/tests/api/collections/test_collection_create.py b/tests/api/collections/test_collection_create.py
+index 0498fc6..c89e537 100644
+--- a/tests/api/collections/test_collection_create.py
++++ b/tests/api/collections/test_collection_create.py
+@@ -3,10 +3,25 @@ from sqlalchemy import select
+ from sqlalchemy.ext.asyncio import AsyncSession
+ from starlette import status
+ 
+-from app.models.event import Event
++from app.models.collection import Collection
+ from tests.conftest import acting_as_john
+ 
+ 
++def test_guest_cannot_create_collection(client: TestClient) -> None:
++    r = client.post(
++        "/api/collections",
++        json={
++            "collection": {
++                "name": "guest-collection",
++                "event_type": "guest.event",
++                "description": "Should not be created",
++            }
++        },
++    )
++
++    assert r.status_code == status.HTTP_403_FORBIDDEN
++
++
+ async def test_can_create_collection(client: TestClient, db: AsyncSession) -> None:
+     await acting_as_john(db, client)
+ 
+@@ -46,13 +61,30 @@ async def test_created_collection_is_persisted(client: TestClient, db: AsyncSess
+         },
+     )
+ 
+-    from app.models.collection import Collection
+-
+     stored = await db.scalar(select(Collection).filter_by(name="persisted-collection"))
+     assert stored is not None
+     assert stored.event_type == "persisted.event"
+ 
+ 
++async def test_created_collection_is_owned_by_creator(client: TestClient, db: AsyncSession) -> None:
++    john = await acting_as_john(db, client)
++
++    client.post(
++        "/api/collections",
++        json={
++            "collection": {
++                "name": "owned-collection",
++                "event_type": "owned.event",
++                "description": "Owned collection",
++            }
++        },
++    )
++
++    stored = await db.scalar(select(Collection).filter_by(name="owned-collection"))
++    assert stored is not None
++    assert stored.owner_id == john.id
++
++
+ async def test_cannot_create_collection_with_invalid_data(
+     client: TestClient, db: AsyncSession
+ ) -> None:
+diff --git a/tests/api/collections/test_collection_entries.py b/tests/api/collections/test_collection_entries.py
+index 218ecc4..7a850bb 100644
+--- a/tests/api/collections/test_collection_entries.py
++++ b/tests/api/collections/test_collection_entries.py
+@@ -4,7 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
+ from starlette import status
+ 
+ from app.models.event import Event
+-from tests.conftest import acting_as_john
++from tests.conftest import acting_as_jane, acting_as_john
+ 
+ 
+ async def _create_collection(client: TestClient, name: str = "stream-collection") -> None:
+@@ -21,6 +21,15 @@ async def _create_collection(client: TestClient, name: str = "stream-collection"
+     assert r.status_code == status.HTTP_200_OK
+ 
+ 
++def test_guest_cannot_file_entry_into_collection(client: TestClient) -> None:
++    r = client.post(
++        "/api/collections/any-collection/entries",
++        json={"entry": {"message": "should not be filed"}},
++    )
++
++    assert r.status_code == status.HTTP_403_FORBIDDEN
++
++
+ async def test_can_list_collections(client: TestClient, db: AsyncSession) -> None:
+     await acting_as_john(db, client)
+     await _create_collection(client)
+@@ -116,6 +125,27 @@ async def test_cannot_file_entry_into_non_existent_collection(
+     assert r.status_code == status.HTTP_404_NOT_FOUND
+ 
+ 
++async def test_cannot_file_entry_into_collection_of_other_user(
++    client: TestClient, db: AsyncSession
++) -> None:
++    await acting_as_john(db, client)
++    await _create_collection(client, "johns-collection")
++
++    await acting_as_jane(db, client)
++
++    r = client.post(
++        "/api/collections/johns-collection/entries",
++        json={"entry": {"message": "intrusion"}},
++    )
++
++    assert r.status_code == status.HTTP_404_NOT_FOUND
++
++    events = (
++        await db.scalars(select(Event).filter_by(event_type="johns-collection.event"))
++    ).all()
++    assert events == []
++
++
+ async def test_filed_entries_are_persisted_by_event_type(
+     client: TestClient, db: AsyncSession
+ ) -> None:
+diff --git a/tests/conftest.py b/tests/conftest.py
+index ca103da..17540ed 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -17,6 +17,8 @@ from app.core.security import create_access_token
+ from app.db.base_class import Base
+ from app.main import app
+ from app.models.article import Article
++from app.models.collection import Collection
++from app.models.event import Event
+ from app.models.user import User
+ 
+ engine = create_async_engine(settings.DATABASE_URL.__str__(), pool_pre_ping=True)
+@@ -39,6 +41,8 @@ async def db() -> AsyncGenerator:
+         await db.execute(delete(Tag))
+         await db.execute(delete(Comment))
+         await db.execute(delete(Article))
++        await db.execute(delete(Event))
++        await db.execute(delete(Collection))
+         await db.execute(delete(User))
+         await db.commit()
+ 

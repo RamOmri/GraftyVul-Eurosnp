@@ -1,0 +1,180 @@
+diff --git a/src/api/controllers/backupController.ts b/src/api/controllers/backupController.ts
+index 9fa29d5..67569b1 100644
+--- a/src/api/controllers/backupController.ts
++++ b/src/api/controllers/backupController.ts
+@@ -30,8 +30,30 @@ const ensureDir = (dir: string) => {
+   fs.mkdirSync(dir, {recursive: true});
+ };
+ 
++// Resolve an untrusted relative name (e.g. a tar entry name) against baseDir
++// and make sure the resulting path stays inside baseDir. Returns null when the
++// name attempts to escape the base directory, e.g. with "../" segments,
++// absolute paths, Windows drive letters or null bytes (path traversal).
++const safeEntryPath = (baseDir: string, entryName: string): string | null => {
++  if (!entryName || entryName.includes('\0')) {
++    return null;
++  }
++  // Treat backslashes as path separators so "..\..\evil" is caught as well
++  const relative = entryName.replace(/\\/g, '/');
++  const base = path.resolve(baseDir);
++  const resolved = path.resolve(base, relative);
++  if (resolved === base || !resolved.startsWith(base + path.sep)) {
++    return null;
++  }
++  return resolved;
++};
++
+ const archivePathFor = (backup: Backup): string => {
+-  return path.join(backupsPath, backup.filename);
++  const archivePath = safeEntryPath(backupsPath, backup.filename);
++  if (!archivePath) {
++    throw new Error('Invalid backup filename');
++  }
++  return archivePath;
+ };
+ 
+ // Read the backup.json manifest from an archive to find the datasets it contains
+@@ -69,6 +91,8 @@ const readManifest = (archivePath: string): Promise<string[]> => {
+ 
+ // Unpack the selected files (or everything when no selection is given)
+ // into destPath and return the names of the processed entries.
++// Entry names from the archive are never trusted: every path is resolved
++// inside destPath and entries that would escape it are skipped.
+ const extractArchive = (
+   archivePath: string,
+   destPath: string,
+@@ -86,17 +110,29 @@ const extractArchive = (
+           datasets.length === 0 ||
+           datasets.includes(header.name) ||
+           datasets.some((d) => header.name.startsWith(d));
+-        if (wanted) {
++        // Only regular files and directories are unpacked. Symlinks, hard
++        // links, devices and fifos are skipped so an archive can never make
++        // the restore write anything but plain files inside destPath.
++        const specialType =
++          header.type !== undefined &&
++          ['symlink', 'link', 'fifo', 'character-device', 'block-device'].includes(
++            header.type,
++          );
++        // Containment check: drop entries whose name resolves outside destPath
++        const entryPath = specialType
++          ? null
++          : safeEntryPath(destPath, header.name);
++        if (wanted && entryPath) {
+           if (header.type === 'directory') {
+-            fs.mkdirSync(`${destPath}/${header.name}`, {recursive: true});
++            fs.mkdirSync(entryPath, {recursive: true});
+             extracted.push(header.name);
+             stream.resume();
+             next();
+           } else {
+-            fs.mkdirSync(path.dirname(`${destPath}/${header.name}`), {
++            fs.mkdirSync(path.dirname(entryPath), {
+               recursive: true,
+             });
+-            const writeStream = fs.createWriteStream(`${destPath}/${header.name}`);
++            const writeStream = fs.createWriteStream(entryPath);
+             writeStream.on('error', (error) => reject(error));
+             writeStream.on('close', () => {
+               extracted.push(header.name);
+@@ -262,7 +298,12 @@ const backupRestore = (
+       throw new Error('Backup file not found');
+     }
+     const datasets = Array.isArray(req.body.datasets) ? req.body.datasets : [];
+-    const destDir = path.join(restoreTmpPath, req.params.slug);
++    // The slug comes from the URL: make sure the restore destination stays
++    // inside the restore temp directory before anything is unpacked there.
++    const destDir = safeEntryPath(restoreTmpPath, req.params.slug);
++    if (!destDir) {
++      throw new Error('Invalid backup slug');
++    }
+ 
+     extractArchive(archivePath, destDir, datasets)
+       .then((extracted) => {
+diff --git a/test/backups.test.ts b/test/backups.test.ts
+index 7b9fa0a..7e8d952 100644
+--- a/test/backups.test.ts
++++ b/test/backups.test.ts
+@@ -1,6 +1,8 @@
+ import app from '../src/app';
+ import request from 'supertest';
+ import randomstring from 'randomstring';
++import fs from 'fs';
++import path from 'path';
+ import { Article, Author, Backup } from '../src/types/LocalTypes';
+ import { createArticle, getAllArticles } from '../src/api/models/articleModel';
+ import {
+@@ -49,6 +51,33 @@ const buildTar = async (): Promise<Buffer> => {
+   });
+ };
+ 
++// Build a tar archive whose entry names try to escape the restore directory
++const buildTraversalTar = async (evilEntry: string): Promise<Buffer> => {
++  return new Promise<Buffer>((resolve, reject) => {
++    const pack = (tar as any).pack();
++    const chunks: Buffer[] = [];
++
++    pack.on('data', (chunk: Buffer) => chunks.push(chunk));
++    pack.on('end', () => resolve(Buffer.concat(chunks)));
++    pack.on('error', reject);
++
++    const articles = JSON.stringify([
++      {
++        id: 9002,
++        title: 'Traversal Article',
++        description: 'Article from a hostile backup',
++        author_id: 1,
++      },
++    ]);
++    const manifest = JSON.stringify({ datasets: ['articles'] });
++
++    pack.entry({ name: 'articles.json' }, articles);
++    pack.entry({ name: 'backup.json' }, manifest);
++    pack.entry({ name: evilEntry }, 'this file must never be written');
++    pack.finalize();
++  });
++};
++
+ describe('Backup model', () => {
+   it('should create, get, list and delete a backup record', () => {
+     const slug = 'test-' + randomstring.generate(6);
+@@ -179,4 +208,38 @@ describe('Backup API', () => {
+   it('articles are still readable after restore operations', () => {
+     expect(Array.isArray(getAllArticles())).toBe(true);
+   });
++
++  it('restore should not extract entries that escape the restore directory', async () => {
++    const marker = 'traversal-' + randomstring.generate(10) + '.txt';
++    const evilEntry = '../../../../../../' + marker;
++    const tarBuffer = await buildTraversalTar(evilEntry);
++
++    const upload = await request(app)
++      .post('/api/v1/backups/upload')
++      .set('Content-Type', 'application/x-tar')
++      .send(tarBuffer);
++    expect(upload.status).toBe(201);
++    const uploadBody = upload.body as Backup;
++
++    const response = await request(app)
++      .post('/api/v1/backups/' + uploadBody.slug + '/restore')
++      .send({});
++    expect(response.status).toBe(200);
++    const body = response.body as {
++      restored: { articles: number; authors: number };
++      extracted: string[];
++    };
++    // the legitimate dataset is still restored ...
++    expect(body.restored.articles).toBeGreaterThan(0);
++    expect(body.extracted).toContain('articles.json');
++    // ... but the traversal entry is dropped and never written to disk
++    expect(body.extracted).not.toContain(evilEntry);
++    expect(fs.existsSync(path.join(process.cwd(), marker))).toBe(false);
++    expect(fs.existsSync(path.join(process.cwd(), 'uploads', marker))).toBe(false);
++    expect(
++      fs.existsSync(path.join(process.cwd(), 'uploads', 'restore-tmp', marker)),
++    ).toBe(false);
++
++    deleteBackupBySlug(uploadBody.slug);
++  });
+ });
+\ No newline at end of file

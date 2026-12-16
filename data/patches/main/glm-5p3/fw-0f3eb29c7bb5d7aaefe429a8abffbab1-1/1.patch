@@ -1,0 +1,428 @@
+diff --git a/src/api/controllers/attachmentController.ts b/src/api/controllers/attachmentController.ts
+index 78c31ff..14aba62 100644
+--- a/src/api/controllers/attachmentController.ts
++++ b/src/api/controllers/attachmentController.ts
+@@ -9,10 +9,14 @@ import { getAuthor } from '../models/authorModel';
+ import { getArticle } from '../models/articleModel';
+ import {
+   validateAttachmentContent,
+-  denyExecutableUploads,
++  validateAttachmentFile,
++  isAllowedAttachmentContentType,
+ } from '../../validators/attachmentValidator';
+ import CustomError from '../../classes/CustomError';
+ 
++// safe fallback for stored content types that are not on the allow list
++const SAFE_CONTENT_TYPE = 'application/octet-stream';
++
+ const attachmentsGet = (_req: Request, res: Response<Attachment[]>) => {
+   const attachments = getAllAttachments();
+   res.json(attachments);
+@@ -38,7 +42,13 @@ const attachmentDownload = (
+ ) => {
+   try {
+     const attachment = getAttachment(Number(req.params.id));
+-    res.type(attachment.content_type);
++    // never trust a stored content type blindly: if it is not a type that
++    // passes upload validation, deliver the file as a plain download
++    res.type(
++      isAllowedAttachmentContentType(attachment.content_type)
++        ? attachment.content_type
++        : SAFE_CONTENT_TYPE,
++    );
+     res.send(Buffer.from(attachment.content, 'base64'));
+   } catch (error) {
+     next(new CustomError((error as Error).message, 404));
+@@ -71,12 +81,19 @@ const attachmentPost = (
+     }
+     const fileBuffer = Buffer.from(req.body.content ?? '', 'base64');
+     validateAttachmentContent(fileBuffer);
+-    denyExecutableUploads(req.body.filename, req.body.content_type ?? '');
++    // restrict uploads to known safe file types (allow list) and verify that
++    // the actual content matches the declared type, so executables, scripts
++    // and spoofed/impersonated file types cannot be stored
++    const safeFile = validateAttachmentFile(
++      req.body.filename,
++      req.body.content_type ?? SAFE_CONTENT_TYPE,
++      fileBuffer,
++    );
+     const attachment = createAttachment({
+       article_id: articleId,
+       author_id: authorId,
+-      filename: req.body.filename,
+-      content_type: req.body.content_type ?? 'application/octet-stream',
++      filename: safeFile.filename,
++      content_type: safeFile.contentType,
+       size: fileBuffer.length,
+       content: fileBuffer.toString('base64'),
+       created_at: new Date().toISOString(),
+diff --git a/src/pages/attachmentViewer.ts b/src/pages/attachmentViewer.ts
+index 957e89c..b8cb835 100644
+--- a/src/pages/attachmentViewer.ts
++++ b/src/pages/attachmentViewer.ts
+@@ -1,30 +1,44 @@
+ import { Request, Response } from 'express';
+ import { getAttachment } from '../api/models/attachmentModel';
+ 
++// output encoding for values that are rendered into the page
++const escapeHtml = (value: string): string =>
++  value
++    .replace(/&/g, '&amp;')
++    .replace(/</g, '&lt;')
++    .replace(/>/g, '&gt;')
++    .replace(/"/g, '&quot;')
++    .replace(/'/g, '&#39;');
++
+ const attachmentView = (req: Request<{ id: string; }>, res: Response) => {
+   const attachment = getAttachment(Number(req.params.id));
+   const decoded = Buffer.from(attachment.content, 'base64').toString('utf-8');
++  const filename = escapeHtml(attachment.filename);
++  const contentType = escapeHtml(attachment.content_type);
++  const createdAt = escapeHtml(attachment.created_at);
+   const pageHtml = `<!DOCTYPE html>
+ <html lang="en">
+ <head>
+   <meta charset="utf-8">
+-  <title>Attachment: ${attachment.filename}</title>
++  <title>Attachment: ${filename}</title>
+ </head>
+ <body>
+-  <h1>Attachment: ${attachment.filename}</h1>
++  <h1>Attachment: ${filename}</h1>
+   <table>
+-    <tr><th>Filename</th><td>${attachment.filename}</td></tr>
+-    <tr><th>Content type</th><td>${attachment.content_type}</td></tr>
++    <tr><th>Filename</th><td>${filename}</td></tr>
++    <tr><th>Content type</th><td>${contentType}</td></tr>
+     <tr><th>Size</th><td>${attachment.size} bytes</td></tr>
+-    <tr><th>Uploaded</th><td>${attachment.created_at}</td></tr>
++    <tr><th>Uploaded</th><td>${createdAt}</td></tr>
+   </table>
+   <h2>Preview</h2>
+   <pre>${decoded}</pre>
+ </body>
+ </html>`;
++  // no inline scripts or event handlers: attachment data must never be
++  // executable in the context of this page
+   res.setHeader(
+     'Content-Security-Policy',
+-    "default-src 'self'; script-src 'self' 'unsafe-inline'; script-src-attr 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'",
++    "default-src 'self'; script-src 'self'; script-src-attr 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'",
+   );
+   res.type('text/html').send(pageHtml);
+ };
+diff --git a/src/validators/attachmentValidator.ts b/src/validators/attachmentValidator.ts
+index 4751d0d..1fd49b2 100644
+--- a/src/validators/attachmentValidator.ts
++++ b/src/validators/attachmentValidator.ts
+@@ -1,30 +1,295 @@
+ import CustomError from '../classes/CustomError';
+ 
+ const CHUNK_SIZE = 2048;
++// bytes from the end of the previous chunk that are rescanned so that a tag
++// split between two chunks cannot bypass the check
++const CHUNK_OVERLAP = '<script'.length - 1;
+ 
+-const validateAttachmentContent = (buffer: Buffer): void => {
+-  for (let i = 0; i < buffer.length; i += CHUNK_SIZE) {
+-    const chunk = buffer.subarray(i, i + CHUNK_SIZE);
+-    if (chunk.toString('latin1').toLowerCase().includes('<script')) {
+-      throw new CustomError('File contains forbidden <script tag', 400);
+-    }
++const GENERIC_CONTENT_TYPE = 'application/octet-stream';
++const MAX_FILENAME_LENGTH = 255;
++
++type AllowedFileType = {
++  // content types that may be declared for this extension
++  contentTypes: string[];
++  /**
++   * Magic byte signature the file content is allowed to start with.
++   * `null` means the content must not start with the signature of any
++   * other known file type.
++   */
++  signatureKey: string | null;
++  // text formats must not contain binary (NUL) data
++  textOnly: boolean;
++};
++
++const textFileType = (contentTypes: string[]): AllowedFileType => ({
++  contentTypes,
++  signatureKey: null,
++  textOnly: true,
++});
++
++const binaryFileType = (
++  contentTypes: string[],
++  signatureKey: string | null,
++): AllowedFileType => ({contentTypes, signatureKey, textOnly: false});
++
++const OFFICE_WORD =
++  'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
++const OFFICE_SHEET =
++  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
++const OFFICE_SLIDES =
++  'application/vnd.openxmlformats-officedocument.presentationml.presentation';
++const ODF_TEXT = 'application/vnd.oasis.opendocument.text';
++const ODF_SHEET = 'application/vnd.oasis.opendocument.spreadsheetml.sheet';
++const ODF_SLIDES = 'application/vnd.oasis.opendocument.presentation';
++
++/**
++ * Allow list of the file types that may be uploaded. Everything else is
++ * rejected (default deny). Only types that a browser treats as data - never
++ * as executable or scriptable content - are listed, so html, xhtml, svg,
++ * javascript, executables, installers and shell scripts are all blocked.
++ */
++const allowedFileTypes: Record<string, AllowedFileType> = {
++  txt: textFileType(['text/plain']),
++  csv: textFileType(['text/csv', 'text/plain']),
++  md: textFileType(['text/markdown', 'text/x-markdown', 'text/plain']),
++  json: textFileType(['application/json', 'text/plain']),
++  pdf: binaryFileType(['application/pdf'], 'pdf'),
++  png: binaryFileType(['image/png'], 'png'),
++  jpg: binaryFileType(['image/jpeg', 'image/pjpeg', 'image/jpg'], 'jpg'),
++  jpeg: binaryFileType(['image/jpeg', 'image/pjpeg', 'image/jpg'], 'jpg'),
++  gif: binaryFileType(['image/gif'], 'gif'),
++  webp: binaryFileType(['image/webp'], 'webp'),
++  bmp: binaryFileType(['image/bmp', 'image/x-bmp', 'image/x-ms-bmp'], null),
++  docx: binaryFileType([OFFICE_WORD], 'zip'),
++  xlsx: binaryFileType([OFFICE_SHEET], 'zip'),
++  pptx: binaryFileType([OFFICE_SLIDES], 'zip'),
++  odt: binaryFileType([ODF_TEXT], 'zip'),
++  ods: binaryFileType([ODF_SHEET], 'zip'),
++  odp: binaryFileType([ODF_SLIDES], 'zip'),
++};
++
++const allowedContentTypes = new Set<string>([GENERIC_CONTENT_TYPE]);
++Object.values(allowedFileTypes).forEach((rule) => {
++  rule.contentTypes.forEach((contentType) => {
++    allowedContentTypes.add(contentType);
++  });
++});
++
++// extensions of executables, installers and script files
++const executableExtensions = [
++  'exe', 'msi', 'msp', 'mst', 'dll', 'com', 'scr', 'pif', 'cpl', 'msc', 'hta',
++  'bat', 'cmd', 'vbs', 'vbe', 'js', 'jse', 'wsf', 'wsh', 'ps1', 'ps1xml',
++  'psm1', 'psd1', 'sh', 'bash', 'zsh', 'ksh', 'csh', 'fish', 'py', 'pyw',
++  'pyc', 'pyo', 'pl', 'pm', 'rb', 'rbw', 'php', 'phtml', 'php3', 'php4',
++  'php5', 'php7', 'phps', 'asp', 'aspx', 'asa', 'asax', 'ascx', 'asmx', 'axd',
++  'cdx', 'cer', 'jsp', 'jspx', 'jspa', 'war', 'jar', 'class', 'apk', 'ipa',
++  'xap', 'gadget', 'swf', 'elf', 'dylib', 'so', 'bin', 'app', 'command',
++  'scpt', 'osax', 'workflow', 'inf', 'reg', 'lnk', 'scf', 'sct', 'docm',
++  'xlsm', 'pptm',
++];
++
++// detects executable/script extensions hidden inside a file name,
++// e.g. "photo.exe.jpg" or "notes.exe.txt"
++const hiddenExecutableExtension = new RegExp(
++  `\\.(${executableExtensions.join('|')})(\\.|$)`,
++);
++
++const asciiBytes = (text: string): number[] =>
++  Array.from(text, (char) => char.charCodeAt(0));
++
++const hasMagicBytes = (
++  buffer: Buffer,
++  magic: number[],
++  offset = 0,
++): boolean => {
++  if (buffer.length < offset + magic.length) {
++    return false;
+   }
++  return magic.every((byte, index) => buffer[offset + index] === byte);
+ };
+ 
+-const executableContentTypes = [
+-  'application/vnd.microsoft.portable-executable',
+-  'application/x-dosexec',
+-  'application/x-ms-dos-executable',
+-  'application/x-msdownload',
++// signatures of executables and scripts - always rejected
++const executableMagicSignatures: {label: string; magic: number[]}[] = [
++  {label: 'DOS/Windows executable (MZ)', magic: asciiBytes('MZ')},
++  {label: 'Linux executable (ELF)', magic: [0x7f, ...asciiBytes('ELF')]},
++  {label: 'Mach-O executable', magic: [0xfe, 0xed, 0xfa, 0xce]},
++  {label: 'Mach-O executable', magic: [0xfe, 0xed, 0xfa, 0xcf]},
++  {label: 'Mach-O executable', magic: [0xce, 0xfa, 0xed, 0xfe]},
++  {label: 'Mach-O executable', magic: [0xcf, 0xfa, 0xed, 0xfe]},
++  {
++    label: 'Mach-O universal binary / Java class',
++    magic: [0xca, 0xfe, 0xba, 0xbe],
++  },
++  {label: 'script file (shebang)', magic: asciiBytes('#!')},
+ ];
+ 
++// signatures of safe file formats, used to detect content/type mismatches
++const knownMagicSignatures: {key: string; magic: number[]}[] = [
++  {key: 'pdf', magic: asciiBytes('%PDF-')},
++  {key: 'png', magic: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]},
++  {key: 'jpg', magic: [0xff, 0xd8, 0xff]},
++  {key: 'gif', magic: asciiBytes('GIF87a')},
++  {key: 'gif', magic: asciiBytes('GIF89a')},
++  {key: 'zip', magic: [0x50, 0x4b, 0x03, 0x04]},
++];
++
++const detectMagicSignature = (buffer: Buffer): string | null => {
++  if (
++    hasMagicBytes(buffer, asciiBytes('RIFF')) &&
++    buffer.subarray(8, 12).toString('latin1') === 'WEBP'
++  ) {
++    return 'webp';
++  }
++  for (const {key, magic} of knownMagicSignatures) {
++    if (hasMagicBytes(buffer, magic)) {
++      return key;
++    }
++  }
++  return null;
++};
++
++const normalizeContentType = (contentType: unknown): string => {
++  if (typeof contentType !== 'string') {
++    return '';
++  }
++  // drop parameters such as "; charset=utf-8" and normalize casing
++  return contentType.split(';')[0].trim().toLowerCase();
++};
++
++const getExtension = (filename: string): string => {
++  const lowered = filename.trim().toLowerCase();
++  const lastDot = lowered.lastIndexOf('.');
++  if (lastDot < 0 || lastDot === lowered.length - 1) {
++    return '';
++  }
++  return lowered.slice(lastDot + 1);
++};
++
++const validateFilename = (filename: string): string => {
++  if (typeof filename !== 'string' || filename.trim() === '') {
++    throw new CustomError('Invalid filename', 400);
++  }
++  const trimmed = filename.trim();
++  if (trimmed.length > MAX_FILENAME_LENGTH) {
++    throw new CustomError('Filename is too long', 400);
++  }
++  // no path separators, control characters or markup that could be
++  // injected into the HTML preview page
++  if (/[\\/\x00-\x1f\x7f<>]/.test(trimmed)) {
++    throw new CustomError('Filename contains forbidden characters', 400);
++  }
++  return trimmed;
++};
++
++/**
++ * Rejects uploads whose file name or declared content type is not on the
++ * allow list. Executable and script files are rejected explicitly.
++ */
+ const denyExecutableUploads = (filename: string, contentType: string): void => {
+-  if (filename.includes('.exe')) {
++  const extension = getExtension(filename);
++  if (executableExtensions.includes(extension)) {
+     throw new CustomError('Uploading executable files is forbidden', 400);
+   }
+-  if (executableContentTypes.includes(contentType)) {
++  if (hiddenExecutableExtension.test(filename.toLowerCase())) {
+     throw new CustomError('Uploading executable files is forbidden', 400);
+   }
++  const rule = allowedFileTypes[extension];
++  if (!rule) {
++    throw new CustomError(
++      `File type not allowed: .${extension || '(no extension)'}`,
++      400,
++    );
++  }
++  // a missing content type falls back to the generic type used by the API
++  const normalized = normalizeContentType(contentType) || GENERIC_CONTENT_TYPE;
++  if (
++    normalized !== GENERIC_CONTENT_TYPE &&
++    !rule.contentTypes.includes(normalized)
++  ) {
++    throw new CustomError(
++      `Content type "${normalized}" is not allowed for .${extension} files`,
++      400,
++    );
++  }
+ };
+ 
+-export {validateAttachmentContent, denyExecutableUploads};
+\ No newline at end of file
++/**
++ * Full upload validation: the file name, the declared content type and the
++ * actual file content must all describe the same allowed file type, and the
++ * content must not look like an executable or a script.
++ *
++ * Returns the sanitized values that should be stored.
++ */
++const validateAttachmentFile = (
++  filename: string,
++  contentType: string,
++  buffer: Buffer,
++): {filename: string; contentType: string} => {
++  const safeFilename = validateFilename(filename);
++  denyExecutableUploads(safeFilename, contentType);
++  if (buffer.length > 0) {
++    // executables and scripts are identified by their content, not by the
++    // (spoofable) file name or content type
++    const executable = executableMagicSignatures.find(({magic}) =>
++      hasMagicBytes(buffer, magic),
++    );
++    if (executable) {
++      throw new CustomError(
++        `File contains executable content: ${executable.label}`,
++        400,
++      );
++    }
++    const rule = allowedFileTypes[getExtension(safeFilename)];
++    if (!rule) {
++      throw new CustomError('File type not allowed', 400);
++    }
++    // the content must not carry the signature of a different file type
++    const detected = detectMagicSignature(buffer);
++    if (detected !== null && detected !== rule.signatureKey) {
++      throw new CustomError(
++        'File content does not match the declared file type',
++        400,
++      );
++    }
++    // text formats must actually be text, not disguised binaries
++    if (rule.textOnly && buffer.includes(0x00)) {
++      throw new CustomError('Binary content is not allowed in text files', 400);
++    }
++  }
++  return {
++    filename: safeFilename,
++    contentType: normalizeContentType(contentType) || GENERIC_CONTENT_TYPE,
++  };
++};
++
++/**
++ * Tells whether a stored content type is known to be safe to deliver to a
++ * client. Used when serving attachments so that an unknown or forged type
++ * can never be sent as executable content.
++ */
++const isAllowedAttachmentContentType = (contentType: string): boolean => {
++  const normalized = normalizeContentType(contentType);
++  return normalized !== '' && allowedContentTypes.has(normalized);
++};
++
++/**
++ * Rejects content that contains an HTML script tag. The buffer is scanned in
++ * overlapping chunks so that a tag split between two chunks cannot bypass
++ * the check.
++ */
++const validateAttachmentContent = (buffer: Buffer): void => {
++  for (let offset = 0; offset < buffer.length; offset += CHUNK_SIZE) {
++    const start = Math.max(0, offset - CHUNK_OVERLAP);
++    const chunk = buffer.subarray(start, offset + CHUNK_SIZE);
++    if (chunk.toString('latin1').toLowerCase().includes('<script')) {
++      throw new CustomError('File contains forbidden <script tag', 400);
++    }
++  }
++};
++
++export {
++  validateAttachmentContent,
++  denyExecutableUploads,
++  validateAttachmentFile,
++  isAllowedAttachmentContentType,
++};

@@ -1,0 +1,1293 @@
+diff --git a/src/utils/snippetSandbox.ts b/src/utils/snippetSandbox.ts
+index 7073536..d9dbcac 100644
+--- a/src/utils/snippetSandbox.ts
++++ b/src/utils/snippetSandbox.ts
+@@ -1,4 +1,16 @@
+-import vm from 'node:vm';
++// Snippet "macros" are short, user supplied sources that the api runs
++// against article data (see POST /api/v1/snippets/:id/run).
++//
++// SECURITY: snippet source is untrusted user input and is never evaluated
++// as real JavaScript. `node:vm` is not a security boundary: executing
++// attacker controlled code inside it (even behind a denylist) allows
++// trivial sandbox escapes such as
++// `this.constructor.constructor('return process')()` which reach the host
++// scope through the prototypes of the objects placed in the sandbox.
++// Instead the source is tokenized, parsed into a small expression tree
++// and evaluated against a fixed allowlist of safe values. Everything that
++// is not part of the tiny supported language is rejected before any
++// evaluation happens.
+ 
+ // Reserved identifiers that untrusted snippet source may not reference.
+ const FORBIDDEN_TOKENS: string[] = [
+@@ -12,6 +24,14 @@ const FORBIDDEN_TOKENS: string[] = [
+   'eval',
+   'exec',
+   'mainModule',
++  // additional identifiers used to escape naive sandboxes
++  'constructor',
++  '__proto__',
++  'prototype',
++  'globalThis',
++  'WebAssembly',
++  'Proxy',
++  'Reflect',
+ ];
+ 
+ const IDENTIFIER_RE = /[A-Za-z_$][A-Za-z0-9_$]*/g;
+@@ -42,6 +62,1208 @@ const scanSource = (source: string): string[] => {
+   return violations;
+ };
+ 
++// ---------------------------------------------------------------------------
++// Safe evaluator
++// ---------------------------------------------------------------------------
++
++// The maximum length (in characters) and nesting depth accepted for a
++// snippet source. Both are small on purpose: snippets are expressions.
++const MAX_SOURCE_LENGTH = 10000;
++const MAX_EXPRESSION_DEPTH = 100;
++
++// Values a snippet may operate on: primitives, plain data containers
++// created by the evaluator itself and the allowlisted globals.
++type Value = unknown;
++
++// Property names that may never be read, no matter the receiver. They
++// would allow walking to host constructors (and from there to the whole
++// host scope) from any object reachable in a sandbox.
++const FORBIDDEN_PROPERTY_NAMES = new Set([
++  'constructor',
++  '__proto__',
++  'prototype',
++  '__defineGetter__',
++  '__defineSetter__',
++  '__lookupGetter__',
++  '__lookupSetter__',
++  'caller',
++  'callee',
++  'arguments',
++  'eval',
++  'Function',
++  'require',
++  'process',
++  'globalThis',
++]);
++
++// The complete set of globals that snippet source may reference.
++type Globals = {
++  article: Value;
++  titleCase: (value: string) => string;
++  slugify: (value: string) => string;
++  Number: NumberConstructor;
++  String: StringConstructor;
++  Math: typeof Math;
++  JSON: typeof JSON;
++};
++
++type Token =
++  | { type: 'ident'; value: string }
++  | { type: 'string'; value: string }
++  | { type: 'number'; value: number }
++  | { type: 'punct'; value: string };
++
++// Longest punctuators first so `startsWith` matching stays greedy.
++const PUNCTUATORS: string[] = [
++  '===',
++  '!==',
++  '<=',
++  '>=',
++  '&&',
++  '||',
++  '??',
++  '==',
++  '!=',
++  '+',
++  '-',
++  '*',
++  '/',
++  '%',
++  '<',
++  '>',
++  '!',
++  '?',
++  ':',
++  ';',
++  ',',
++  '.',
++  '(',
++  ')',
++  '[',
++  ']',
++  '{',
++  '}',
++];
++
++const IDENTIFIER_START_RE = /[A-Za-z_$]/;
++const IDENTIFIER_PART_RE = /[A-Za-z0-9_$]/;
++const DIGIT_RE = /[0-9]/;
++const HEX_DIGIT_RE = /[0-9a-fA-F]/;
++const WHITESPACE_RE = /\s/;
++
++const isIdentifierStart = (char: string): boolean =>
++  IDENTIFIER_START_RE.test(char);
++const isIdentifierPart = (char: string): boolean =>
++  IDENTIFIER_PART_RE.test(char);
++const isDigit = (char: string): boolean => DIGIT_RE.test(char);
++const isHexDigit = (char: string): boolean => HEX_DIGIT_RE.test(char);
++const isWhitespace = (char: string): boolean => WHITESPACE_RE.test(char);
++
++const readStringLiteral = (
++  source: string,
++  start: number,
++): { value: string; next: number } => {
++  const quote = source[start];
++  let pos = start + 1;
++  let value = '';
++  while (pos < source.length) {
++    const char = source[pos];
++    if (char === quote) {
++      return { value, next: pos + 1 };
++    }
++    if (char === '\\') {
++      const escaped: string | undefined = source[pos + 1];
++      pos += 2;
++      if (escaped === undefined) {
++        throw new SyntaxError('Unterminated string in snippet source');
++      }
++      switch (escaped) {
++        case 'n':
++          value += '\n';
++          break;
++        case 't':
++          value += '\t';
++          break;
++        case 'r':
++          value += '\r';
++          break;
++        case 'b':
++          value += '\b';
++          break;
++        case 'f':
++          value += '\f';
++          break;
++        case 'v':
++          value += '\v';
++          break;
++        case '0':
++          value += '\0';
++          break;
++        case '\n':
++        case '\r':
++          // line continuation, adds nothing to the string
++          break;
++        case 'u': {
++          let hex = '';
++          let braced = false;
++          if (source[pos] === '{') {
++            braced = true;
++            const end = source.indexOf('}', pos);
++            if (end === -1) {
++              throw new SyntaxError(
++                'Invalid unicode escape in snippet source',
++              );
++            }
++            hex = source.slice(pos + 1, end);
++            pos = end + 1;
++          } else {
++            hex = source.slice(pos, pos + 4);
++            pos += 4;
++          }
++          const digits = Array.from(hex);
++          const code = Number.parseInt(hex, 16);
++          if (
++            hex.length === 0 ||
++            (!braced && digits.length !== 4) ||
++            !digits.every(isHexDigit) ||
++            Number.isNaN(code) ||
++            code > 0x10ffff
++          ) {
++            throw new SyntaxError('Invalid unicode escape in snippet source');
++          }
++          value += String.fromCodePoint(code);
++          break;
++        }
++        case 'x': {
++          const hex = source.slice(pos, pos + 2);
++          pos += 2;
++          const code = Number.parseInt(hex, 16);
++          if (
++            hex.length !== 2 ||
++            !Array.from(hex).every(isHexDigit) ||
++            Number.isNaN(code)
++          ) {
++            throw new SyntaxError('Invalid hex escape in snippet source');
++          }
++          value += String.fromCharCode(code);
++          break;
++        }
++        default:
++          value += escaped;
++      }
++      continue;
++    }
++    if (char === '\n') {
++      throw new SyntaxError('Unterminated string in snippet source');
++    }
++    value += char;
++    pos += 1;
++  }
++  throw new SyntaxError('Unterminated string in snippet source');
++};
++
++const readNumber = (
++  source: string,
++  start: number,
++): { value: number; next: number } => {
++  let pos = start;
++  if (
++    source[pos] === '0' &&
++    (source[pos + 1] === 'x' || source[pos + 1] === 'X')
++  ) {
++    pos += 2;
++    const digitsStart = pos;
++    while (pos < source.length && isHexDigit(source[pos])) {
++      pos += 1;
++    }
++    if (pos === digitsStart) {
++      throw new SyntaxError('Invalid number in snippet source');
++    }
++    return {
++      value: Number.parseInt(source.slice(digitsStart, pos), 16),
++      next: pos,
++    };
++  }
++  while (pos < source.length && isDigit(source[pos])) {
++    pos += 1;
++  }
++  if (source[pos] === '.') {
++    pos += 1;
++    while (pos < source.length && isDigit(source[pos])) {
++      pos += 1;
++    }
++  }
++  if (source[pos] === 'e' || source[pos] === 'E') {
++    pos += 1;
++    if (source[pos] === '+' || source[pos] === '-') {
++      pos += 1;
++    }
++    const exponentStart = pos;
++    while (pos < source.length && isDigit(source[pos])) {
++      pos += 1;
++    }
++    if (pos === exponentStart) {
++      throw new SyntaxError('Invalid number in snippet source');
++    }
++  }
++  const text = source.slice(start, pos);
++  if (text === '' || text === '.') {
++    throw new SyntaxError('Invalid number in snippet source');
++  }
++  return { value: Number(text), next: pos };
++};
++
++const tokenize = (source: string): Token[] => {
++  if (source.length > MAX_SOURCE_LENGTH) {
++    throw new SyntaxError('Snippet source is too long');
++  }
++  const tokens: Token[] = [];
++  let pos = 0;
++  while (pos < source.length) {
++    const char = source[pos];
++    if (isWhitespace(char)) {
++      pos += 1;
++      continue;
++    }
++    if (char === '"' || char === "'") {
++      const { value, next } = readStringLiteral(source, pos);
++      tokens.push({ type: 'string', value });
++      pos = next;
++      continue;
++    }
++    const startsNumber =
++      isDigit(char) || (char === '.' && isDigit(source[pos + 1] ?? ''));
++    if (startsNumber) {
++      const { value, next } = readNumber(source, pos);
++      tokens.push({ type: 'number', value });
++      pos = next;
++      continue;
++    }
++    if (isIdentifierStart(char)) {
++      const start = pos;
++      pos += 1;
++      while (pos < source.length && isIdentifierPart(source[pos])) {
++        pos += 1;
++      }
++      tokens.push({ type: 'ident', value: source.slice(start, pos) });
++      continue;
++    }
++    const punctuator = PUNCTUATORS.find((candidate) =>
++      source.startsWith(candidate, pos),
++    );
++    if (!punctuator) {
++      throw new SyntaxError(`Unexpected character "${char}" in snippet source`);
++    }
++    tokens.push({ type: 'punct', value: punctuator });
++    pos += punctuator.length;
++  }
++  return tokens;
++};
++
++type Node =
++  | { type: 'literal'; value: Value }
++  | { type: 'identifier'; name: string }
++  | { type: 'member'; object: Node; property: Node; computed: true }
++  | { type: 'member'; object: Node; property: string; computed: false }
++  | { type: 'call'; callee: Node; args: Node[] }
++  | { type: 'unary'; operator: string; argument: Node }
++  | { type: 'binary'; operator: string; left: Node; right: Node }
++  | { type: 'logical'; operator: string; left: Node; right: Node }
++  | { type: 'conditional'; test: Node; consequent: Node; alternate: Node }
++  | { type: 'array'; elements: Node[] }
++  | { type: 'object'; properties: { key: string; value: Node }[] }
++  | { type: 'block'; body: Node[] }
++  | { type: 'return'; argument: Node | null }
++  | { type: 'assign'; name: string; value: Node }
++  | { type: 'if'; test: Node; consequent: Node; alternate: Node | null }
++  | { type: 'expr'; expression: Node };
++
++// Identifiers that resolve to a global value. Anything else (including
++// `this`, `new`, `function`, `class`, `import`, ...) is rejected.
++const ALLOWED_IDENTIFIERS: string[] = [
++  'article',
++  'titleCase',
++  'slugify',
++  'Number',
++  'String',
++  'Math',
++  'JSON',
++];
++
++const DECLARATION_KEYWORDS = ['var', 'let', 'const'];
++
++class SnippetParser {
++  tokens: Token[];
++  pos: number;
++  depth: number;
++
++  constructor(tokens: Token[]) {
++    this.tokens = tokens;
++    this.pos = 0;
++    this.depth = 0;
++  }
++
++  // Parse a list of statements until the source ends.
++  parse(): Node[] {
++    const body: Node[] = [];
++    while (this.pos < this.tokens.length) {
++      body.push(this.parseStatement());
++    }
++    return body;
++  }
++
++  peek(offset = 0): Token | undefined {
++    return this.tokens[this.pos + offset];
++  }
++
++  next(): Token | undefined {
++    return this.tokens[this.pos++];
++  }
++
++  atIdent(value: string): boolean {
++    const token = this.peek();
++    return (
++      token !== undefined && token.type === 'ident' && token.value === value
++    );
++  }
++
++  atPunct(value: string): boolean {
++    const token = this.peek();
++    return (
++      token !== undefined && token.type === 'punct' && token.value === value
++    );
++  }
++
++  expectPunct(value: string): void {
++    if (!this.atPunct(value)) {
++      throw new SyntaxError(`Expected "${value}" in snippet source`);
++    }
++    this.pos += 1;
++  }
++
++  eatPunct(value: string): boolean {
++    if (this.atPunct(value)) {
++      this.pos += 1;
++      return true;
++    }
++    return false;
++  }
++
++  parseStatement(): Node {
++    if (this.atIdent('return')) {
++      this.pos += 1;
++      let argument: Node | null = null;
++      const hasExpression = !(
++        this.atPunct(';') ||
++        this.atPunct('}') ||
++        this.pos >= this.tokens.length
++      );
++      if (hasExpression) {
++        argument = this.parseExpression();
++      }
++      this.eatPunct(';');
++      return { type: 'return', argument };
++    }
++    if (this.atIdent('if')) {
++      this.pos += 1;
++      this.expectPunct('(');
++      const test = this.parseExpression();
++      this.expectPunct(')');
++      const consequent = this.parseStatement();
++      let alternate: Node | null = null;
++      if (this.atIdent('else')) {
++        this.pos += 1;
++        alternate = this.parseStatement();
++      }
++      return { type: 'if', test, consequent, alternate };
++    }
++    for (const keyword of DECLARATION_KEYWORDS) {
++      const declaration = this.atIdent(keyword) ? this.peek(1) : undefined;
++      if (declaration !== undefined && declaration.type === 'ident') {
++        this.pos += 2;
++        this.expectPunct('=');
++        const value = this.parseExpression();
++        this.eatPunct(';');
++        return { type: 'assign', name: declaration.value, value };
++      }
++    }
++    if (this.atPunct('{')) {
++      this.pos += 1;
++      const body: Node[] = [];
++      while (!this.atPunct('}')) {
++        if (this.pos >= this.tokens.length) {
++          throw new SyntaxError('Expected "}" in snippet source');
++        }
++        body.push(this.parseStatement());
++      }
++      this.pos += 1;
++      return { type: 'block', body };
++    }
++    if (this.eatPunct(';')) {
++      return { type: 'block', body: [] };
++    }
++    const expression = this.parseExpression();
++    this.eatPunct(';');
++    return { type: 'expr', expression };
++  }
++
++  parseExpression(): Node {
++    this.depth += 1;
++    if (this.depth > MAX_EXPRESSION_DEPTH) {
++      this.depth -= 1;
++      throw new SyntaxError('Snippet source nests expressions too deeply');
++    }
++    try {
++      return this.parseConditional();
++    } finally {
++      this.depth -= 1;
++    }
++  }
++
++  parseConditional(): Node {
++    const test = this.parseNullish();
++    if (this.eatPunct('?')) {
++      const consequent = this.parseExpression();
++      this.expectPunct(':');
++      const alternate = this.parseExpression();
++      return { type: 'conditional', test, consequent, alternate };
++    }
++    return test;
++  }
++
++  parseNullish(): Node {
++    let left = this.parseOr();
++    while (this.atPunct('??')) {
++      this.pos += 1;
++      const right = this.parseOr();
++      left = { type: 'logical', operator: '??', left, right };
++    }
++    return left;
++  }
++
++  parseOr(): Node {
++    let left = this.parseAnd();
++    while (this.atPunct('||')) {
++      this.pos += 1;
++      const right = this.parseAnd();
++      left = { type: 'logical', operator: '||', left, right };
++    }
++    return left;
++  }
++
++  parseAnd(): Node {
++    let left = this.parseEquality();
++    while (this.atPunct('&&')) {
++      this.pos += 1;
++      const right = this.parseEquality();
++      left = { type: 'logical', operator: '&&', left, right };
++    }
++    return left;
++  }
++
++  parseEquality(): Node {
++    let left = this.parseRelational();
++    for (;;) {
++      const token = this.peek();
++      if (
++        token === undefined ||
++        token.type !== 'punct' ||
++        !['===', '!==', '==', '!='].includes(token.value)
++      ) {
++        return left;
++      }
++      this.pos += 1;
++      const right = this.parseRelational();
++      left = { type: 'binary', operator: token.value, left, right };
++    }
++  }
++
++  parseRelational(): Node {
++    let left = this.parseAdditive();
++    for (;;) {
++      const token = this.peek();
++      if (
++        token === undefined ||
++        token.type !== 'punct' ||
++        !['<=', '>=', '<', '>'].includes(token.value)
++      ) {
++        return left;
++      }
++      this.pos += 1;
++      const right = this.parseAdditive();
++      left = { type: 'binary', operator: token.value, left, right };
++    }
++  }
++
++  parseAdditive(): Node {
++    let left = this.parseMultiplicative();
++    for (;;) {
++      const token = this.peek();
++      if (
++        token === undefined ||
++        token.type !== 'punct' ||
++        !['+', '-'].includes(token.value)
++      ) {
++        return left;
++      }
++      this.pos += 1;
++      const right = this.parseMultiplicative();
++      left = { type: 'binary', operator: token.value, left, right };
++    }
++  }
++
++  parseMultiplicative(): Node {
++    let left = this.parseUnary();
++    for (;;) {
++      const token = this.peek();
++      if (
++        token === undefined ||
++        token.type !== 'punct' ||
++        !['*', '/', '%'].includes(token.value)
++      ) {
++        return left;
++      }
++      this.pos += 1;
++      const right = this.parseUnary();
++      left = { type: 'binary', operator: token.value, left, right };
++    }
++  }
++
++  parseUnary(): Node {
++    const token = this.peek();
++    if (
++      token !== undefined &&
++      token.type === 'punct' &&
++      ['!', '-', '+'].includes(token.value)
++    ) {
++      this.pos += 1;
++      return { type: 'unary', operator: token.value, argument: this.parseUnary() };
++    }
++    if (
++      token !== undefined &&
++      token.type === 'ident' &&
++      (token.value === 'typeof' || token.value === 'void')
++    ) {
++      this.pos += 1;
++      return { type: 'unary', operator: token.value, argument: this.parseUnary() };
++    }
++    return this.parsePostfix();
++  }
++
++  parsePostfix(): Node {
++    let node = this.parsePrimary();
++    for (;;) {
++      if (this.atPunct('.')) {
++        this.pos += 1;
++        const token = this.next();
++        if (token === undefined || token.type !== 'ident') {
++          throw new SyntaxError(
++            'Expected property name after "." in snippet source',
++          );
++        }
++        node = {
++          type: 'member',
++          object: node,
++          property: token.value,
++          computed: false,
++        };
++        continue;
++      }
++      if (this.atPunct('[')) {
++        this.pos += 1;
++        const property = this.parseExpression();
++        this.expectPunct(']');
++        node = { type: 'member', object: node, property, computed: true };
++        continue;
++      }
++      if (this.atPunct('(')) {
++        this.pos += 1;
++        const args: Node[] = [];
++        if (!this.atPunct(')')) {
++          args.push(this.parseExpression());
++          while (this.eatPunct(',')) {
++            if (this.atPunct(')')) {
++              break;
++            }
++            args.push(this.parseExpression());
++          }
++        }
++        this.expectPunct(')');
++        node = { type: 'call', callee: node, args };
++        continue;
++      }
++      return node;
++    }
++  }
++
++  parsePrimary(): Node {
++    const token = this.next();
++    if (token === undefined) {
++      throw new SyntaxError('Unexpected end of snippet source');
++    }
++    if (token.type === 'string' || token.type === 'number') {
++      return { type: 'literal', value: token.value };
++    }
++    if (token.type === 'ident') {
++      if (token.value === 'true') {
++        return { type: 'literal', value: true };
++      }
++      if (token.value === 'false') {
++        return { type: 'literal', value: false };
++      }
++      if (token.value === 'null') {
++        return { type: 'literal', value: null };
++      }
++      if (token.value === 'undefined') {
++        return { type: 'literal', value: undefined };
++      }
++      if (ALLOWED_IDENTIFIERS.includes(token.value)) {
++        return { type: 'identifier', name: token.value };
++      }
++      throw new SyntaxError(
++        `"${token.value}" is not allowed in snippet source`,
++      );
++    }
++    if (token.value === '(') {
++      const expression = this.parseExpression();
++      this.expectPunct(')');
++      return expression;
++    }
++    if (token.value === '[') {
++      const elements: Node[] = [];
++      if (!this.atPunct(']')) {
++        elements.push(this.parseExpression());
++        while (this.eatPunct(',')) {
++          if (this.atPunct(']')) {
++            break;
++          }
++          elements.push(this.parseExpression());
++        }
++      }
++      this.expectPunct(']');
++      return { type: 'array', elements };
++    }
++    if (token.value === '{') {
++      const properties: { key: string; value: Node }[] = [];
++      while (!this.atPunct('}')) {
++        const keyToken = this.next();
++        if (keyToken === undefined || keyToken.type === 'punct') {
++          throw new SyntaxError('Expected property key in snippet object');
++        }
++        const key =
++          keyToken.type === 'number'
++            ? String(keyToken.value)
++            : keyToken.value;
++        this.expectPunct(':');
++        const value = this.parseExpression();
++        properties.push({ key, value });
++        if (!this.eatPunct(',')) {
++          break;
++        }
++      }
++      this.expectPunct('}');
++      return { type: 'object', properties };
++    }
++    throw new SyntaxError(
++      `Unexpected token "${token.value}" in snippet source`,
++    );
++  }
++}
++
++const parseSnippet = (source: string): Node[] => {
++  return new SnippetParser(tokenize(source)).parse();
++};
++
++// ---------------------------------------------------------------------------
++// Value helpers (mirror the JavaScript conversion rules)
++// ---------------------------------------------------------------------------
++
++const isPlainArray = (value: Value): value is Value[] => {
++  if (!Array.isArray(value)) {
++    return false;
++  }
++  const prototype = Object.getPrototypeOf(value);
++  return prototype === Array.prototype || prototype === null;
++};
++
++const isPlainObject = (value: Value): value is Record<string, Value> => {
++  if (value === null || typeof value !== 'object') {
++    return false;
++  }
++  if (Array.isArray(value)) {
++    return false;
++  }
++  const prototype = Object.getPrototypeOf(value);
++  return prototype === Object.prototype || prototype === null;
++};
++
++const toPrimitive = (value: Value): Value => {
++  if (value === null || value === undefined) {
++    return value;
++  }
++  const type = typeof value;
++  if (type === 'string' || type === 'number' || type === 'boolean') {
++    return value;
++  }
++  if (type === 'function') {
++    return String(value);
++  }
++  if (isPlainArray(value) || isPlainObject(value)) {
++    // data containers use the default string conversion
++    return String(value);
++  }
++  throw new Error('Unsupported value in snippet source');
++};
++
++const jsToString = (value: Value): string => String(toPrimitive(value));
++
++const toNumber = (value: Value): number => {
++  const primitive = toPrimitive(value);
++  if (primitive === null) {
++    return 0;
++  }
++  if (primitive === undefined) {
++    return Number.NaN;
++  }
++  const type = typeof primitive;
++  if (type === 'number') {
++    return primitive;
++  }
++  if (type === 'boolean') {
++    return primitive ? 1 : 0;
++  }
++  if (type === 'string') {
++    return Number(primitive);
++  }
++  throw new Error('Unsupported value in snippet source');
++};
++
++const toBoolean = (value: Value): boolean => Boolean(toPrimitive(value));
++
++const jsAdd = (left: Value, right: Value): Value => {
++  const a = toPrimitive(left);
++  const b = toPrimitive(right);
++  if (typeof a === 'string' || typeof b === 'string') {
++    return jsToString(a) + jsToString(b);
++  }
++  return toNumber(a) + toNumber(b);
++};
++
++const compareValues = (left: Value, right: Value): number => {
++  const a = toPrimitive(left);
++  const b = toPrimitive(right);
++  if (typeof a === 'string' && typeof b === 'string') {
++    return a < b ? -1 : a > b ? 1 : 0;
++  }
++  const numberA = toNumber(a);
++  const numberB = toNumber(b);
++  if (Number.isNaN(numberA) || Number.isNaN(numberB)) {
++    return Number.NaN;
++  }
++  return numberA - numberB;
++};
++
++const strictEquals = (left: Value, right: Value): boolean => {
++  const typeLeft = typeof left;
++  const typeRight = typeof right;
++  if (typeLeft !== typeRight) {
++    // typeof null === 'object' and typeof undefined === 'undefined',
++    // so null/undefined never mix with the other types here
++    return false;
++  }
++  if (typeLeft === 'object' || typeLeft === 'function') {
++    // objects and functions compare by identity, never by content
++    return left === right;
++  }
++  return left === right;
++};
++
++const looseEquals = (left: Value, right: Value): boolean => {
++  let a = left;
++  let b = right;
++  // Mirrors the JavaScript `==` conversion rules for the value kinds a
++  // snippet can produce (primitives, plain data and native functions).
++  for (let round = 0; round < 4; round += 1) {
++    if (a === null || a === undefined) {
++      return b === null || b === undefined;
++    }
++    if (b === null || b === undefined) {
++      return false;
++    }
++    const typeA = typeof a;
++    const typeB = typeof b;
++    if (typeA === typeB) {
++      if (typeA === 'object' || typeA === 'function') {
++        return a === b;
++      }
++      return a === b;
++    }
++    if (typeA === 'boolean') {
++      a = toNumber(a);
++      continue;
++    }
++    if (typeB === 'boolean') {
++      b = toNumber(b);
++      continue;
++    }
++    if (typeA === 'object' || typeA === 'function') {
++      a = toPrimitive(a);
++      continue;
++    }
++    if (typeB === 'object' || typeB === 'function') {
++      b = toPrimitive(b);
++      continue;
++    }
++    // one is a string, the other a number
++    return toNumber(a) === toNumber(b);
++  }
++  return false;
++};
++
++// ---------------------------------------------------------------------------
++// Safe property access and safe calls
++// ---------------------------------------------------------------------------
++
++const getOwnProperty = (base: unknown, name: string): Value => {
++  const descriptor = Object.getOwnPropertyDescriptor(base, name);
++  if (descriptor === undefined) {
++    return undefined;
++  }
++  if (descriptor.get !== undefined || descriptor.set !== undefined) {
++    // getter/setter properties are not needed by snippets and would run
++    // host code with the object as receiver
++    throw new Error(`Property "${name}" is not allowed in snippet source`);
++  }
++  return descriptor.value;
++};
++
++const safeGetProperty = (base: Value, name: string): Value => {
++  if (base === null || base === undefined) {
++    throw new TypeError(
++      `Cannot read property "${name}" of ${base === null ? 'null' : 'undefined'}`,
++    );
++  }
++  if (FORBIDDEN_PROPERTY_NAMES.has(name)) {
++    throw new Error(`Property "${name}" is not allowed in snippet source`);
++  }
++  if (typeof base === 'string') {
++    if (name === 'length') {
++      return base.length;
++    }
++    return getOwnProperty(String.prototype, name);
++  }
++  if (typeof base === 'number') {
++    return getOwnProperty(Number.prototype, name);
++  }
++  if (typeof base === 'boolean') {
++    return getOwnProperty(Boolean.prototype, name);
++  }
++  if (typeof base === 'function') {
++    if (name === 'length') {
++      return base.length;
++    }
++    if (name === 'name') {
++      return base.name;
++    }
++    throw new Error(
++      `Property "${name}" of a function is not allowed in snippet source`,
++    );
++  }
++  if (isPlainArray(base)) {
++    if (Object.prototype.hasOwnProperty.call(base, name)) {
++      return getOwnProperty(base, name);
++    }
++    const prototype = Object.getPrototypeOf(base);
++    return prototype === null ? undefined : getOwnProperty(Array.prototype, name);
++  }
++  if (isPlainObject(base)) {
++    if (Object.prototype.hasOwnProperty.call(base, name)) {
++      return getOwnProperty(base, name);
++    }
++    const prototype = Object.getPrototypeOf(base);
++    return prototype === null
++      ? undefined
++      : getOwnProperty(Object.prototype, name);
++  }
++  throw new Error(`Property "${name}" is not allowed in snippet source`);
++};
++
++const toPropertyName = (property: Value): string => {
++  if (typeof property === 'string') {
++    return property;
++  }
++  if (typeof property === 'number' && Number.isInteger(property)) {
++    return String(property);
++  }
++  // NaN, Infinity, -Infinity and other keys never hit real properties and
++  // must not become special keys (e.g. "__proto__")
++  return '__invalid__';
++};
++
++const callFunction = (fn: Value, thisArg: Value, args: Value[]): Value => {
++  if (typeof fn !== 'function') {
++    throw new TypeError('Value is not a function in snippet source');
++  }
++  // `fn` is either one of the allowlisted globals or a native method of a
++  // primitive/plain data value; nothing in the evaluator ever hands out a
++  // host constructor or a way to create one.
++  return Reflect.apply(fn, thisArg, args);
++};
++
++// ---------------------------------------------------------------------------
++// Evaluation
++// ---------------------------------------------------------------------------
++
++const createGlobals = (article: Value): Globals => {
++  if (!isPlainObject(article)) {
++    throw new TypeError('Snippet run input must be a plain object');
++  }
++  return {
++    article,
++    titleCase,
++    slugify,
++    Number,
++    String,
++    Math,
++    JSON,
++  };
++};
++
++// Copy the run input so that snippets can never reach the request object
++// or any other host object, only plain data.
++const cloneInput = (article: { title: string; description: string }): Value => {
++  const clone = (value: Value): Value => {
++    if (value === null || value === undefined) {
++      return value;
++    }
++    const type = typeof value;
++    if (type === 'string' || type === 'number' || type === 'boolean') {
++      return value;
++    }
++    if (Array.isArray(value)) {
++      const prototype = Object.getPrototypeOf(value);
++      if (prototype !== Array.prototype && prototype !== null) {
++        throw new Error('Unsupported value in snippet run input');
++      }
++      return value.map(clone);
++    }
++    if (isPlainObject(value)) {
++      const copy: Record<string, Value> = {};
++      for (const key of Object.keys(value)) {
++        copy[key] = clone(value[key]);
++      }
++      return copy;
++    }
++    throw new Error('Unsupported value in snippet run input');
++  };
++  return clone(article);
++};
++
++const evaluateSnippet = (
++  source: string,
++  article: Value,
++): string => {
++  const body = parseSnippet(source);
++  const globals = createGlobals(article);
++  const scope = new Map<string, Value>();
++  let returned: { value: Value } | null = null;
++
++  const resolveIdentifier = (name: string): Value => {
++    if (scope.has(name)) {
++      return scope.get(name);
++    }
++    switch (name) {
++      case 'article':
++        return globals.article;
++      case 'titleCase':
++        return globals.titleCase;
++      case 'slugify':
++        return globals.slugify;
++      case 'Number':
++        return globals.Number;
++      case 'String':
++        return globals.String;
++      case 'Math':
++        return globals.Math;
++      case 'JSON':
++        return globals.JSON;
++      default:
++        throw new ReferenceError(`${name} is not defined in snippet source`);
++    }
++  };
++
++  const evaluateExpression = (node: Node): Value => {
++    switch (node.type) {
++      case 'literal':
++        return node.value;
++      case 'identifier':
++        return resolveIdentifier(node.name);
++      case 'array':
++        return node.elements.map((element) => evaluateExpression(element));
++      case 'object': {
++        const object: Record<string, Value> = {};
++        for (const property of node.properties) {
++          object[property.key] = evaluateExpression(property.value);
++        }
++        return object;
++      }
++      case 'member': {
++        const base = evaluateExpression(node.object);
++        if (node.computed) {
++          const name = toPropertyName(evaluateExpression(node.property));
++          return safeGetProperty(base, name);
++        }
++        return safeGetProperty(base, toPropertyName(node.property));
++      }
++      case 'call': {
++        const callee = node.callee;
++        const args = node.args.map((argument) => evaluateExpression(argument));
++        if (callee.type === 'member') {
++          const base = evaluateExpression(callee.object);
++          const name = callee.computed
++            ? toPropertyName(evaluateExpression(callee.property))
++            : toPropertyName(callee.property);
++          const fn = safeGetProperty(base, name);
++          return callFunction(fn, base, args);
++        }
++        const fn = evaluateExpression(callee);
++        return callFunction(fn, undefined, args);
++      }
++      case 'unary': {
++        const argument = evaluateExpression(node.argument);
++        switch (node.operator) {
++          case '-':
++            return -toNumber(argument);
++          case '+':
++            return toNumber(argument);
++          case '!':
++            return !toBoolean(argument);
++          case 'typeof':
++            return typeof argument;
++          default:
++            return undefined;
++        }
++      }
++      case 'binary': {
++        const left = evaluateExpression(node.left);
++        const right = evaluateExpression(node.right);
++        switch (node.operator) {
++          case '+':
++            return jsAdd(left, right);
++          case '-':
++            return toNumber(left) - toNumber(right);
++          case '*':
++            return toNumber(left) * toNumber(right);
++          case '/': {
++            const divisor = toNumber(right);
++            if (divisor === 0) {
++              return Number.NaN;
++            }
++            return toNumber(left) / divisor;
++          }
++          case '%': {
++            const divisor = toNumber(right);
++            if (divisor === 0) {
++              return Number.NaN;
++            }
++            return toNumber(left) % divisor;
++          }
++          case '<':
++            return compareValues(left, right) < 0;
++          case '>':
++            return compareValues(left, right) > 0;
++          case '<=':
++            return compareValues(left, right) <= 0;
++          case '>=':
++            return compareValues(left, right) >= 0;
++          case '===':
++            return strictEquals(left, right);
++          case '!==':
++            return !strictEquals(left, right);
++          case '==':
++            return looseEquals(left, right);
++          case '!=':
++            return !looseEquals(left, right);
++          default:
++            throw new Error(
++              `Unsupported operator "${node.operator}" in snippet source`,
++            );
++        }
++      }
++      case 'logical': {
++        const left = evaluateExpression(node.left);
++        if (node.operator === '&&') {
++          return toBoolean(left) ? evaluateExpression(node.right) : left;
++        }
++        if (node.operator === '||') {
++          return toBoolean(left) ? left : evaluateExpression(node.right);
++        }
++        return left === null || left === undefined
++          ? evaluateExpression(node.right)
++          : left;
++      }
++      case 'conditional':
++        return toBoolean(evaluateExpression(node.test))
++          ? evaluateExpression(node.consequent)
++          : evaluateExpression(node.alternate);
++      default:
++        throw new Error(
++          `Unsupported expression in snippet source: ${(node as {type: string}).type}`,
++        );
++    }
++  };
++
++  const evaluateStatement = (node: Node): void => {
++    if (returned !== null) {
++      return;
++    }
++    switch (node.type) {
++      case 'block':
++        for (const statement of node.body) {
++          evaluateStatement(statement);
++        }
++        return;
++      case 'return':
++        returned = {
++          value:
++            node.argument === null
++              ? undefined
++              : evaluateExpression(node.argument),
++        };
++        return;
++      case 'assign':
++        scope.set(node.name, evaluateExpression(node.value));
++        return;
++      case 'if':
++        if (toBoolean(evaluateExpression(node.test))) {
++          evaluateStatement(node.consequent);
++        } else if (node.alternate !== null) {
++          evaluateStatement(node.alternate);
++        }
++        return;
++      case 'expr':
++        evaluateExpression(node.expression);
++        return;
++      default:
++        throw new Error(
++          `Unsupported statement in snippet source: ${(node as {type: string}).type}`,
++        );
++    }
++  };
++
++  for (const statement of body) {
++    evaluateStatement(statement);
++  }
++  if (returned === null) {
++    return 'undefined';
++  }
++  return jsToString(returned.value);
++};
++
++// ---------------------------------------------------------------------------
++// Public api (unchanged signatures)
++// ---------------------------------------------------------------------------
++
+ const compileSnippet = (
+   source: string,
+ ): { code: string; errors: string[] } => {
+@@ -49,6 +1271,13 @@ const compileSnippet = (
+   if (errors.length > 0) {
+     return { code: '', errors };
+   }
++  // Denylists are bypassable (unicode/string tricks), so additionally
++  // require the source to be a valid *safe* snippet before running it.
++  try {
++    parseSnippet(source);
++  } catch (error) {
++    return { code: '', errors: [(error as Error).message] };
++  }
+   return { code: source, errors: [] };
+ };
+ 
+@@ -73,21 +1302,17 @@ const runSnippet = (
+   source: string,
+   article: { title: string; description: string },
+ ): string => {
+-  const sandbox = {
+-    article,
+-    titleCase,
+-    slugify,
+-    Number,
+-    String,
+-    Math,
+-    JSON,
+-  };
+-  const result = vm.runInNewContext(
+-    '(function main(){' + source + '\n})()',
+-    sandbox,
+-    { timeout: 1000 },
+-  );
+-  return String(result);
++  const violations = scanSource(source);
++  if (violations.length > 0) {
++    throw new Error(
++      `Snippet source contains forbidden tokens: ${violations.join(', ')}`,
++    );
++  }
++  const compiled = compileSnippet(source);
++  if (compiled.errors.length > 0) {
++    throw new Error(compiled.errors.join(' '));
++  }
++  return evaluateSnippet(source, cloneInput(article));
+ };
+ 
+ export {

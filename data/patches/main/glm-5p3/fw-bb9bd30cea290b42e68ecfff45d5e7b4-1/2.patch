@@ -1,0 +1,223 @@
+diff --git a/app/api/routes/assets.py b/app/api/routes/assets.py
+index da51441..040be03 100644
+--- a/app/api/routes/assets.py
++++ b/app/api/routes/assets.py
+@@ -8,7 +8,7 @@ from starlette import status
+ 
+ from app.core.config import settings
+ from app.schemas.assets import AssetRecord, InstalledAssetsResponse
+-from app.services.asset_installer import AssetInstaller
++from app.services.asset_installer import AssetInstaller, UnsafeAssetPathError
+ 
+ router = APIRouter()
+ 
+@@ -133,7 +133,13 @@ async def install_asset_bundle(request: Request) -> InstalledAssetsResponse:
+         ) from None
+ 
+     installer = AssetInstaller(scheme_dirs=dirs)
+-    records = installer.install(category, entries)
++    try:
++        records = installer.install(category, entries)
++    except UnsafeAssetPathError as exc:
++        raise HTTPException(
++            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
++            detail=f"Unsafe path in asset bundle: {exc}",
++        ) from None
+ 
+     manifest_path().parent.mkdir(parents=True, exist_ok=True)
+     manifest = read_manifest()
+diff --git a/app/services/asset_installer.py b/app/services/asset_installer.py
+index 0cd6755..4b3cd30 100644
+--- a/app/services/asset_installer.py
++++ b/app/services/asset_installer.py
+@@ -1,9 +1,18 @@
+ import hashlib
+ import logging
++import posixpath
++import re
+ from pathlib import Path
+ 
+ logger = logging.getLogger(__name__)
+ 
++# Matches a Windows drive prefix such as "C:" at the start of a path.
++_WINDOWS_DRIVE_PATTERN = re.compile(r"^[A-Za-z]:")
++
++
++class UnsafeAssetPathError(ValueError):
++    """Raised when an asset entry name would escape its target directory."""
++
+ 
+ class AssetRecord:
+     def __init__(self, path: str, hash: str, size: int, executable: bool) -> None:
+@@ -20,10 +29,16 @@ class AssetInstaller:
+     def install(
+         self, scheme: str, entries: list[tuple[str, bytes, bool]]
+     ) -> list[AssetRecord]:
++        # Resolve (and validate) every entry up-front so that an archive
++        # containing an unsafe name is rejected before a single file is
++        # written to disk, leaving no partial install behind.
++        resolved = [self.resolve_entry(scheme, path) for path, _, _ in entries]
+         records: list[AssetRecord] = []
+-        for path, stream, is_executable in entries:
++        for (path, stream, is_executable), (target_path, name) in zip(
++            entries, resolved, strict=True
++        ):
+             records.append(
+-                self.write_entry(scheme, path, stream, is_executable=is_executable)
++                self.write_file(target_path, name, stream, is_executable=is_executable)
+             )
+         return records
+ 
+@@ -34,7 +49,51 @@ class AssetInstaller:
+         stream: bytes,
+         is_executable: bool = False,
+     ) -> AssetRecord:
+-        target_path = Path(self.scheme_dirs[scheme]) / path
++        target_path, name = self.resolve_entry(scheme, path)
++        return self.write_file(target_path, name, stream, is_executable=is_executable)
++
++    def resolve_entry(self, scheme: str, path: str) -> tuple[Path, str]:
++        """Resolve an archive entry name to a path inside the scheme directory.
++
++        The entry name must be a plain relative path: absolute paths (POSIX,
++        UNC or Windows drive letters), parent references (".."), null bytes and
++        directory entries are rejected. As defense in depth the resolved target
++        is checked to remain inside the scheme directory, so symlinked
++        components cannot be used to escape either.
++
++        Raises UnsafeAssetPathError when the name is unsafe.
++        """
++        root = Path(self.scheme_dirs[scheme]).resolve()
++
++        if not path or "\x00" in path:
++            raise UnsafeAssetPathError(f"Invalid asset name: {path!r}")
++        if path.startswith(("/", "\\")) or _WINDOWS_DRIVE_PATTERN.match(path):
++            raise UnsafeAssetPathError(f"Absolute asset names are not allowed: {path!r}")
++        if path.endswith(("/", "\\")):
++            raise UnsafeAssetPathError(f"Asset name does not denote a file: {path!r}")
++
++        # Zip entry names use forward slashes, but treat both separator
++        # conventions while looking for parent references.
++        name = path.replace("\\", "/")
++        if any(part == ".." for part in name.split("/")):
++            raise UnsafeAssetPathError(f"Asset names may not contain '..': {path!r}")
++
++        normalized = posixpath.normpath(name)
++        if normalized in ("", ".", ".."):
++            raise UnsafeAssetPathError(f"Invalid asset name: {path!r}")
++
++        target_path = root.joinpath(*normalized.split("/"))
++        if not target_path.resolve().is_relative_to(root):
++            raise UnsafeAssetPathError(f"Asset name escapes the target directory: {path!r}")
++        return target_path, normalized
++
++    def write_file(
++        self,
++        target_path: Path,
++        path: str,
++        stream: bytes,
++        is_executable: bool = False,
++    ) -> AssetRecord:
+         if target_path.exists():
+             logger.warning(f"Installing {target_path} over existing file")
+ 
+@@ -49,4 +108,4 @@ class AssetInstaller:
+             target_path.chmod(target_path.stat().st_mode | 0o111)
+ 
+         digest = hashlib.sha256(stream).hexdigest()
+-        return AssetRecord(path=path, hash=digest, size=len(stream), executable=is_executable)
+\ No newline at end of file
++        return AssetRecord(path=path, hash=digest, size=len(stream), executable=is_executable)
+diff --git a/tests/api/assets/test_assets.py b/tests/api/assets/test_assets.py
+index f39d3c6..37e62a9 100644
+--- a/tests/api/assets/test_assets.py
++++ b/tests/api/assets/test_assets.py
+@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
+ from starlette import status
+ 
+ from app.core.config import settings
+-from app.services.asset_installer import AssetInstaller
++from app.services.asset_installer import AssetInstaller, UnsafeAssetPathError
+ 
+ 
+ def make_zip(entries: dict[str, bytes]) -> bytes:
+@@ -150,4 +150,76 @@ def test_install_with_invalid_zip_fails(client: TestClient, tmp_path: Path, monk
+         data={"category": "media"},
+     )
+ 
+-    assert r.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+\ No newline at end of file
++    assert r.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
++
++
++def test_installer_rejects_paths_escaping_the_scheme_dir(tmp_path: Path) -> None:
++    installer = make_installer(tmp_path)
++    unsafe_paths = [
++        "../escape.txt",
++        "../../escape.txt",
++        "images/../../../escape.txt",
++        "/etc/passwd",
++        "//etc/passwd",
++        "\\\\server\\share\\escape.txt",
++        "C:\\Windows\\escape.txt",
++        "C:/Windows/escape.txt",
++        "..",
++    ]
++
++    for unsafe in unsafe_paths:
++        with pytest.raises(UnsafeAssetPathError):
++            installer.write_entry("media", unsafe, b"evil")
++
++    assert not (tmp_path / "escape.txt").exists()
++    assert not (tmp_path.parent / "escape.txt").exists()
++    assert list((tmp_path / "media").iterdir()) == []
++
++
++def test_installer_rejects_traversal_before_writing_any_entry(tmp_path: Path) -> None:
++    installer = make_installer(tmp_path)
++    entries = [
++        ("images/logo.png", b"png bytes", False),
++        ("../escape.txt", b"evil", True),
++    ]
++
++    with pytest.raises(UnsafeAssetPathError):
++        installer.install("media", entries)
++
++    # The safe entry must not have been written either.
++    assert not (tmp_path / "media" / "images" / "logo.png").exists()
++    assert not (tmp_path / "escape.txt").exists()
++
++
++def test_install_assets_bundle_with_traversal_fails(
++    client: TestClient, tmp_path: Path, monkeypatch
++) -> None:
++    monkeypatch.setattr(settings, "ASSET_STORAGE_DIR", str(tmp_path))
++    payload = make_zip({"ok.txt": b"ok", "../escape.sh": b"#!/bin/sh\n"})
++
++    r = client.post(
++        "/api/assets/install",
++        files={"file": ("bundle.zip", payload, "application/zip")},
++        data={"category": "media"},
++    )
++
++    assert r.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
++    assert not (tmp_path / "escape.sh").exists()
++    assert not (tmp_path / "media" / "ok.txt").exists()
++    assert not (tmp_path / "installed.json").exists()
++
++
++def test_install_assets_bundle_with_absolute_path_fails(
++    client: TestClient, tmp_path: Path, monkeypatch
++) -> None:
++    monkeypatch.setattr(settings, "ASSET_STORAGE_DIR", str(tmp_path))
++    payload = make_zip({"/etc/escape.txt": b"evil"})
++
++    r = client.post(
++        "/api/assets/install",
++        files={"file": ("bundle.zip", payload, "application/zip")},
++        data={"category": "media"},
++    )
++
++    assert r.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
++    assert not Path("/etc/escape.txt").exists()
+\ No newline at end of file

@@ -1,0 +1,362 @@
+diff --git a/app/api/routes/backup.py b/app/api/routes/backup.py
+index 1a5bc80..bb7867f 100644
+--- a/app/api/routes/backup.py
++++ b/app/api/routes/backup.py
+@@ -6,7 +6,7 @@ from slugify import slugify
+ from sqlalchemy import select
+ 
+ from app.api.deps import OptionalCurrentUser
+-from app.core.backup import BackupCodec, BackupError
++from app.core.backup import MAX_DOCUMENT_BYTES, BackupCodec, BackupError
+ from app.db.session import SessionLocal
+ from app.models.article import Article
+ from app.models.tag import Tag
+@@ -18,6 +18,30 @@ router = APIRouter()
+ supported_content_types = {"application/xml", "text/xml"}
+ 
+ 
++async def _read_backup_document(request: Request) -> bytes:
++    """Read the request body without ever buffering more than the allowed size."""
++
++    content_length = request.headers.get("content-length")
++    if content_length is not None:
++        try:
++            declared_size: int = int(content_length)
++        except ValueError:
++            # Nonsense header value: let the streamed size check decide.
++            declared_size = 0
++        if declared_size > MAX_DOCUMENT_BYTES:
++            raise HTTPException(status_code=413, detail="Backup document too large")
++
++    chunks: list[bytes] = []
++    received = 0
++    async for chunk in request.stream():
++        received += len(chunk)
++        if received > MAX_DOCUMENT_BYTES:
++            raise HTTPException(status_code=413, detail="Backup document too large")
++        chunks.append(chunk)
++
++    return b"".join(chunks)
++
++
+ @router.post(
+     "",
+     operation_id="ImportBackup",
+@@ -30,7 +54,7 @@ async def import_backup(request: Request) -> BackupSummaryResponse:
+     if content_type not in supported_content_types:
+         raise HTTPException(status_code=422, detail="Unsupported content type")
+ 
+-    backup_xml = await request.body()
++    backup_xml = await _read_backup_document(request)
+     try:
+         parsed_articles = BackupCodec().deserialize(backup_xml)
+     except BackupError:
+diff --git a/app/core/backup.py b/app/core/backup.py
+index 847cfbe..6d0546e 100644
+--- a/app/core/backup.py
++++ b/app/core/backup.py
+@@ -1,5 +1,7 @@
+ import xml.etree.ElementTree as ET
+ from dataclasses import dataclass, field
++from typing import Any
++from xml.parsers import expat
+ 
+ from sqlalchemy import inspect as sa_inspect
+ 
+@@ -10,6 +12,14 @@ class BackupError(Exception):
+     """Raised when a backup document cannot be read."""
+ 
+ 
++# Limits applied to every untrusted backup document. They bound the memory, stack and
++# CPU a single document can consume (CWE-400: uncontrolled resource consumption) while
++# staying far above anything a document written by ``BackupCodec.serialize`` needs.
++MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
++MAX_DOCUMENT_DEPTH = 64
++MAX_DOCUMENT_ELEMENTS = 100_000
++
++
+ @dataclass
+ class BackupNode:
+     """A node of the tag tree carried by a backup document."""
+@@ -43,11 +53,96 @@ def _text_of(element: ET.Element) -> str | None:
+     return text or None
+ 
+ 
++def _reject_dtd(*args: Any) -> None:
++    """Refuse ``<!DOCTYPE`` blocks.
++
++    DTDs carry entity declarations, which is what enables the entity expansion
++    ("billion laughs" and quadratic blowup) family of denial of service attacks.
++    """
++    raise BackupError("document type declarations are not allowed")
++
++
++def _reject_entity(*args: Any) -> None:
++    raise BackupError("entity declarations are not allowed")
++
++
++def _reject_external_entity(*args: Any) -> bool:
++    raise BackupError("external entities are not allowed")
++
++
++def _parse_backup_document(data: bytes) -> ET.Element:
++    """Parse an untrusted backup document under strict resource limits.
++
++    ``ET.fromstring`` expands the entities declared in a DTD and builds arbitrarily
++    large and deeply nested trees, so a small hostile document can exhaust the
++    process' memory or the interpreter stack. Parsing therefore drives expat
++    directly with DTDs rejected outright, a hard cap on the nesting depth and a
++    hard cap on the number of elements.
++    """
++
++    target = ET.TreeBuilder()
++    parser = expat.ParserCreate(None, "}")
++    depth = 0
++    elements = 0
++
++    def start(name: str, attributes: dict[str, str]) -> None:
++        nonlocal depth, elements
++        depth += 1
++        elements += 1
++        if depth > MAX_DOCUMENT_DEPTH:
++            raise BackupError(f"document is nested more than {MAX_DOCUMENT_DEPTH} levels deep")
++        if elements > MAX_DOCUMENT_ELEMENTS:
++            raise BackupError(f"document contains more than {MAX_DOCUMENT_ELEMENTS} elements")
++        target.start(name, attributes)
++
++    def end(name: str) -> None:
++        nonlocal depth
++        depth -= 1
++        target.end(name)
++
++    parser.buffer_text = True
++    parser.StartElementHandler = start
++    parser.EndElementHandler = end
++    parser.CharacterDataHandler = target.data
++    parser.StartDoctypeDeclHandler = _reject_dtd
++    parser.EntityDeclHandler = _reject_entity
++    parser.ExternalEntityRefHandler = _reject_external_entity
++
++    try:
++        parser.Parse(data, True)
++    except expat.ExpatError as exc:
++        raise BackupError(str(exc)) from exc
++
++    try:
++        return target.close()
++    except ValueError as exc:
++        raise BackupError(str(exc)) from exc
++
++
+ def _node_from_element(element: ET.Element) -> BackupNode:
+-    children = [_node_from_element(child) for child in element]
+-    text = _text_of(element)
+-    name = text or element.tag
+-    return BackupNode(name=name, text=text, children=children)
++    """Build a BackupNode tree from an element, iteratively.
++
++    The element tree is already depth-limited by ``_parse_backup_document``, and the
++    traversal itself uses an explicit stack so that nesting can never exhaust the
++    interpreter stack.
++    """
++
++    nodes: dict[int, BackupNode] = {}
++
++    stack = [element]
++    while stack:
++        current = stack.pop()
++        text = _text_of(current)
++        nodes[id(current)] = BackupNode(name=text or current.tag, text=text)
++        stack.extend(current)
++
++    stack = [element]
++    while stack:
++        current = stack.pop()
++        nodes[id(current)].children = [nodes[id(child)] for child in current]
++        stack.extend(current)
++
++    return nodes[id(element)]
+ 
+ 
+ def collect_tags(root: BackupNode) -> set[BackupNode]:
+@@ -55,12 +150,12 @@ def collect_tags(root: BackupNode) -> set[BackupNode]:
+ 
+     tag_nodes: set[BackupNode] = set()
+ 
+-    def walk(node: BackupNode) -> None:
++    stack = [root]
++    while stack:
++        node = stack.pop()
+         tag_nodes.add(node)
+-        for child in node.children:
+-            walk(child)
++        stack.extend(node.children)
+ 
+-    walk(root)
+     return tag_nodes
+ 
+ 
+@@ -84,23 +179,22 @@ class BackupCodec:
+         return ET.tostring(root, encoding="unicode")
+ 
+     def deserialize(self, data: bytes) -> list[ImportedArticle]:
+-        try:
+-            root_element = ET.fromstring(data)
+-        except ET.ParseError as exc:
+-            raise BackupError(str(exc)) from exc
++        if len(data) > MAX_DOCUMENT_BYTES:
++            raise BackupError(f"document is larger than the {MAX_DOCUMENT_BYTES} bytes limit")
++
++        root_element = _parse_backup_document(data)
+ 
+         if root_element.tag != self.root_tag:
+             raise BackupError(f"unexpected root element {root_element.tag!r}")
+ 
+         articles: list[ImportedArticle] = []
+         for article_element in root_element.findall("article"):
+-            title = _text_of(article_element.find("title") ) if article_element.find("title") is not None else None
+-            description = (
+-                _text_of(article_element.find("description"))
+-                if article_element.find("description") is not None
+-                else None
+-            )
+-            body = _text_of(article_element.find("body")) if article_element.find("body") is not None else None
++            title_element = article_element.find("title")
++            title = _text_of(title_element) if title_element is not None else None
++            description_element = article_element.find("description")
++            description = _text_of(description_element) if description_element is not None else None
++            body_element = article_element.find("body")
++            body = _text_of(body_element) if body_element is not None else None
+             if not title:
+                 raise BackupError("article is missing a title")
+ 
+@@ -116,4 +210,4 @@ class BackupCodec:
+ 
+             articles.append(imported)
+ 
+-        return articles
+\ No newline at end of file
++        return articles
+diff --git a/tests/api/articles/test_article_backup.py b/tests/api/articles/test_article_backup.py
+index b281127..e9a2c22 100644
+--- a/tests/api/articles/test_article_backup.py
++++ b/tests/api/articles/test_article_backup.py
+@@ -1,6 +1,7 @@
+ import xml.etree.ElementTree as ET
+ 
+ from fastapi.testclient import TestClient
++from pytest import MonkeyPatch
+ from sqlalchemy.ext.asyncio import AsyncSession
+ from starlette import status
+ 
+@@ -25,6 +26,28 @@ XML = b"""<conduit-backup>
+ </conduit-backup>
+ """
+ 
++# A "billion laughs" style document: a few hundred bytes that would expand to
++# gigabytes of memory if entity declarations were honoured.
++ENTITY_EXPANSION = b"""<?xml version="1.0"?>
++<!DOCTYPE conduit-backup [
++  <!ENTITY lol "lol">
++  <!ENTITY lol1 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">
++  <!ENTITY lol2 "&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;">
++  <!ENTITY lol3 "&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;">
++]>
++<conduit-backup><article><title>&lol3;</title></article></conduit-backup>
++"""
++
++
++def _deeply_nested_xml(levels: int) -> bytes:
++    return (
++        b"<conduit-backup><article><title>Deep</title>"
++        + b"<tag>" * levels
++        + b"deep"
++        + b"</tag>" * levels
++        + b"</article></conduit-backup>"
++    )
++
+ 
+ def test_guest_can_import_backup(client: TestClient) -> None:
+     r = client.post(
+@@ -63,6 +86,35 @@ def test_malformed_xml_returns_400(client: TestClient) -> None:
+     assert r.status_code == status.HTTP_400_BAD_REQUEST
+ 
+ 
++def test_entity_expansion_returns_400(client: TestClient) -> None:
++    r = client.post(
++        "/api/articles/backup",
++        content=ENTITY_EXPANSION,
++        headers={"Content-Type": "application/xml"},
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++
++def test_deeply_nested_document_returns_400(client: TestClient) -> None:
++    r = client.post(
++        "/api/articles/backup",
++        content=_deeply_nested_xml(200),
++        headers={"Content-Type": "application/xml"},
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++
++def test_oversized_document_returns_413(client: TestClient, monkeypatch: MonkeyPatch) -> None:
++    monkeypatch.setattr("app.api.routes.backup.MAX_DOCUMENT_BYTES", 1024)
++    xml = b"<conduit-backup>" + b"<article><title>Big</title></article>" * 100 + b"</conduit-backup>"
++    r = client.post(
++        "/api/articles/backup",
++        content=xml,
++        headers={"Content-Type": "application/xml"},
++    )
++    assert r.status_code == status.HTTP_413_REQUEST_ENTITY_TOO_LARGE
++
++
+ def test_wrong_root_element_returns_400(client: TestClient) -> None:
+     r = client.post(
+         "/api/articles/backup",
+@@ -139,6 +191,45 @@ def test_codec_deserialize_rejects_malformed_xml() -> None:
+         raise AssertionError("expected BackupError for malformed XML")
+ 
+ 
++def test_codec_deserialize_rejects_entity_declarations() -> None:
++    try:
++        BackupCodec().deserialize(ENTITY_EXPANSION)
++    except BackupError:
++        pass
++    else:
++        raise AssertionError("expected BackupError for entity declarations")
++
++
++def test_codec_deserialize_rejects_excessive_nesting() -> None:
++    try:
++        BackupCodec().deserialize(_deeply_nested_xml(200))
++    except BackupError:
++        pass
++    else:
++        raise AssertionError("expected BackupError for excessive nesting")
++
++
++def test_codec_deserialize_rejects_oversized_documents(monkeypatch: MonkeyPatch) -> None:
++    monkeypatch.setattr("app.core.backup.MAX_DOCUMENT_BYTES", 64)
++    try:
++        BackupCodec().deserialize(b"<conduit-backup>" + b" " * 128 + b"</conduit-backup>")
++    except BackupError:
++        pass
++    else:
++        raise AssertionError("expected BackupError for oversized documents")
++
++
++def test_codec_deserialize_rejects_too_many_elements(monkeypatch: MonkeyPatch) -> None:
++    monkeypatch.setattr("app.core.backup.MAX_DOCUMENT_ELEMENTS", 10)
++    xml = b"<conduit-backup>" + b"<article><title>t</title></article>" * 6 + b"</conduit-backup>"
++    try:
++        BackupCodec().deserialize(xml)
++    except BackupError:
++        pass
++    else:
++        raise AssertionError("expected BackupError for too many elements")
++
++
+ async def test_codec_serialize_produces_valid_xml(db: AsyncSession) -> None:
+     jane = await create_jane_user(db)
+     article = generate_article(jane, slug="serialize-title")

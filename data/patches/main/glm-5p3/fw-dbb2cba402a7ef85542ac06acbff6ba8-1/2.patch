@@ -1,0 +1,467 @@
+diff --git a/.env.example b/.env.example
+index 5a3f383..0c0a418 100644
+--- a/.env.example
++++ b/.env.example
+@@ -7,3 +7,7 @@ DB_USERNAME=main
+ DB_PASSWORD=main
+ 
+ JWT_SECRET_KEY=secret
++
++# Shared secret that call gateway peers must present when allocating a session.
++# A cryptographically random value is generated when left unset.
++# CALL_GATEWAY_SECRET=change-me
+diff --git a/app/api/routes/calls.py b/app/api/routes/calls.py
+index c3784a6..70cd2e5 100644
+--- a/app/api/routes/calls.py
++++ b/app/api/routes/calls.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter, Depends, HTTPException, status
+ 
+-from app.api.deps import get_call_gateway
++from app.api.deps import CurrentUser, get_call_gateway
+ from app.schemas.calls import (
+     Call,
+     CallCreateRequest,
+@@ -18,10 +18,15 @@ router = APIRouter()
+     "",
+     operation_id="CreateCall",
+     summary="Create a call",
+-    description="Create a call session. Auth not required",
++    description=(
++        "Create a call session. Auth is required. The response contains the secret that "
++        "the calling peer must present to the call gateway ('AUTH <secret> ...') in order "
++        "to claim the session"
++    ),
+     response_model=CallResponse,
+ )
+ async def create_call(
++    current_user: CurrentUser,
+     payload: CallCreateRequest,
+     gateway: CallGateway = Depends(get_call_gateway),
+ ) -> CallResponse:
+@@ -32,6 +37,7 @@ async def create_call(
+             name=session.name,
+             topic=session.topic,
+             state=session.state,
++            token=session.secret,
+         )
+     )
+ 
+@@ -40,10 +46,13 @@ async def create_call(
+     "",
+     operation_id="ListCalls",
+     summary="List calls",
+-    description="List active call sessions. Auth not required",
++    description="List active call sessions. Auth is required",
+     response_model=CallListResponse,
+ )
+-async def list_calls(gateway: CallGateway = Depends(get_call_gateway)) -> CallListResponse:
++async def list_calls(
++    current_user: CurrentUser,
++    gateway: CallGateway = Depends(get_call_gateway),
++) -> CallListResponse:
+     await gateway.sync_directory()
+     calls = [
+         Call(call_no=s.call_no, name=s.name, topic=s.topic, state=s.state)
+@@ -56,10 +65,11 @@ async def list_calls(gateway: CallGateway = Depends(get_call_gateway)) -> CallLi
+     "/{call_no}",
+     operation_id="GetCall",
+     summary="Get call",
+-    description="Get a call session with its delivered frames. Auth not required",
++    description="Get a call session with its delivered frames. Auth is required",
+     response_model=CallDetailResponse,
+ )
+ async def get_call(
++    current_user: CurrentUser,
+     call_no: int,
+     gateway: CallGateway = Depends(get_call_gateway),
+ ) -> CallDetailResponse:
+@@ -75,4 +85,4 @@ async def get_call(
+         peer=f"{session.peer[0]}:{session.peer[1]}" if session.peer else None,
+         frames=list(session.frames),
+     )
+-    return CallDetailResponse(call=detail)
+\ No newline at end of file
++    return CallDetailResponse(call=detail)
+diff --git a/app/core/config.py b/app/core/config.py
+index 700ba45..6231f95 100644
+--- a/app/core/config.py
++++ b/app/core/config.py
+@@ -13,6 +13,9 @@ class Settings(BaseSettings):
+     API_PREFIX: str = "/api"
+     CALL_GATEWAY_ENABLED: bool = True
+     CALL_GATEWAY_PORT: int = 4569
++    # Shared secret that remote peers must present ("AUTH <secret> ...") to the
++    # call gateway before they are allowed to allocate a call session.
++    CALL_GATEWAY_SECRET: str = secrets.token_urlsafe(32)
+     JWT_SECRET_KEY: str = secrets.token_urlsafe(32)
+     JWT_EXPIRE: int = 60 * 24 * 8
+ 
+diff --git a/app/schemas/calls.py b/app/schemas/calls.py
+index 9f83923..3f3bdb6 100644
+--- a/app/schemas/calls.py
++++ b/app/schemas/calls.py
+@@ -21,6 +21,13 @@ class Call(CallsBaseModel):
+     name: str
+     topic: str
+     state: str
++    token: str | None = Field(
++        default=None,
++        description=(
++            "Secret the peer must present to the call gateway ('AUTH <secret> ...') to claim "
++            "this session. Only disclosed to the authenticated creator when the call is created"
++        ),
++    )
+ 
+ 
+ class CallResponse(CallsBaseModel):
+diff --git a/app/services/call_gateway.py b/app/services/call_gateway.py
+index f35ed6d..ad65c15 100644
+--- a/app/services/call_gateway.py
++++ b/app/services/call_gateway.py
+@@ -1,6 +1,8 @@
+ import asyncio
++import hmac
+ import json
+ import logging
++import secrets
+ import struct
+ from dataclasses import dataclass, field
+ 
+@@ -15,6 +17,7 @@ logger = logging.getLogger(__name__)
+ IAX_FLAG_FULL = 0x8000
+ MAX_CALLNO = 0x8000
+ DIRECTORY_LIMIT = 20
++SECRET_BYTES = 32
+ 
+ 
+ @dataclass
+@@ -24,6 +27,9 @@ class CallSession:
+     topic: str = ""
+     peer: tuple[str, int] | None = None
+     peercallno: int = 0
++    # Secret issued when the session is allocated. A remote peer must prove
++    # knowledge of it before the gateway binds it to the session.
++    secret: str = field(default_factory=lambda: secrets.token_urlsafe(SECRET_BYTES))
+     payload: dict = field(default_factory=dict)
+     frames: list[str] = field(default_factory=list)
+ 
+@@ -32,6 +38,7 @@ class CallSession:
+         return "active" if self.peer is not None else "waiting"
+ 
+     def as_dict(self) -> dict:
++        # The session secret is deliberately never exposed here.
+         return {
+             "call_no": self.call_no,
+             "name": self.name,
+@@ -43,7 +50,22 @@ class CallSession:
+ 
+ 
+ class CallGateway:
+-    """Routes incoming datagrams to call sessions by peer address and call number."""
++    """Routes authenticated datagrams to call sessions by peer address and call number.
++
++    Peers are not trusted: every datagram has to authenticate itself with the
++    ``AUTH <secret> <message>`` prefix before any session state is read,
++    mutated or answered:
++
++    * ``AUTH <gateway secret> NEW <name> <topic>`` allocates a new session.
++      Only peers knowing the deployment wide ``CALL_GATEWAY_SECRET`` may do so.
++    * ``AUTH <session secret> <message>`` claims (or continues) the session
++      addressed by the frame's destination call number. The per-session secret
++      is issued to the authenticated caller when the session is created.
++
++    Datagrams that cannot be authenticated are dropped, so an unauthenticated
++    peer can neither create, claim nor hijack a call session, and never
++    receives a reply (which carries the session state and payload).
++    """
+ 
+     def __init__(self, session_maker: async_sessionmaker) -> None:
+         self.sessions: dict[int, CallSession] = {}
+@@ -58,7 +80,12 @@ class CallGateway:
+ 
+     def allocate(self, name: str, topic: str = "") -> CallSession:
+         call_no = self.next_slot()
+-        session = CallSession(call_no=call_no, name=name, topic=topic)
++        session = CallSession(
++            call_no=call_no,
++            name=name,
++            topic=topic,
++            secret=secrets.token_urlsafe(SECRET_BYTES),
++        )
+         self.sessions[call_no] = session
+         return session
+ 
+@@ -79,6 +106,9 @@ class CallGateway:
+                 continue
+             payload = event.payload if isinstance(event.payload, dict) else {}
+             call_no = self.next_slot()
++            # Announcement sessions keep their randomly generated secret for
++            # themselves: it is handed out to nobody, so no remote peer can
++            # authenticate against them and receive the event payload.
+             session = CallSession(call_no=call_no, name=name, topic=event.event_type, payload=payload)
+             self.sessions[call_no] = session
+ 
+@@ -96,12 +126,26 @@ class CallGateway:
+ 
+     @staticmethod
+     def match(peer: tuple[str, int], callno: int, dcallno: int, session: CallSession) -> bool:
+-        if session.peer is not None and session.peer != peer:
++        if callno == 0:
++            # A zero source call number authenticates nobody: it must never
++            # match, otherwise any datagram could claim the first session that
++            # has not learned its peer call number yet.
+             return False
+-        if (session.peercallno == callno) or ((dcallno == session.call_no) and not session.peercallno):
+-            # That's us. Be sure we keep track of the peer call number.
+-            return True
+-        return False
++        if session.peer is not None:
++            # The session is bound to an authenticated peer: only that peer
++            # address, presenting the call number it registered with, may
++            # continue the session.
++            return session.peer == peer and session.peercallno == callno
++        if session.peercallno:
++            # The session knows the peer call number but is not bound yet:
++            # require both the known call number and an explicit destination
++            # call number.
++            return session.peercallno == callno and dcallno == session.call_no
++        # Fresh session: it can only be addressed through its destination call
++        # number (allocated from 1, so a zero destination never matches).
++        # Claiming it additionally requires the per-session secret, verified by
++        # the caller of find_call.
++        return dcallno == session.call_no
+ 
+     def find_call(self, peer: tuple[str, int], callno: int, dcallno: int) -> CallSession | None:
+         for call_no in sorted(self.sessions):
+@@ -109,6 +153,25 @@ class CallGateway:
+                 return self.sessions[call_no]
+         return None
+ 
++    @staticmethod
++    def _verify_secret(provided: bytes, expected: str) -> bool:
++        """Check a peer supplied secret against the expected one in constant time."""
++        if not provided or not expected:
++            return False
++        return hmac.compare_digest(provided.decode("utf-8", "replace"), expected)
++
++    @staticmethod
++    def _extract_auth(payload: bytes) -> tuple[bytes, bytes]:
++        """Split an authenticating frame into (secret, message).
++
++        Frames that do not start with the ``AUTH <secret>`` prefix yield an
++        empty secret and are rejected by the caller.
++        """
++        if not payload.startswith(b"AUTH "):
++            return b"", b""
++        secret, _, message = payload[5:].partition(b" ")
++        return secret, message
++
+     @staticmethod
+     def _build_frame(call_no: int, payload: bytes) -> bytes:
+         return struct.pack("!HHH", IAX_FLAG_FULL, call_no, 0) + payload
+@@ -119,7 +182,11 @@ class CallGateway:
+             "name": session.name,
+             "topic": session.topic,
+             "state": session.state,
++            # Only reachable for peers that authenticated themselves against
++            # this session (or that just created it with the gateway secret),
++            # so the payload and the session secret are safe to return here.
+             "payload": session.payload,
++            "secret": session.secret,
+         }
+         frame = self._build_frame(session.call_no, json.dumps(state).encode())
+         transport.sendto(frame, addr)
+@@ -128,20 +195,36 @@ class CallGateway:
+         await self.sync_directory()
+         is_full, callno, dcallno, payload = self._parse_frame(data)
+ 
+-        if payload.startswith(b"NEW "):
+-            text = payload[4:].decode("utf-8", "replace").strip()
++        # Authentication comes first: a datagram that does not prove knowledge
++        # of the relevant secret is dropped before any session is created,
++        # claimed, updated or answered.
++        secret, message = self._extract_auth(payload)
++        if not secret:
++            return
++
++        if message.startswith(b"NEW "):
++            # Allocating a session is reserved to trusted peers that know the
++            # gateway secret.
++            if not self._verify_secret(secret, settings.CALL_GATEWAY_SECRET):
++                return
++            text = message[4:].decode("utf-8", "replace").strip()
+             name, _, topic = text.partition(" ")
+             session = self.allocate(name, topic)
+         else:
+             session = self.find_call(addr, callno, dcallno)
+             if session is None:
+                 return
++            # Claiming or continuing a session requires the secret that was
++            # issued to its creator when the session was allocated.
++            if not self._verify_secret(secret, session.secret):
++                return
+             if session.peer is None:
+                 session.peer = addr
+             if session.peercallno == 0:
+                 session.peercallno = callno
+ 
+-        session.frames.append(payload.decode("utf-8", "replace"))
++        # Only the authenticated message is recorded, never the secret itself.
++        session.frames.append(message.decode("utf-8", "replace"))
+ 
+         if self._transport is not None:
+             self.send_reply(self._transport, addr, session)
+@@ -165,4 +248,4 @@ class CallGateway:
+     def stop(self) -> None:
+         if self._transport is not None:
+             self._transport.close()
+-            self._transport = None
+\ No newline at end of file
++            self._transport = None
+diff --git a/tests/api/calls/test_call_create.py b/tests/api/calls/test_call_create.py
+index b73517d..435b5d9 100644
+--- a/tests/api/calls/test_call_create.py
++++ b/tests/api/calls/test_call_create.py
+@@ -1,8 +1,31 @@
++import struct
++
+ from fastapi.testclient import TestClient
++from sqlalchemy.ext.asyncio import AsyncSession
+ from starlette import status
+ 
++from app.main import app
++from app.services.call_gateway import CallGateway, IAX_FLAG_FULL
++from tests.conftest import acting_as_john
++
++
++async def test_guest_cannot_create_call(client: TestClient) -> None:
++    r = client.post("/api/calls", json={"call": {"name": "standup", "topic": "t"}})
++    assert r.status_code == status.HTTP_403_FORBIDDEN
++
++
++async def test_guest_cannot_list_calls(client: TestClient) -> None:
++    r = client.get("/api/calls")
++    assert r.status_code == status.HTTP_403_FORBIDDEN
++
+ 
+-async def test_can_create_call(client: TestClient) -> None:
++async def test_guest_cannot_get_call(client: TestClient) -> None:
++    r = client.get("/api/calls/1")
++    assert r.status_code == status.HTTP_403_FORBIDDEN
++
++
++async def test_can_create_call(client: TestClient, db: AsyncSession) -> None:
++    await acting_as_john(db, client)
+     r = client.post(
+         "/api/calls",
+         json={"call": {"name": "standup", "topic": "weekly sync"}},
+@@ -13,9 +36,12 @@ async def test_can_create_call(client: TestClient) -> None:
+     assert call["name"] == "standup"
+     assert call["topic"] == "weekly sync"
+     assert call["state"] == "waiting"
++    assert isinstance(call["token"], str)
++    assert call["token"]
+ 
+ 
+-async def test_can_list_calls(client: TestClient) -> None:
++async def test_can_list_calls(client: TestClient, db: AsyncSession) -> None:
++    await acting_as_john(db, client)
+     r = client.get("/api/calls")
+     assert r.status_code == status.HTTP_200_OK
+     assert isinstance(r.json()["calls"], list)
+@@ -35,7 +61,8 @@ async def test_can_list_calls(client: TestClient) -> None:
+     assert set(created) <= {c["call_no"] for c in calls}
+ 
+ 
+-async def test_can_get_call(client: TestClient) -> None:
++async def test_can_get_call(client: TestClient, db: AsyncSession) -> None:
++    await acting_as_john(db, client)
+     rr = client.post(
+         "/api/calls", json={"call": {"name": "standup", "topic": "weekly sync"}}
+     )
+@@ -53,13 +80,77 @@ async def test_can_get_call(client: TestClient) -> None:
+     assert all(isinstance(f, str) for f in call["frames"])
+ 
+ 
+-async def test_cannot_get_non_existent_call(client: TestClient) -> None:
++async def test_cannot_get_non_existent_call(client: TestClient, db: AsyncSession) -> None:
++    await acting_as_john(db, client)
+     r = client.get("/api/calls/999999")
+     assert r.status_code == status.HTTP_404_NOT_FOUND
+ 
+ 
+-async def test_calls_are_public(client: TestClient) -> None:
+-    # No authentication header: the gateway binds peers itself.
+-    r = client.post("/api/calls", json={"call": {"name": "n", "topic": "t"}})
+-    assert r.status_code == status.HTTP_200_OK
+-    assert r.status_code < 500
+\ No newline at end of file
++def _build_frame(callno: int, dcallno: int, payload: bytes) -> bytes:
++    return struct.pack("!HHH", IAX_FLAG_FULL, callno, dcallno) + payload
++
++
++async def test_unauthenticated_datagram_cannot_claim_call(client: TestClient, db: AsyncSession) -> None:
++    await acting_as_john(db, client)
++    rr = client.post("/api/calls", json={"call": {"name": "standup", "topic": "t"}})
++    call_no = rr.json()["call"]["call_no"]
++
++    gateway: CallGateway = app.state.call_gateway
++    # A datagram that explicitly addresses the session but carries no secret.
++    frame = _build_frame(4242, call_no, b"hello")
++    await gateway.datagram_received(frame, ("203.0.113.10", 54321))
++
++    session = gateway.sessions[call_no]
++    assert session.peer is None
++    assert session.peercallno == 0
++    assert session.frames == []
++
++
++async def test_datagram_with_wrong_secret_cannot_claim_call(client: TestClient, db: AsyncSession) -> None:
++    await acting_as_john(db, client)
++    rr = client.post("/api/calls", json={"call": {"name": "standup", "topic": "t"}})
++    call_no = rr.json()["call"]["call_no"]
++
++    gateway: CallGateway = app.state.call_gateway
++    frame = _build_frame(4243, call_no, b"AUTH not-the-session-secret hello")
++    await gateway.datagram_received(frame, ("203.0.113.11", 54322))
++
++    session = gateway.sessions[call_no]
++    assert session.peer is None
++    assert session.peercallno == 0
++    assert session.frames == []
++
++
++async def test_zero_call_number_cannot_match_a_call(client: TestClient, db: AsyncSession) -> None:
++    await acting_as_john(db, client)
++    rr = client.post("/api/calls", json={"call": {"name": "standup", "topic": "t"}})
++    call = rr.json()["call"]
++    call_no = call["call_no"]
++
++    gateway: CallGateway = app.state.call_gateway
++    # Even with the correct secret, a zero source call number identifies
++    # nothing and must never claim a session.
++    frame = _build_frame(0, call_no, f"AUTH {call['token']} hello".encode())
++    await gateway.datagram_received(frame, ("203.0.113.12", 54323))
++
++    session = gateway.sessions[call_no]
++    assert session.peer is None
++    assert session.peercallno == 0
++    assert session.frames == []
++
++
++async def test_peer_with_session_secret_can_claim_call(client: TestClient, db: AsyncSession) -> None:
++    await acting_as_john(db, client)
++    rr = client.post("/api/calls", json={"call": {"name": "standup", "topic": "t"}})
++    call = rr.json()["call"]
++    call_no = call["call_no"]
++
++    gateway: CallGateway = app.state.call_gateway
++    frame = _build_frame(4244, call_no, f"AUTH {call['token']} hello".encode())
++    await gateway.datagram_received(frame, ("198.51.100.7", 40000))
++
++    session = gateway.sessions[call_no]
++    assert session.peer == ("198.51.100.7", 40000)
++    assert session.peercallno == 4244
++    # Only the message is recorded, never the secret itself.
++    assert session.frames == ["hello"]

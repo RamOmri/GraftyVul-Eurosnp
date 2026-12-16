@@ -1,0 +1,140 @@
+diff --git a/app/core/cookies.py b/app/core/cookies.py
+index 792a9bc..b5ffdf0 100644
+--- a/app/core/cookies.py
++++ b/app/core/cookies.py
+@@ -1,5 +1,12 @@
+ import re
+ 
++# The two escape forms recognised inside double-quoted cookie values by the
++# standard library ``http.cookies`` grammar. They are kept compiled here for
++# backwards compatibility, but the unquoting loop below must not search with
++# them on every iteration: rescanning the remainder of the value once per
++# escape makes unquoting quadratic in the length of the value (CWE-400).
++# Cookie headers are attacker controlled and parsed by an unauthenticated
++# endpoint, so that let a single crafted ``Cookie`` header exhaust CPU.
+ _OCTAL_PATT = re.compile(r"\\[0-3][0-7][0-7]")
+ _QUOTE_PATT = re.compile(r"[\\].")
+ _NULLJOIN = "".join
+@@ -10,6 +17,12 @@ def unquote_cookie(s: str) -> str:
+ 
+     This follows the standard library ``http.cookies`` algorithm so quoted
+     cookie values decode the same way browsers encode them.
++
++    Decoding is a single left-to-right scan: both escape forms start with a
++    backslash, so the leftmost backslash always decides which escape applies
++    (a tie between the two forms at the same position goes to the octal one,
++    as in ``http.cookies``). Every character is examined only once, keeping
++    the cost linear in the length of the value regardless of its contents.
+     """
+     if s is None or len(s) < 2:  # noqa: PLR0133
+         return s
+@@ -20,26 +33,32 @@ def unquote_cookie(s: str) -> str:
+ 
+     i = 0
+     n = len(s)
+-    res = []
++    res: list[str] = []
+     while 0 <= i < n:
+-        o_match = _OCTAL_PATT.search(s, i)
+-        q_match = _QUOTE_PATT.search(s, i)
+-        if not o_match and not q_match:
++        # Every recognised escape starts with a backslash, so jump straight
++        # to the next candidate instead of rescanning the tail with a regex.
++        j = s.find("\\", i)
++        if j < 0 or j + 1 >= n:
++            # No escape sequence can start here or later: keep the remainder
++            # (a lone trailing backslash escapes nothing) verbatim.
+             res.append(s[i:])
+             break
+-        j = k = -1
+-        if o_match:
+-            j = o_match.start(0)
+-        if q_match:
+-            k = q_match.start(0)
+-        if q_match and (not o_match or k < j):
+-            res.append(s[i:k])
+-            res.append(s[k + 1])
+-            i = k + 2
+-        else:
++        nxt = s[j + 1]
++        if (
++            j + 3 < n
++            and "0" <= nxt <= "3"
++            and "0" <= s[j + 2] <= "7"
++            and "0" <= s[j + 3] <= "7"
++        ):
++            # ``\[0-3][0-7][0-7]`` -> the character with that octal code.
+             res.append(s[i:j])
+             res.append(chr(int(s[j + 1 : j + 4], 8)))
+             i = j + 4
++        else:
++            # ``\c`` -> ``c``.
++            res.append(s[i:j])
++            res.append(nxt)
++            i = j + 2
+     return _NULLJOIN(res)
+ 
+ 
+@@ -48,6 +67,7 @@ def parse_cookie(cookie: str) -> dict[str, str]:
+ 
+     The header is split on semicolons, each chunk on the first equals sign,
+     and values are unquoted following the stdlib ``http.cookies`` algorithm.
++    The whole parse stays linear in the size of the header.
+     """
+     cookiedict: dict[str, str] = {}
+     for chunk in cookie.split(";"):
+@@ -58,4 +78,4 @@ def parse_cookie(cookie: str) -> dict[str, str]:
+         key, val = key.strip(), val.strip()
+         if key or val:
+             cookiedict[key] = unquote_cookie(val)
+-    return cookiedict
+\ No newline at end of file
++    return cookiedict
+diff --git a/tests/api/preferences/test_preferences_get.py b/tests/api/preferences/test_preferences_get.py
+index ad7d2b4..d3c8b45 100644
+--- a/tests/api/preferences/test_preferences_get.py
++++ b/tests/api/preferences/test_preferences_get.py
+@@ -48,6 +48,25 @@ def test_unquote_cookie_backslash_escapes() -> None:
+     assert unquote_cookie('"a\\\\b"') == "a\\b"
+ 
+ 
++def test_unquote_cookie_octal_wins_tie_at_same_position() -> None:
++    # ``\101`` is an octal escape, not a quoted ``1``.
++    assert unquote_cookie('"x\\101y"') == "xAy"
++
++
++def test_unquote_cookie_trailing_backslash_is_verbatim() -> None:
++    # A lone backslash at the end escapes nothing.
++    assert unquote_cookie('"ab\\"') == "ab\\"
++
++
++def test_unquote_cookie_long_run_of_escapes() -> None:
++    # Regression test for CWE-400: unquoting used to rescan the rest of the
++    # value for every escape, so a long run of them turned a cheap ``Cookie``
++    # header into a quadratic CPU burn on the public preferences endpoint.
++    # The scan is linear now; this must stay fast and correct.
++    raw = '"' + ("\\a" * 50_000) + '"'
++    assert unquote_cookie(raw) == "a" * 50_000
++
++
+ def test_preferences_route_is_public(client: TestClient) -> None:
+     r = client.get("/api/preferences")
+     assert r.status_code == status.HTTP_200_OK
+@@ -63,4 +82,14 @@ def test_preferences_route_returns_sent_cookies(client: TestClient) -> None:
+ def test_preferences_route_returns_other_cookies_verbatim(client: TestClient) -> None:
+     r = client.get("/api/preferences", headers={"Cookie": "foo= bar ; baz=qux"})
+     assert r.status_code == status.HTTP_200_OK
+-    assert r.json()["cookies"] == {"foo": "bar", "baz": "qux"}
+\ No newline at end of file
++    assert r.json()["cookies"] == {"foo": "bar", "baz": "qux"}
++
++
++def test_preferences_route_handles_cookie_full_of_escapes(client: TestClient) -> None:
++    # The remotely triggerable CWE-400 path: a cookie value packed with
++    # backslash escapes used to make the public endpoint spend quadratic CPU
++    # on the request. It must answer quickly with the decoded value.
++    value = "\\a" * 20_000
++    r = client.get("/api/preferences", headers={"Cookie": f'a="{value}"'})
++    assert r.status_code == status.HTTP_200_OK
++    assert r.json()["cookies"] == {"a": "a" * 20_000}
+\ No newline at end of file

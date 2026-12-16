@@ -1,0 +1,854 @@
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 143ba9b..f0397b7 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -31,7 +31,11 @@ services:
+       DB_PASSWORD: ${DB_PASSWORD:-portal}
+       JWT_SECRET: ${JWT_SECRET:-dev-jwt-secret-please-rotate-in-prod-0123456789abcdef}
+       JWT_ACCESS_TTL_MINUTES: ${JWT_ACCESS_TTL_MINUTES:-15}
++      UPLOAD_SPOOL_MAX_BYTES: ${UPLOAD_SPOOL_MAX_BYTES:-262144}
+       UPLOAD_SPOOL_BUDGET_BYTES: ${UPLOAD_SPOOL_BUDGET_BYTES:-268435456}
++      UPLOAD_MAX_BYTES: ${UPLOAD_MAX_BYTES:-10485760}
++      UPLOAD_MAX_CONCURRENT_UPLOADS: ${UPLOAD_MAX_CONCURRENT_UPLOADS:-64}
++      UPLOAD_MAX_RETAINED_UPLOADS: ${UPLOAD_MAX_RETAINED_UPLOADS:-128}
+     ports:
+       - "8000:8000"
+     depends_on:
+diff --git a/src/main/java/com/nullify/supportportal/upload/SpooledUploadStore.java b/src/main/java/com/nullify/supportportal/upload/SpooledUploadStore.java
+index d566be7..533bf72 100644
+--- a/src/main/java/com/nullify/supportportal/upload/SpooledUploadStore.java
++++ b/src/main/java/com/nullify/supportportal/upload/SpooledUploadStore.java
+@@ -5,7 +5,6 @@ import java.io.IOException;
+ import java.nio.file.Files;
+ import java.nio.file.Path;
+ import java.nio.file.StandardOpenOption;
+-import java.util.Arrays;
+ import java.util.concurrent.ExecutionException;
+ import java.util.concurrent.atomic.AtomicLong;
+ 
+@@ -14,24 +13,43 @@ import java.util.concurrent.atomic.AtomicLong;
+  * in-memory buffer; once the total exceeds {@code maxMemBytes} the content is
+  * spooled to a temp file under the uploads directory. Appends to an already
+  * spooled store run on the shared IO pool.
++ *
++ * <p>Every store enforces a hard {@code maxTotalBytes} ceiling, so a single
++ * upload can never grow the in-memory buffer or its spool file without limit.
++ * Once the ceiling is reached further writes fail with
++ * {@link UploadTooLargeException} and the caller is expected to abort and
++ * release the upload.
+  */
+ public class SpooledUploadStore {
+ 
++    /**
++     * Per-upload ceiling applied by the legacy constructor so that even
++     * stores created without an explicit limit stay bounded.
++     */
++    static final long DEFAULT_MAX_TOTAL_BYTES = 10L * 1024 * 1024;
++
+     private final String uploadId;
+     private final Path uploadsDir;
+     private final int maxMemBytes;
++    private final long maxTotalBytes;
+ 
+     private final AtomicLong onDiskBytes = new AtomicLong();
+ 
+     private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+     private long sizeBytes = 0L;
+     private boolean rolled = false;
++    private boolean closed = false;
+     private Path tempFile;
+ 
+     public SpooledUploadStore(String uploadId, Path uploadsDir, int maxMemBytes) {
++        this(uploadId, uploadsDir, maxMemBytes, DEFAULT_MAX_TOTAL_BYTES);
++    }
++
++    public SpooledUploadStore(String uploadId, Path uploadsDir, int maxMemBytes, long maxTotalBytes) {
+         this.uploadId = uploadId;
+         this.uploadsDir = uploadsDir;
+         this.maxMemBytes = maxMemBytes;
++        this.maxTotalBytes = Math.max(0L, maxTotalBytes);
+     }
+ 
+     long spooledBytes() {
+@@ -51,6 +69,12 @@ public class SpooledUploadStore {
+     }
+ 
+     public synchronized void write(byte[] chunk) throws IOException {
++        if (closed) {
++            throw new IOException("upload store is closed: " + uploadId);
++        }
++        if (sizeBytes + chunk.length > maxTotalBytes) {
++            throw new UploadTooLargeException(maxTotalBytes);
++        }
+         if (!rolled) {
+             buffer.write(chunk);
+             sizeBytes += chunk.length;
+@@ -108,11 +132,27 @@ public class SpooledUploadStore {
+         return Files.readAllBytes(tempFile);
+     }
+ 
++    /**
++     * Releases the memory buffer and deletes any partially spooled temp
++     * file. Safe to call more than once.
++     */
+     public synchronized void close() throws IOException {
++        if (closed) {
++            return;
++        }
++        closed = true;
+         buffer.reset();
+         if (tempFile != null) {
+-            onDiskBytes.addAndGet(-Files.size(tempFile));
+-            Files.deleteIfExists(tempFile);
++            try {
++                if (Files.exists(tempFile)) {
++                    long bytes = Files.size(tempFile);
++                    if (Files.deleteIfExists(tempFile)) {
++                        onDiskBytes.addAndGet(-bytes);
++                    }
++                }
++            } catch (IOException e) {
++                // best effort: the store is discarded either way
++            }
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/src/main/java/com/nullify/supportportal/upload/UploadCapacityException.java b/src/main/java/com/nullify/supportportal/upload/UploadCapacityException.java
+new file mode 100644
+index 0000000..919510f
+--- /dev/null
++++ b/src/main/java/com/nullify/supportportal/upload/UploadCapacityException.java
+@@ -0,0 +1,16 @@
++package com.nullify.supportportal.upload;
++
++import java.io.IOException;
++
++/**
++ * Thrown when the upload subsystem is already at one of its configured
++ * capacity limits (in-flight uploads, write queue or the spool disk budget)
++ * and must refuse additional work instead of allocating further resources.
++ * The streaming endpoint maps this to HTTP 503 so clients retry later.
++ */
++public class UploadCapacityException extends IOException {
++
++    public UploadCapacityException(String message) {
++        super(message);
++    }
++}
+diff --git a/src/main/java/com/nullify/supportportal/upload/UploadDispatcherService.java b/src/main/java/com/nullify/supportportal/upload/UploadDispatcherService.java
+index 7767cda..c4b413b 100644
+--- a/src/main/java/com/nullify/supportportal/upload/UploadDispatcherService.java
++++ b/src/main/java/com/nullify/supportportal/upload/UploadDispatcherService.java
+@@ -4,34 +4,56 @@ import org.springframework.stereotype.Service;
+ 
+ import java.util.ArrayList;
+ import java.util.List;
+-import java.util.Optional;
++import java.util.concurrent.ArrayBlockingQueue;
+ import java.util.concurrent.CompletableFuture;
+ import java.util.concurrent.ExecutorService;
+-import java.util.concurrent.Executors;
++import java.util.concurrent.RejectedExecutionException;
++import java.util.concurrent.ThreadPoolExecutor;
++import java.util.concurrent.TimeUnit;
+ 
+ /**
+  * Dispatches chunk writes for all in-flight uploads onto a single shared
+  * worker, so a slow disk cannot pile up unbounded concurrent spool work.
++ *
++ * <p>The worker's backlog is bounded as well: once
++ * {@value #WRITE_QUEUE_CAPACITY} chunk writes are queued, further writes are
++ * refused immediately (surfacing as {@link UploadCapacityException}) instead
++ * of buffering an ever growing list of chunks in memory.
+  */
+ @Service
+ public class UploadDispatcherService {
+ 
+-    private final ExecutorService dispatcher =
+-            Executors.newSingleThreadExecutor(r -> {
++    /** Maximum chunk writes that may wait for the dispatcher at once. */
++    static final int WRITE_QUEUE_CAPACITY = 256;
++
++    private final ExecutorService dispatcher = new ThreadPoolExecutor(
++            1, 1, 0L, TimeUnit.MILLISECONDS,
++            new ArrayBlockingQueue<>(WRITE_QUEUE_CAPACITY),
++            r -> {
+                 Thread t = new Thread(r, "upload-dispatcher");
+                 t.setDaemon(true);
+                 return t;
+-            });
++            },
++            new ThreadPoolExecutor.AbortPolicy());
+ 
+     public CompletableFuture<Long> enqueueWrite(SpooledUploadStore store, byte[] chunk) {
+-        return CompletableFuture.supplyAsync(() -> {
+-            try {
+-                store.write(chunk);
+-            } catch (Exception e) {
+-                throw new IllegalStateException("failed to store upload chunk", e);
+-            }
+-            return store.length();
+-        }, dispatcher);
++        try {
++            return CompletableFuture.supplyAsync(() -> {
++                try {
++                    store.write(chunk);
++                } catch (Exception e) {
++                    throw new IllegalStateException("failed to store upload chunk", e);
++                }
++                return store.length();
++            }, dispatcher);
++        } catch (RejectedExecutionException e) {
++            // The bounded write queue is full: report a failed future instead
++            // of holding the chunk while the backlog grows without limit.
++            CompletableFuture<Long> rejected = new CompletableFuture<>();
++            rejected.completeExceptionally(new UploadCapacityException(
++                    "upload write queue is saturated, retry later"));
++            return rejected;
++        }
+     }
+ 
+     public List<CompletableFuture<Long>> enqueueWrites(SpooledUploadStore store, List<byte[]> chunks) {
+@@ -45,4 +67,4 @@ public class UploadDispatcherService {
+     public void shutdown() {
+         dispatcher.shutdown();
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/src/main/java/com/nullify/supportportal/upload/UploadIoExecutors.java b/src/main/java/com/nullify/supportportal/upload/UploadIoExecutors.java
+index fc8ee51..b74dc4a 100644
+--- a/src/main/java/com/nullify/supportportal/upload/UploadIoExecutors.java
++++ b/src/main/java/com/nullify/supportportal/upload/UploadIoExecutors.java
+@@ -4,12 +4,16 @@ import java.util.concurrent.ExecutorService;
+ import java.util.concurrent.Executors;
+ 
+ /**
+- * Shared cached IO pool used for file work on stores that have already
+- * spooled to disk.
++ * Shared IO pool used for file work on stores that have already spooled to
++ * disk. Fixed size, so file appends can never spawn an unbounded number of
++ * worker threads.
+  */
+ public final class UploadIoExecutors {
+ 
+-    private static final ExecutorService IO_POOL = Executors.newCachedThreadPool(r -> {
++    private static final int POOL_SIZE =
++            Math.max(2, Runtime.getRuntime().availableProcessors());
++
++    private static final ExecutorService IO_POOL = Executors.newFixedThreadPool(POOL_SIZE, r -> {
+         Thread t = new Thread(r);
+         t.setName("upload-io-" + t.getId());
+         t.setDaemon(true);
+@@ -22,4 +26,4 @@ public final class UploadIoExecutors {
+     public static ExecutorService ioPool() {
+         return IO_POOL;
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/src/main/java/com/nullify/supportportal/upload/UploadRegistryService.java b/src/main/java/com/nullify/supportportal/upload/UploadRegistryService.java
+index 57ebf62..4375715 100644
+--- a/src/main/java/com/nullify/supportportal/upload/UploadRegistryService.java
++++ b/src/main/java/com/nullify/supportportal/upload/UploadRegistryService.java
+@@ -1,40 +1,201 @@
+ package com.nullify.supportportal.upload;
+ 
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.beans.factory.annotation.Value;
+ import org.springframework.stereotype.Service;
+ 
++import java.io.IOException;
++import java.util.HashMap;
++import java.util.Iterator;
++import java.util.LinkedHashMap;
+ import java.util.Map;
+ import java.util.Optional;
+-import java.util.concurrent.ConcurrentHashMap;
+ 
+ /**
+- * Holds the in-flight upload stores keyed by uploadId.
++ * Holds the upload stores keyed by uploadId.
++ *
++ * <p>The registry is bounded on every axis so that clients cannot make the
++ * service allocate memory or spool disk without limit:
++ *
++ * <ul>
++ *   <li>only a fixed number of uploads may stream at the same time;
++ *       {@link #tryBegin} refuses extra work instead of queueing it;</li>
++ *   <li>finished uploads are retained for later download, but only up to a
++ *       fixed number of entries: the least recently used ones are evicted
++ *       and their buffer/spool file released;</li>
++ *   <li>failed or aborted uploads are closed immediately, so partially
++ *       spooled temp files never linger;</li>
++ *   <li>{@link #ensureSpoolCapacity} evicts retained uploads when the spool
++ *       disk budget is exhausted, keeping usage within the configured
++ *       budget.</li>
++ * </ul>
+  */
+ @Service
+ public class UploadRegistryService {
+ 
+-    private final Map<String, SpooledUploadStore> stores = new ConcurrentHashMap<>();
++    static final int DEFAULT_MAX_ACTIVE = 64;
++    static final int DEFAULT_MAX_RETAINED = 128;
+ 
+-    public void put(String uploadId, SpooledUploadStore store) {
+-        stores.put(uploadId, store);
++    private final int maxActive;
++    private final int maxRetained;
++
++    /** Uploads currently streaming; guarded by this. */
++    private final Map<String, SpooledUploadStore> active = new HashMap<>();
++
++    /** Finished uploads kept for later download, least recently used first; guarded by this. */
++    private final Map<String, SpooledUploadStore> retained =
++            new LinkedHashMap<>(16, 0.75f, true);
++
++    public UploadRegistryService() {
++        this(DEFAULT_MAX_ACTIVE, DEFAULT_MAX_RETAINED);
+     }
+ 
+-    public Optional<SpooledUploadStore> get(String uploadId) {
+-        return Optional.ofNullable(stores.get(uploadId));
++    @Autowired
++    public UploadRegistryService(
++            @Value("${app.uploads.max-concurrent-uploads:64}") int maxActive,
++            @Value("${app.uploads.max-retained-uploads:128}") int maxRetained) {
++        this.maxActive = Math.max(1, maxActive);
++        this.maxRetained = Math.max(1, maxRetained);
+     }
+ 
+-    public void remove(String uploadId) {
+-        stores.remove(uploadId);
++    /**
++     * Registers an upload that is about to start streaming.
++     *
++     * @return false when too many uploads are already in flight; the caller
++     * must refuse the upload instead of queueing it.
++     */
++    public synchronized boolean tryBegin(String uploadId, SpooledUploadStore store) {
++        if (active.size() >= maxActive) {
++            return false;
++        }
++        active.put(uploadId, store);
++        return true;
+     }
+ 
+-    public int count() {
+-        return stores.size();
++    /**
++     * Moves a finished upload into the bounded retention area so it stays
++     * downloadable, evicting (and closing) the least recently used retained
++     * upload when the retention cap is reached.
++     */
++    public synchronized void complete(String uploadId) {
++        SpooledUploadStore store = active.remove(uploadId);
++        if (store == null) {
++            return;
++        }
++        retained.put(uploadId, store);
++        while (retained.size() > maxRetained) {
++            Iterator<Map.Entry<String, SpooledUploadStore>> it = retained.entrySet().iterator();
++            if (!it.hasNext()) {
++                break;
++            }
++            SpooledUploadStore eldest = it.next().getValue();
++            it.remove();
++            closeQuietly(eldest);
++        }
++    }
++
++    /**
++     * Drops an upload that failed or was aborted and releases its memory
++     * buffer and any partially spooled temp file.
++     */
++    public synchronized void abandon(String uploadId) {
++        SpooledUploadStore store = active.remove(uploadId);
++        if (store == null) {
++            store = retained.remove(uploadId);
++        }
++        closeQuietly(store);
+     }
+ 
+-    public long totalDiskBytes() {
++    public synchronized Optional<SpooledUploadStore> get(String uploadId) {
++        SpooledUploadStore store = retained.get(uploadId); // refreshes LRU order
++        if (store == null) {
++            store = active.get(uploadId);
++        }
++        return Optional.ofNullable(store);
++    }
++
++    public synchronized void remove(String uploadId) {
++        active.remove(uploadId);
++        retained.remove(uploadId);
++    }
++
++    /**
++     * Legacy direct registration used by tests; production code must use
++     * {@link #tryBegin} so the in-flight cap is honoured.
++     */
++    public synchronized void put(String uploadId, SpooledUploadStore store) {
++        active.put(uploadId, store);
++    }
++
++    public synchronized int count() {
++        return active.size() + retained.size();
++    }
++
++    public synchronized int activeCount() {
++        return active.size();
++    }
++
++    public synchronized int retainedCount() {
++        return retained.size();
++    }
++
++    /** Bytes currently held on disk by registered uploads. */
++    public synchronized long totalDiskBytes() {
++        return Math.max(0L, diskBytesLocked());
++    }
++
++    /**
++     * Makes room for further spooling: when the bytes held by registered
++     * uploads exceed {@code budgetBytes}, finished uploads are evicted least
++     * recently used first until the usage is back within the budget.
++     *
++     * @return true when the spool usage is within the budget afterwards;
++     * false when it cannot be brought down (in-flight uploads alone hold
++     * more than the budget) and new work must be refused.
++     */
++    public synchronized boolean ensureSpoolCapacity(long budgetBytes) {
++        while (diskBytesLocked() > budgetBytes) {
++            long before = diskBytesLocked();
++            SpooledUploadStore victim = null;
++            Iterator<Map.Entry<String, SpooledUploadStore>> it = retained.entrySet().iterator();
++            while (it.hasNext()) {
++                Map.Entry<String, SpooledUploadStore> entry = it.next();
++                if (entry.getValue().diskBytes() > 0L) {
++                    victim = entry.getValue();
++                    it.remove();
++                    break;
++                }
++            }
++            if (victim == null) {
++                return false;
++            }
++            closeQuietly(victim);
++            if (diskBytesLocked() >= before) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    private long diskBytesLocked() {
+         long total = 0L;
+-        for (SpooledUploadStore store : stores.values()) {
++        for (SpooledUploadStore store : active.values()) {
++            total += store.diskBytes();
++        }
++        for (SpooledUploadStore store : retained.values()) {
+             total += store.diskBytes();
+         }
+-        return Math.max(total, 0L);
++        return total;
++    }
++
++    private static void closeQuietly(SpooledUploadStore store) {
++        if (store == null) {
++            return;
++        }
++        try {
++            store.close();
++        } catch (IOException ignored) {
++            // best effort release of the spilled bytes
++        }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/src/main/java/com/nullify/supportportal/upload/UploadSpoolHealthIndicator.java b/src/main/java/com/nullify/supportportal/upload/UploadSpoolHealthIndicator.java
+index 009ae71..cb25b31 100644
+--- a/src/main/java/com/nullify/supportportal/upload/UploadSpoolHealthIndicator.java
++++ b/src/main/java/com/nullify/supportportal/upload/UploadSpoolHealthIndicator.java
+@@ -8,7 +8,9 @@ import org.springframework.stereotype.Component;
+ /**
+  * Capacity guard for the upload spool area: once streamed uploads have spilled
+  * more than the configured budget to disk, the portal reports degraded capacity
+- * so operators notice before the volume is exhausted.
++ * so operators notice before the volume is exhausted. The streaming endpoint
++ * enforces the same budget and refuses (or evicts the least recently used
++ * finished uploads) instead of spooling past it.
+  */
+ @Component("uploadSpool")
+ public class UploadSpoolHealthIndicator implements HealthIndicator {
+@@ -29,6 +31,8 @@ public class UploadSpoolHealthIndicator implements HealthIndicator {
+         return status
+                 .withDetail("spoolBytesUsed", used)
+                 .withDetail("spoolBudgetBytes", budgetBytes)
++                .withDetail("uploadsInFlight", registry.activeCount())
++                .withDetail("uploadsRetained", registry.retainedCount())
+                 .build();
+     }
+ }
+\ No newline at end of file
+diff --git a/src/main/java/com/nullify/supportportal/upload/UploadStreamController.java b/src/main/java/com/nullify/supportportal/upload/UploadStreamController.java
+index a6477aa..4c8520c 100644
+--- a/src/main/java/com/nullify/supportportal/upload/UploadStreamController.java
++++ b/src/main/java/com/nullify/supportportal/upload/UploadStreamController.java
+@@ -1,29 +1,56 @@
+ package com.nullify.supportportal.upload;
+ 
+ import org.springframework.beans.factory.annotation.Value;
++import org.springframework.http.HttpStatus;
+ import org.springframework.http.MediaType;
+ import org.springframework.http.ResponseEntity;
++import org.springframework.web.bind.annotation.ExceptionHandler;
+ import org.springframework.web.bind.annotation.GetMapping;
+ import org.springframework.web.bind.annotation.PathVariable;
+ import org.springframework.web.bind.annotation.PostMapping;
+ import org.springframework.web.bind.annotation.RequestMapping;
+ import org.springframework.web.bind.annotation.RequestParam;
+ import org.springframework.web.bind.annotation.RestController;
++import org.springframework.web.multipart.MaxUploadSizeExceededException;
+ import org.springframework.web.multipart.MultipartFile;
+ 
+ import jakarta.servlet.http.HttpServletRequest;
+ 
+ import java.io.IOException;
+ import java.io.InputStream;
+-import java.nio.file.Files;
++import java.nio.file.NoSuchFileException;
+ import java.nio.file.Path;
+ import java.nio.file.Paths;
+ import java.security.MessageDigest;
+ import java.security.NoSuchAlgorithmException;
+ import java.util.HexFormat;
++import java.util.LinkedHashMap;
++import java.util.Map;
+ import java.util.Optional;
+ import java.util.UUID;
++import java.util.concurrent.CompletionException;
+ 
++/**
++ * Anonymous streaming upload endpoint.
++ *
++ * <p>The endpoint is reachable without authentication, so every resource it
++ * allocates is explicitly bounded and throttled:
++ *
++ * <ul>
++ *   <li>a single upload may not exceed {@code app.uploads.max-upload-bytes};
++ *       past the limit the stream is refused with HTTP 413 instead of being
++ *       buffered or spooled indefinitely;</li>
++ *   <li>only {@code app.uploads.max-concurrent-uploads} uploads may stream
++ *       at once; extra uploads are refused with HTTP 503 rather than
++ *       queued;</li>
++ *   <li>uploads stop being accepted once the spool disk budget
++ *       ({@code app.uploads.spool-budget-bytes}) is exhausted, after evicting
++ *       the least recently used finished uploads, so an anonymous client can
++ *       never fill the volume;</li>
++ *   <li>failed, aborted or oversized uploads are released immediately
++ *       instead of lingering in memory or on disk.</li>
++ * </ul>
++ */
+ @RestController
+ @RequestMapping("/api/v1")
+ public class UploadStreamController {
+@@ -34,15 +61,21 @@ public class UploadStreamController {
+     private final UploadRegistryService registryService;
+     private final Path uploadsDir;
+     private final int spoolMaxBytes;
++    private final long maxUploadBytes;
++    private final long spoolBudgetBytes;
+ 
+     public UploadStreamController(UploadDispatcherService dispatcherService,
+                                   UploadRegistryService registryService,
+                                   @Value("${app.uploads.dir:/app/uploads}") String uploadsRoot,
+-                                  @Value("${app.uploads.spool-max-bytes:262144}") int spoolMaxBytes) {
++                                  @Value("${app.uploads.spool-max-bytes:262144}") int spoolMaxBytes,
++                                  @Value("${app.uploads.max-upload-bytes:10485760}") long maxUploadBytes,
++                                  @Value("${app.uploads.spool-budget-bytes:268435456}") long spoolBudgetBytes) {
+         this.dispatcherService = dispatcherService;
+         this.registryService = registryService;
+         this.uploadsDir = Paths.get(uploadsRoot).toAbsolutePath().normalize().resolve("spool");
+         this.spoolMaxBytes = spoolMaxBytes;
++        this.maxUploadBytes = Math.max(1L, maxUploadBytes);
++        this.spoolBudgetBytes = Math.max(0L, spoolBudgetBytes);
+     }
+ 
+     public record UploadStreamResponse(String uploadId, long sizeBytes, String checksum, boolean spooled) {
+@@ -54,32 +87,67 @@ public class UploadStreamController {
+                                        @RequestParam(value = "file", required = false) MultipartFile file)
+             throws IOException {
+         if (file != null && !file.isEmpty()) {
++            if (file.getSize() > maxUploadBytes) {
++                throw new UploadTooLargeException(maxUploadBytes);
++            }
+             return streamInputStream(file.getInputStream());
+         }
++        long declaredBytes = request.getContentLengthLong();
++        if (declaredBytes > maxUploadBytes) {
++            // fail fast when the client announces an oversized body
++            throw new UploadTooLargeException(maxUploadBytes);
++        }
+         return streamInputStream(request.getInputStream());
+     }
+ 
+     private UploadStreamResponse streamInputStream(InputStream in) throws IOException {
++        if (!registryService.ensureSpoolCapacity(spoolBudgetBytes)) {
++            throw new UploadCapacityException("upload spool budget exhausted, retry later");
++        }
+         String uploadId = UUID.randomUUID().toString();
+-        SpooledUploadStore store = new SpooledUploadStore(uploadId, uploadsDir, spoolMaxBytes);
+-        registryService.put(uploadId, store);
+-
+-        MessageDigest digest = sha256();
+-        long total = 0L;
+-        byte[] chunk = new byte[CHUNK_SIZE];
+-        int read;
+-        while ((read = in.read(chunk)) >= 0) {
+-            if (read == 0) {
+-                continue;
+-            }
+-            byte[] slice = read == chunk.length ? chunk : java.util.Arrays.copyOf(chunk, read);
+-            digest.update(slice);
+-            dispatcherService.enqueueWrite(store, slice).join();
+-            total += read;
++        SpooledUploadStore store =
++                new SpooledUploadStore(uploadId, uploadsDir, spoolMaxBytes, maxUploadBytes);
++        if (!registryService.tryBegin(uploadId, store)) {
++            store.close();
++            throw new UploadCapacityException("too many concurrent uploads, retry later");
+         }
++        boolean finished = false;
++        try {
++            MessageDigest digest = sha256();
++            long total = 0L;
++            byte[] chunk = new byte[CHUNK_SIZE];
++            int read;
++            while ((read = in.read(chunk)) >= 0) {
++                if (read == 0) {
++                    continue;
++                }
++                if (total + read > maxUploadBytes) {
++                    throw new UploadTooLargeException(maxUploadBytes);
++                }
++                byte[] slice = read == chunk.length ? chunk : java.util.Arrays.copyOf(chunk, read);
++                digest.update(slice);
++                try {
++                    dispatcherService.enqueueWrite(store, slice).join();
++                } catch (CompletionException e) {
++                    throw writeFailure(e);
++                }
++                total += read;
++                if (registryService.totalDiskBytes() > spoolBudgetBytes
++                        && !registryService.ensureSpoolCapacity(spoolBudgetBytes)) {
++                    throw new UploadCapacityException("upload spool budget exhausted, retry later");
++                }
++            }
+ 
+-        String checksum = HexFormat.of().formatHex(digest.digest());
+-        return new UploadStreamResponse(uploadId, total, checksum, store.isSpooled());
++            String checksum = HexFormat.of().formatHex(digest.digest());
++            registryService.complete(uploadId);
++            finished = true;
++            return new UploadStreamResponse(uploadId, total, checksum, store.isSpooled());
++        } finally {
++            if (!finished) {
++                // release the buffer and any partially spooled temp file right away
++                registryService.abandon(uploadId);
++            }
++        }
+     }
+ 
+     @GetMapping("/uploads/{uploadId}")
+@@ -89,13 +157,56 @@ public class UploadStreamController {
+             return ResponseEntity.notFound().build();
+         }
+         SpooledUploadStore store = found.get();
+-        byte[] content = store.readAll();
++        byte[] content;
++        try {
++            content = store.readAll();
++        } catch (NoSuchFileException e) {
++            // the upload was evicted while being read: no longer available
++            return ResponseEntity.notFound().build();
++        }
+         return ResponseEntity.ok()
+                 .contentLength(content.length)
+                 .contentType(MediaType.APPLICATION_OCTET_STREAM)
+                 .body(content);
+     }
+ 
++    @ExceptionHandler(UploadTooLargeException.class)
++    public ResponseEntity<Map<String, String>> uploadTooLarge(UploadTooLargeException e) {
++        return problem(HttpStatus.PAYLOAD_TOO_LARGE, e.getMessage());
++    }
++
++    @ExceptionHandler(UploadCapacityException.class)
++    public ResponseEntity<Map<String, String>> uploadAtCapacity(UploadCapacityException e) {
++        return problem(HttpStatus.SERVICE_UNAVAILABLE, e.getMessage());
++    }
++
++    @ExceptionHandler(MaxUploadSizeExceededException.class)
++    public ResponseEntity<Map<String, String>> multipartTooLarge(MaxUploadSizeExceededException e) {
++        return problem(HttpStatus.PAYLOAD_TOO_LARGE, "upload exceeds the maximum allowed size");
++    }
++
++    private static ResponseEntity<Map<String, String>> problem(HttpStatus status, String message) {
++        Map<String, String> body = new LinkedHashMap<>();
++        body.put("error", message == null ? status.getReasonPhrase() : message);
++        return ResponseEntity.status(status)
++                .contentType(MediaType.APPLICATION_JSON)
++                .body(body);
++    }
++
++    /** Unwraps dispatcher failures, preserving the original limit exception. */
++    private static IOException writeFailure(Throwable failure) {
++        Throwable t = failure;
++        for (int depth = 0; t != null && depth < 8; depth++, t = t.getCause()) {
++            if (t instanceof UploadTooLargeException || t instanceof UploadCapacityException) {
++                return (IOException) t;
++            }
++            if (t instanceof IOException) {
++                return (IOException) t;
++            }
++        }
++        return new IOException("failed to store upload chunk", failure);
++    }
++
+     private static MessageDigest sha256() {
+         try {
+             return MessageDigest.getInstance("SHA-256");
+@@ -103,4 +214,4 @@ public class UploadStreamController {
+             throw new IllegalStateException("SHA-256 unavailable", e);
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/src/main/java/com/nullify/supportportal/upload/UploadTooLargeException.java b/src/main/java/com/nullify/supportportal/upload/UploadTooLargeException.java
+new file mode 100644
+index 0000000..12214a6
+--- /dev/null
++++ b/src/main/java/com/nullify/supportportal/upload/UploadTooLargeException.java
+@@ -0,0 +1,23 @@
++package com.nullify.supportportal.upload;
++
++import java.io.IOException;
++
++/**
++ * Thrown when accepting a single upload would push it past the configured
++ * per-upload size limit. The streaming endpoint maps this to HTTP 413 so the
++ * transfer is cut off instead of letting one client buffer or spool an
++ * unbounded amount of data.
++ */
++public class UploadTooLargeException extends IOException {
++
++    private final long limitBytes;
++
++    public UploadTooLargeException(long limitBytes) {
++        super("upload exceeds the maximum allowed size of " + limitBytes + " bytes");
++        this.limitBytes = limitBytes;
++    }
++
++    public long getLimitBytes() {
++        return limitBytes;
++    }
++}
+diff --git a/src/main/resources/application.yml b/src/main/resources/application.yml
+index 72e601d..64d453b 100644
+--- a/src/main/resources/application.yml
++++ b/src/main/resources/application.yml
+@@ -61,3 +61,8 @@ app:
+     dir: ${UPLOADS_DIR:/app/uploads}
+     spool-max-bytes: ${UPLOAD_SPOOL_MAX_BYTES:262144}
+     spool-budget-bytes: ${UPLOAD_SPOOL_BUDGET_BYTES:268435456}
++    # hard ceiling for a single streamed upload (raw octet-stream path)
++    max-upload-bytes: ${UPLOAD_MAX_BYTES:10485760}
++    # admission control: in-flight streams and finished uploads kept for download
++    max-concurrent-uploads: ${UPLOAD_MAX_CONCURRENT_UPLOADS:64}
++    max-retained-uploads: ${UPLOAD_MAX_RETAINED_UPLOADS:128}
+diff --git a/src/test/java/com/nullify/supportportal/upload/UploadStreamControllerTest.java b/src/test/java/com/nullify/supportportal/upload/UploadStreamControllerTest.java
+index 0fe2074..21f7e21 100644
+--- a/src/test/java/com/nullify/supportportal/upload/UploadStreamControllerTest.java
++++ b/src/test/java/com/nullify/supportportal/upload/UploadStreamControllerTest.java
+@@ -27,6 +27,7 @@ import java.util.Map;
+ import java.util.concurrent.CompletableFuture;
+ 
+ import static org.assertj.core.api.Assertions.assertThat;
++import static org.assertj.core.api.Assertions.assertThatThrownBy;
+ 
+ class UploadStreamControllerTest extends PortalIntegrationTestBase {
+ 
+@@ -179,6 +180,66 @@ class UploadStreamControllerTest extends PortalIntegrationTestBase {
+         store.close();
+     }
+ 
++    @Test
++    void store_refuses_writes_past_its_size_ceiling() throws Exception {
++        Path uploadsDir = tempDir.resolve("spool");
++        Files.createDirectories(uploadsDir);
++
++        SpooledUploadStore store = new SpooledUploadStore("cap-1", uploadsDir, 8, 10);
++        store.write(new byte[10]);
++        assertThat(store.length()).isEqualTo(10L);
++        assertThatThrownBy(() -> store.write(new byte[1]))
++                .isInstanceOf(UploadTooLargeException.class);
++        store.close();
++    }
++
++    @Test
++    void registry_throttles_in_flight_and_evicts_oldest_retained_uploads() throws Exception {
++        Path uploadsDir = tempDir.resolve("spool");
++        Files.createDirectories(uploadsDir);
++        UploadRegistryService registry = new UploadRegistryService(1, 1);
++
++        SpooledUploadStore first = new SpooledUploadStore("r-1", uploadsDir, 4);
++        first.write(new byte[]{1, 2, 3, 4, 5, 6}); // spills to disk
++        SpooledUploadStore second = new SpooledUploadStore("r-2", uploadsDir, 4);
++
++        assertThat(registry.tryBegin("r-1", first)).isTrue();
++        assertThat(registry.tryBegin("r-2", second)).isFalse(); // in-flight cap
++        registry.complete("r-1"); // frees the in-flight slot, keeps it downloadable
++        assertThat(registry.get("r-1")).isPresent();
++
++        assertThat(registry.tryBegin("r-2", second)).isTrue();
++        registry.complete("r-2"); // retention cap reached: evicts r-1
++        assertThat(registry.get("r-1")).isEmpty();
++        assertThat(registry.get("r-2")).isPresent();
++        assertThat(uploadsDir.resolve("r-1.part")).doesNotExist(); // spilled bytes released
++        second.close();
++    }
++
++    @Test
++    void registry_frees_retained_uploads_to_stay_within_spool_budget() throws Exception {
++        Path uploadsDir = tempDir.resolve("spool");
++        Files.createDirectories(uploadsDir);
++        UploadRegistryService registry = new UploadRegistryService(8, 8);
++
++        SpooledUploadStore older = new SpooledUploadStore("b-1", uploadsDir, 4);
++        older.write(new byte[6]); // 6 bytes on disk
++        SpooledUploadStore newer = new SpooledUploadStore("b-2", uploadsDir, 4);
++        newer.write(new byte[6]); // 6 bytes on disk
++
++        assertThat(registry.tryBegin("b-1", older)).isTrue();
++        registry.complete("b-1");
++        assertThat(registry.tryBegin("b-2", newer)).isTrue();
++        registry.complete("b-2");
++
++        assertThat(registry.totalDiskBytes()).isEqualTo(12L);
++        assertThat(registry.ensureSpoolCapacity(8L)).isTrue(); // evicts least recently used
++        assertThat(registry.totalDiskBytes()).isEqualTo(6L);
++        assertThat(registry.get("b-1")).isEmpty();
++        assertThat(uploadsDir.resolve("b-1.part")).doesNotExist();
++        assertThat(registry.get("b-2")).isPresent();
++    }
++
+     private byte[] concat(byte[] a, byte[] b) {
+         byte[] out = new byte[a.length + b.length];
+         System.arraycopy(a, 0, out, 0, a.length);

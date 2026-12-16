@@ -1,0 +1,289 @@
+diff --git a/app/controllers/media_ingest_controller.rb b/app/controllers/media_ingest_controller.rb
+index 80f3980..7b0b7cf 100644
+--- a/app/controllers/media_ingest_controller.rb
++++ b/app/controllers/media_ingest_controller.rb
+@@ -1,5 +1,10 @@
+ # Accepts media download metadata from external sources and materializes the
+ # downloaded artifact beside the media in the local download directory.
++#
++# The metadata is untrusted, so ingest records are only created for a plain
++# file name and one of the media/subtitle formats allowed by MediaFilename,
++# and artifacts are always materialized with an allowed type inside the
++# download directory (see MediaFilename for the details).
+ class MediaIngestController < ApplicationController
+   skip_before_action :verify_authenticity_token, only: [:create, :artifact]
+   skip_before_action :authenticate_user!, only: [:create, :artifact]
+@@ -10,6 +15,12 @@ class MediaIngestController < ApplicationController
+     if media[:filename].blank? || media[:format].blank? || media[:content].blank?
+       return render json: { error: 'filename, format and content are required' }, status: :unprocessable_entity
+     end
++    unless MediaFilename.allowed_format?(media[:format])
++      return render json: { error: 'format must be a media or subtitle format' }, status: :unprocessable_entity
++    end
++    unless MediaFilename.safe_basename?(media[:filename])
++      return render json: { error: 'filename must be a plain file name without path separators' }, status: :unprocessable_entity
++    end
+ 
+     ingest = MediaIngest.create!(filename: media[:filename], format: media[:format], content: media[:content], status: 'pending')
+     render json: { id: ingest.id, status: 'stored', filename: ingest.filename, format: ingest.format }, status: :created
+@@ -20,8 +31,12 @@ class MediaIngestController < ApplicationController
+     return render json: { error: 'not found' }, status: :not_found if record.nil?
+ 
+     download_dir = Rails.root.join('tmp', 'media_ingest').to_s
+-    path, bytes = MediaFilename.write_artifact(download_dir, record.filename, record.format, record.content)
++    begin
++      path, bytes = MediaFilename.write_artifact(download_dir, record.filename, record.format, record.content)
++    rescue MediaFilename::UnsafeNameError => e
++      return render json: { error: e.message }, status: :unprocessable_entity
++    end
+     record.update(status: 'written')
+     render json: { artifact: path, bytes: bytes, status: 'written' }
+   end
+-end
+\ No newline at end of file
++end
+diff --git a/app/models/media_ingest.rb b/app/models/media_ingest.rb
+index 44beea5..ff14c41 100644
+--- a/app/models/media_ingest.rb
++++ b/app/models/media_ingest.rb
+@@ -1,6 +1,9 @@
+ class MediaIngest < ActiveRecord::Base
+   scope :pending, -> { where(status: 'pending') }
+ 
++  # Returns the path the artifact is materialized at. The name is sanitized,
++  # the format must be allowed and the path is guaranteed to stay inside
++  # +download_dir+; a MediaFilename::UnsafeNameError is raised otherwise.
+   def artifact_path(download_dir)
+     MediaFilename.output_path(download_dir, filename, format)
+   end
+diff --git a/app/utils/media_filename.rb b/app/utils/media_filename.rb
+index c63cd55..60d1c85 100644
+--- a/app/utils/media_filename.rb
++++ b/app/utils/media_filename.rb
+@@ -1,5 +1,33 @@
+ # Builds output file names for downloaded media and its sidecar artifacts.
++#
++# File names and formats originate from external, untrusted systems, so every
++# helper below treats its input as hostile: names are reduced to a single safe
++# path segment, artifact suffixes are checked against a fixed allowlist of
++# inert media/subtitle extensions, and the resulting path is verified to stay
++# inside the download directory. This keeps untrusted metadata from planting
++# dangerous file types or from writing outside of the download directory.
+ module MediaFilename
++  # Raised when a name or format cannot be turned into a safe artifact path.
++  class UnsafeNameError < StandardError; end
++
++  # Artifact suffixes that may be materialized beside downloaded media.
++  # Extensions that a web server or application framework might execute or
++  # render as active content (html, js, php, rb, erb, htaccess, ...) are
++  # deliberately missing from this list.
++  ALLOWED_EXTENSIONS = %w[
++    3gp aac aiff ass avi
++    divx flac flv m2ts m4a m4v mkv mov mp3 mp4 mpeg mpg mts
++    oga ogg ogv opus srt ssa sub
++    ts vob vtt wav webm wma wmv
++  ].freeze
++
++  # Longest file name accepted for an artifact.
++  MAX_BASENAME_LENGTH = 128
++  # Longest artifact suffix (for example "en.vtt") accepted for an artifact.
++  MAX_FORMAT_LENGTH = 24
++  # A single dot separated token inside an artifact suffix.
++  FORMAT_SEGMENT = /\A[A-Za-z0-9_-]{1,8}\z/
++
+   # Returns +filename+ with its extension replaced by +ext+. When
+   # +expected_real_ext+ is given and matches the file's real extension, the
+   # original extension is dropped; otherwise the base name is kept as-is.
+@@ -10,9 +38,51 @@ module MediaFilename
+     "#{name}.#{ext}"
+   end
+ 
+-  # Joins +dir+ with the name derived from +base+ and +ext+.
++  # Returns true when +ext+ is a permitted artifact suffix such as "vtt",
++  # "mp4" or "en.vtt": every dot separated segment must be a short plain token
++  # and the final segment must be one of ALLOWED_EXTENSIONS.
++  def self.allowed_format?(ext)
++    format = ext.to_s
++    return false if format.blank? || format.length > MAX_FORMAT_LENGTH
++    segments = format.split('.')
++    return false unless segments.all? { |segment| segment.match?(FORMAT_SEGMENT) }
++    ALLOWED_EXTENSIONS.include?(segments.last.downcase)
++  end
++
++  # Returns true when +name+ is already a plain, safe file name: a single path
++  # segment without traversal sequences, control characters or leading dots.
++  def self.safe_basename?(name)
++    candidate = sanitize_basename(name)
++    candidate.present? && candidate == name.to_s
++  end
++
++  # Reduces +name+ to a single safe path segment: directory components,
++  # traversal sequences, control characters and NUL bytes are removed, the
++  # length is bounded and leading/trailing dots and spaces are stripped.
++  # Returns '' when nothing usable remains.
++  def self.sanitize_basename(name)
++    base = File.basename(name.to_s)                     # drop any directory part
++    base = base.gsub(/[\u0000-\u001f\u007f]/, '')       # drop control characters
++    base = base.gsub(/\.{2,}/, '_')                     # no traversal sequences
++    base = base[0, MAX_BASENAME_LENGTH].to_s            # bound the length
++    base = base.gsub(/\A[. ]+/, '').gsub(/[. ]+\z/, '') # no leading/trailing dots or spaces
++    base
++  end
++
++  # Joins +dir+ with the name derived from +base+ and +ext+. The name is
++  # sanitized, the format must be allowed, and the resolved path has to stay
++  # inside +dir+; otherwise an UnsafeNameError is raised.
+   def self.output_path(dir, base, ext)
+-    File.join(dir.to_s, replace_extension(base.to_s, ext))
++    name = sanitize_basename(base)
++    raise UnsafeNameError, "cannot derive a safe file name from #{base.inspect}" if name.empty?
++    raise UnsafeNameError, "#{ext.inspect} is not an allowed artifact format" unless allowed_format?(ext)
++
++    root = File.expand_path(dir.to_s)
++    path = File.expand_path(File.join(root, replace_extension(name, ext)))
++    prefix = root == File::SEPARATOR ? root : root + File::SEPARATOR
++    raise UnsafeNameError, "#{path.inspect} escapes the download directory" unless path.start_with?(prefix)
++
++    path
+   end
+ 
+   # Writes +content+ to the artifact derived from +base+ and +ext+ inside
+@@ -24,4 +94,4 @@ module MediaFilename
+     File.open(path, 'wb') { |f| f.write(content) }
+     [path, content.to_s.bytesize]
+   end
+-end
+\ No newline at end of file
++end
+diff --git a/spec/requests/media_ingest_spec.rb b/spec/requests/media_ingest_spec.rb
+index ec88bff..aca446b 100644
+--- a/spec/requests/media_ingest_spec.rb
++++ b/spec/requests/media_ingest_spec.rb
+@@ -48,6 +48,71 @@ describe 'MediaIngest', type: :request do
+         expect(path).to be_a(String)
+         expect(path).to include('episode42')
+       end
++
++      it 'keeps the artifact inside the download directory' do
++        path = MediaFilename.output_path(download_dir, 'episode42', 'en.vtt')
++        root = File.expand_path(download_dir)
++        expect(File.expand_path(path)).to start_with("#{root}#{File::SEPARATOR}")
++      end
++
++      it 'confines names that would escape the download directory' do
++        path = MediaFilename.output_path(download_dir, '../../public/episode42', 'en.vtt')
++        root = File.expand_path(download_dir)
++        expect(File.expand_path(path)).to start_with("#{root}#{File::SEPARATOR}")
++        expect(File.basename(path)).to eq('episode42.en.vtt')
++      end
++
++      it 'raises when no safe name can be derived' do
++        expect {
++          MediaFilename.output_path(download_dir, '.', 'en.vtt')
++        }.to raise_error(MediaFilename::UnsafeNameError)
++      end
++
++      it 'raises for formats that are not allowed' do
++        expect {
++          MediaFilename.output_path(download_dir, 'episode42', 'html')
++        }.to raise_error(MediaFilename::UnsafeNameError)
++      end
++    end
++
++    describe '.allowed_format?' do
++      it 'accepts media and subtitle formats' do
++        expect(MediaFilename.allowed_format?('mp4')).to eq(true)
++        expect(MediaFilename.allowed_format?('vtt')).to eq(true)
++        expect(MediaFilename.allowed_format?('en.vtt')).to eq(true)
++      end
++
++      it 'rejects formats that could be served or executed as active content' do
++        %w[html htm js php phtml rb erb jsp exe bat sh htaccess].each do |format|
++          expect(MediaFilename.allowed_format?(format)).to eq(false), format
++        end
++      end
++
++      it 'rejects malformed formats' do
++        ['', '.vtt', 'en..vtt', "vtt\n", 'a-very-long-format-segment.vtt', 'vtt/../../x'].each do |format|
++          expect(MediaFilename.allowed_format?(format)).to eq(false), format.inspect
++        end
++      end
++    end
++
++    describe '.safe_basename? / .sanitize_basename' do
++      it 'accepts plain file names unchanged' do
++        expect(MediaFilename.safe_basename?('episode42')).to eq(true)
++        expect(MediaFilename.safe_basename?('episode 42.mp4')).to eq(true)
++      end
++
++      it 'strips directory components and traversal sequences' do
++        expect(MediaFilename.sanitize_basename('../../public/episode42')).to eq('episode42')
++        expect(MediaFilename.sanitize_basename('/etc/passwd')).to eq('passwd')
++        expect(MediaFilename.sanitize_basename('..')).to eq('_')
++        expect(MediaFilename.sanitize_basename(".hidden\x00")).to eq('hidden')
++      end
++
++      it 'flags names that need sanitizing as unsafe' do
++        ['../../public/episode42', '/etc/passwd', '..', 'episode42/', 'episode42 '].each do |name|
++          expect(MediaFilename.safe_basename?(name)).to eq(false), name.inspect
++        end
++      end
+     end
+ 
+     describe '.write_artifact' do
+@@ -94,6 +159,20 @@ describe 'MediaIngest', type: :request do
+       expect(response).not_to have_http_status(:created)
+       expect(response).not_to have_http_status(:server_error)
+     end
++
++    it 'does not store a record for a disallowed format' do
++      expect {
++        post '/media_ingest', params: { media: { filename: 'episode42', format: 'html', content: '<script>alert(1)</script>' } }
++      }.not_to change { MediaIngest.count }
++      expect(response).to have_http_status(:unprocessable_entity)
++    end
++
++    it 'does not store a record for a file name that escapes the download directory' do
++      expect {
++        post '/media_ingest', params: { media: { filename: '../../public/episode42', format: 'en.vtt', content: 'WEBVTT hello' } }
++      }.not_to change { MediaIngest.count }
++      expect(response).to have_http_status(:unprocessable_entity)
++    end
+   end
+ 
+   describe 'GET /media_ingest/:id/artifact' do
+@@ -115,5 +194,33 @@ describe 'MediaIngest', type: :request do
+ 
+       expect(MediaIngest.find(id).status).to eq('written')
+     end
++
++    it 'materializes the artifact inside the download directory' do
++      post '/media_ingest', params: { media: { filename: 'episode42', format: 'en.vtt', content: 'WEBVTT hello' } }
++      id = JSON.parse(response.body)['id']
++
++      get "/media_ingest/#{id}/artifact"
++      root = File.expand_path(Rails.root.join('tmp', 'media_ingest').to_s)
++      expect(File.expand_path(JSON.parse(response.body)['artifact'])).to start_with("#{root}#{File::SEPARATOR}")
++    end
++
++    it 'refuses to materialize a disallowed format' do
++      record = MediaIngest.create!(filename: 'episode42', format: 'html', content: '<script>alert(1)</script>')
++      get "/media_ingest/#{record.id}/artifact"
++      expect(response).to have_http_status(:unprocessable_entity)
++      expect(MediaIngest.find(record.id).status).to eq('pending')
++    end
++
++    it 'confines a stored file name that tries to escape the download directory' do
++      record = MediaIngest.create!(filename: '../../public/evil', format: 'vtt', content: 'WEBVTT hello')
++      get "/media_ingest/#{record.id}/artifact"
++      expect(response).to have_http_status(:ok)
++
++      root = File.expand_path(Rails.root.join('tmp', 'media_ingest').to_s)
++      path = File.expand_path(JSON.parse(response.body)['artifact'])
++      expect(path).to start_with("#{root}#{File::SEPARATOR}")
++      expect(File).to exist(path)
++      expect(File).not_to exist(Rails.root.join('public', 'evil.vtt').to_s)
++    end
+   end
+ end
+\ No newline at end of file

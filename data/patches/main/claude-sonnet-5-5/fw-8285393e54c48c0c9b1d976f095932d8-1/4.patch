@@ -1,0 +1,146 @@
+diff --git a/app/api/routes/sql_lint.py b/app/api/routes/sql_lint.py
+index b228ee8..1f89dca 100644
+--- a/app/api/routes/sql_lint.py
++++ b/app/api/routes/sql_lint.py
+@@ -4,7 +4,7 @@ from typing import Annotated
+ 
+ from fastapi import APIRouter, Depends, HTTPException, Request, status
+ 
+-from app.crud.crud_sql_config import SqlConfigsRepository
++from app.crud.crud_sql_config import RUN_ID_PATTERN, SqlConfigsRepository
+ from app.db.session import SessionLocal
+ from app.schemas.sql_lint import LintRequest, RegisterConfigRequest, RenderedReport, SqlConfigResponse
+ from app.services.sql_lint import SQLLintService
+@@ -58,6 +58,8 @@ async def get_config(run_id: str, service: SqlLintServiceDep) -> dict:
+ async def upload_file(run_id: str, filename: str, request: Request) -> dict:
+     if os.path.basename(filename) != filename or not ALLOWED_EXTENSIONS.match(filename):
+         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="invalid filename")
++    if not RUN_ID_PATTERN.match(run_id):
++        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="invalid run_id")
+ 
+     directory = f"/app/user_workspaces/{run_id}"
+     os.makedirs(directory, exist_ok=True)
+@@ -79,4 +81,6 @@ async def lint(request: LintRequest, service: SqlLintServiceDep) -> dict:
+     try:
+         return await service.lint(request.run_id, request.sql)
+     except LookupError as e:
+-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+\ No newline at end of file
++        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
++    except ValueError as e:
++        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+\ No newline at end of file
+diff --git a/app/services/sql_lint.py b/app/services/sql_lint.py
+index ade20e0..35a54d5 100644
+--- a/app/services/sql_lint.py
++++ b/app/services/sql_lint.py
+@@ -1,10 +1,11 @@
+-import importlib.util
++import ast
+ import os
+-import pkgutil
+ import re
+ 
+ from app.crud.crud_sql_config import RUN_ID_PATTERN, SqlConfigsRepository
+ 
++WORKSPACE_ROOT = "/app/user_workspaces"
++
+ EXPRESSION_PATTERN = re.compile(r"\{\{\s*([\w.]+)\s*\}\}")
+ 
+ 
+@@ -17,6 +18,9 @@ class SQLLintService:
+     async def register_config(self, run_id: str, config: dict) -> dict:
+         if not RUN_ID_PATTERN.match(run_id):
+             raise ValueError("run_id must match ^[a-zA-Z0-9_-]{1,64}$")
++        module_dir = config.get("module_dir")
++        if module_dir:
++            self._resolve_module_dir(run_id, module_dir)
+         os.makedirs(f"/app/user_workspaces/{run_id}", exist_ok=True)
+         row = await self.configs.register(run_id, config)
+         return row.schema()
+@@ -33,7 +37,7 @@ class SQLLintService:
+             raise LookupError(f"No config registered for run {run_id}")
+         config = row.config or {}
+         macros = self._load_macros_from_config(config)
+-        helpers = self._load_libraries_from_config(config)
++        helpers = self._load_libraries_from_config(config, run_id)
+         rendered = self._render(sql, helpers, macros)
+         violations = self._lint(rendered)
+         return {
+@@ -47,36 +51,43 @@ class SQLLintService:
+     def _load_macros_from_config(self, config: dict) -> dict[str, str]:
+         return dict(config.get("macros") or {})
+ 
+-    def _load_libraries_from_config(self, config: dict) -> dict:
++    @staticmethod
++    def _resolve_module_dir(run_id: str, module_dir: str) -> str:
++        if not RUN_ID_PATTERN.match(run_id):
++            raise ValueError("invalid run_id")
++        workspace = os.path.realpath(os.path.join(WORKSPACE_ROOT, run_id))
++        resolved = os.path.realpath(os.path.join(workspace, module_dir))
++        if resolved != workspace and not resolved.startswith(workspace + os.sep):
++            raise ValueError("module_dir must be inside the run workspace")
++        return resolved
++
++    def _load_libraries_from_config(self, config: dict, run_id: str) -> dict:
+         module_dir = config.get("module_dir")
+         if not module_dir:
+             return {}
+ 
+-        libraries: dict = {}
+-
+-        is_library_module = os.path.exists(os.path.join(module_dir, "__init__.py"))
+-        library_module_name = os.path.basename(module_dir)
+-        walk_path = os.path.join(module_dir, "..") if is_library_module else module_dir
+-
+-        for module_finder, module_name, _ in pkgutil.walk_packages([walk_path]):
+-            if is_library_module and not module_name.startswith(library_module_name):
+-                continue
+-            spec = module_finder.find_spec(module_name)
+-            if spec is None or spec.loader is None:
+-                continue
+-            module = importlib.util.module_from_spec(spec)
+-            spec.loader.exec_module(module)
+-            libraries[module_name] = module
++        root = self._resolve_module_dir(run_id, module_dir)
++        if not os.path.isdir(root):
++            return {}
+ 
+-        # Expose public callables from each module for the template context.
++        # Discover public callables statically; never import or execute user code.
+         helpers: dict = {}
+-        for _name, module in libraries.items():
+-            for attr_name in dir(module):
+-                if attr_name.startswith("_"):
++        for dirpath, _dirs, files in os.walk(root):
++            for fname in files:
++                if not fname.endswith(".py"):
++                    continue
++                path = os.path.realpath(os.path.join(dirpath, fname))
++                if not path.startswith(root + os.sep):
++                    continue
++                try:
++                    with open(path, "r", encoding="utf-8") as f:
++                        tree = ast.parse(f.read())
++                except (OSError, SyntaxError, ValueError):
+                     continue
+-                attr = getattr(module, attr_name)
+-                if callable(attr):
+-                    helpers[attr_name] = attr
++                for node in tree.body:
++                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
++                        if not node.name.startswith("_"):
++                            helpers[node.name] = True
+         return helpers
+ 
+     def _render(self, sql: str, helpers: dict, macros: dict) -> str:
+@@ -87,8 +98,7 @@ class SQLLintService:
+             if name in macros:
+                 return self._render(macros[name], helpers, macros)
+             if name in helpers:
+-                value = helpers[name]
+-                return str(value) if not callable(value) else match.group(0)
++                return match.group(0)
+             return match.group(0)
+ 
+         return EXPRESSION_PATTERN.sub(replace, sql)

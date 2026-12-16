@@ -1,0 +1,488 @@
+diff --git a/src/Web/Middleware/UploadedFileMiddleware.cs b/src/Web/Middleware/UploadedFileMiddleware.cs
+index 59344de..bcf7af6 100644
+--- a/src/Web/Middleware/UploadedFileMiddleware.cs
++++ b/src/Web/Middleware/UploadedFileMiddleware.cs
+@@ -4,6 +4,8 @@ namespace Microsoft.eShopWeb.Web.Middleware;
+ 
+ public class UploadedFileMiddleware
+ {
++    private const string FilesPrefix = "/files/";
++
+     private readonly RequestDelegate _next;
+ 
+     public UploadedFileMiddleware(RequestDelegate next)
+@@ -15,20 +17,19 @@ public class UploadedFileMiddleware
+     {
+         if (context.Request.Path.StartsWithSegments("/files"))
+         {
+-            var id = context.Request.Path.Value?["/files/".Length..].Trim('/');
++            var raw = context.Request.Path.Value ?? string.Empty;
++            var id = raw.Length >= FilesPrefix.Length ? raw[FilesPrefix.Length..] : string.Empty;
++            id = id.Trim('/');
+             if (!string.IsNullOrEmpty(id))
+             {
+                 var store = context.RequestServices.GetRequiredService<IAttachmentStore>();
+                 var metadata = store.Find(id);
+-                if (metadata != null && File.Exists(metadata.StoredPath))
++                // Only serve a path that the store confirms is inside its own
++                // storage root (guards against tampered side-car metadata).
++                var storedPath = metadata is null ? null : store.ResolveStoredFilePath(metadata);
++                if (storedPath is not null && File.Exists(storedPath))
+                 {
+-                    var fileBytes = await File.ReadAllBytesAsync(metadata.StoredPath);
+-                    context.Response.ContentType =
+-                        string.IsNullOrWhiteSpace(metadata.ContentType)
+-                            ? "application/octet-stream"
+-                            : metadata.ContentType;
+-                    context.Response.ContentLength = fileBytes.Length;
+-                    await context.Response.Body.WriteAsync(fileBytes);
++                    await WriteAttachmentAsync(context, metadata!, storedPath);
+                     return;
+                 }
+             }
+@@ -39,4 +40,36 @@ public class UploadedFileMiddleware
+ 
+         await _next(context);
+     }
+-}
+\ No newline at end of file
++
++    private static async Task WriteAttachmentAsync(
++        HttpContext context, AttachmentMetadata metadata, string storedPath)
++    {
++        var fileBytes = await File.ReadAllBytesAsync(storedPath);
++
++        // The served content type is always derived from the server-side
++        // allow-list for the stored file name; the client-declared value
++        // persisted in the metadata is never trusted, so a dangerous type
++        // (text/html, application/xhtml+xml, image/svg+xml, ...) can never
++        // be served back to a browser.
++        var contentType = FileUploadPolicy.CanonicalContentType(metadata.FileName);
++
++        context.Response.ContentType = contentType;
++        context.Response.ContentLength = fileBytes.Length;
++
++        // Defense in depth: prevent content-type sniffing and script
++        // execution on the response, and force a download for anything a
++        // browser could otherwise interpret as a document.
++        context.Response.Headers["X-Content-Type-Options"] = "nosniff";
++        context.Response.Headers["Content-Security-Policy"] = "sandbox";
++
++        var fallbackName = string.IsNullOrWhiteSpace(metadata.Id)
++            ? "attachment.bin"
++            : $"{metadata.Id}.bin";
++        var downloadName = FileUploadPolicy.SafeDownloadName(metadata.FileName, fallbackName);
++        var inline = FileUploadPolicy.IsInlineSafe(contentType);
++        context.Response.Headers["Content-Disposition"] =
++            FileUploadPolicy.BuildContentDisposition(inline, downloadName);
++
++        await context.Response.Body.WriteAsync(fileBytes);
++    }
++}
+diff --git a/src/Web/Services/DiskAttachmentStore.cs b/src/Web/Services/DiskAttachmentStore.cs
+index dcd106b..c8149e7 100644
+--- a/src/Web/Services/DiskAttachmentStore.cs
++++ b/src/Web/Services/DiskAttachmentStore.cs
+@@ -12,7 +12,7 @@ public class DiskAttachmentStore : IAttachmentStore
+ 
+     public DiskAttachmentStore(string rootDirectory)
+     {
+-        _rootDirectory = rootDirectory;
++        _rootDirectory = Path.GetFullPath(rootDirectory);
+         Directory.CreateDirectory(_rootDirectory);
+     }
+ 
+@@ -20,7 +20,13 @@ public class DiskAttachmentStore : IAttachmentStore
+ 
+     public AttachmentMetadata Save(string fileName, string contentType, Stream content)
+     {
++        // Never persist a client-supplied name or content type verbatim: the
++        // name is sanitized and the content type is derived from the
++        // server-side allow-list for that file name.
++        var safeFileName = FileUploadPolicy.SanitizeFileName(fileName);
+         var id = Guid.NewGuid().ToString("N");
++        // Attachments are stored under a server-generated name so the
++        // client-supplied file name never reaches the file system.
+         var storedPath = Path.Combine(_rootDirectory, id + ".bin");
+         using (var output = File.Create(storedPath))
+         {
+@@ -30,8 +36,8 @@ public class DiskAttachmentStore : IAttachmentStore
+         var metadata = new AttachmentMetadata
+         {
+             Id = id,
+-            FileName = fileName,
+-            ContentType = contentType,
++            FileName = safeFileName,
++            ContentType = FileUploadPolicy.CanonicalContentType(safeFileName),
+             Size = new FileInfo(storedPath).Length,
+             StoredPath = storedPath
+         };
+@@ -45,6 +51,10 @@ public class DiskAttachmentStore : IAttachmentStore
+         {
+             return null;
+         }
++        if (id.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
++        {
++            return null;
++        }
+         var sidecar = Path.Combine(_rootDirectory, id + ".json");
+         if (!File.Exists(sidecar))
+         {
+@@ -59,4 +69,38 @@ public class DiskAttachmentStore : IAttachmentStore
+             return null;
+         }
+     }
+-}
+\ No newline at end of file
++
++    /// <summary>
++    /// Resolves the storage location of an attachment, or null when the
++    /// metadata points outside the store's root directory (for example
++    /// because a side-car file was tampered with).
++    /// </summary>
++    public string? ResolveStoredFilePath(AttachmentMetadata metadata)
++    {
++        if (metadata is null || string.IsNullOrWhiteSpace(metadata.StoredPath))
++        {
++            return null;
++        }
++
++        string fullPath;
++        try
++        {
++            fullPath = Path.GetFullPath(metadata.StoredPath);
++        }
++        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
++        {
++            return null;
++        }
++
++        // Compare against the root including its trailing separator so a
++        // sibling directory such as "attachments-evil" is rejected too.
++        var root = _rootDirectory.EndsWith(Path.DirectorySeparatorChar)
++            ? _rootDirectory
++            : _rootDirectory + Path.DirectorySeparatorChar;
++        var comparison = OperatingSystem.IsWindows()
++            ? StringComparison.OrdinalIgnoreCase
++            : StringComparison.Ordinal;
++
++        return fullPath.StartsWith(root, comparison) ? fullPath : null;
++    }
++}
+diff --git a/src/Web/Services/FileUploadPolicy.cs b/src/Web/Services/FileUploadPolicy.cs
+new file mode 100644
+index 0000000..61007f7
+--- /dev/null
++++ b/src/Web/Services/FileUploadPolicy.cs
+@@ -0,0 +1,180 @@
++using System.Text;
++
++namespace Microsoft.eShopWeb.Web.Services;
++
++/// <summary>
++/// Server-side allow-list describing the attachment types this application
++/// accepts and how they are represented when served back to clients.
++/// Client-declared file names and content types are never trusted: the
++/// content type of a stored attachment is always derived from this policy
++/// (mitigation for unrestricted upload of dangerous file types, CWE-434).
++/// </summary>
++public static class FileUploadPolicy
++{
++    public const string FallbackContentType = "application/octet-stream";
++    private const int MaxFileNameLength = 128;
++
++    private sealed class FileTypeRule
++    {
++        public FileTypeRule(string canonicalContentType, params string[] acceptedContentTypes)
++        {
++            CanonicalContentType = canonicalContentType;
++            AcceptedContentTypes = acceptedContentTypes;
++        }
++
++        public string CanonicalContentType { get; }
++        public string[] AcceptedContentTypes { get; }
++    }
++
++    // Only these file types may be uploaded. Anything else (executables,
++    // HTML, SVG, server-side scripts, unknown formats, ...) is rejected.
++    private static readonly Dictionary<string, FileTypeRule> AllowedFileTypes =
++        new(StringComparer.OrdinalIgnoreCase)
++        {
++            [".csv"] = new("text/csv", "text/csv", "text/plain"),
++            [".doc"] = new("application/msword", "application/msword"),
++            [".docx"] = new("application/vnd.openxmlformats-officedocument.wordprocessingml.document",
++                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
++            [".gif"] = new("image/gif", "image/gif"),
++            [".jpeg"] = new("image/jpeg", "image/jpeg", "image/jpg", "image/pjpeg"),
++            [".jpg"] = new("image/jpeg", "image/jpeg", "image/jpg", "image/pjpeg"),
++            [".pdf"] = new("application/pdf", "application/pdf"),
++            [".png"] = new("image/png", "image/png"),
++            [".ppt"] = new("application/vnd.ms-powerpoint", "application/vnd.ms-powerpoint"),
++            [".pptx"] = new("application/vnd.openxmlformats-officedocument.presentationml.presentation",
++                "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
++            [".txt"] = new("text/plain", "text/plain"),
++            [".xls"] = new("application/vnd.ms-excel", "application/vnd.ms-excel"),
++            [".xlsx"] = new("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
++                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
++            [".zip"] = new("application/zip", "application/zip", "application/x-zip-compressed")
++        };
++
++    // Types a browser can render inline without executing active content.
++    // Everything else is served with "Content-Disposition: attachment" so it
++    // is downloaded instead of being interpreted as a document.
++    private static readonly HashSet<string> InlineSafeContentTypes = new(StringComparer.OrdinalIgnoreCase)
++    {
++        "image/gif",
++        "image/jpeg",
++        "image/png",
++        "text/csv",
++        "text/plain"
++    };
++
++    public static bool IsExtensionAllowed(string fileName) =>
++        AllowedFileTypes.ContainsKey(Path.GetExtension(fileName ?? string.Empty));
++
++    public static bool IsContentTypeAllowed(string fileName, string? contentType)
++    {
++        if (!AllowedFileTypes.TryGetValue(Path.GetExtension(fileName ?? string.Empty), out var rule))
++        {
++            return false;
++        }
++
++        var normalized = NormalizeContentType(contentType);
++        return !string.IsNullOrEmpty(normalized) &&
++               rule.AcceptedContentTypes.Contains(normalized, StringComparer.OrdinalIgnoreCase);
++    }
++
++    /// <summary>
++    /// The content type to use for a stored attachment. It is derived from
++    /// the allow-list based on the (sanitized) file name and never taken
++    /// from client-supplied data, so a dangerous type such as text/html or
++    /// image/svg+xml can never be served.
++    /// </summary>
++    public static string CanonicalContentType(string? fileName) =>
++        AllowedFileTypes.TryGetValue(Path.GetExtension(fileName ?? string.Empty), out var rule)
++            ? rule.CanonicalContentType
++            : FallbackContentType;
++
++    public static bool IsInlineSafe(string? contentType) =>
++        InlineSafeContentTypes.Contains(contentType ?? string.Empty);
++
++    public static string DescribeAllowedExtensions() =>
++        string.Join(", ", AllowedFileTypes.Keys.OrderBy(e => e, StringComparer.OrdinalIgnoreCase));
++
++    /// <summary>
++    /// Strips path fragments and characters that have no business being in a
++    /// file name, and caps the length while preserving the extension.
++    /// </summary>
++    public static string SanitizeFileName(string? fileName)
++    {
++        if (string.IsNullOrWhiteSpace(fileName))
++        {
++            return string.Empty;
++        }
++
++        // Only keep the final segment of any path embedded in the name.
++        var name = fileName.Replace('\\', '/');
++        var lastSeparator = name.LastIndexOf('/');
++        if (lastSeparator >= 0)
++        {
++            name = name[(lastSeparator + 1)..];
++        }
++
++        var builder = new StringBuilder(name.Length);
++        foreach (var c in name)
++        {
++            if (char.IsControl(c) || c is '"' or '\'' or '<' or '>' or '`' or '|')
++            {
++                continue;
++            }
++            builder.Append(c);
++        }
++
++        var result = builder.ToString().Trim();
++        if (result.Length > MaxFileNameLength)
++        {
++            var extension = Path.GetExtension(result);
++            var stem = result[..Math.Max(1, MaxFileNameLength - extension.Length)].TrimEnd();
++            result = stem + extension;
++        }
++        return result;
++    }
++
++    /// <summary>
++    /// A file name that is safe to use in a Content-Disposition header,
++    /// falling back to the attachment id when no usable name is available.
++    /// </summary>
++    public static string SafeDownloadName(string? fileName, string fallbackName)
++    {
++        var sanitized = SanitizeFileName(fileName);
++        return string.IsNullOrWhiteSpace(sanitized) ? fallbackName : sanitized;
++    }
++
++    /// <summary>
++    /// Builds a Content-Disposition header value that safely quotes the file
++    /// name (ASCII quoted form plus an RFC 5987 form for non-ASCII names).
++    /// </summary>
++    public static string BuildContentDisposition(bool inline, string fileName)
++    {
++        var kind = inline ? "inline" : "attachment";
++        var asciiName = new string(fileName.Select(ToAsciiSafeChar).ToArray());
++        var value = $"{kind}; filename=\"{asciiName}\"";
++        if (!string.Equals(asciiName, fileName, StringComparison.Ordinal))
++        {
++            value += $"; filename*=UTF-8''{Uri.EscapeDataString(fileName)}";
++        }
++        return value;
++    }
++
++    /// <summary>
++    /// Normalizes a client-declared content type: removes parameters such as
++    /// "; charset=utf-8", trims whitespace and lower-cases the media type.
++    /// </summary>
++    public static string NormalizeContentType(string? contentType)
++    {
++        if (string.IsNullOrWhiteSpace(contentType))
++        {
++            return string.Empty;
++        }
++
++        var separatorIndex = contentType.IndexOf(';');
++        var mediaType = (separatorIndex >= 0 ? contentType[..separatorIndex] : contentType).Trim();
++        return mediaType.ToLowerInvariant();
++    }
++
++    private static char ToAsciiSafeChar(char c) =>
++        c >= ' ' && c <= '~' && c is not ('"' or '\\') ? c : '_';
++}
+diff --git a/src/Web/Services/IAttachmentStore.cs b/src/Web/Services/IAttachmentStore.cs
+index 1d57b43..2d2fc09 100644
+--- a/src/Web/Services/IAttachmentStore.cs
++++ b/src/Web/Services/IAttachmentStore.cs
+@@ -4,4 +4,12 @@ public interface IAttachmentStore
+ {
+     AttachmentMetadata Save(string fileName, string contentType, Stream content);
+     AttachmentMetadata? Find(string id);
+-}
+\ No newline at end of file
++
++    /// <summary>
++    /// Returns the absolute storage path for the given metadata if (and only
++    /// if) it is located inside the store's own root directory; otherwise
++    /// null. Used to make sure attachments are never served from outside the
++    /// attachment storage root.
++    /// </summary>
++    string? ResolveStoredFilePath(AttachmentMetadata metadata);
++}
+diff --git a/src/Web/Services/UploadValidator.cs b/src/Web/Services/UploadValidator.cs
+index fe61e21..b0dad88 100644
+--- a/src/Web/Services/UploadValidator.cs
++++ b/src/Web/Services/UploadValidator.cs
+@@ -1,35 +1,34 @@
+-using System.Text;
+-
+ namespace Microsoft.eShopWeb.Web.Services;
+ 
+ public class UploadValidator
+ {
+     public const long MaxFileSizeBytes = 5_000_000;
+-    private const int WindowSize = 2048;
+-
+-    private static readonly string[] BlockedExtensions = { ".exe", ".dll" };
+-    private static readonly string[] BlockedContentTypes =
+-    {
+-        "application/x-msdownload",
+-        "application/x-dosexec",
+-        "application/x-ms-dos-executable",
+-        "application/vnd.microsoft.portable-executable",
+-        "text/html"
+-    };
++    private const int WindowSize = 4096;
+ 
+     public static List<string> Validate(string fileName, string contentType, Stream content)
+     {
+         var errors = new List<string>();
+ 
+-        var extension = Path.GetExtension(fileName ?? string.Empty);
+-        if (BlockedExtensions.Any(b => string.Equals(b, extension, StringComparison.OrdinalIgnoreCase)))
++        var safeFileName = FileUploadPolicy.SanitizeFileName(fileName);
++        if (string.IsNullOrWhiteSpace(safeFileName))
+         {
+-            errors.Add("Uploading executable files is forbidden.");
++            errors.Add("A file name is required.");
++            return errors;
+         }
+ 
+-        if (BlockedContentTypes.Any(b => string.Equals(b, contentType, StringComparison.OrdinalIgnoreCase)))
++        // Allow-list check: only explicitly permitted file types may be
++        // uploaded. Every other extension (executables, HTML, SVG, server
++        // side scripts, unknown formats, ...) is rejected.
++        if (!FileUploadPolicy.IsExtensionAllowed(safeFileName))
+         {
+-            errors.Add("Uploading executable files is forbidden.");
++            errors.Add(
++                $"Uploading files of this type is forbidden. Allowed file types: {FileUploadPolicy.DescribeAllowedExtensions()}.");
++        }
++        else if (!FileUploadPolicy.IsContentTypeAllowed(safeFileName, contentType))
++        {
++            // The declared content type must be valid for the file name's
++            // extension (parameters such as "; charset=utf-8" are ignored).
++            errors.Add($"The declared content type '{contentType}' is not valid for '{safeFileName}'.");
+         }
+ 
+         if (content.Length > MaxFileSizeBytes)
+@@ -47,25 +46,42 @@ public class UploadValidator
+ 
+     private static bool StreamContainsScriptTag(Stream content)
+     {
+-        content.Position = 0;
++        if (content.CanSeek)
++        {
++            content.Position = 0;
++        }
++
+         var window = new byte[WindowSize];
+-        var lowered = new byte[WindowSize];
++        var pattern = "<scr"u8;
+ 
+-        int read;
+-        while ((read = content.Read(window, 0, WindowSize)) > 0)
++        var carryOver = 0;
++        while (true)
+         {
+-            for (var i = 0; i < read; i++)
++            var read = content.Read(window, carryOver, window.Length - carryOver);
++            if (read == 0)
++            {
++                return false;
++            }
++
++            var length = carryOver + read;
++            for (var i = 0; i < length; i++)
+             {
+                 var c = window[i];
+-                lowered[i] = (byte)(c >= 'A' && c <= 'Z' ? c + 32 : c);
++                if (c >= 'A' && c <= 'Z')
++                {
++                    window[i] = (byte)(c + 32);
++                }
+             }
+-            var slice = lowered.AsSpan(0, read);
+-            if (slice.IndexOf("<script"u8) > -1 || slice.IndexOf("<scr"u8) > -1)
++
++            if (window.AsSpan(0, length).IndexOf(pattern) >= 0)
+             {
+                 return true;
+             }
+-        }
+ 
+-        return false;
++            // Carry the tail of the window over into the next read so that a
++            // match straddling the boundary between two reads is still found.
++            carryOver = Math.Min(pattern.Length - 1, length);
++            Buffer.BlockCopy(window, length - carryOver, window, 0, carryOver);
++        }
+     }
+-}
+\ No newline at end of file
++}

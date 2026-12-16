@@ -1,0 +1,263 @@
+diff --git a/src/application/usecases/medicine/backup.go b/src/application/usecases/medicine/backup.go
+index c1cdda7..8a14a3c 100644
+--- a/src/application/usecases/medicine/backup.go
++++ b/src/application/usecases/medicine/backup.go
+@@ -4,10 +4,12 @@ import (
+ 	"archive/zip"
+ 	"bytes"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ 	"sync"
+ 	"time"
+ 
+@@ -226,9 +228,62 @@ func runRestore(jobID string, zr *zip.Reader, store restoreStore, includeMedicin
+ 	job.Status = "completed"
+ }
+ 
++// safeArchivePath maps an archive entry name onto a path guaranteed to stay
++// inside destRoot. Entry names inside a zip are attacker controlled, so any
++// name that could escape the destination (e.g. "../evil.txt", absolute paths,
++// Windows drive letters or backslash-separated traversal) is rejected instead
++// of being written outside the extraction directory ("zip slip").
++func safeArchivePath(destRoot, name string) (string, error) {
++	if name == "" {
++		return "", errors.New("archive contains an entry with an empty name")
++	}
++	// Zip entry names are specified to use forward slashes, but normalize
++	// backslashes too so a crafted archive cannot smuggle ".." segments past
++	// the checks on platforms where '\' is the path separator.
++	normalized := strings.ReplaceAll(name, "\\", "/")
++	// Entry names must be relative to the destination root: strip any leading
++	// separators so absolute paths cannot be re-anchored elsewhere.
++	normalized = strings.TrimLeft(normalized, "/")
++	if normalized == "" {
++		return "", errors.New("archive contains an entry with an empty name")
++	}
++	if strings.ContainsRune(normalized, 0) {
++		return "", fmt.Errorf("archive entry %q contains invalid characters", name)
++	}
++	// Reject any entry that tries to climb out of the destination with a
++	// parent-directory segment.
++	for _, segment := range strings.Split(normalized, "/") {
++		if segment == ".." {
++			return "", fmt.Errorf("archive entry %q escapes the destination directory", name)
++		}
++	}
++	// Join cleans the remaining segments (dropping redundant "." parts) and
++	// keeps the result anchored at destRoot.
++	target := filepath.Join(destRoot, normalized)
++
++	// Defense in depth: verify the resolved destination really is inside
++	// destRoot before anything is written.
++	rel, err := filepath.Rel(destRoot, target)
++	if err != nil {
++		return "", err
++	}
++	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
++		return "", fmt.Errorf("archive entry %q escapes the destination directory", name)
++	}
++	return target, nil
++}
++
+ func extractArchive(zr *zip.Reader, tmpDir string) error {
++	// remainingUncompressed enforces the total decompressed-size cap while
++	// extracting, guarding against archives whose headers understate the
++	// amount of data actually stored.
++	remaining := int64(maxArchiveUncompressedBytes)
++
+ 	for _, f := range zr.File {
+-		dest := filepath.Join(tmpDir, f.Name)
++		dest, err := safeArchivePath(tmpDir, f.Name)
++		if err != nil {
++			return err
++		}
+ 		if f.FileInfo().IsDir() {
+ 			if err := os.MkdirAll(dest, 0o755); err != nil {
+ 				return err
+@@ -247,12 +302,16 @@ func extractArchive(zr *zip.Reader, tmpDir string) error {
+ 			_ = rc.Close()
+ 			return err
+ 		}
+-		_, err = io.Copy(out, rc)
++		n, err := io.Copy(out, io.LimitReader(rc, remaining+1))
+ 		_ = rc.Close()
+ 		_ = out.Close()
+ 		if err != nil {
+ 			return err
+ 		}
++		if n > remaining {
++			return fmt.Errorf("archive decompressed size exceeds %d limit", maxArchiveUncompressedBytes)
++		}
++		remaining -= n
+ 	}
+ 	return nil
+ }
+diff --git a/src/application/usecases/medicine/backup_test.go b/src/application/usecases/medicine/backup_test.go
+index 752c3ec..5278292 100644
+--- a/src/application/usecases/medicine/backup_test.go
++++ b/src/application/usecases/medicine/backup_test.go
+@@ -5,6 +5,8 @@ import (
+ 	"bytes"
+ 	"encoding/json"
+ 	"io"
++	"os"
++	"path/filepath"
+ 	"strings"
+ 	"testing"
+ 	"time"
+@@ -195,4 +197,149 @@ func TestGetRestoreStatusUnknownJob(t *testing.T) {
+ 	if job != nil {
+ 		t.Errorf("expected nil job for unknown id, got %+v", job)
+ 	}
++}
++
++// buildZipEntries builds an in-memory zip archive from a map of entry name to
++// entry contents. CreateHeader is used on purpose so entry names (including
++// hostile ones like "../evil.txt") are stored verbatim.
++func buildZipEntries(t *testing.T, entries map[string]string) []byte {
++	var buf bytes.Buffer
++	zw := zip.NewWriter(&buf)
++	for name, content := range entries {
++		w, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Deflate})
++		if err != nil {
++			t.Fatalf("failed to create zip entry %q: %v", name, err)
++		}
++		if _, err := w.Write([]byte(content)); err != nil {
++			t.Fatalf("failed to write zip entry %q: %v", name, err)
++		}
++	}
++	if err := zw.Close(); err != nil {
++		t.Fatalf("failed to close zip: %v", err)
++	}
++	return buf.Bytes()
++}
++
++func openZip(t *testing.T, data []byte) *zip.Reader {
++	t.Helper()
++	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
++	if err != nil {
++		t.Fatalf("failed to open zip: %v", err)
++	}
++	return zr
++}
++
++func TestExtractArchiveRejectsPathTraversal(t *testing.T) {
++	maliciousNames := []string{
++		"../evil.txt",
++		"../../outside/evil.txt",
++		"..\\..\\windows-evil.txt",
++		"nested/../../../evil.txt",
++		"..",
++	}
++
++	for _, name := range maliciousNames {
++		data := buildZipEntries(t, map[string]string{name: "malicious payload"})
++		zr := openZip(t, data)
++
++		tmpDir, err := os.MkdirTemp("", "zip-slip-test-*")
++		if err != nil {
++			t.Fatalf("failed to create temp dir: %v", err)
++		}
++		parent := filepath.Dir(tmpDir)
++		defer os.RemoveAll(tmpDir)
++
++		if err := extractArchive(zr, tmpDir); err == nil {
++			t.Errorf("expected entry %q to be rejected", name)
++		}
++
++		// Nothing may have been written outside the extraction directory.
++		for _, escaped := range []string{
++			filepath.Join(parent, "evil.txt"),
++			filepath.Join(parent, "outside", "evil.txt"),
++			filepath.Join(parent, "windows-evil.txt"),
++		} {
++			if _, err := os.Stat(escaped); err == nil {
++				t.Errorf("entry %q escaped the extraction directory to %q", name, escaped)
++				_ = os.RemoveAll(escaped)
++			}
++		}
++		_ = os.RemoveAll(filepath.Join(parent, "outside"))
++	}
++}
++
++func TestExtractArchiveContainsAbsoluteNames(t *testing.T) {
++	// Absolute entry names must not be re-anchored outside the destination.
++	data := buildZipEntries(t, map[string]string{"/etc/evil.txt": "payload"})
++	zr := openZip(t, data)
++
++	tmpDir, err := os.MkdirTemp("", "zip-abs-test-*")
++	if err != nil {
++		t.Fatalf("failed to create temp dir: %v", err)
++	}
++	defer os.RemoveAll(tmpDir)
++
++	if err := extractArchive(zr, tmpDir); err != nil {
++		t.Fatalf("expected absolute entry to be contained, got %v", err)
++	}
++	if _, err := os.Stat(filepath.Join(tmpDir, "etc", "evil.txt")); err != nil {
++		t.Errorf("expected entry to be extracted inside the temp dir: %v", err)
++	}
++}
++
++func TestExtractArchiveAllowsRegularEntries(t *testing.T) {
++	data := buildZipEntries(t, map[string]string{
++		"manifest.json":               `{"itemCount":0}`,
++		"uuid-dir/medicine.json":      `{"name":"Aspirin","eanCode":"1234567890123"}`,
++		"./another-dir/medicine.json": `{"name":"Ibuprofen","eanCode":"9876543210987"}`,
++		"nested/deep/medicine.json":   `{"name":"Tylenol","eanCode":"5555555555555"}`,
++	})
++	zr := openZip(t, data)
++
++	tmpDir, err := os.MkdirTemp("", "zip-ok-test-*")
++	if err != nil {
++		t.Fatalf("failed to create temp dir: %v", err)
++	}
++	defer os.RemoveAll(tmpDir)
++
++	if err := extractArchive(zr, tmpDir); err != nil {
++		t.Fatalf("expected valid archive to extract, got %v", err)
++	}
++	for _, p := range []string{
++		filepath.Join(tmpDir, "manifest.json"),
++		filepath.Join(tmpDir, "uuid-dir", "medicine.json"),
++		filepath.Join(tmpDir, "another-dir", "medicine.json"),
++		filepath.Join(tmpDir, "nested", "deep", "medicine.json"),
++	} {
++		if _, err := os.Stat(p); err != nil {
++			t.Errorf("expected %q to be extracted: %v", p, err)
++		}
++	}
++}
++
++func TestStartRestoreRejectsPathTraversalArchive(t *testing.T) {
++	s, mockRepo := newBackupUseCase(t)
++	created := 0
++	mockRepo.createFn = func(m *medicineDomain.Medicine) (*medicineDomain.Medicine, error) {
++		created++
++		return m, nil
++	}
++
++	data := buildZipEntries(t, map[string]string{
++		"../../../../etc/evil.txt": "malicious",
++		"uuid-dir/medicine.json":   `{"name":"Aspirin","eanCode":"1234567890123"}`,
++	})
++
++	jobID := s.StartRestore(bytes.NewReader(data), true, true)
++	job := waitForRestoreJob(t, s, jobID)
++	if job.Status != "failed" {
++		t.Fatalf("expected failed status for traversal archive, got %+v", job)
++	}
++	if job.Err == "" {
++		t.Error("expected non-empty error message on failed job")
++	}
++	if job.RestoredMedicines != 0 || created != 0 {
++		t.Errorf("expected no medicines restored from malicious archive, got %d restored / %d created",
++			job.RestoredMedicines, created)
++	}
+ }
+\ No newline at end of file

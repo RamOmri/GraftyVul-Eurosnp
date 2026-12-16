@@ -1,0 +1,582 @@
+diff --git a/src/api/utils/blueprintDeserializer.ts b/src/api/utils/blueprintDeserializer.ts
+index 815a5fc..dcb16f8 100644
+--- a/src/api/utils/blueprintDeserializer.ts
++++ b/src/api/utils/blueprintDeserializer.ts
+@@ -19,12 +19,451 @@ class TypePermissionError extends Error {
+   }
+ }
+ 
++/**
++ * Safe evaluation of blueprint node expressions.
++ *
++ * Node expressions arrive in untrusted request bodies, so they are never
++ * compiled or executed as JavaScript (no eval / new Function). Only a
++ * small, side-effect free subset of expressions is supported:
++ *
++ *   - number, string, boolean and null literals
++ *   - unary +, - and !
++ *   - arithmetic +, -, *, /, % and **
++ *   - comparisons <, <=, >, >=
++ *   - equality ==, !=, ===, !==
++ *   - logical && and ||
++ *   - parentheses
++ *
++ * Identifiers (other than true/false/null), member access, function
++ * calls, assignment and any other JavaScript syntax are rejected, so an
++ * expression can never reach the runtime, the process or the prototype
++ * chain.
++ */
++
++const MAX_EXPRESSION_LENGTH = 512;
++const MAX_EXPRESSION_TOKENS = 256;
++
++type Primitive = number | string | boolean | null;
++
++type Token =
++  | {type: 'number'; value: number}
++  | {type: 'string'; value: string}
++  | {type: 'boolean'; value: boolean}
++  | {type: 'null'}
++  | {type: 'operator'; op: string};
++
++// Multi-character operators must be listed before their prefixes.
++const OPERATORS = [
++  '===',
++  '!==',
++  '==',
++  '!=',
++  '<=',
++  '>=',
++  '&&',
++  '||',
++  '**',
++  '+',
++  '-',
++  '*',
++  '/',
++  '%',
++  '<',
++  '>',
++  '!',
++  '(',
++  ')',
++];
++
++const COMPARISON_OPS = ['<', '<=', '>', '>='] as const;
++type ComparisonOp = (typeof COMPARISON_OPS)[number];
++
++const isComparisonOp = (op: string): op is ComparisonOp =>
++  (COMPARISON_OPS as readonly string[]).includes(op);
++
++const NUMBER_PATTERN = /^(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/;
++const WORD_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]*/;
++const STRING_ESCAPES: Record<string, string> = {
++  n: '\n',
++  t: '\t',
++  r: '\r',
++  b: '\b',
++  f: '\f',
++  v: '\v',
++  0: '\0',
++};
++
++const describeToken = (token: Token): string => {
++  switch (token.type) {
++    case 'operator':
++      return token.op;
++    case 'null':
++      return 'null';
++    default:
++      return String(token.value);
++  }
++};
++
++const readStringLiteral = (
++  expr: string,
++  start: number,
++): {value: string; length: number} => {
++  const quote = expr[start];
++  let value = '';
++  let i = start + 1;
++
++  while (i < expr.length) {
++    const char = expr[i];
++    if (char === quote) {
++      return {value, length: i - start + 1};
++    }
++    if (char === '\n' || char === '\r') {
++      break;
++    }
++    if (char === '\\') {
++      if (i + 1 >= expr.length) {
++        break; // dangling escape: the literal can never be terminated
++      }
++      const escaped = expr[i + 1];
++      if (escaped === 'u') {
++        const hex = expr.slice(i + 2, i + 6);
++        if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
++          throw new Error('Invalid expression: invalid unicode escape');
++        }
++        value += String.fromCharCode(Number.parseInt(hex, 16));
++        i += 6;
++        continue;
++      }
++      if (escaped in STRING_ESCAPES) {
++        value += STRING_ESCAPES[escaped];
++        i += 2;
++        continue;
++      }
++      if (
++        escaped === quote ||
++        escaped === '\\' ||
++        escaped === '"' ||
++        escaped === "'"
++      ) {
++        value += escaped;
++        i += 2;
++        continue;
++      }
++      throw new Error('Invalid expression: unsupported escape sequence');
++    }
++    value += char;
++    i += 1;
++  }
++
++  throw new Error('Invalid expression: unterminated string literal');
++};
++
++const tokenize = (expr: string): Token[] => {
++  const tokens: Token[] = [];
++  let i = 0;
++
++  while (i < expr.length) {
++    const rest = expr.slice(i);
++    const char = rest[0];
++
++    if (/\s/.test(char)) {
++      i += 1;
++      continue;
++    }
++
++    const numberMatch = NUMBER_PATTERN.exec(rest);
++    if (numberMatch) {
++      tokens.push({type: 'number', value: Number(numberMatch[0])});
++      i += numberMatch[0].length;
++      continue;
++    }
++
++    if (char === '"' || char === "'") {
++      const {value, length} = readStringLiteral(expr, i);
++      tokens.push({type: 'string', value});
++      i += length;
++      continue;
++    }
++
++    const wordMatch = WORD_PATTERN.exec(rest);
++    if (wordMatch) {
++      const word = wordMatch[0];
++      if (word === 'true') {
++        tokens.push({type: 'boolean', value: true});
++      } else if (word === 'false') {
++        tokens.push({type: 'boolean', value: false});
++      } else if (word === 'null') {
++        tokens.push({type: 'null'});
++      } else {
++        throw new Error(
++          `Invalid expression: identifiers are not permitted (${word})`
++        );
++      }
++      i += word.length;
++      continue;
++    }
++
++    const op = OPERATORS.find((candidate) => rest.startsWith(candidate));
++    if (op) {
++      tokens.push({type: 'operator', op});
++      i += op.length;
++      continue;
++    }
++
++    throw new Error(`Invalid expression: unexpected character "${char}"`);
++  }
++
++  if (tokens.length > MAX_EXPRESSION_TOKENS) {
++    throw new Error('Invalid expression: expression is too complex');
++  }
++
++  return tokens;
++};
++
++// Helpers mirroring JavaScript's coercion rules for the primitive values
++// this evaluator can produce.
++const toNumeric = (value: Primitive): number => Number(value);
++
++const addValues = (a: Primitive, b: Primitive): Primitive => {
++  if (typeof a === 'string' || typeof b === 'string') {
++    return String(a) + String(b);
++  }
++  return toNumeric(a) + toNumeric(b);
++};
++
++const looselyEquals = (a: Primitive, b: Primitive): boolean => {
++  if (typeof a === typeof b) {
++    return a === b;
++  }
++  if (a === null || b === null) {
++    return a === b;
++  }
++  return toNumeric(a) === toNumeric(b);
++};
++
++const compareValues = (
++  a: Primitive,
++  b: Primitive,
++  op: ComparisonOp,
++): boolean => {
++  if (typeof a === 'string' && typeof b === 'string') {
++    if (op === '<') {
++      return a < b;
++    }
++    if (op === '<=') {
++      return a <= b;
++    }
++    if (op === '>') {
++      return a > b;
++    }
++    return a >= b;
++  }
++  const left = toNumeric(a);
++  const right = toNumeric(b);
++  if (op === '<') {
++    return left < right;
++  }
++  if (op === '<=') {
++    return left <= right;
++  }
++  if (op === '>') {
++    return left > right;
++  }
++  return left >= right;
++};
++
++/**
++ * Recursive descent parser that evaluates the token stream directly.
++ * It only ever produces primitive values; there is nothing an
++ * expression can call, access or instantiate.
++ */
++class ExpressionParser {
++  private pos = 0;
++
++  constructor(private readonly tokens: Token[]) {}
++
++  parse(): Primitive {
++    const value = this.parseOr();
++    if (this.pos < this.tokens.length) {
++      throw new Error(
++        `Invalid expression: unexpected token "${describeToken(
++          this.tokens[this.pos]
++        )}"`
++      );
++    }
++    return value;
++  }
++
++  private peek(): Token | undefined {
++    return this.tokens[this.pos];
++  }
++
++  private eatOp(op: string): boolean {
++    const token = this.peek();
++    if (token !== undefined && token.type === 'operator' && token.op === op) {
++      this.pos += 1;
++      return true;
++    }
++    return false;
++  }
++
++  private expectOp(op: string): void {
++    if (!this.eatOp(op)) {
++      const token = this.peek();
++      throw new Error(
++        token === undefined
++          ? `Invalid expression: expected "${op}"`
++          : `Invalid expression: expected "${op}" but found "${describeToken(
++              token
++            )}"`
++      );
++    }
++  }
++
++  private parseOr(): Primitive {
++    let left = this.parseAnd();
++    while (this.eatOp('||')) {
++      const right = this.parseAnd();
++      left = Boolean(left) ? left : right;
++    }
++    return left;
++  }
++
++  private parseAnd(): Primitive {
++    let left = this.parseEquality();
++    while (this.eatOp('&&')) {
++      const right = this.parseEquality();
++      left = Boolean(left) ? right : left;
++    }
++    return left;
++  }
++
++  private parseEquality(): Primitive {
++    let left = this.parseComparison();
++    for (;;) {
++      if (this.eatOp('===')) {
++        left = left === this.parseComparison();
++      } else if (this.eatOp('!==')) {
++        left = left !== this.parseComparison();
++      } else if (this.eatOp('==')) {
++        left = looselyEquals(left, this.parseComparison());
++      } else if (this.eatOp('!=')) {
++        left = !looselyEquals(left, this.parseComparison());
++      } else {
++        return left;
++      }
++    }
++  }
++
++  private parseComparison(): Primitive {
++    let left = this.parseAdditive();
++    for (;;) {
++      const token = this.peek();
++      if (token === undefined || token.type !== 'operator') {
++        return left;
++      }
++      const op = token.op;
++      if (!isComparisonOp(op)) {
++        return left;
++      }
++      this.pos += 1;
++      left = compareValues(left, this.parseAdditive(), op);
++    }
++  }
++
++  private parseAdditive(): Primitive {
++    let left = this.parseMultiplicative();
++    for (;;) {
++      if (this.eatOp('+')) {
++        left = addValues(left, this.parseMultiplicative());
++      } else if (this.eatOp('-')) {
++        left = toNumeric(left) - toNumeric(this.parseMultiplicative());
++      } else {
++        return left;
++      }
++    }
++  }
++
++  private parseMultiplicative(): Primitive {
++    let left = this.parseExponent();
++    for (;;) {
++      if (this.eatOp('*')) {
++        left = toNumeric(left) * toNumeric(this.parseExponent());
++      } else if (this.eatOp('/')) {
++        left = toNumeric(left) / toNumeric(this.parseExponent());
++      } else if (this.eatOp('%')) {
++        left = toNumeric(left) % toNumeric(this.parseExponent());
++      } else {
++        return left;
++      }
++    }
++  }
++
++  private parseExponent(): Primitive {
++    const base = this.parseUnary();
++    if (this.eatOp('**')) {
++      const exponent = this.parseExponent();
++      return toNumeric(base) ** toNumeric(exponent);
++    }
++    return base;
++  }
++
++  private parseUnary(): Primitive {
++    if (this.eatOp('-')) {
++      return -toNumeric(this.parseUnary());
++    }
++    if (this.eatOp('+')) {
++      return toNumeric(this.parseUnary());
++    }
++    if (this.eatOp('!')) {
++      return !Boolean(this.parseUnary());
++    }
++    return this.parsePrimary();
++  }
++
++  private parsePrimary(): Primitive {
++    const token = this.peek();
++    if (token === undefined) {
++      throw new Error('Invalid expression: unexpected end of expression');
++    }
++    switch (token.type) {
++      case 'number':
++      case 'string':
++      case 'boolean':
++        this.pos += 1;
++        return token.value;
++      case 'null':
++        this.pos += 1;
++        return null;
++      case 'operator':
++        if (token.op === '(') {
++          this.pos += 1;
++          const value = this.parseOr();
++          this.expectOp(')');
++          return value;
++        }
++        throw new Error(`Invalid expression: unexpected token "${token.op}"`);
++    }
++  }
++}
++
+ /**
+  * Restore a computed node value from its stored expression.
++ *
++ * The expression is parsed and evaluated with the restricted grammar
++ * above instead of being executed as JavaScript code.
+  */
+ const evaluateExpression = (expr: string): unknown => {
+-  const fn = new Function('return (' + expr + ');');
+-  return fn();
++  if (typeof expr !== 'string') {
++    throw new Error('Expression must be a string');
++  }
++  if (expr.length > MAX_EXPRESSION_LENGTH) {
++    throw new Error(
++      `Expression is too long (max ${MAX_EXPRESSION_LENGTH} characters)`
++    );
++  }
++  const tokens = tokenize(expr);
++  return new ExpressionParser(tokens).parse();
+ };
+ 
+ const deserializeBlueprint = (
+@@ -34,7 +473,7 @@ const deserializeBlueprint = (
+   if (typeof doc !== 'object' || doc === null) {
+     throw new Error('Blueprint document must be an object');
+   }
+-  const raw = doc as { name?: unknown; nodes?: unknown };
++  const raw = doc as {name?: unknown; nodes?: unknown};
+   if (typeof raw.name !== 'string') {
+     throw new Error('Blueprint name must be a string');
+   }
+@@ -54,7 +493,7 @@ const deserializeBlueprint = (
+     if (!registry.isPermitted(node.__type)) {
+       throw new TypePermissionError(node.__type);
+     }
+-    const restored: BlueprintNode = { __type: node.__type };
++    const restored: BlueprintNode = {__type: node.__type};
+     if (typeof node.label === 'string') {
+       restored.label = node.label;
+     }
+@@ -71,4 +510,4 @@ const deserializeBlueprint = (
+   };
+ };
+ 
+-export { deserializeBlueprint, evaluateExpression, TypePermissionError };
+\ No newline at end of file
++export {deserializeBlueprint, evaluateExpression, TypePermissionError};
+diff --git a/src/api/utils/registry-instance.ts b/src/api/utils/registry-instance.ts
+index fab27c6..899ec28 100644
+--- a/src/api/utils/registry-instance.ts
++++ b/src/api/utils/registry-instance.ts
+@@ -2,8 +2,11 @@ import TypeRegistry from './typeRegistry';
+ 
+ // Shared registry for the blueprints API. Permitted node types are
+ // registered here so the deserializer knows which types a blueprint
+-// document may reference.
++// document may reference. The registry is restrictive: every node type
++// that has not been explicitly allowed is rejected, so untrusted
++// blueprint documents cannot reference unexpected types.
+ const registry = new TypeRegistry();
++registry.restrictive();
+ registry.allowTypes(['WidgetNode', 'LayoutNode', 'TextNode']);
+ 
+-export default registry;
+\ No newline at end of file
++export default registry;
+diff --git a/test/blueprint.test.ts b/test/blueprint.test.ts
+index cf15d81..8701947 100644
+--- a/test/blueprint.test.ts
++++ b/test/blueprint.test.ts
+@@ -43,6 +43,41 @@ describe('evaluateExpression', () => {
+   it('should evaluate simple arithmetic', () => {
+     expect(evaluateExpression('2 + 3')).toBe(5);
+   });
++
++  it('should evaluate literal, arithmetic and logical expressions', () => {
++    expect(evaluateExpression('(1 + 2) * 4')).toBe(12);
++    expect(evaluateExpression('2 ** 3')).toBe(8);
++    expect(evaluateExpression('10 % 3')).toBe(1);
++    expect(evaluateExpression('-4 / 2')).toBe(-2);
++    expect(evaluateExpression("'' + 'a'")).toBe('a');
++    expect(evaluateExpression('1 < 2 && 2 < 3')).toBe(true);
++    expect(evaluateExpression('1 === 2 || 2 === 2')).toBe(true);
++    expect(evaluateExpression('true')).toBe(true);
++    expect(evaluateExpression('null')).toBeNull();
++  });
++
++  it('should reject expressions that are not in the safe subset', () => {
++    const payloads = [
++      'process.exit(1)',
++      "require('child_process').execSync('id')",
++      "constructor.constructor('return process')()",
++      'globalThis.process',
++      'this',
++      'new Date()',
++      'Math.max(1, 2)',
++      '[].constructor',
++      '(()=>{})()',
++      '1; process.kill(1)',
++    ];
++    for (const payload of payloads) {
++      expect(() => evaluateExpression(payload)).toThrow();
++    }
++  });
++
++  it('should reject overly long or complex expressions', () => {
++    expect(() => evaluateExpression('1+'.repeat(300) + '1')).toThrow();
++    expect(() => evaluateExpression('('.repeat(300) + '1' + ')'.repeat(300))).toThrow();
++  });
+ });
+ 
+ describe('deserializeBlueprint', () => {
+@@ -105,4 +140,32 @@ describe('Testing blueprints endpoint', () => {
+     expect(node.__type).toBe('WidgetNode');
+     expect(node.value).toBe(5);
+   });
++
++  // Test that untrusted expressions are never executed as code
++  it('POST /blueprints should reject a code execution payload', async () => {
++    await request(app)
++      .post('/api/v1/blueprints')
++      .send({
++        name: 'evil-' + randomstring.generate(5).toLowerCase(),
++        nodes: [
++          {
++            __type: 'WidgetNode',
++            label: 'evil',
++            expression: "require('child_process').execSync('id')",
++          },
++        ],
++      })
++      .expect(500);
++  });
++
++  // Test that only explicitly permitted node types are accepted
++  it('POST /blueprints should reject non-permitted node types', async () => {
++    await request(app)
++      .post('/api/v1/blueprints')
++      .send({
++        name: 'evil-type-' + randomstring.generate(5).toLowerCase(),
++        nodes: [{__type: 'ProcessBuilder', label: 'evil'}],
++      })
++      .expect(500);
++  });
+ });
+\ No newline at end of file

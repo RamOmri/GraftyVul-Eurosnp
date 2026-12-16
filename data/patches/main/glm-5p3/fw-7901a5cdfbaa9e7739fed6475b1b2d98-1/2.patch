@@ -1,0 +1,229 @@
+diff --git a/app/api/routes/events.py b/app/api/routes/events.py
+index 28cfb03..1a19595 100644
+--- a/app/api/routes/events.py
++++ b/app/api/routes/events.py
+@@ -2,10 +2,10 @@ import base64
+ import mimetypes
+ from pathlib import Path
+ 
+-from fastapi import APIRouter, Depends, status
++from fastapi import APIRouter, Depends, HTTPException, status
+ 
+ from app.api.deps import get_attachment_store
+-from app.core.attachments import UploadStore
++from app.core.attachments import UnsafeAttachmentPathError, UploadStore
+ from app.schemas.events import EventCreate, EventResponse, StatsResponse
+ from app.services.event_log import event_log
+ 
+@@ -24,10 +24,19 @@ async def ingest_event(
+     event_in: EventCreate,
+     store: UploadStore = Depends(get_attachment_store),
+ ) -> dict:
++    resolved_path: Path | None = None
++    if event_in.attachment is not None:
++        try:
++            resolved_path = store.resolve(event_in.attachment.path)
++        except UnsafeAttachmentPathError as exc:
++            raise HTTPException(
++                status_code=status.HTTP_400_BAD_REQUEST,
++                detail="Invalid attachment path",
++            ) from exc
++
+     event_record = event_log.record(event_in)
+ 
+-    if event_in.attachment is not None:
+-        resolved_path = store.resolve(event_in.attachment.path)
++    if resolved_path is not None and event_in.attachment is not None:
+         attachment_bytes = Path(resolved_path).read_bytes()
+         guessed_type = mimetypes.guess_type(str(resolved_path))[0]
+         event_record["attachment"] = {
+diff --git a/app/api/routes/uploads.py b/app/api/routes/uploads.py
+index b8b486b..e67a67e 100644
+--- a/app/api/routes/uploads.py
++++ b/app/api/routes/uploads.py
+@@ -1,7 +1,7 @@
+-from fastapi import APIRouter, Depends, Request, status
++from fastapi import APIRouter, Depends, HTTPException, Request, status
+ 
+ from app.api.deps import get_attachment_store
+-from app.core.attachments import UploadStore
++from app.core.attachments import UnsafeAttachmentPathError, UploadStore
+ 
+ router = APIRouter()
+ 
+@@ -42,5 +42,11 @@ async def upload_file(
+                 payload = data.rstrip(b"\r\n")
+                 break
+ 
+-    info = store.save_bytes(filename, payload)
++    try:
++        info = store.save_bytes(filename, payload)
++    except UnsafeAttachmentPathError as exc:
++        raise HTTPException(
++            status_code=status.HTTP_400_BAD_REQUEST,
++            detail="Invalid file name",
++        ) from exc
+     return {"file": info}
+\ No newline at end of file
+diff --git a/app/core/attachments.py b/app/core/attachments.py
+index 7a694c0..6face6d 100644
+--- a/app/core/attachments.py
++++ b/app/core/attachments.py
+@@ -1,4 +1,3 @@
+-import mimetypes
+ from pathlib import Path
+ 
+ from fastapi import UploadFile
+@@ -6,11 +5,27 @@ from fastapi import UploadFile
+ from app.core.config import settings
+ 
+ 
++class UnsafeAttachmentPathError(ValueError):
++    """Raised when a file name cannot be kept inside the upload store."""
++
++
+ class UploadStore:
++    """A flat, single-directory store for uploaded attachments.
++
++    File names are supplied by clients, so they are only ever accepted when
++    they refer to a single component inside ``base_dir``. Anything containing
++    path separators (``/`` or ``\\``), directory references (``.``, ``..``) or
++    null bytes is rejected, which makes it impossible for a name to traverse
++    outside of the store (CWE-22). This holds for both writing (``save_bytes``)
++    and reading (``resolve``) file names.
++    """
++
+     def __init__(self, base_dir: Path | str | None = None) -> None:
+         if base_dir is None:
+             base_dir = settings.UPLOAD_DIR
+-        self.base_dir = Path(base_dir)
++        # Resolve the base directory once so the containment checks below
++        # always compare canonical paths.
++        self.base_dir = Path(base_dir).resolve()
+ 
+     def save(self, upload: UploadFile) -> dict:
+         return self.save_bytes(upload.filename or "upload", upload.file.read())
+@@ -18,8 +33,8 @@ class UploadStore:
+     def save_bytes(self, filename: str, content: bytes) -> dict:
+         self.base_dir.mkdir(parents=True, exist_ok=True)
+         original_name = filename
+-        stored_name = original_name.lower()
+-        stored_path = self.base_dir / stored_name
++        stored_name = self._stored_name(original_name)
++        stored_path = self._contained_path(stored_name)
+         stored_path.write_bytes(content)
+         return {
+             "name": original_name,
+@@ -28,7 +43,20 @@ class UploadStore:
+         }
+ 
+     def resolve(self, name: str) -> Path:
+-        candidate = Path(name)
+-        if not candidate.is_absolute():
+-            candidate = self.base_dir / candidate.name
+-        return candidate
+\ No newline at end of file
++        return self._contained_path(self._stored_name(name))
++
++    def _stored_name(self, filename: str) -> str:
++        """Validate ``filename`` and return the name it is stored under."""
++        name = str(filename)
++        if not name or "/" in name or "\\" in name or name in {".", ".."} or "\x00" in name:
++            raise UnsafeAttachmentPathError("Invalid attachment file name")
++        return name.lower()
++
++    def _contained_path(self, stored_name: str) -> Path:
++        """Return the canonical path of ``stored_name`` inside the store."""
++        candidate = (self.base_dir / stored_name).resolve()
++        # Defence in depth: even a single-component name could escape the
++        # store if it happened to be a symlink pointing outside of it.
++        if not candidate.is_relative_to(self.base_dir):
++            raise UnsafeAttachmentPathError("Invalid attachment file name")
++        return candidate
+diff --git a/tests/api/events/test_upload_store.py b/tests/api/events/test_upload_store.py
+index 8bc80c2..4345c40 100644
+--- a/tests/api/events/test_upload_store.py
++++ b/tests/api/events/test_upload_store.py
+@@ -1,6 +1,7 @@
+ import io
+ from pathlib import Path
+ 
++import pytest
+ from fastapi import UploadFile
+ from fastapi.testclient import TestClient
+ from starlette import status
+@@ -44,6 +45,74 @@ def test_upload_store_save_and_resolve(tmp_path: Path) -> None:
+     assert Path(resolved).read_bytes() == PNG_BYTES
+ 
+ 
++@pytest.mark.parametrize(
++    "unsafe_name",
++    [
++        "../escape.png",
++        "..\\escape.png",
++        "../../etc/passwd",
++        "/etc/passwd",
++        "C:\\windows\\win.ini",
++        "nested/escape.png",
++        "..",
++        ".",
++        "",
++        "bad\x00name.png",
++    ],
++)
++def test_upload_store_rejects_unsafe_names(tmp_path: Path, unsafe_name: str) -> None:
++    from app.core.attachments import UnsafeAttachmentPathError, UploadStore
++
++    store = UploadStore(base_dir=tmp_path)
++
++    with pytest.raises(UnsafeAttachmentPathError):
++        store.save_bytes(unsafe_name, b"payload")
++
++    with pytest.raises(UnsafeAttachmentPathError):
++        store.resolve(unsafe_name)
++
++    # Nothing may have been written, inside or outside of the store.
++    assert list(tmp_path.iterdir()) == []
++
++
++def test_upload_store_writes_only_inside_base_dir(tmp_path: Path) -> None:
++    from app.core.attachments import UploadStore
++
++    store = UploadStore(base_dir=tmp_path / "store")
++    info = store.save_bytes("Report.PDF", b"payload")
++
++    written = list((tmp_path / "store").iterdir())
++    assert [p.name for p in written] == ["report.pdf"]
++    assert info["path"] == "report.pdf"
++    assert store.resolve(info["path"]).read_bytes() == b"payload"
++
++
++def test_upload_with_traversal_filename_is_rejected() -> None:
++    for filename in ("../../evil.txt", "/tmp/evil.txt", "..\\evil.txt"):
++        r = client.post(
++            "/api/uploads",
++            files={"file": (filename, b"payload", "text/plain")},
++        )
++        assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++
++def test_event_attachment_cannot_read_outside_store(tmp_path: Path) -> None:
++    secret = tmp_path / "secret.txt"
++    secret.write_bytes(b"top secret contents")
++
++    for path in (str(secret), f"../../{secret.name}", "/etc/passwd", ".."):
++        r = client.post(
++            "/api/events",
++            json={
++                "event_type": "article.select",
++                "target": "articles-feed",
++                "attachment": {"path": path, "name": "secret.txt"},
++            },
++        )
++        assert r.status_code == status.HTTP_400_BAD_REQUEST
++        assert "top secret contents" not in r.text
++
++
+ def test_routers_registered() -> None:
+     from app.api.routes.uploads import router
+ 

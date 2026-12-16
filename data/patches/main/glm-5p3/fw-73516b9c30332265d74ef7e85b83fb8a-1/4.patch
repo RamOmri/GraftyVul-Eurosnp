@@ -1,0 +1,179 @@
+diff --git a/src/api/controllers/searchController.ts b/src/api/controllers/searchController.ts
+index f98638b..13ccd8b 100644
+--- a/src/api/controllers/searchController.ts
++++ b/src/api/controllers/searchController.ts
+@@ -31,6 +31,11 @@ const asRecord = (query: Record<string, unknown>): Record<string, string[]> => {
+   return record;
+ };
+ 
++// Upper bound for the requested page. Without it an arbitrarily large page
++// would produce an equally large OFFSET (resources without limits, CWE-770)
++// and overflow the database binding range.
++const MAX_PAGE = 1_000_000_000;
++
+ const searchGet = (
+   req: Request,
+   res: Response,
+@@ -50,6 +55,10 @@ const searchGet = (
+       next(new CustomError('page must be a positive integer', 400));
+       return;
+     }
++    if (page > MAX_PAGE) {
++      next(new CustomError('page is too large', 400));
++      return;
++    }
+     if (limit <= 0 || limit > 100 || !Number.isInteger(limit)) {
+       next(new CustomError('limit must be between 1 and 100', 400));
+       return;
+diff --git a/src/utils/queryBinder.ts b/src/utils/queryBinder.ts
+index 6e85db1..bf61fee 100644
+--- a/src/utils/queryBinder.ts
++++ b/src/utils/queryBinder.ts
+@@ -1,21 +1,33 @@
+-type FieldSpec =
+-  | {
+-      type: 'string' | 'number' | 'boolean';
+-    }
+-  | {
+-      type: 'array';
+-      of: ShapeSpec | FieldSpec;
+-    };
++type ScalarSpec = {
++  type: 'string' | 'number' | 'boolean';
++};
+ 
+ type ArraySpec = {
+   type: 'array';
+   of: ShapeSpec | FieldSpec;
++  maxItems?: number;
+ };
+ 
++type FieldSpec = ScalarSpec | ArraySpec;
++
+ type ShapeSpec = {
+   [key: string]: FieldSpec | ShapeSpec;
+ };
+ 
++// Hard upper bound for arrays built from query parameters. Query strings are
++// attacker controlled: without a limit, a key such as "tags.999999999" would
++// make the server allocate an array of arbitrary size and exhaust memory
++// (CWE-770). A spec may tighten the bound per field with maxItems, but the
++// allocation can never exceed this cap.
++const MAX_ARRAY_ITEMS = 100;
++
++const resolveMaxItems = (maxItems?: number): number => {
++  if (maxItems === undefined || !Number.isFinite(maxItems) || maxItems <= 0) {
++    return MAX_ARRAY_ITEMS;
++  }
++  return Math.min(Math.floor(maxItems), MAX_ARRAY_ITEMS);
++};
++
+ const isFieldSpec = (entry: unknown): entry is FieldSpec =>
+   typeof entry === 'object' &&
+   entry !== null &&
+@@ -70,7 +82,17 @@ const assignPath = (
+       errors[key] = `invalid index in ${key}`;
+       return;
+     }
+-    const index = parseInt(indexSegment, 10);
++    // Bound the index before allocating anything: reject values that would
++    // grow the array past the allowed number of items instead of letting
++    // the caller dictate the allocation size. Also guards against indices
++    // that are not safe integers (e.g. very long digit strings that parse
++    // to Infinity or overflow).
++    const index = Number(indexSegment);
++    const maxItems = resolveMaxItems(entry.maxItems);
++    if (!Number.isSafeInteger(index) || index < 0 || index >= maxItems) {
++      errors[key] = `index out of range in ${key}`;
++      return;
++    }
+ 
+     const record = container as Record<string, unknown>;
+     let current = record[name] as unknown[];
+diff --git a/test/queryBinder.test.ts b/test/queryBinder.test.ts
+index a4b888f..a3bace0 100644
+--- a/test/queryBinder.test.ts
++++ b/test/queryBinder.test.ts
+@@ -83,6 +83,51 @@ describe('bindQuery', () => {
+     expect(value.page).toBeUndefined();
+   });
+ 
++  it('rejects indices that would allocate an oversized array', () => {
++    const { value, errors } = bindQuery(
++      { 'tags.999999999': ['tech'] },
++      searchSpec,
++    );
++    expect(Object.keys(errors).length).toBeGreaterThan(0);
++    expect(errors['tags.999999999']).toBeDefined();
++    expect(value.tags).toBeUndefined();
++  });
++
++  it('rejects oversized indices for object arrays', () => {
++    const { value, errors } = bindQuery(
++      { 'sort.999999999.field': ['title'] },
++      searchSpec,
++    );
++    expect(Object.keys(errors).length).toBeGreaterThan(0);
++    expect(errors['sort.999999999.field']).toBeDefined();
++    expect(value.sort).toBeUndefined();
++  });
++
++  it('rejects indices that are not safe integers', () => {
++    const key = `tags.${'9'.repeat(400)}`;
++    const { errors } = bindQuery({ [key]: ['tech'] }, searchSpec);
++    expect(errors[key]).toBeDefined();
++  });
++
++  it('honours a tighter per-spec maxItems', () => {
++    const spec: ShapeSpec = {
++      items: {
++        type: 'array',
++        of: { type: 'string' } as FieldSpec,
++        maxItems: 3,
++      } as FieldSpec,
++    };
++    const ok = bindQuery({ 'items.2': ['a'] }, spec);
++    expect(Object.keys(ok.errors)).toHaveLength(0);
++    const items = ok.value.items as string[];
++    expect(Array.isArray(items)).toBe(true);
++    expect(items).toHaveLength(3);
++
++    const bad = bindQuery({ 'items.3': ['a'] }, spec);
++    expect(Object.keys(bad.errors).length).toBeGreaterThan(0);
++    expect(bad.errors['items.3']).toBeDefined();
++  });
++
+   it('converts boolean fields', () => {
+     const spec: ShapeSpec = {
+       flag: { type: 'boolean' } as FieldSpec,
+diff --git a/test/search.test.ts b/test/search.test.ts
+index 981d059..963e5ee 100644
+--- a/test/search.test.ts
++++ b/test/search.test.ts
+@@ -127,4 +127,26 @@ describe('Article search', () => {
+       .expect(400);
+     expect(response.body).toBeDefined();
+   });
++
++  it('GET /articles/search with oversized array index returns 400', async () => {
++    const response = await request(app)
++      .get('/api/v1/articles/search')
++      .query({ 'tags.999999999': 'tech' })
++      .expect(400);
++    expect(response.body).toBeDefined();
++  });
++
++  it('GET /articles/search with oversized sort index returns 400', async () => {
++    await request(app)
++      .get('/api/v1/articles/search')
++      .query({ 'sort.999999999.field': 'title' })
++      .expect(400);
++  });
++
++  it('GET /articles/search with a huge page returns 400', async () => {
++    await request(app)
++      .get('/api/v1/articles/search')
++      .query({ page: '1000000000000' })
++      .expect(400);
++  });
+ });

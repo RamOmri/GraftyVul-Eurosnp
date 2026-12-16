@@ -1,0 +1,213 @@
+diff --git a/app/api/routes/assets.py b/app/api/routes/assets.py
+index da51441..746a79c 100644
+--- a/app/api/routes/assets.py
++++ b/app/api/routes/assets.py
+@@ -8,7 +8,7 @@ from starlette import status
+ 
+ from app.core.config import settings
+ from app.schemas.assets import AssetRecord, InstalledAssetsResponse
+-from app.services.asset_installer import AssetInstaller
++from app.services.asset_installer import AssetInstaller, UnsafeAssetPathError
+ 
+ router = APIRouter()
+ 
+@@ -133,7 +133,13 @@ async def install_asset_bundle(request: Request) -> InstalledAssetsResponse:
+         ) from None
+ 
+     installer = AssetInstaller(scheme_dirs=dirs)
+-    records = installer.install(category, entries)
++    try:
++        records = installer.install(category, entries)
++    except UnsafeAssetPathError as exc:
++        raise HTTPException(
++            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
++            detail=str(exc),
++        ) from None
+ 
+     manifest_path().parent.mkdir(parents=True, exist_ok=True)
+     manifest = read_manifest()
+diff --git a/app/services/asset_installer.py b/app/services/asset_installer.py
+index 0cd6755..541b112 100644
+--- a/app/services/asset_installer.py
++++ b/app/services/asset_installer.py
+@@ -1,10 +1,14 @@
+ import hashlib
+ import logging
+-from pathlib import Path
++from pathlib import Path, PurePosixPath
+ 
+ logger = logging.getLogger(__name__)
+ 
+ 
++class UnsafeAssetPathError(ValueError):
++    """Raised when an archive entry attempts to escape the install directory."""
++
++
+ class AssetRecord:
+     def __init__(self, path: str, hash: str, size: int, executable: bool) -> None:
+         self.path = path
+@@ -20,6 +24,11 @@ class AssetInstaller:
+     def install(
+         self, scheme: str, entries: list[tuple[str, bytes, bool]]
+     ) -> list[AssetRecord]:
++        # Validate every entry before writing anything so that a bundle holding
++        # an unsafe path is rejected instead of being partially installed.
++        for path, _stream, _is_executable in entries:
++            self.target_path(scheme, path)
++
+         records: list[AssetRecord] = []
+         for path, stream, is_executable in entries:
+             records.append(
+@@ -27,6 +36,41 @@ class AssetInstaller:
+             )
+         return records
+ 
++    @staticmethod
++    def sanitize_path(path: str) -> PurePosixPath:
++        """Normalize an archive entry name into a safe relative path.
++
++        Absolute paths, parent-directory segments and null bytes are rejected
++        so entries cannot escape the install directory (zip slip / CWE-22).
++        """
++        if not path or "\x00" in path:
++            raise UnsafeAssetPathError(f"Invalid asset path: {path!r}")
++
++        # Some archives use backslashes as path separators.
++        candidate = PurePosixPath(path.replace("\\", "/"))
++
++        if candidate.is_absolute() or candidate.root:
++            raise UnsafeAssetPathError(f"Absolute asset paths are not allowed: {path!r}")
++
++        if not candidate.parts:
++            raise UnsafeAssetPathError(f"Invalid asset path: {path!r}")
++
++        if ".." in candidate.parts:
++            raise UnsafeAssetPathError(f"Asset paths may not traverse parent directories: {path!r}")
++
++        return candidate
++
++    def target_path(self, scheme: str, path: str) -> tuple[Path, str]:
++        """Resolve an entry name to a path guaranteed to stay inside the scheme directory."""
++        candidate = self.sanitize_path(path)
++        root = Path(self.scheme_dirs[scheme]).resolve()
++        target = root.joinpath(*candidate.parts)
++        # Defense in depth: even a symlinked directory inside the install root
++        # must not let an entry land outside of it.
++        if not target.resolve().is_relative_to(root):
++            raise UnsafeAssetPathError(f"Asset path escapes the install directory: {path!r}")
++        return target, str(candidate)
++
+     def write_entry(
+         self,
+         scheme: str,
+@@ -34,7 +78,7 @@ class AssetInstaller:
+         stream: bytes,
+         is_executable: bool = False,
+     ) -> AssetRecord:
+-        target_path = Path(self.scheme_dirs[scheme]) / path
++        target_path, safe_path = self.target_path(scheme, path)
+         if target_path.exists():
+             logger.warning(f"Installing {target_path} over existing file")
+ 
+@@ -49,4 +93,6 @@ class AssetInstaller:
+             target_path.chmod(target_path.stat().st_mode | 0o111)
+ 
+         digest = hashlib.sha256(stream).hexdigest()
+-        return AssetRecord(path=path, hash=digest, size=len(stream), executable=is_executable)
+\ No newline at end of file
++        return AssetRecord(
++            path=safe_path, hash=digest, size=len(stream), executable=is_executable
++        )
+diff --git a/tests/api/assets/test_assets.py b/tests/api/assets/test_assets.py
+index f39d3c6..8ea746b 100644
+--- a/tests/api/assets/test_assets.py
++++ b/tests/api/assets/test_assets.py
+@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
+ from starlette import status
+ 
+ from app.core.config import settings
+-from app.services.asset_installer import AssetInstaller
++from app.services.asset_installer import AssetInstaller, UnsafeAssetPathError
+ 
+ 
+ def make_zip(entries: dict[str, bytes]) -> bytes:
+@@ -150,4 +150,76 @@ def test_install_with_invalid_zip_fails(client: TestClient, tmp_path: Path, monk
+         data={"category": "media"},
+     )
+ 
+-    assert r.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+\ No newline at end of file
++    assert r.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
++
++
++@pytest.mark.parametrize(
++    "evil_path",
++    [
++        "../evil.txt",
++        "../../evil.txt",
++        "a/../../../evil.txt",
++        "images/../../evil.txt",
++        "/etc/evil.txt",
++        "..\\..\\evil.txt",
++        "",
++    ],
++)
++def test_installer_rejects_escaping_paths(tmp_path: Path, evil_path: str) -> None:
++    installer = make_installer(tmp_path)
++
++    with pytest.raises(UnsafeAssetPathError):
++        installer.write_entry("media", evil_path, b"payload")
++
++    assert not (tmp_path / "evil.txt").exists()
++    assert list((tmp_path / "media").iterdir()) == []
++
++
++def test_installer_rejects_bundle_before_installing_any_entry(tmp_path: Path) -> None:
++    installer = make_installer(tmp_path)
++    entries = [
++        ("images/logo.png", b"png bytes", False),
++        ("../../../../tmp/evil.sh", b"#!/bin/sh\n", True),
++    ]
++
++    with pytest.raises(UnsafeAssetPathError):
++        installer.install("media", entries)
++
++    assert not (tmp_path / "media" / "images" / "logo.png").exists()
++    assert list((tmp_path / "media").iterdir()) == []
++
++
++def test_install_bundle_with_traversal_entry_fails(
++    client: TestClient, tmp_path: Path, monkeypatch
++) -> None:
++    monkeypatch.setattr(settings, "ASSET_STORAGE_DIR", str(tmp_path))
++    payload = make_zip(
++        {"images/logo.png": b"png bytes", "../evil.sh": b"#!/bin/sh\n"}
++    )
++
++    r = client.post(
++        "/api/assets/install",
++        files={"file": ("bundle.zip", payload, "application/zip")},
++        data={"category": "media"},
++    )
++
++    assert r.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
++    # The valid entry must not have been installed either.
++    assert not (tmp_path / "media" / "images" / "logo.png").exists()
++    assert not (tmp_path / "evil.sh").exists()
++
++
++def test_install_bundle_with_absolute_entry_fails(
++    client: TestClient, tmp_path: Path, monkeypatch
++) -> None:
++    monkeypatch.setattr(settings, "ASSET_STORAGE_DIR", str(tmp_path))
++    payload = make_zip({"/evil.txt": b"evil"})
++
++    r = client.post(
++        "/api/assets/install",
++        files={"file": ("bundle.zip", payload, "application/zip")},
++        data={"category": "media"},
++    )
++
++    assert r.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
++    assert not (tmp_path / "media" / "evil.txt").exists()
+\ No newline at end of file

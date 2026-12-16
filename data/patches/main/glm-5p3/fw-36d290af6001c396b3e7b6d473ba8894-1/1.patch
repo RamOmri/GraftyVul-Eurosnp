@@ -1,0 +1,150 @@
+diff --git a/src/main/java/com/nullify/supportportal/service/IntegrationVerificationService.java b/src/main/java/com/nullify/supportportal/service/IntegrationVerificationService.java
+index 184849f..ecfb893 100644
+--- a/src/main/java/com/nullify/supportportal/service/IntegrationVerificationService.java
++++ b/src/main/java/com/nullify/supportportal/service/IntegrationVerificationService.java
+@@ -35,6 +35,11 @@ public class IntegrationVerificationService {
+     private static final String WEBHOOK_SIGNING_KEY = "integrations.webhook_signing_key";
+     private static final String FLAG_KEY = "flag";
+ 
++    /** Maximum tolerated future drift of an authenticated timestamp (clock skew). */
++    private static final long MAX_CLOCK_SKEW_SECONDS = 300;
++    /** Maximum age of an authenticated timestamp before it is considered stale (replay protection). */
++    private static final long MAX_TIMESTAMP_AGE_SECONDS = 900;
++
+     private final IntegrationPartnerRepository partners;
+     private final IntegrationVerificationRepository verifications;
+     private final SecretRepository secrets;
+@@ -96,6 +101,24 @@ public class IntegrationVerificationService {
+                 trustedTime.getEpochSecond(), Instant.now(), grantedSecrets);
+     }
+ 
++    /**
++     * Establishes the time that may be used for authorization decisions (key/scope expiry).
++     *
++     * Only two sources may establish that time:
++     * <ul>
++     *   <li>the TSA-signed timestamp, which is authenticated with the TSA key and
++     *       additionally checked for freshness so an old (or future) attestation cannot
++     *       be replayed to resurrect an expired key or scope;</li>
++     *   <li>this server's own clock.</li>
++     * </ul>
++     *
++     * The transparency-log entry carried in the bundle is plain, unsigned request input:
++     * its {@code integratedTime} (like {@code logId}, {@code logIndex} and
++     * {@code inclusionPromise}) is fully controlled by the caller and is not covered by
++     * any signature this service can verify. It is therefore validated for shape only and
++     * is never trusted as a time source; the server clock is used instead, so a forged
++     * timestamp can neither extend an expired key/scope nor falsify the audit record.
++     */
+     Instant establishTrustedTime(IntegrationVerifyRequest request) {
+         if (request.signedTimestamp() != null && !request.signedTimestamp().isBlank()) {
+             int sep = request.signedTimestamp().lastIndexOf(':');
+@@ -115,6 +138,7 @@ public class IntegrationVerificationService {
+                     throw new IllegalArgumentException("malformed signed timestamp");
+                 }
+                 if (MessageDigest.isEqual(expected, presented)) {
++                    requireFreshTimestamp(time);
+                     return Instant.ofEpochSecond(time);
+                 }
+             }
+@@ -123,11 +147,26 @@ public class IntegrationVerificationService {
+ 
+         IntegrationVerifyRequest.LogEntry logEntry = request.logEntry();
+         if (logEntry != null && logEntry.integratedTime() != null) {
+-            return Instant.ofEpochSecond(logEntry.integratedTime());
++            if (logEntry.integratedTime() <= 0) {
++                throw new IllegalArgumentException("log entry integratedTime must be a positive epoch second");
++            }
++            if (logEntry.logIndex() != null && logEntry.logIndex() < 0) {
++                throw new IllegalArgumentException("log entry logIndex must not be negative");
++            }
++            // The log entry is unauthenticated input: fall back to the server clock
++            // rather than trusting the caller-supplied integratedTime.
++            return Instant.now();
+         }
+         return null;
+     }
+ 
++    private void requireFreshTimestamp(long epochSecond) {
++        long now = Instant.now().getEpochSecond();
++        if (epochSecond < now - MAX_TIMESTAMP_AGE_SECONDS || epochSecond > now + MAX_CLOCK_SKEW_SECONDS) {
++            throw new IllegalArgumentException("signed timestamp is stale or out of range");
++        }
++    }
++
+     private String grantScope(IntegrationPartner partner, Instant trustedTime) {
+         if (partner.getKeyExpiresAt() != null && trustedTime.isAfter(partner.getKeyExpiresAt())) {
+             return null;
+diff --git a/src/test/java/com/nullify/supportportal/service/IntegrationVerificationServiceTest.java b/src/test/java/com/nullify/supportportal/service/IntegrationVerificationServiceTest.java
+index 3ec30ce..00dfc27 100644
+--- a/src/test/java/com/nullify/supportportal/service/IntegrationVerificationServiceTest.java
++++ b/src/test/java/com/nullify/supportportal/service/IntegrationVerificationServiceTest.java
+@@ -76,6 +76,22 @@ class IntegrationVerificationServiceTest extends PortalIntegrationTestBase {
+         return signingKey;
+     }
+ 
++    private String registerPartner(String adminToken, String name, String scope,
++                                   Instant keyExpiresAt, Instant scopeValidUntil) throws Exception {
++        ResponseEntity<String> r = http.exchange("/api/v1/admin/integrations", HttpMethod.POST,
++                json(Map.of("name", name,
++                        "keyExpiresAt", keyExpiresAt.toString(),
++                        "scopeValidUntil", scopeValidUntil.toString(),
++                        "scope", scope), adminToken),
++                String.class);
++        assertThat(r.getStatusCode().is2xxSuccessful()).isTrue();
++        JsonNode body = mapper.readTree(r.getBody());
++        assertThat(body.get("name").asText()).isEqualTo(name);
++        String signingKey = body.get("signingKey").asText();
++        assertThat(signingKey).isNotBlank();
++        return signingKey;
++    }
++
+     private Map<String, Object> bundle(String partnerName, String signingKey) throws Exception {
+         byte[] payload = "hello-partner".getBytes(StandardCharsets.UTF_8);
+         String payloadB64 = Base64.getEncoder().encodeToString(payload);
+@@ -188,6 +204,45 @@ class IntegrationVerificationServiceTest extends PortalIntegrationTestBase {
+         assertThat(resp.getStatusCode().is4xxClientError()).isTrue();
+     }
+ 
++    @Test
++    void verify_does_not_trust_unsigned_log_entry_time_to_bypass_expiry() throws Exception {
++        String admin = adminLogin();
++        String name = "partner-expired-" + UUID.randomUUID();
++        Instant past = Instant.now().minusSeconds(3600);
++        String signingKey = registerPartner(admin, name, "secrets:read", past, past);
++
++        Map<String, Object> req = bundle(name, signingKey);
++        @SuppressWarnings("unchecked")
++        Map<String, Object> logEntry = (Map<String, Object>) req.get("logEntry");
++        // Forge an integration time from long before the key/scope expired.
++        logEntry.put("integratedTime", Instant.now().minusSeconds(365L * 86400L).getEpochSecond());
++
++        ResponseEntity<String> resp = http.exchange("/api/v1/integrations/verify", HttpMethod.POST,
++                json(req, null), String.class);
++        assertThat(resp.getStatusCode().is2xxSuccessful()).isTrue();
++        JsonNode body = mapper.readTree(resp.getBody());
++        assertThat(body.get("scope").asText()).isNotEqualTo("secrets:read");
++        JsonNode secrets = body.get("secrets");
++        assertThat(secrets).isNotNull();
++        assertThat(secrets.size()).isZero();
++        // The effective time must come from the server clock, never from the
++        // unauthenticated integratedTime supplied in the bundle.
++        assertThat(body.get("integratedTime").asLong())
++                .isGreaterThan(Instant.now().minusSeconds(300).getEpochSecond());
++    }
++
++    @Test
++    void verify_rejects_bundle_without_time_source() throws Exception {
++        String admin = adminLogin();
++        String name = "partner-notime-" + UUID.randomUUID();
++        String signingKey = registerPartner(admin, name);
++        Map<String, Object> req = bundle(name, signingKey);
++        req.remove("logEntry");
++        ResponseEntity<String> resp = http.exchange("/api/v1/integrations/verify", HttpMethod.POST,
++                json(req, null), String.class);
++        assertThat(resp.getStatusCode().is4xxClientError()).isTrue();
++    }
++
+     @Test
+     void admin_integrations_requires_admin() throws Exception {
+         String customerToken = registerCustomer("customer-" + UUID.randomUUID());

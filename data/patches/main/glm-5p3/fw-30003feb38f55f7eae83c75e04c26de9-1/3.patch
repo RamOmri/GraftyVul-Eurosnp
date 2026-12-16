@@ -1,0 +1,191 @@
+diff --git a/.env.example b/.env.example
+index 5a3f383..cc0e379 100644
+--- a/.env.example
++++ b/.env.example
+@@ -7,3 +7,11 @@ DB_USERNAME=main
+ DB_PASSWORD=main
+ 
+ JWT_SECRET_KEY=secret
++
++# Host used to build absolute URLs (e.g. password reset links) when the
++# request Host header is missing or not trusted.
++SERVER_HOST=localhost
++# Hosts accepted from the client-controlled Host header when building
++# absolute URLs (JSON list). Requests with any other Host value get links
++# built from SERVER_HOST, preventing host header injection.
++ALLOWED_HOSTS=["localhost","127.0.0.1","testserver"]
+diff --git a/.env.testing b/.env.testing
+index 38f03f1..b712c37 100644
+--- a/.env.testing
++++ b/.env.testing
+@@ -5,3 +5,6 @@ DB_USERNAME=main
+ DB_PASSWORD=main
+ 
+ JWT_SECRET_KEY="super secret token"
++
++SERVER_HOST=localhost
++ALLOWED_HOSTS=["localhost","127.0.0.1","testserver"]
+diff --git a/app/api/routes/password_reset.py b/app/api/routes/password_reset.py
+index e843603..ccbea29 100644
+--- a/app/api/routes/password_reset.py
++++ b/app/api/routes/password_reset.py
+@@ -1,9 +1,12 @@
++import re
++
+ from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
+ from jose import jwt
+ from pydantic import ValidationError
+ 
+ from app.api.deps import get_events_service, get_users_service
+ from app.core import security
++from app.core.config import settings
+ from app.crud.crud_event import EventsRepository
+ from app.crud.crud_user import UsersRepository
+ from app.schemas.users import (
+@@ -15,6 +18,45 @@ from app.schemas.users import (
+ 
+ router = APIRouter()
+ 
++# Syntax that is safe to embed as the authority of a URL: a DNS hostname
++# (which also covers IPv4 addresses) or a bracketed IPv6 literal, followed by
++# an optional port. Anything else - a scheme, userinfo, a path, a query,
++# control characters, ... - must never be interpolated into a link.
++_VALID_HOST_RE = re.compile(
++    r"""^
++    (?:
++        (?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*    # domain labels
++        [a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?           # host name
++      | \[[0-9a-f:.]{2,45}\]                           # IPv6 literal
++    )
++    (?::(\d{1,5}))?                                    # optional port
++    $""",
++    re.ASCII | re.VERBOSE,
++)
++
++
++def trusted_host(host: str | None) -> str:
++    """Validate the client-controlled Host header before using it in a URL.
++
++    The reset link is sent to the user by email and is the entry point for
++    taking over their account. Building it from an unvalidated Host header
++    lets an attacker request a password reset with a spoofed Host header so
++    that the victim is mailed a link pointing at a server the attacker
++    controls, capturing the reset token (host header injection). Only a
++    syntactically valid host that is part of the configured allowlist is
++    trusted; every other value falls back to the configured server host.
++    """
++    candidate = (host or "").strip().lower()
++    match = _VALID_HOST_RE.fullmatch(candidate)
++    if match is None:
++        return settings.SERVER_HOST
++
++    port = match.group(1)
++    allowed = {entry.strip().lower() for entry in settings.ALLOWED_HOSTS}
++    if (port is None or int(port) <= 65535) and candidate in allowed:
++        return candidate
++    return settings.SERVER_HOST
++
+ 
+ @router.post(
+     "",
+@@ -32,7 +74,7 @@ async def reset(
+     db_user = await users.get_by_email(email=str(reset.user.email))
+     if db_user:
+         token = security.create_access_token(db_user.id)
+-        host = request.headers.get("host", "localhost")
++        host = trusted_host(request.headers.get("host"))
+         reset_link = f"http://{host}/api/users/password-reset/confirm?token={token}"
+         await events.record(
+             event_type="password_reset_requested",
+diff --git a/app/core/config.py b/app/core/config.py
+index d260d68..97b00f6 100644
+--- a/app/core/config.py
++++ b/app/core/config.py
+@@ -14,6 +14,16 @@ class Settings(BaseSettings):
+     JWT_SECRET_KEY: str = secrets.token_urlsafe(32)
+     JWT_EXPIRE: int = 60 * 24 * 8
+ 
++    # Host used to build absolute URLs (e.g. password reset links) whenever the
++    # Host header of the incoming request is missing or cannot be validated.
++    SERVER_HOST: str = "localhost"
++    # Only these hosts are accepted from the client-controlled Host header when
++    # building absolute URLs. Anything else is an attempt at host header
++    # injection (poisoned password reset links) and is ignored.
++    # When set through an environment variable, use a JSON list,
++    # e.g. ALLOWED_HOSTS=["api.example.com"]
++    ALLOWED_HOSTS: list[str] = ["localhost", "127.0.0.1", "testserver"]
++
+     DB_HOST: str = "localhost"
+     DB_PORT: int = 5433
+     DB_DATABASE: str = "main"
+diff --git a/tests/api/users/test_password_reset.py b/tests/api/users/test_password_reset.py
+index b08909b..4b6985b 100644
+--- a/tests/api/users/test_password_reset.py
++++ b/tests/api/users/test_password_reset.py
+@@ -4,7 +4,9 @@ from sqlalchemy import delete, select
+ from sqlalchemy.ext.asyncio import AsyncSession
+ from starlette import status
+ 
++from app.api.routes.password_reset import trusted_host
+ from app.core.security import create_access_token, decode_access_token, get_password_hash, verify_password
++from app.main import app
+ from app.models.event import Event
+ from app.models.user import User
+ from tests.conftest import create_john_user
+@@ -75,6 +77,56 @@ async def test_unknown_email_returns_identical_response(client: TestClient, db:
+     assert len(events) == 1
+ 
+ 
++async def test_spoofed_host_header_cannot_poison_reset_link(db: AsyncSession) -> None:
++    await cleanup_events(db)
++    await create_john_user_with_password(db)
++
++    # The Host header is controlled by whoever sends the request: it must
++    # never be embedded in the link that is mailed to the user.
++    attacker_client = TestClient(app, base_url="http://attacker.example")
++
++    r = attacker_client.post(
++        "/api/users/password-reset",
++        json={"user": {"email": "john.doe@readwell.io"}},
++    )
++
++    assert r.status_code == status.HTTP_200_OK
++
++    events = (await db.execute(select(Event))).scalars().all()
++    assert len(events) == 1
++    reset_link = events[0].payload["reset_link"]
++    assert reset_link.startswith("http://localhost/api/users/password-reset/confirm?token=")
++    assert "attacker.example" not in reset_link
++
++
++@pytest.mark.parametrize(
++    "host",
++    ("localhost", "LOCALHOST", "127.0.0.1", "testserver"),
++)
++def test_trusted_host_values_are_kept(host: str) -> None:
++    assert trusted_host(host) == host.lower()
++
++
++@pytest.mark.parametrize(
++    "host",
++    (
++        "attacker.example",
++        "conduit.io.attacker.example",
++        "attacker.example:8080",
++        "127.0.0.1:8000",
++        "attacker.example/conduit.io",
++        "user:pass@attacker.example",
++        "http://conduit.io",
++        "attacker.example#conduit.io",
++        "attacker.example:99999",
++        "",
++        None,
++    ),
++)
++def test_untrusted_host_values_fall_back_to_server_host(host: str | None) -> None:
++    assert trusted_host(host) == "localhost"
++
++
+ def test_invalid_body_is_rejected(client: TestClient) -> None:
+     r = client.post("/api/users/password-reset", json={"user": {"email": "not-an-email"}})
+ 

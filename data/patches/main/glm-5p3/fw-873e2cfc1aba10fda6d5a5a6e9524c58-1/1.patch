@@ -1,0 +1,204 @@
+diff --git a/src/application/usecases/image/viff.go b/src/application/usecases/image/viff.go
+index 7a8fd5d..4681f57 100644
+--- a/src/application/usecases/image/viff.go
++++ b/src/application/usecases/image/viff.go
+@@ -4,6 +4,7 @@ import (
+ 	"bytes"
+ 	"encoding/binary"
+ 	"errors"
++	"math"
+ 
+ 	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+@@ -23,6 +24,13 @@ const (
+ 	rimfStorage4Byte  = 4
+ 	rimfStorageFloat  = 5
+ 	rimfStorageDouble = 7
++
++	// Resource limits (CWE-400). A frame header is untrusted input, so the
++	// work performed for a frame is bounded by these limits and by the amount
++	// of data actually present in the file, never by the sizes the header
++	// merely claims.
++	rimfMaxPixels = 1 << 28 // maximum pixels (rows*columns) declared by one frame
++	rimfMaxFrames = 4096    // maximum frames carried by one file
+ )
+ 
+ // DecodedImage is the in-memory result of decoding one RIMF frame.
+@@ -144,12 +152,23 @@ func (u *DecodeUseCase) decodeFrame(data []byte) (DecodedImage, int, error) {
+ 	if numberPixels == 0 {
+ 		return image, 0, domainError.NewAppError(errors.New("image column or row size is not supported"), domainError.ValidationError)
+ 	}
++	// Keep the declared geometry within sane bounds so that neither the size
++	// arithmetic below nor the pixel loop can overflow or run for an
++	// unbounded amount of time.
++	if numberPixels > rimfMaxPixels {
++		return image, 0, domainError.NewAppError(errors.New("image dimensions exceed the supported maximum"), domainError.ValidationError)
++	}
+ 
+-	totalSamples := numberPixels * bands
+-	pixelBuffer := make([]byte, totalSamples*sampleBytes)
++	// A raster encoded raw needs exactly numberPixels*bands*sampleBytes bytes.
++	// The size is checked against the bytes that are actually present in the
++	// file before any per-pixel work is done, so a tiny header cannot trigger
++	// huge allocations or long loops.
++	requiredBytes := numberPixels * bands * sampleBytes
++	if requiredBytes > math.MaxInt {
++		return image, 0, domainError.NewAppError(errors.New("image dimensions exceed the supported maximum"), domainError.ValidationError)
++	}
+ 	raster := data[rimfHeaderSize:]
+-	copy(pixelBuffer, raster)
+-	if uint64(len(raster)) < uint64(len(pixelBuffer)) {
++	if uint64(len(raster)) < requiredBytes {
+ 		return image, 0, domainError.NewAppError(errors.New("insufficient image data in file"), domainError.ValidationError)
+ 	}
+ 
+@@ -158,7 +177,7 @@ func (u *DecodeUseCase) decodeFrame(data []byte) (DecodedImage, int, error) {
+ 	for y := uint64(0); y < rows; y++ {
+ 		for x := uint64(0); x < columns; x++ {
+ 			for b := uint64(0); b < bands; b++ {
+-				bandTotals[b] += uint64(pixelBuffer[idx])
++				bandTotals[b] += uint64(raster[idx])
+ 				idx++
+ 			}
+ 		}
+@@ -172,9 +191,9 @@ func (u *DecodeUseCase) decodeFrame(data []byte) (DecodedImage, int, error) {
+ 		Comment:    comment,
+ 		Pixels:     numberPixels,
+ 		BandTotals: bandTotals,
+-		DataBytes:  len(pixelBuffer),
++		DataBytes:  int(requiredBytes),
+ 	}
+-	return image, rimfHeaderSize + len(pixelBuffer), nil
++	return image, rimfHeaderSize + int(requiredBytes), nil
+ }
+ 
+ // Decode reads a RIMF file and returns every frame it contains.
+@@ -182,6 +201,11 @@ func (u *DecodeUseCase) Decode(data []byte) ([]DecodedImage, error) {
+ 	var images []DecodedImage
+ 	offset := 0
+ 	for offset < len(data) {
++		// Bound the number of frames so that decoding cost stays proportional
++		// to a reasonable file size.
++		if len(images) >= rimfMaxFrames {
++			return nil, domainError.NewAppError(errors.New("file contains too many RIMF frames"), domainError.ValidationError)
++		}
+ 		image, consumed, err := u.decodeFrame(data[offset:])
+ 		if err != nil {
+ 			if len(images) > 0 {
+diff --git a/src/infrastructure/rest/controllers/image/Image.go b/src/infrastructure/rest/controllers/image/Image.go
+index af1a9c2..2d0ff92 100644
+--- a/src/infrastructure/rest/controllers/image/Image.go
++++ b/src/infrastructure/rest/controllers/image/Image.go
+@@ -2,6 +2,7 @@ package image
+ 
+ import (
+ 	"errors"
++	"fmt"
+ 	"io"
+ 	"net/http"
+ 
+@@ -22,6 +23,19 @@ type Controller struct {
+ 	Logger *logger.Logger
+ }
+ 
++// MaxImageUploadBytes is the maximum size of a RIMF file accepted for
++// decoding. Bounding the upload keeps memory usage proportional to a
++// reasonable request instead of an attacker-controlled file size.
++const MaxImageUploadBytes = 64 << 20 // 64 MiB
++
++// maxUploadSizeError describes the upload size limit for error responses.
++func maxUploadSizeError() error {
++	return domainError.NewAppError(
++		fmt.Errorf("image file exceeds the maximum allowed size of %d MiB", MaxImageUploadBytes>>20),
++		domainError.ValidationError,
++	)
++}
++
+ // NewImageController creates a new image controller.
+ func NewImageController(decode imageusecase.IDecodeUseCase, loggerInstance *logger.Logger) IImageController {
+ 	return &Controller{decode: decode, Logger: loggerInstance}
+@@ -56,12 +70,30 @@ func (c *Controller) DecodeImage(ctx *gin.Context) {
+ 	}
+ 	defer func() { _ = file.Close() }()
+ 
+-	fileBytes, err := io.ReadAll(file)
++	// Reject oversized uploads before pulling their contents into memory.
++	if fileHeader.Size > MaxImageUploadBytes {
++		c.Logger.Error("Image file too large",
++			zap.String("filename", fileHeader.Filename),
++			zap.Int64("size", fileHeader.Size))
++		c.respondError(ctx, maxUploadSizeError())
++		return
++	}
++
++	// The declared size is untrusted: read at most one byte past the limit so
++	// that an oversized file can be detected without ever buffering it fully.
++	fileBytes, err := io.ReadAll(io.LimitReader(file, MaxImageUploadBytes+1))
+ 	if err != nil {
+ 		c.Logger.Error("Error reading the image file", zap.Error(err))
+ 		c.respondError(ctx, domainError.NewAppError(err, domainError.UnknownError))
+ 		return
+ 	}
++	if len(fileBytes) > MaxImageUploadBytes {
++		c.Logger.Error("Image file too large",
++			zap.String("filename", fileHeader.Filename),
++			zap.Int("size", len(fileBytes)))
++		c.respondError(ctx, maxUploadSizeError())
++		return
++	}
+ 
+ 	images, err := c.decode.Decode(fileBytes)
+ 	if err != nil {
+@@ -95,10 +127,11 @@ func (c *Controller) DecodeImage(ctx *gin.Context) {
+ func (c *Controller) Formats(ctx *gin.Context) {
+ 	c.Logger.Info("Listing supported image formats")
+ 	ctx.JSON(http.StatusOK, gin.H{
+-		"name":        "RIMF",
+-		"description": "Raster Interleaved Multiband Format",
+-		"maxBands":    4,
+-		"headerBytes": 1024,
+-		"encodings":   []string{"raw"},
++		"name":           "RIMF",
++		"description":    "Raster Interleaved Multiband Format",
++		"maxBands":       4,
++		"headerBytes":    1024,
++		"encodings":      []string{"raw"},
++		"maxUploadBytes": MaxImageUploadBytes,
+ 	})
+ }
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/image.go b/src/infrastructure/rest/routes/image.go
+index e3b50e1..40c0752 100644
+--- a/src/infrastructure/rest/routes/image.go
++++ b/src/infrastructure/rest/routes/image.go
+@@ -1,11 +1,27 @@
+ package routes
+ 
+ import (
++	"net/http"
++
+ 	imageController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/image"
+ 	"github.com/gin-gonic/gin"
+ )
+ 
+ func ImageRoutes(v1 *gin.RouterGroup, controller imageController.IImageController) {
+-	v1.POST("/images/decode", controller.DecodeImage)
++	// The request body is capped before the multipart form is parsed, so an
++	// oversized upload is rejected instead of being buffered by the server.
++	v1.POST("/images/decode", limitImageUpload, controller.DecodeImage)
+ 	v1.GET("/images/formats", controller.Formats)
+-}
+\ No newline at end of file
++}
++
++// limitImageUpload caps the raw request body of an image upload at the
++// maximum accepted file size plus a small allowance for the multipart
++// envelope (boundaries, part headers and any additional form fields).
++func limitImageUpload(ctx *gin.Context) {
++	ctx.Request.Body = http.MaxBytesReader(
++		ctx.Writer,
++		ctx.Request.Body,
++		imageController.MaxImageUploadBytes+(1<<20),
++	)
++	ctx.Next()
++}

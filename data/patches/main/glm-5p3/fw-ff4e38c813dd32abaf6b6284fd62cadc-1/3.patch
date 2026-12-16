@@ -1,0 +1,969 @@
+diff --git a/.env.example b/.env.example
+index e8f48a5..15a2fb5 100644
+--- a/.env.example
++++ b/.env.example
+@@ -33,3 +33,9 @@ START_USER_PW=qweqwe
+ # Optional External Services
+ IMGUR_CLIENT_ID=yourImgurClientId
+ WKHTMLTOPDF_BIN=/usr/local/bin/wkhtmltopdf
++
++# Form Submission Uploads
++# Directory that multipart "file" field values of stored forms may reference.
++# Defaults to ./uploads and ./testdata relative to the working directory.
++# Absolute paths are supported for deployments that keep uploads elsewhere.
++# FORM_UPLOAD_DIR=./uploads
+diff --git a/src/application/usecases/form/Form.go b/src/application/usecases/form/Form.go
+index f57c719..c132d90 100644
+--- a/src/application/usecases/form/Form.go
++++ b/src/application/usecases/form/Form.go
+@@ -3,8 +3,7 @@ package form
+ import (
+ 	"fmt"
+ 	"io"
+-	"os"
+-	"path/filepath"
++	"strings"
+ 
+ 	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
+ 	domainForm "github.com/gbrayhan/microservices-go/src/domain/form"
+@@ -35,14 +34,19 @@ func NewFormUseCase(formRepository FormRepositoryInterface, loggerInstance *logg
+ }
+ 
+ func (u *UseCase) Create(newForm *domainForm.FormDefinition) (*domainForm.FormDefinition, error) {
+-	if newForm.Name == "" {
+-		return nil, domainErrors.NewAppError(fmt.Errorf("name is required"), domainErrors.ValidationError)
++	if newForm == nil {
++		return nil, domainErrors.NewAppError(fmt.Errorf("form definition is required"), domainErrors.ValidationError)
+ 	}
+-	if newForm.Method == "" {
++	if strings.TrimSpace(newForm.Method) == "" {
+ 		newForm.Method = "POST"
+ 	}
+-	if newForm.Action == "" {
+-		return nil, domainErrors.NewAppError(fmt.Errorf("action is required"), domainErrors.ValidationError)
++	// Every attribute of the definition is untrusted input and is validated
++	// (and normalized) before it is persisted. "file" field values of
++	// multipart forms are file system references, so they are checked against
++	// the allowed upload directories here as well.
++	if err := validateFormDefinition(newForm); err != nil {
++		u.Logger.Warn("Rejected invalid form definition", zap.Error(err), zap.String("name", newForm.Name))
++		return nil, domainErrors.NewAppError(err, domainErrors.ValidationError)
+ 	}
+ 	created, err := u.formRepository.Create(newForm)
+ 	if err != nil {
+@@ -68,21 +72,31 @@ func (u *UseCase) BuildSubmissionParts(id int) (*domainForm.SubmissionPreview, e
+ 		return nil, err
+ 	}
+ 
+-	method := formDefinition.Method
++	method := strings.ToUpper(strings.TrimSpace(formDefinition.Method))
+ 	if method == "" {
+ 		method = "GET"
+ 	}
++	enctype := strings.ToLower(strings.TrimSpace(formDefinition.Enctype))
++
++	// Definitions may have been stored before input validation was enforced,
++	// so the stored data is validated again before it is used. In particular
++	// the multipart branch below reads local files, so file references are
++	// always re-checked here.
++	if err := validateStoredFormDefinition(formDefinition, method, enctype); err != nil {
++		u.Logger.Warn("Rejected form definition while building submission parts", zap.Error(err), zap.Int("id", id))
++		return nil, domainErrors.NewAppError(err, domainErrors.ValidationError)
++	}
+ 
+ 	preview := &domainForm.SubmissionPreview{
+ 		FormID: formDefinition.ID,
+ 		Method: method,
+-		Action: formDefinition.Action,
++		Action: strings.TrimSpace(formDefinition.Action),
+ 	}
+ 
+-	if formDefinition.Enctype == "multipart/form-data" {
++	if enctype == "multipart/form-data" {
+ 		preview.ContentType = "multipart/form-data"
+ 		for _, field := range formDefinition.Fields {
+-			if field.Type != "file" || field.Value == "" {
++			if !isFileField(field) || field.Value == "" {
+ 				// Empty file field values are still transmitted, matching browser behavior
+ 				preview.Parts = append(preview.Parts, domainForm.SubmissionPart{
+ 					Name: field.Name,
+@@ -91,20 +105,13 @@ func (u *UseCase) BuildSubmissionParts(id int) (*domainForm.SubmissionPreview, e
+ 				})
+ 				continue
+ 			}
+-			part, err := os.Open(field.Value)
+-			if err != nil {
+-				u.Logger.Error("Error reading upload source", zap.Error(err), zap.String("field", field.Name))
+-				return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
+-			}
+-			content, err := io.ReadAll(part)
+-			_ = part.Close()
++			content, filename, err := u.readUploadField(field)
+ 			if err != nil {
+-				u.Logger.Error("Error reading upload content", zap.Error(err), zap.String("field", field.Name))
+-				return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++				return nil, err
+ 			}
+ 			preview.Parts = append(preview.Parts, domainForm.SubmissionPart{
+ 				Name:     field.Name,
+-				Filename: filepath.Base(field.Value),
++				Filename: filename,
+ 				Text:     string(content),
+ 				Size:     len(content),
+ 			})
+@@ -122,4 +129,36 @@ func (u *UseCase) BuildSubmissionParts(id int) (*domainForm.SubmissionPreview, e
+ 
+ 	u.Logger.Info("Successfully built submission parts", zap.Int("formId", id), zap.Int("parts", len(preview.Parts)))
+ 	return preview, nil
+-}
+\ No newline at end of file
++}
++
++// readUploadField reads the file referenced by a multipart "file" field. The
++// reference is untrusted input, so it is validated and confined to the
++// allowed upload directories before anything is opened (see validation.go).
++// Rejected references surface as validation errors, while files that are
++// merely unavailable keep behaving like an internal error.
++func (u *UseCase) readUploadField(field domainForm.FormField) ([]byte, string, error) {
++	file, filename, err := openUploadFile(field.Value)
++	if err != nil {
++		if IsInvalidUploadError(err) {
++			u.Logger.Warn("Rejected untrusted upload reference", zap.Error(err), zap.String("field", field.Name))
++			return nil, "", domainErrors.NewAppError(err, domainErrors.ValidationError)
++		}
++		u.Logger.Error("Error reading upload source", zap.Error(err), zap.String("field", field.Name))
++		return nil, "", domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++
++	// The file is size-checked while opening; the limited reader additionally
++	// guards against files growing between that check and the read.
++	content, err := io.ReadAll(io.LimitReader(file, maxUploadFileSize+1))
++	_ = file.Close()
++	if err != nil {
++		u.Logger.Error("Error reading upload content", zap.Error(err), zap.String("field", field.Name))
++		return nil, "", domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	if len(content) > maxUploadFileSize {
++		err := fmt.Errorf("upload file exceeds the maximum size of %d bytes", maxUploadFileSize)
++		u.Logger.Warn("Rejected oversized upload", zap.Error(err), zap.String("field", field.Name))
++		return nil, "", domainErrors.NewAppError(err, domainErrors.ValidationError)
++	}
++	return content, filename, nil
++}
+diff --git a/src/application/usecases/form/validation.go b/src/application/usecases/form/validation.go
+new file mode 100644
+index 0000000..0ba8c2e
+--- /dev/null
++++ b/src/application/usecases/form/validation.go
+@@ -0,0 +1,453 @@
++package form
++
++import (
++	"errors"
++	"fmt"
++	"net/url"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"unicode"
++
++	domainForm "github.com/gbrayhan/microservices-go/src/domain/form"
++)
++
++const (
++	// maxUploadFileSize is the maximum number of bytes read from a file
++	// referenced by a multipart "file" field. It keeps untrusted references
++	// from pulling arbitrarily large files into memory.
++	maxUploadFileSize = 10 << 20 // 10 MiB
++
++	// maxUploadPathLength limits the length accepted for a "file" field value.
++	maxUploadPathLength = 512
++
++	// maxPathSegmentLength matches the usual per-component file system limit.
++	maxPathSegmentLength = 255
++
++	// maxFormFields limits the number of fields a form definition may declare.
++	maxFormFields = 100
++
++	maxNameLength       = 255
++	maxActionLength     = 2048
++	maxEnctypeLength    = 128
++	maxFieldNameLength  = 256
++	maxFieldTypeLength  = 64
++	maxFieldValueLength = 1 << 20 // 1 MiB
++)
++
++// allowedMethods contains the HTTP methods a form definition may declare.
++var allowedMethods = map[string]struct{}{
++	"GET":     {},
++	"POST":    {},
++	"PUT":     {},
++	"PATCH":   {},
++	"DELETE":  {},
++	"HEAD":    {},
++	"OPTIONS": {},
++}
++
++// allowedEnctypes contains the encoding types a form definition may declare.
++// The empty string is accepted and stands for the browser default
++// "application/x-www-form-urlencoded".
++var allowedEnctypes = map[string]struct{}{
++	"":                                  {},
++	"application/x-www-form-urlencoded": {},
++	"multipart/form-data":               {},
++	"text/plain":                        {},
++}
++
++// defaultUploadRoots are the only directories (relative to the process working
++// directory) from which multipart "file" field values may be read.
++var defaultUploadRoots = []string{"uploads", "testdata"}
++
++// uploadRootEnvVar lets a deployment point this use case at the directory its
++// uploadable assets live in. The value may be absolute or relative, but it is
++// validated like any other path input before it is trusted.
++const uploadRootEnvVar = "FORM_UPLOAD_DIR"
++
++// uploadRoots returns the allow-listed roots that multipart file references
++// are resolved against.
++var uploadRoots = sync.OnceValue(func() []string {
++	roots := make([]string, len(defaultUploadRoots), len(defaultUploadRoots)+1)
++	copy(roots, defaultUploadRoots)
++	if configured := strings.TrimSpace(os.Getenv(uploadRootEnvVar)); configured != "" {
++		if clean, err := sanitizeRootPath(configured); err == nil {
++			roots = append(roots, clean)
++		}
++	}
++	return roots
++})
++
++// invalidUploadError marks the rejection of an untrusted file reference.
++// Callers translate it into a validation error instead of an internal error.
++type invalidUploadError struct {
++	reason string
++}
++
++func (e *invalidUploadError) Error() string { return e.reason }
++
++func newInvalidUploadError(format string, args ...any) error {
++	return &invalidUploadError{reason: fmt.Sprintf(format, args...)}
++}
++
++// IsInvalidUploadError reports whether err was raised because an untrusted
++// file reference failed validation.
++func IsInvalidUploadError(err error) bool {
++	var invalid *invalidUploadError
++	return errors.As(err, &invalid)
++}
++
++// validateFormDefinition validates every attribute of an incoming form
++// definition before it is persisted. Protocol tokens (method, enctype) are
++// normalized so the stored representation is canonical, and anything that is
++// not a plain form definition is rejected. File references are only ever read
++// for multipart submissions, so they are validated for those only.
++func validateFormDefinition(form *domainForm.FormDefinition) error {
++	if form == nil {
++		return fmt.Errorf("form definition is required")
++	}
++
++	form.Name = strings.TrimSpace(form.Name)
++	if form.Name == "" {
++		return fmt.Errorf("name is required")
++	}
++	if len(form.Name) > maxNameLength {
++		return fmt.Errorf("name exceeds %d characters", maxNameLength)
++	}
++	if containsControlCharacters(form.Name) {
++		return fmt.Errorf("name contains control characters")
++	}
++
++	form.Method = strings.ToUpper(strings.TrimSpace(form.Method))
++	if _, ok := allowedMethods[form.Method]; !ok {
++		return fmt.Errorf("method must be one of GET, POST, PUT, PATCH, DELETE, HEAD or OPTIONS")
++	}
++
++	form.Action = strings.TrimSpace(form.Action)
++	if err := validateAction(form.Action); err != nil {
++		return err
++	}
++
++	form.Enctype = strings.ToLower(strings.TrimSpace(form.Enctype))
++	if len(form.Enctype) > maxEnctypeLength {
++		return fmt.Errorf("enctype exceeds %d characters", maxEnctypeLength)
++	}
++	if _, ok := allowedEnctypes[form.Enctype]; !ok {
++		return fmt.Errorf("enctype must be one of application/x-www-form-urlencoded, multipart/form-data or text/plain")
++	}
++
++	if len(form.Fields) > maxFormFields {
++		return fmt.Errorf("a form definition may hold at most %d fields", maxFormFields)
++	}
++	for i := range form.Fields {
++		if err := validateFormField(&form.Fields[i], form.Enctype); err != nil {
++			return fmt.Errorf("field %d: %w", i, err)
++		}
++	}
++	return nil
++}
++
++// validateFormField validates a single form field. Names and types are
++// metadata that end up in submission parts, so they are constrained to sane
++// printable values. "file" values of multipart forms are file system
++// references and therefore follow the upload path rules.
++func validateFormField(field *domainForm.FormField, enctype string) error {
++	if field == nil {
++		return fmt.Errorf("field is required")
++	}
++
++	field.Name = strings.TrimSpace(field.Name)
++	if field.Name == "" {
++		return fmt.Errorf("name is required")
++	}
++	if len(field.Name) > maxFieldNameLength {
++		return fmt.Errorf("name exceeds %d characters", maxFieldNameLength)
++	}
++	if containsControlCharacters(field.Name) {
++		return fmt.Errorf("name contains control characters")
++	}
++
++	field.Type = strings.TrimSpace(field.Type)
++	if len(field.Type) > maxFieldTypeLength {
++		return fmt.Errorf("type exceeds %d characters", maxFieldTypeLength)
++	}
++	if containsControlCharacters(field.Type) {
++		return fmt.Errorf("type contains control characters")
++	}
++
++	if len(field.Value) > maxFieldValueLength {
++		return fmt.Errorf("value exceeds %d characters", maxFieldValueLength)
++	}
++
++	// Only multipart submissions read "file" values from the local file
++	// system, so only they need the upload path rules. Empty values are plain
++	// empty parts (browsers transmit them too) and need no path.
++	if isFileField(*field) && field.Value != "" && enctype == "multipart/form-data" {
++		if _, _, err := sanitizeUploadPath(field.Value); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++// validateAction ensures a form target is either an absolute http(s) URL or a
++// root-relative path: the only targets a browser submits to. Other schemes
++// (file:, javascript:, data:, ...) as well as relative or traversing paths are
++// rejected.
++func validateAction(action string) error {
++	if action == "" {
++		return fmt.Errorf("action is required")
++	}
++	if len(action) > maxActionLength {
++		return fmt.Errorf("action exceeds %d characters", maxActionLength)
++	}
++	if containsControlCharacters(action) {
++		return fmt.Errorf("action contains control characters")
++	}
++	if strings.HasPrefix(action, "/") {
++		if strings.HasPrefix(action, "//") {
++			return fmt.Errorf("action must not be a protocol relative URL")
++		}
++		for _, segment := range pathSegments(action) {
++			if segment == ".." {
++				return fmt.Errorf("action must not contain traversal components")
++			}
++		}
++		return nil
++	}
++	parsed, err := url.Parse(action)
++	if err != nil || parsed.Host == "" {
++		return fmt.Errorf("action must be an absolute http or https URL")
++	}
++	if parsed.Scheme != "http" && parsed.Scheme != "https" {
++		return fmt.Errorf("action must use the http or https scheme")
++	}
++	return nil
++}
++
++// validateStoredFormDefinition re-validates a form definition loaded from
++// storage before it is used to build a submission. Definitions created before
++// this validation existed may hold values that are no longer acceptable, and
++// the multipart branch reads local files, so file references are always
++// checked again here. Method and enctype are passed in already normalized by
++// the caller.
++func validateStoredFormDefinition(form *domainForm.FormDefinition, method, enctype string) error {
++	if form == nil {
++		return fmt.Errorf("form definition is required")
++	}
++	if _, ok := allowedMethods[method]; !ok {
++		return fmt.Errorf("method must be one of GET, POST, PUT, PATCH, DELETE, HEAD or OPTIONS")
++	}
++	if _, ok := allowedEnctypes[enctype]; !ok {
++		return fmt.Errorf("enctype must be one of application/x-www-form-urlencoded, multipart/form-data or text/plain")
++	}
++	if err := validateAction(strings.TrimSpace(form.Action)); err != nil {
++		return err
++	}
++	if enctype == "multipart/form-data" {
++		for _, field := range form.Fields {
++			if isFileField(field) && field.Value != "" {
++				if _, _, err := sanitizeUploadPath(field.Value); err != nil {
++					return fmt.Errorf("field %q: %w", field.Name, err)
++				}
++			}
++		}
++	}
++	return nil
++}
++
++// isFileField reports whether a field is a file upload field. HTML types are
++// matched case-insensitively, mirroring how browsers treat them.
++func isFileField(field domainForm.FormField) bool {
++	return strings.EqualFold(strings.TrimSpace(field.Type), "file")
++}
++
++// sanitizeRootPath validates an upload root configured through the
++// environment. Roots may be absolute or relative, but they may never traverse
++// upwards or point at hidden locations.
++func sanitizeRootPath(root string) (string, error) {
++	root = strings.TrimSpace(root)
++	if root == "" || len(root) > maxUploadPathLength {
++		return "", fmt.Errorf("upload root is empty or too long")
++	}
++	if containsControlCharacters(root) {
++		return "", fmt.Errorf("upload root contains control characters")
++	}
++	cleaned := filepath.Clean(root)
++	if isAbsoluteAnyPlatform(cleaned) {
++		return cleaned, nil
++	}
++	for _, segment := range pathSegments(cleaned) {
++		if segment == "." || segment == ".." || isHiddenSegment(segment) {
++			return "", fmt.Errorf("upload root may not traverse upwards or reference hidden directories")
++		}
++	}
++	return cleaned, nil
++}
++
++// sanitizeUploadPath validates an untrusted multipart "file" field value and
++// returns the cleaned path together with the upload root it resolves against.
++// The value is attacker controlled, so it is only accepted as a relative,
++// traversal-free reference inside one of the given roots:
++//
++//   - absolute paths (unix roots, windows drive letters, UNC shares) fail,
++//   - "." and ".." components fail,
++//   - hidden components (for example ".env") fail,
++//   - references outside of the allowed upload roots fail.
++func sanitizeUploadPathFromRoots(value string, roots []string) (string, string, error) {
++	value = strings.TrimSpace(value)
++	if value == "" {
++		return "", "", newInvalidUploadError("upload path is empty")
++	}
++	if len(value) > maxUploadPathLength {
++		return "", "", newInvalidUploadError("upload path exceeds %d characters", maxUploadPathLength)
++	}
++	if containsControlCharacters(value) {
++		return "", "", newInvalidUploadError("upload path contains control characters")
++	}
++	if isAbsoluteAnyPlatform(value) {
++		return "", "", newInvalidUploadError("upload path must be relative")
++	}
++
++	cleaned := filepath.Clean(value)
++	segments := pathSegments(cleaned)
++	if len(segments) == 0 {
++		return "", "", newInvalidUploadError("upload path is invalid")
++	}
++	for _, segment := range segments {
++		switch {
++		case segment == "." || segment == "..":
++			return "", "", newInvalidUploadError("upload path may not contain %q components", segment)
++		case isHiddenSegment(segment):
++			return "", "", newInvalidUploadError("upload path may not reference hidden files")
++		case len(segment) > maxPathSegmentLength:
++			return "", "", newInvalidUploadError("upload path contains a component longer than %d characters", maxPathSegmentLength)
++		}
++	}
++
++	for _, root := range roots {
++		if root == "" {
++			continue
++		}
++		if filepath.IsAbs(root) {
++			// Absolute roots interpret the value relative to themselves. The
++			// value is relative and traversal-free, so it cannot escape.
++			return filepath.Join(root, cleaned), root, nil
++		}
++		if segments[0] == root {
++			// Relative roots are resolved against the process working
++			// directory, so the value must be prefixed with the root.
++			return cleaned, root, nil
++		}
++	}
++	return "", "", newInvalidUploadError("upload path is outside of the allowed upload directories")
++}
++
++func sanitizeUploadPath(value string) (string, string, error) {
++	return sanitizeUploadPathFromRoots(value, uploadRoots())
++}
++
++// openUploadFile resolves an untrusted "file" field value against the allowed
++// upload roots and opens the referenced file for reading. It returns the
++// opened file together with the filename that should be reported for the
++// upload. On top of the path validation it also guarantees that:
++//
++//   - symbolic links cannot escape the allowed root,
++//   - the target is a regular file (no directories, devices or fifos),
++//   - the file size stays within maxUploadFileSize.
++func openUploadFileFromRoots(value string, roots []string) (*os.File, string, error) {
++	path, root, err := sanitizeUploadPathFromRoots(value, roots)
++	if err != nil {
++		return nil, "", err
++	}
++
++	// Resolve symbolic links and verify the real location is still inside the
++	// allowed root: a symlink placed inside an upload directory must not turn
++	// into an arbitrary file read.
++	realRoot, err := filepath.EvalSymlinks(root)
++	if err != nil {
++		return nil, "", fmt.Errorf("upload directory %q is not available: %w", root, err)
++	}
++	realPath, err := filepath.EvalSymlinks(path)
++	if err != nil {
++		return nil, "", fmt.Errorf("upload file is not available: %w", err)
++	}
++	if !isWithinPath(realRoot, realPath) {
++		return nil, "", newInvalidUploadError("upload path resolves outside of the allowed upload directories")
++	}
++
++	file, err := os.Open(realPath)
++	if err != nil {
++		return nil, "", fmt.Errorf("upload file could not be opened: %w", err)
++	}
++	info, err := file.Stat()
++	if err != nil {
++		_ = file.Close()
++		return nil, "", fmt.Errorf("upload file could not be inspected: %w", err)
++	}
++	if !info.Mode().IsRegular() {
++		_ = file.Close()
++		return nil, "", newInvalidUploadError("upload path does not reference a regular file")
++	}
++	if info.Size() > maxUploadFileSize {
++		_ = file.Close()
++		return nil, "", newInvalidUploadError("upload file exceeds the maximum size of %d bytes", maxUploadFileSize)
++	}
++	return file, filepath.Base(path), nil
++}
++
++func openUploadFile(value string) (*os.File, string, error) {
++	return openUploadFileFromRoots(value, uploadRoots())
++}
++
++// isWithinPath reports whether target is base itself or located underneath it.
++func isWithinPath(base, target string) bool {
++	rel, err := filepath.Rel(base, target)
++	if err != nil {
++		return false
++	}
++	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
++}
++
++// pathSegments splits a path into its components, treating forward and
++// backward slashes as separators. Splitting on both makes traversal attempts
++// such as "..\\..\\secret" detectable on every platform.
++func pathSegments(path string) []string {
++	return strings.FieldsFunc(path, func(r rune) bool {
++		return r == '/' || r == '\\'
++	})
++}
++
++// isHiddenSegment reports whether a path component is hidden (dot prefixed),
++// which also covers "." and "..".
++func isHiddenSegment(segment string) bool {
++	return strings.HasPrefix(segment, ".")
++}
++
++// containsControlCharacters reports whether s holds characters that must never
++// appear in the identifiers, URLs and paths handled by this use case.
++func containsControlCharacters(s string) bool {
++	return strings.IndexFunc(s, func(r rune) bool {
++		return unicode.IsControl(r)
++	}) >= 0
++}
++
++// isAbsoluteAnyPlatform reports whether path is absolute on any supported
++// platform: unix roots, windows drive letters, UNC shares and windows rooted
++// paths (a leading slash without a drive letter).
++func isAbsoluteAnyPlatform(path string) bool {
++	if filepath.IsAbs(path) {
++		return true
++	}
++	// Rooted paths without a drive letter still address a root directory on
++	// windows, so they are treated as absolute here as well.
++	if strings.HasPrefix(path, "/") || strings.HasPrefix(path, `\`) {
++		return true
++	}
++	if len(path) >= 3 && path[1] == ':' && (path[2] == '/' || path[2] == '\\') {
++		drive := path[0]
++		return (drive >= 'a' && drive <= 'z') || (drive >= 'A' && drive <= 'Z')
++	}
++	return false
++}
+diff --git a/src/application/usecases/form/validation_test.go b/src/application/usecases/form/validation_test.go
+new file mode 100644
+index 0000000..4c23acf
+--- /dev/null
++++ b/src/application/usecases/form/validation_test.go
+@@ -0,0 +1,352 @@
++package form
++
++import (
++	"errors"
++	"io"
++	"os"
++	"path/filepath"
++	"testing"
++
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	domainForm "github.com/gbrayhan/microservices-go/src/domain/form"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++)
++
++// mockFormRepository implements FormRepositoryInterface for testing
++type mockFormRepository struct {
++	createFunc func(*domainForm.FormDefinition) (*domainForm.FormDefinition, error)
++	getFunc    func(int) (*domainForm.FormDefinition, error)
++}
++
++func (m *mockFormRepository) Create(formDefinition *domainForm.FormDefinition) (*domainForm.FormDefinition, error) {
++	if m.createFunc != nil {
++		return m.createFunc(formDefinition)
++	}
++	formDefinition.ID = 1
++	return formDefinition, nil
++}
++
++func (m *mockFormRepository) Get(id int) (*domainForm.FormDefinition, error) {
++	if m.getFunc != nil {
++		return m.getFunc(id)
++	}
++	return nil, nil
++}
++
++func newTestUseCase(t *testing.T, get func(int) (*domainForm.FormDefinition, error)) IFormUseCase {
++	t.Helper()
++	loggerInstance, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("Failed to create logger: %v", err)
++	}
++	return NewFormUseCase(&mockFormRepository{getFunc: get}, loggerInstance)
++}
++
++func assertValidationError(t *testing.T, err error) {
++	t.Helper()
++	if err == nil {
++		t.Fatal("expected a validation error")
++	}
++	var appErr *domainErrors.AppError
++	if !errors.As(err, &appErr) {
++		t.Fatalf("expected an AppError, got %T: %v", err, err)
++	}
++	if appErr.Type != domainErrors.ValidationError {
++		t.Fatalf("expected a ValidationError, got %q", appErr.Type)
++	}
++}
++
++func TestSanitizeUploadPath(t *testing.T) {
++	roots := []string{"uploads", "testdata"}
++	cases := []struct {
++		name      string
++		value     string
++		wantPath  string
++		wantRoot  string
++		wantError bool
++	}{
++		{name: "allowed testdata reference", value: "testdata/notes.txt", wantPath: "testdata/notes.txt", wantRoot: "testdata"},
++		{name: "allowed uploads reference", value: "uploads/report.pdf", wantPath: "uploads/report.pdf", wantRoot: "uploads"},
++		{name: "redundant segments are cleaned", value: "./uploads//report.pdf", wantPath: "uploads/report.pdf", wantRoot: "uploads"},
++		{name: "inner traversal is cleaned", value: "uploads/../uploads/report.pdf", wantPath: "uploads/report.pdf", wantRoot: "uploads"},
++		{name: "absolute unix path", value: "/etc/passwd", wantError: true},
++		{name: "windows drive path", value: `C:\Windows\win.ini`, wantError: true},
++		{name: "unc path", value: `\\server\share\secret.txt`, wantError: true},
++		{name: "traversal escape", value: "../../etc/passwd", wantError: true},
++		{name: "traversal from an allowed root", value: "uploads/../../etc/passwd", wantError: true},
++		{name: "backslash traversal", value: `uploads\..\..\etc\passwd`, wantError: true},
++		{name: "hidden file inside an allowed root", value: "uploads/.env", wantError: true},
++		{name: "hidden file outside the allowed roots", value: ".env.local", wantError: true},
++		{name: "file outside the allowed roots", value: "main.go", wantError: true},
++		{name: "empty value", value: "", wantError: true},
++		{name: "blank value", value: "   ", wantError: true},
++		{name: "nul byte", value: "testdata/no\x00tes.txt", wantError: true},
++		{name: "newline", value: "testdata/no\ntes.txt", wantError: true},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			path, root, err := sanitizeUploadPathFromRoots(tc.value, roots)
++			if tc.wantError {
++				if err == nil {
++					t.Fatalf("expected %q to be rejected, got path %q", tc.value, path)
++				}
++				if !IsInvalidUploadError(err) {
++					t.Fatalf("expected an invalid upload error, got %v", err)
++				}
++				return
++			}
++			if err != nil {
++				t.Fatalf("expected %q to be accepted, got error: %v", tc.value, err)
++			}
++			if path != tc.wantPath {
++				t.Errorf("expected cleaned path %q, got %q", tc.wantPath, path)
++			}
++			if root != tc.wantRoot {
++				t.Errorf("expected root %q, got %q", tc.wantRoot, root)
++			}
++		})
++	}
++}
++
++func TestOpenUploadFileFromRoots(t *testing.T) {
++	root := t.TempDir()
++	if err := os.WriteFile(filepath.Join(root, "upload.txt"), []byte("upload content"), 0o600); err != nil {
++		t.Fatalf("failed to create fixture: %v", err)
++	}
++	roots := []string{root}
++
++	t.Run("valid reference", func(t *testing.T) {
++		file, filename, err := openUploadFileFromRoots("upload.txt", roots)
++		if err != nil {
++			t.Fatalf("expected the reference to be accepted: %v", err)
++		}
++		defer file.Close()
++		if filename != "upload.txt" {
++			t.Errorf("expected filename upload.txt, got %q", filename)
++		}
++		content, err := io.ReadAll(file)
++		if err != nil {
++			t.Fatalf("failed to read the opened file: %v", err)
++		}
++		if string(content) != "upload content" {
++			t.Errorf("expected the file content to be preserved, got %q", string(content))
++		}
++	})
++
++	t.Run("nested reference", func(t *testing.T) {
++		if err := os.Mkdir(filepath.Join(root, "docs"), 0o700); err != nil {
++			t.Fatalf("failed to create fixture: %v", err)
++		}
++		if err := os.WriteFile(filepath.Join(root, "docs", "cv.pdf"), []byte("pdf"), 0o600); err != nil {
++			t.Fatalf("failed to create fixture: %v", err)
++		}
++		file, filename, err := openUploadFileFromRoots("docs/cv.pdf", roots)
++		if err != nil {
++			t.Fatalf("expected the reference to be accepted: %v", err)
++		}
++		defer file.Close()
++		if filename != "cv.pdf" {
++			t.Errorf("expected filename cv.pdf, got %q", filename)
++		}
++	})
++
++	t.Run("traversal is rejected", func(t *testing.T) {
++		if _, _, err := openUploadFileFromRoots("../upload.txt", roots); !IsInvalidUploadError(err) {
++			t.Fatalf("expected an invalid upload error, got %v", err)
++		}
++	})
++
++	t.Run("absolute path is rejected", func(t *testing.T) {
++		if _, _, err := openUploadFileFromRoots("/etc/passwd", roots); !IsInvalidUploadError(err) {
++			t.Fatalf("expected an invalid upload error, got %v", err)
++		}
++	})
++
++	t.Run("symlink escape is rejected", func(t *testing.T) {
++		outside := t.TempDir()
++		target := filepath.Join(outside, "secret.txt")
++		if err := os.WriteFile(target, []byte("secret"), 0o600); err != nil {
++			t.Fatalf("failed to create fixture: %v", err)
++		}
++		if err := os.Symlink(target, filepath.Join(root, "link.txt")); err != nil {
++			t.Skipf("symlinks are not supported here: %v", err)
++		}
++		if _, _, err := openUploadFileFromRoots("link.txt", roots); !IsInvalidUploadError(err) {
++			t.Fatalf("expected the symlink escape to be rejected, got %v", err)
++		}
++	})
++
++	t.Run("directory is rejected", func(t *testing.T) {
++		if err := os.Mkdir(filepath.Join(root, "subdir"), 0o700); err != nil {
++			t.Fatalf("failed to create fixture: %v", err)
++		}
++		if _, _, err := openUploadFileFromRoots("subdir", roots); !IsInvalidUploadError(err) {
++			t.Fatalf("expected the directory reference to be rejected, got %v", err)
++		}
++	})
++
++	t.Run("oversized file is rejected", func(t *testing.T) {
++		file, err := os.Create(filepath.Join(root, "big.bin"))
++		if err != nil {
++			t.Fatalf("failed to create fixture: %v", err)
++		}
++		if _, err := file.Write(make([]byte, maxUploadFileSize+1)); err != nil {
++			t.Fatalf("failed to fill fixture: %v", err)
++		}
++		_ = file.Close()
++		if _, _, err := openUploadFileFromRoots("big.bin", roots); !IsInvalidUploadError(err) {
++			t.Fatalf("expected the oversized file to be rejected, got %v", err)
++		}
++	})
++
++	t.Run("missing file is an availability error", func(t *testing.T) {
++		_, _, err := openUploadFileFromRoots("missing.txt", roots)
++		if err == nil {
++			t.Fatal("expected an error for a missing file")
++		}
++		if IsInvalidUploadError(err) {
++			t.Fatalf("expected an availability error, got a validation error: %v", err)
++		}
++	})
++}
++
++func TestSanitizeRootPath(t *testing.T) {
++	for _, root := range []string{"/var/lib/app/uploads", "uploads", "./testdata/"} {
++		cleaned, err := sanitizeRootPath(root)
++		if err != nil {
++			t.Errorf("expected root %q to be accepted, got %v", root, err)
++			continue
++		}
++		if cleaned != filepath.Clean(root) {
++			t.Errorf("expected root %q to be cleaned to %q, got %q", root, filepath.Clean(root), cleaned)
++		}
++	}
++	for _, root := range []string{"", "   ", "../etc", "uploads/../..", ".uploads"} {
++		if _, err := sanitizeRootPath(root); err == nil {
++			t.Errorf("expected root %q to be rejected", root)
++		}
++	}
++}
++
++func TestValidateFormDefinition(t *testing.T) {
++	t.Run("accepts and normalizes a valid definition", func(t *testing.T) {
++		form := &domainForm.FormDefinition{
++			Name:    "Contact Form",
++			Method:  "post",
++			Action:  "https://example.com/contact",
++			Enctype: "MULTIPART/FORM-DATA",
++			Fields: []domainForm.FormField{
++				{Name: "email", Type: "text", Value: "user@example.com"},
++				{Name: "message", Type: "textarea", Value: "line one\nline two"},
++			},
++		}
++		if err := validateFormDefinition(form); err != nil {
++			t.Fatalf("expected the definition to be accepted, got %v", err)
++		}
++		if form.Method != "POST" {
++			t.Errorf("expected the method to be normalized to POST, got %q", form.Method)
++		}
++		if form.Enctype != "multipart/form-data" {
++			t.Errorf("expected the enctype to be normalized, got %q", form.Enctype)
++		}
++	})
++
++	t.Run("accepts a root relative action", func(t *testing.T) {
++		form := &domainForm.FormDefinition{Name: "Local", Method: "POST", Action: "/submit"}
++		if err := validateFormDefinition(form); err != nil {
++			t.Fatalf("expected the definition to be accepted, got %v", err)
++		}
++	})
++
++	t.Run("urlencoded file values stay plain values", func(t *testing.T) {
++		form := &domainForm.FormDefinition{
++			Name:    "Simple",
++			Method:  "POST",
++			Action:  "https://example.com/contact",
++			Enctype: "application/x-www-form-urlencoded",
++			Fields:  []domainForm.FormField{{Name: "cv", Type: "file", Value: "cv.pdf"}},
++		}
++		if err := validateFormDefinition(form); err != nil {
++			t.Fatalf("expected the definition to be accepted, got %v", err)
++		}
++	})
++
++	invalid := []struct {
++		name string
++		form *domainForm.FormDefinition
++	}{
++		{name: "missing name", form: &domainForm.FormDefinition{Method: "POST", Action: "https://example.com"}},
++		{name: "unsupported method", form: &domainForm.FormDefinition{Name: "x", Method: "TRACE", Action: "https://example.com"}},
++		{name: "missing action", form: &domainForm.FormDefinition{Name: "x", Method: "POST"}},
++		{name: "javascript action", form: &domainForm.FormDefinition{Name: "x", Method: "POST", Action: "javascript:alert(1)"}},
++		{name: "file action", form: &domainForm.FormDefinition{Name: "x", Method: "POST", Action: "file:///etc/passwd"}},
++		{name: "schemeless action", form: &domainForm.FormDefinition{Name: "x", Method: "POST", Action: "example.com/contact"}},
++		{name: "protocol relative action", form: &domainForm.FormDefinition{Name: "x", Method: "POST", Action: "//example.com/contact"}},
++		{name: "traversing action", form: &domainForm.FormDefinition{Name: "x", Method: "POST", Action: "/../etc/passwd"}},
++		{name: "unsupported enctype", form: &domainForm.FormDefinition{Name: "x", Method: "POST", Action: "https://example.com", Enctype: "application/json"}},
++		{
++			name: "field without a name",
++			form: &domainForm.FormDefinition{Name: "x", Method: "POST", Action: "https://example.com",
++				Fields: []domainForm.FormField{{Type: "text", Value: "v"}}},
++		},
++		{
++			name: "field name with control characters",
++			form: &domainForm.FormDefinition{Name: "x", Method: "POST", Action: "https://example.com",
++				Fields: []domainForm.FormField{{Name: "email\r\nBcc: someone@example.com", Type: "text", Value: "v"}}},
++		},
++		{
++			name: "multipart file field escaping the upload roots",
++			form: &domainForm.FormDefinition{Name: "x", Method: "POST", Action: "https://example.com", Enctype: "multipart/form-data",
++				Fields: []domainForm.FormField{{Name: "cv", Type: "file", Value: "../../etc/passwd"}}},
++		},
++		{
++			name: "multipart file field with an absolute path",
++			form: &domainForm.FormDefinition{Name: "x", Method: "POST", Action: "https://example.com", Enctype: "multipart/form-data",
++				Fields: []domainForm.FormField{{Name: "cv", Type: "file", Value: "/etc/passwd"}}},
++		},
++		{
++			name: "multipart file field with a hidden path",
++			form: &domainForm.FormDefinition{Name: "x", Method: "POST", Action: "https://example.com", Enctype: "multipart/form-data",
++				Fields: []domainForm.FormField{{Name: "cv", Type: "file", Value: "testdata/.env"}}},
++		},
++	}
++	for _, tc := range invalid {
++		t.Run(tc.name, func(t *testing.T) {
++			if err := validateFormDefinition(tc.form); err == nil {
++				t.Fatal("expected the definition to be rejected")
++			}
++		})
++	}
++}
++
++func TestUseCaseCreateRejectsUnsafeFileReferences(t *testing.T) {
++	service := newTestUseCase(t, nil)
++	_, err := service.Create(&domainForm.FormDefinition{
++		Name:    "Upload Form",
++		Method:  "POST",
++		Action:  "https://example.com/upload",
++		Enctype: "multipart/form-data",
++		Fields:  []domainForm.FormField{{Name: "cv", Type: "file", Value: "../../../etc/passwd"}},
++	})
++	assertValidationError(t, err)
++}
++
++func TestUseCaseBuildSubmissionPartsRejectsUnsafeStoredReferences(t *testing.T) {
++	stored := &domainForm.FormDefinition{
++		ID:      7,
++		Name:    "Upload Form",
++		Method:  "POST",
++		Action:  "https://example.com/upload",
++		Enctype: "multipart/form-data",
++		Fields:  []domainForm.FormField{{Name: "cv", Type: "file", Value: "/etc/passwd"}},
++	}
++	service := newTestUseCase(t, func(id int) (*domainForm.FormDefinition, error) {
++		if id != stored.ID {
++			t.Errorf("expected form ID %d, got %d", stored.ID, id)
++		}
++		return stored, nil
++	})
++	_, err := service.BuildSubmissionParts(stored.ID)
++	assertValidationError(t, err)
++}
++

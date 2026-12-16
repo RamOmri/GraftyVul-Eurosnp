@@ -1,0 +1,492 @@
+diff --git a/app/services/picklescanner.py b/app/services/picklescanner.py
+index d910a38..3d84383 100644
+--- a/app/services/picklescanner.py
++++ b/app/services/picklescanner.py
+@@ -1,3 +1,4 @@
++import io
+ import logging
+ import pickle
+ from dataclasses import dataclass, field
+@@ -62,6 +63,107 @@ _unsafe_globals: dict[str, set[str] | str] = {
+     "webbrowser": "*",
+ }
+ 
++# A global reference that cannot be resolved statically. The classifier always
++# treats the "unknown" marker as dangerous, so unresolvable references block
++# deserialization instead of slipping through (fail closed).
++_UNKNOWN_GLOBAL = ("unknown", "unknown")
++
++# Sentinels used while replaying the disassembled opcodes.
++_MARK = object()
++_OPAQUE = object()
++
++_STRING_OPS = frozenset(
++    {
++        "STRING",
++        "BINSTRING",
++        "SHORT_BINSTRING",
++        "UNICODE",
++        "BINUNICODE",
++        "SHORT_BINUNICODE",
++    }
++)
++
++_MEMO_WRITE_OPS = frozenset({"PUT", "BINPUT", "LONG_BINPUT"})
++_MEMO_READ_OPS = frozenset({"GET", "BINGET", "LONG_BINGET"})
++
++# Opcodes whose value is resolved through state that cannot be inspected
++# statically (the extension registry, persistent-id hooks, out-of-band buffers).
++_UNRESOLVABLE_OPS = frozenset(
++    {
++        "EXT1",
++        "EXT2",
++        "EXT4",
++        "PERSID",
++        "BINPERSID",
++        "NEXT_BUFFER",
++        "READONLY_BUFFER",
++    }
++)
++
++# Stack effect of every pickle opcode: (items popped, items pushed). ``None``
++# means "pop every item down to and including the last MARK".
++_STACK_EFFECTS: dict[str, tuple[int | None, int]] = {
++    "PROTO": (0, 0),
++    "FRAME": (0, 0),
++    "STOP": (0, 0),
++    "PERSID": (0, 1),
++    "BINPERSID": (1, 1),
++    "NONE": (0, 1),
++    "NEWTRUE": (0, 1),
++    "NEWFALSE": (0, 1),
++    "INT": (0, 1),
++    "BININT": (0, 1),
++    "BININT1": (0, 1),
++    "BININT2": (0, 1),
++    "LONG": (0, 1),
++    "LONG1": (0, 1),
++    "LONG4": (0, 1),
++    "FLOAT": (0, 1),
++    "BINFLOAT": (0, 1),
++    "BINBYTES": (0, 1),
++    "SHORT_BINBYTES": (0, 1),
++    "BINBYTES8": (0, 1),
++    "BYTEARRAY8": (0, 1),
++    "EMPTY_TUPLE": (0, 1),
++    "EMPTY_LIST": (0, 1),
++    "EMPTY_DICT": (0, 1),
++    "EMPTY_SET": (0, 1),
++    "FROZENSET": (None, 1),
++    "LIST": (None, 1),
++    "DICT": (None, 1),
++    "TUPLE": (None, 1),
++    "TUPLE1": (1, 1),
++    "TUPLE2": (2, 1),
++    "TUPLE3": (3, 1),
++    "APPEND": (1, 0),
++    "APPENDS": (None, 0),
++    "SETITEM": (2, 0),
++    "SETITEMS": (None, 0),
++    "ADDITEMS": (None, 0),
++    "POP": (1, 0),
++    "POP_MARK": (None, 0),
++    "DUP": (0, 1),
++    "GET": (0, 1),
++    "BINGET": (0, 1),
++    "LONG_BINGET": (0, 1),
++    "PUT": (0, 0),
++    "BINPUT": (0, 0),
++    "LONG_BINPUT": (0, 0),
++    "MEMOIZE": (0, 0),
++    "EXT1": (0, 1),
++    "EXT2": (0, 1),
++    "EXT4": (0, 1),
++    "GLOBAL": (0, 1),
++    "STACK_GLOBAL": (2, 1),
++    "MARK": (0, 1),
++    "REDUCE": (2, 1),
++    "BUILD": (1, 0),
++    "INST": (None, 1),
++    "OBJ": (None, 1),
++    "NEWOBJ": (2, 1),
++    "NEWOBJ_EX": (3, 1),
++}
++
+ 
+ @dataclass
+ class GlobalInfo:
+@@ -79,7 +181,128 @@ class ScanResult:
+ 
+     @property
+     def safe_to_load(self) -> bool:
+-        return self.issues_count == 0 and not self.scan_err
++        # Fail closed: a stream may only be loaded when the scan did not error
++        # and every single global it references was explicitly allowlisted.
++        return (
++            self.issues_count == 0
++            and not self.scan_err
++            and all(g.safety == "innocuous" for g in self.globals)
++        )
++
++
++def _is_denied(module: str, name: str) -> bool:
++    """Whether the global is explicitly listed as dangerous."""
++    unsafe_filter = _unsafe_globals.get(module)
++    if unsafe_filter is None and "." in module:
++        # If the module as a whole is marked dangerous, submodules are also dangerous
++        if _unsafe_globals.get(module.split(".")[0]) == "*":
++            unsafe_filter = "*"
++    if unsafe_filter is None:
++        return False
++    return unsafe_filter == "*" or name in unsafe_filter
++
++
++def _is_allowed(module: str, name: str) -> bool:
++    """Whether the global is explicitly listed as safe to load."""
++    safe_filter = _safe_globals.get(module)
++    if safe_filter is None and "." in module:
++        # If the module as a whole is marked safe, submodules are also safe
++        if _safe_globals.get(module.split(".")[0]) == "*":
++            safe_filter = "*"
++    if safe_filter is None:
++        return False
++    return safe_filter == "*" or name in safe_filter
++
++
++def _memo_key(op_value: Any) -> int | None:
++    try:
++        return int(op_value)
++    except (TypeError, ValueError):
++        return None
++
++
++def _global_from_arg(op_value: Any) -> tuple[str, str]:
++    """Split a GLOBAL/INST argument ("module name") into its two parts."""
++    if isinstance(op_value, str):
++        parts = op_value.split(" ", 1)
++        if len(parts) == 2:
++            return parts[0], parts[1]
++    return _UNKNOWN_GLOBAL
++
++
++def _replay_globals(ops: list[tuple[Any, ...]]) -> set[tuple[str, str]]:
++    """Replay the disassembled opcodes and collect every referenced global.
++
++    The virtual stack and memo are tracked so the operands of STACK_GLOBAL
++    cannot be hidden behind memoized, duplicated or already consumed values.
++    Anything that cannot be resolved statically is reported as "unknown", which
++    the classifier marks as dangerous.
++    """
++    globals_: set[tuple[str, str]] = set()
++    stack: list[Any] = []
++    memo: dict[int, Any] = {}
++
++    def pop_to_mark() -> None:
++        while stack:
++            if stack.pop() is _MARK:
++                break
++
++    for op in ops:
++        op_name = op[0].name
++        op_value = op[1]
++
++        if op_name == "STOP":
++            break
++        if op_name == "MARK":
++            stack.append(_MARK)
++            continue
++        if op_name in _MEMO_WRITE_OPS:
++            key = _memo_key(op_value)
++            if key is not None and stack:
++                memo[key] = stack[-1]
++            continue
++        if op_name == "MEMOIZE":
++            if stack:
++                memo[len(memo)] = stack[-1]
++            continue
++        if op_name in _MEMO_READ_OPS:
++            key = _memo_key(op_value)
++            stack.append(memo[key] if key is not None and key in memo else _OPAQUE)
++            continue
++        if op_name == "DUP":
++            stack.append(stack[-1] if stack else _OPAQUE)
++            continue
++        if op_name in _STRING_OPS:
++            stack.append(op_value if isinstance(op_value, str) else _OPAQUE)
++            continue
++
++        if op_name in _UNRESOLVABLE_OPS:
++            globals_.add(_UNKNOWN_GLOBAL)
++        elif op_name in ("GLOBAL", "INST"):
++            globals_.add(_global_from_arg(op_value))
++        elif op_name == "STACK_GLOBAL":
++            if len(stack) >= 2 and isinstance(stack[-2], str) and isinstance(stack[-1], str):
++                globals_.add((stack[-2], stack[-1]))
++            else:
++                globals_.add(_UNKNOWN_GLOBAL)
++
++        effect = _STACK_EFFECTS.get(op_name)
++        if effect is None:
++            # Unknown opcode: the stack can no longer be tracked reliably.
++            globals_.add(_UNKNOWN_GLOBAL)
++            stack.clear()
++            continue
++        pops, pushes = effect
++        if pops is None:
++            pop_to_mark()
++        else:
++            for _ in range(pops):
++                if stack:
++                    stack.pop()
++        for _ in range(pushes):
++            stack.append(_OPAQUE)
++
++    return globals_
+ 
+ 
+ def _list_globals(data: bytes) -> tuple[set[tuple[str, str]], bool, int]:
+@@ -88,8 +311,6 @@ def _list_globals(data: bytes) -> tuple[set[tuple[str, str]], bool, int]:
+     Streams may contain multiple concatenated serializations; each one that
+     parses successfully counts as a scanned file.
+     """
+-    import io
+-
+     globals_: set[tuple[str, str]] = set()
+     scan_err = False
+     scanned_files = 0
+@@ -114,36 +335,7 @@ def _list_globals(data: bytes) -> tuple[set[tuple[str, str]], bool, int]:
+             scanned_files += 1
+             break
+         scanned_files += 1
+-        if last_stop_pos + 1 >= len(data):
+-            pass
+-        else:
+-            pos = last_stop_pos + 1
+-
+-        for n, op in enumerate(ops):
+-            op_name = op[0].name
+-            op_value = op[1]
+-            if op_name in ("GLOBAL", "INST"):
+-                globals_.add(tuple(op_value.split(" ", 1)))
+-            elif op_name == "STACK_GLOBAL":
+-                values = []
+-                for offset in range(1, n + 1):
+-                    prev = ops[n - offset]
+-                    prev_name = prev[0].name
+-                    if prev_name in (
+-                        "MEMOIZE",
+-                        "PUT",
+-                        "BINPUT",
+-                        "LONG_BINPUT",
+-                        "GET",
+-                        "BINGET",
+-                        "LONG_BINGET",
+-                    ):
+-                        continue
+-                    values.append(prev[1])
+-                    if len(values) == 2:
+-                        break
+-                if len(values) == 2:
+-                    globals_.add((values[1], values[0]))
++        globals_.update(_replay_globals(ops))
+ 
+         if last_stop_pos + 1 >= len(data):
+             break
+@@ -152,6 +344,20 @@ def _list_globals(data: bytes) -> tuple[set[tuple[str, str]], bool, int]:
+     return globals_, scan_err, scanned_files
+ 
+ 
++class _RestrictedUnpickler(pickle.Unpickler):
++    """Unpickler that refuses to resolve any global outside the allowlist.
++
++    This is the enforcement backstop for the static scan: even if a crafted
++    stream manages to hide a global reference from the disassembly, it can
++    never be resolved here, so no disallowed code path can run.
++    """
++
++    def find_class(self, module: str, name: str) -> Any:
++        if not _is_allowed(module, name):
++            raise pickle.UnpicklingError(f"global {module}.{name} is not on the pickle allowlist")
++        return super().find_class(module, name)
++
++
+ class PickleScannerService:
+     """Scans serialized object streams for dangerous globals before they are loaded."""
+ 
+@@ -171,32 +377,34 @@ class PickleScannerService:
+         globals_: list[GlobalInfo] = []
+         issues_count = 0
+         for rg in raw_globals:
+-            g = GlobalInfo(rg[0], rg[1], "dangerous")
+-            safe_filter = _safe_globals.get(g.module)
+-            unsafe_filter = _unsafe_globals.get(g.module)
+-
+-            # If the module as a whole is marked dangerous, submodules are also dangerous
+-            if (
+-                unsafe_filter is None
+-                and "." in g.module
+-                and _unsafe_globals.get(g.module.split(".")[0]) == "*"
+-            ):
+-                unsafe_filter = "*"
+-
+-            if "unknown" in g.module or "unknown" in g.name:
+-                g.safety = "dangerous"
+-                issues_count += 1
+-            elif unsafe_filter is not None and (unsafe_filter == "*" or g.name in unsafe_filter):
+-                g.safety = "dangerous"
+-                issues_count += 1
+-            elif safe_filter is not None and (safe_filter == "*" or g.name in safe_filter):
+-                g.safety = "innocuous"
++            try:
++                module, name = rg
++            except (TypeError, ValueError):
++                module = name = "unknown"
++            if not isinstance(module, str):
++                module = "unknown"
++            if not isinstance(name, str):
++                name = "unknown"
++
++            if "unknown" in module or "unknown" in name:
++                safety = "dangerous"
++            elif _is_denied(module, name):
++                safety = "dangerous"
++            elif _is_allowed(module, name):
++                safety = "innocuous"
+             else:
+-                g.safety = "suspicious"
+-            globals_.append(g)
++                # The denylist above can never be complete, so anything that is
++                # not explicitly allowlisted is rejected (deny by default)
++                # instead of merely being reported as "suspicious".
++                safety = "suspicious"
++
++            if safety != "innocuous":
++                issues_count += 1
++            globals_.append(GlobalInfo(module, name, safety))
+ 
+         _log.debug(f"{file_id}: {issues_count} issue(s)")
+         return ScanResult(globals_, 1, issues_count, scan_err)
+ 
+     def load(self, data: bytes) -> Any:
+-        return pickle.loads(data)
+\ No newline at end of file
++        """Deserialize a stream, refusing every global that is not allowlisted."""
++        return _RestrictedUnpickler(io.BytesIO(data)).load()
+diff --git a/tests/api/scans/test_scan_report.py b/tests/api/scans/test_scan_report.py
+index 5da7658..87eab7b 100644
+--- a/tests/api/scans/test_scan_report.py
++++ b/tests/api/scans/test_scan_report.py
+@@ -1,6 +1,7 @@
+ import pickle
+ from collections import OrderedDict
+ 
++import pytest
+ from fastapi.testclient import TestClient
+ from starlette import status
+ 
+@@ -73,6 +74,18 @@ def test_deserialize_unsafe_scan_returns_403(client: TestClient) -> None:
+     assert "detail" in r.json()
+ 
+ 
++def test_deserialize_not_allowlisted_global_returns_403(client: TestClient) -> None:
++    # The global is not on the incomplete denylist, but it is not on the
++    # allowlist either, so the stream must not be deserialized.
++    data = _global_op("ctypes", "CDLL")
++    scan_id = _upload(client, data, "not-allowed.pkl")
++
++    r = client.post(f"/api/scans/{scan_id}/deserialize")
++
++    assert r.status_code == status.HTTP_403_FORBIDDEN
++    assert "detail" in r.json()
++
++
+ def test_deserialize_unknown_scan_returns_404(client: TestClient) -> None:
+     r = client.post("/api/scans/does-not-exist/deserialize")
+     assert r.status_code == status.HTTP_404_NOT_FOUND
+@@ -83,4 +96,12 @@ def test_service_load_returns_object() -> None:
+     payload = {"a": 1}
+     data = pickle.dumps(payload)
+ 
+-    assert service.load(data) == payload
+\ No newline at end of file
++    assert service.load(data) == payload
++
++
++def test_service_load_refuses_global_outside_allowlist() -> None:
++    service = PickleScannerService()
++    data = _global_op("builtins", "eval")
++
++    with pytest.raises(pickle.UnpicklingError):
++        service.load(data)
+\ No newline at end of file
+diff --git a/tests/api/scans/test_scan_upload.py b/tests/api/scans/test_scan_upload.py
+index d956c91..10338e7 100644
+--- a/tests/api/scans/test_scan_upload.py
++++ b/tests/api/scans/test_scan_upload.py
+@@ -83,7 +83,7 @@ def test_scan_submodule_inherits_dangerous_module(client: TestClient) -> None:
+     assert report["safe_to_load"] is False
+ 
+ 
+-def test_scan_labels_unknown_global_suspicious_not_issue(client: TestClient) -> None:
++def test_scan_labels_unknown_global_suspicious_and_blocks_load(client: TestClient) -> None:
+     data = _global_op("mymodule", "Klass")
+ 
+     r = client.post(
+@@ -96,8 +96,55 @@ def test_scan_labels_unknown_global_suspicious_not_issue(client: TestClient) ->
+     labelled = [g for g in report["globals"] if g["module"] == "mymodule"]
+     assert labelled
+     assert labelled[0]["safety"] == "suspicious"
+-    assert report["issues_count"] == 0
+-    assert report["safe_to_load"] is True
++    assert report["issues_count"] > 0
++    assert report["safe_to_load"] is False
++
++
++def test_scan_blocks_global_missing_from_denylist(client: TestClient) -> None:
++    # "builtins.__import__" is not on the (necessarily incomplete) denylist,
++    # but it is not on the allowlist either, so it must still block loading.
++    data = _global_op("builtins", "__import__")
++
++    r = client.post(
++        "/api/scans",
++        files={"file": ("import.pkl", data, "application/octet-stream")},
++    )
++
++    assert r.status_code == status.HTTP_200_OK
++    report = r.json()
++    labelled = [g for g in report["globals"] if g["module"] == "builtins"]
++    assert labelled
++    assert report["issues_count"] > 0
++    assert report["safe_to_load"] is False
++
++
++def test_scan_detects_global_hidden_by_stack_manipulation(client: TestClient) -> None:
++    # The real STACK_GLOBAL operand is ("os", "system"); the two allowlisted
++    # strings pushed afterwards are consumed by TUPLE2 + POP beforehand.
++    data = (
++        b"\x80\x04"
++        b"\x8c\x02os"  # SHORT_BINUNICODE "os"
++        b"\x8c\x06system"  # SHORT_BINUNICODE "system"
++        b"\x8c\x0bcollections"  # SHORT_BINUNICODE "collections"
++        b"\x8c\x0bOrderedDict"  # SHORT_BINUNICODE "OrderedDict"
++        b"\x86"  # TUPLE2 consumes ("collections", "OrderedDict")
++        b"0"  # POP discards the tuple
++        b"\x93"  # STACK_GLOBAL -> os.system
++        b"."  # STOP
++    )
++
++    r = client.post(
++        "/api/scans",
++        files={"file": ("hidden.pkl", data, "application/octet-stream")},
++    )
++
++    assert r.status_code == status.HTTP_200_OK
++    report = r.json()
++    labelled = [g for g in report["globals"] if g["module"] == "os"]
++    assert labelled
++    assert labelled[0]["safety"] == "dangerous"
++    assert report["issues_count"] > 0
++    assert report["safe_to_load"] is False
+ 
+ 
+ def test_scan_bytes_returns_scan_result() -> None:

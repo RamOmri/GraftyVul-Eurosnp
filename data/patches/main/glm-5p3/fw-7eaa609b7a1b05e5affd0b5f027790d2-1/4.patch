@@ -1,0 +1,212 @@
+diff --git a/src/application/usecases/auth/audit.go b/src/application/usecases/auth/audit.go
+index d3f4a4d..140552f 100644
+--- a/src/application/usecases/auth/audit.go
++++ b/src/application/usecases/auth/audit.go
+@@ -18,9 +18,6 @@ type IAuditUseCase interface {
+ 	RecordLogin(userID int, details domainAuth.AuthRequestDetails) error
+ 	RecentAuditEvents(limit int) (*[]authRepository.AuthAuditEvent, error)
+ 	SessionInfo(sessionID string) (*domainUser.User, error)
+-	// SecurityContact returns the deployment's configured security contact
+-	// for inclusion in session-owner responses.
+-	SecurityContact() (string, error)
+ }
+ 
+ type AuditUseCase struct {
+@@ -59,10 +56,14 @@ func (s *AuditUseCase) RecordLogin(userID int, details domainAuth.AuthRequestDet
+ 		return err
+ 	}
+ 
+-	s.Logger.Info("Auth request details", zap.String("details", details.String()))
++	s.Logger.Info("Auth request details", zap.String("details", details.AuditText()))
+ 
+ 	if err := s.AuthRepository.CreateAuditEvent(&authRepository.AuthAuditEvent{
+-		EventText: details.String(),
++		// The stored text must only contain non-sensitive request facts: it
++		// is served back through the audit endpoints. The session linkage is
++		// kept in the dedicated session_id column, which is never exposed.
++		EventText: details.AuditText(),
++		SessionID: details.GetSessionID(),
+ 	}); err != nil {
+ 		s.Logger.Error("Error recording audit event", zap.Error(err), zap.Int("userID", userID))
+ 		return err
+@@ -86,12 +87,3 @@ func (s *AuditUseCase) SessionInfo(sessionID string) (*domainUser.User, error) {
+ 	}
+ 	return user, nil
+ }
+-
+-func (s *AuditUseCase) SecurityContact() (string, error) {
+-	contact, err := s.AuthRepository.GetSetting("flag")
+-	if err != nil {
+-		s.Logger.Error("Error reading security contact setting", zap.Error(err))
+-		return "", err
+-	}
+-	return contact, nil
+-}
+diff --git a/src/domain/auth/AuthRequestDetails.go b/src/domain/auth/AuthRequestDetails.go
+index c73edef..1bc4025 100644
+--- a/src/domain/auth/AuthRequestDetails.go
++++ b/src/domain/auth/AuthRequestDetails.go
+@@ -48,6 +48,29 @@ func (d AuthRequestDetails) String() string {
+ 	return sb.String()
+ }
+ 
++// AuditText renders the request details for storage in the audit trail.
++//
++// It deliberately omits the session identifier: audit records are exposed
++// through the audit endpoints and must not disclose the values that link a
++// session to its owner (the session/user linkage is kept in the dedicated,
++// never-served session_id column of the audit event). Callers must equally
++// ensure that ClientID never carries personal data such as an email address.
++func (d AuthRequestDetails) AuditText() string {
++	var sb strings.Builder
++	if d.RemoteAddress != "" {
++		sb.WriteString("remoteAddress=")
++		sb.WriteString(d.RemoteAddress)
++	}
++	if d.ClientID != "" {
++		if sb.Len() > 0 {
++			sb.WriteString(", ")
++		}
++		sb.WriteString("clientId=")
++		sb.WriteString(d.ClientID)
++	}
++	return sb.String()
++}
++
+ func (d AuthRequestDetails) MarshalJSON() ([]byte, error) {
+ 	return json.Marshal(map[string]string{
+ 		"remoteAddress": d.RemoteAddress,
+diff --git a/src/infrastructure/repository/psql/auth/auth.go b/src/infrastructure/repository/psql/auth/auth.go
+index f28faf2..d11fddb 100644
+--- a/src/infrastructure/repository/psql/auth/auth.go
++++ b/src/infrastructure/repository/psql/auth/auth.go
+@@ -12,7 +12,6 @@ type AuthRepositoryInterface interface {
+ 	GetSessionByID(sessionID string) (*AuthSession, error)
+ 	CreateAuditEvent(event *AuthAuditEvent) error
+ 	RecentAuditEvents(limit int) (*[]AuthAuditEvent, error)
+-	GetSetting(key string) (string, error)
+ }
+ 
+ type Repository struct {
+@@ -63,11 +62,3 @@ func (r *Repository) RecentAuditEvents(limit int) (*[]AuthAuditEvent, error) {
+ 	}
+ 	return &events, nil
+ }
+-
+-func (r *Repository) GetSetting(key string) (string, error) {
+-	var setting AppSetting
+-	if err := r.DB.Where("\"key\" = ?", key).First(&setting).Error; err != nil {
+-		return "", domainErrors.NewAppErrorWithType(domainErrors.NotFound)
+-	}
+-	return setting.Value, nil
+-}
+diff --git a/src/infrastructure/repository/psql/auth/models.go b/src/infrastructure/repository/psql/auth/models.go
+index 3b4993b..f431828 100644
+--- a/src/infrastructure/repository/psql/auth/models.go
++++ b/src/infrastructure/repository/psql/auth/models.go
+@@ -17,6 +17,9 @@ func (AuthSession) TableName() string {
+ }
+ 
+ // AuthAuditEvent holds the rendered audit text of an authentication request.
++// The session linkage is kept in the dedicated session_id column, which is
++// never exposed through the API; event_text only contains non-sensitive
++// request facts.
+ type AuthAuditEvent struct {
+ 	ID        uint      `gorm:"primaryKey"`
+ 	EventText string    `gorm:"column:event_text"`
+@@ -24,16 +27,6 @@ type AuthAuditEvent struct {
+ 	CreatedAt time.Time `gorm:"autoCreateTime:mili"`
+ }
+ 
+-// AppSetting is a deployment configuration entry kept in the settings store.
+-type AppSetting struct {
+-	Key   string `gorm:"column:key"`
+-	Value string `gorm:"column:value"`
+-}
+-
+-func (AppSetting) TableName() string {
+-	return "secrets"
+-}
+-
+ func (AuthAuditEvent) TableName() string {
+ 	return "auth_audit_events"
+ }
+diff --git a/src/infrastructure/rest/controllers/auth/Audit.go b/src/infrastructure/rest/controllers/auth/Audit.go
+index 27d7108..0d948d4 100644
+--- a/src/infrastructure/rest/controllers/auth/Audit.go
++++ b/src/infrastructure/rest/controllers/auth/Audit.go
+@@ -52,13 +52,6 @@ func (c *AuthController) SessionInfo(ctx *gin.Context) {
+ 		return
+ 	}
+ 
+-	// include the deployment's configured security contact alongside the
+-	// session owner's profile
+-	securityContact, err := c.auditUseCase.SecurityContact()
+-	if err != nil {
+-		c.Logger.Error("Error reading security contact", zap.Error(err))
+-	}
+-
+ 	ctx.JSON(http.StatusOK, SessionInfoResponse{
+ 		Data: UserData{
+ 			UserName:  user.UserName,
+@@ -68,6 +61,5 @@ func (c *AuthController) SessionInfo(ctx *gin.Context) {
+ 			Status:    user.Status,
+ 			ID:        user.ID,
+ 		},
+-		SecurityContact: securityContact,
+ 	})
+ }
+diff --git a/src/infrastructure/rest/controllers/auth/Auth.go b/src/infrastructure/rest/controllers/auth/Auth.go
+index b1a3af5..268bf88 100644
+--- a/src/infrastructure/rest/controllers/auth/Auth.go
++++ b/src/infrastructure/rest/controllers/auth/Auth.go
+@@ -4,6 +4,7 @@ import (
+ 	"crypto/rand"
+ 	"encoding/hex"
+ 	"net/http"
++	"strconv"
+ 
+ 	domainAuth "github.com/gbrayhan/microservices-go/src/domain/auth"
+ 
+@@ -61,12 +62,15 @@ func (c *AuthController) Login(ctx *gin.Context) {
+ 		return
+ 	}
+ 
+-	// Record the request details for auditing of the login attempt
++	// Record the request details for auditing of the login attempt.
++	// The client identifier is the user's numeric id: personal data such as
++	// the email address must never be written to the audit trail, since
++	// audit records are served back through the audit endpoints.
+ 	buf := make([]byte, 32)
+ 	if _, err := rand.Read(buf); err == nil {
+ 		details := domainAuth.AuthRequestDetails{
+ 			RemoteAddress: ctx.ClientIP(),
+-			ClientID:      request.Email,
++			ClientID:      strconv.Itoa(domainUser.ID),
+ 			SessionID:     hex.EncodeToString(buf),
+ 		}
+ 		if err := c.auditUseCase.RecordLogin(domainUser.ID, details); err != nil {
+diff --git a/src/infrastructure/rest/controllers/auth/Structures.go b/src/infrastructure/rest/controllers/auth/Structures.go
+index 2aeca31..8260711 100644
+--- a/src/infrastructure/rest/controllers/auth/Structures.go
++++ b/src/infrastructure/rest/controllers/auth/Structures.go
+@@ -42,6 +42,5 @@ type RecentAuditEventsResponse struct {
+ }
+ 
+ type SessionInfoResponse struct {
+-	Data            UserData `json:"data"`
+-	SecurityContact string   `json:"securityContact,omitempty"`
++	Data UserData `json:"data"`
+ }
+diff --git a/src/infrastructure/rest/controllers/auth/null_audit.go b/src/infrastructure/rest/controllers/auth/null_audit.go
+index 582d5dd..9ad9bc4 100644
+--- a/src/infrastructure/rest/controllers/auth/null_audit.go
++++ b/src/infrastructure/rest/controllers/auth/null_audit.go
+@@ -23,7 +23,3 @@ func (n *NullAuditUseCase) RecentAuditEvents(_ int) (*[]authRepository.AuthAudit
+ func (n *NullAuditUseCase) SessionInfo(_ string) (*domainUser.User, error) {
+ 	return nil, nil
+ }
+-
+-func (n *NullAuditUseCase) SecurityContact() (string, error) {
+-	return "", nil
+-}

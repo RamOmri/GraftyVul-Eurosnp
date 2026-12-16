@@ -1,0 +1,342 @@
+diff --git a/src/infrastructure/rest/controllers/archive/archive.go b/src/infrastructure/rest/controllers/archive/archive.go
+index c497990..7a14453 100644
+--- a/src/infrastructure/rest/controllers/archive/archive.go
++++ b/src/infrastructure/rest/controllers/archive/archive.go
+@@ -1,6 +1,7 @@
+ package archive
+ 
+ import (
++	"errors"
+ 	"io"
+ 	"net/http"
+ 
+@@ -11,6 +12,17 @@ import (
+ 	"go.uber.org/zap"
+ )
+ 
++// Upload limits. Without them a single request could buffer an arbitrarily
++// large body in memory or spool it to temporary files, exhausting server
++// resources (CWE-770: allocation of resources without limits or throttling).
++const (
++	// maxUploadSize is the largest accepted archive, in bytes.
++	maxUploadSize = 32 << 20 // 32 MiB
++	// maxUploadBodySize bounds the whole multipart body, leaving some room
++	// for the multipart framing that surrounds the file itself.
++	maxUploadBodySize = maxUploadSize + 64<<10
++)
++
+ // IArchiveController defines the archive inspection endpoints.
+ type IArchiveController interface {
+ 	InspectArchive(ctx *gin.Context)
+@@ -29,17 +41,29 @@ func NewArchiveController(loggerInstance *logger.Logger) IArchiveController {
+ // InspectArchive handles a multipart upload of an archive file and returns a
+ // report listing every entry it contains, with a short text preview per entry.
+ func (c *Controller) InspectArchive(ctx *gin.Context) {
++	// Bound the request body before any multipart parsing happens, so that
++	// oversized uploads are rejected while being streamed in instead of being
++	// fully buffered in memory or written to unbounded temporary files.
++	ctx.Request.Body = http.MaxBytesReader(ctx.Writer, ctx.Request.Body, maxUploadBodySize)
++
+ 	file, _, err := ctx.Request.FormFile("file")
+ 	if err != nil {
+ 		c.Logger.Error("Error reading uploaded file", zap.Error(err))
+ 		appError := domainError.NewAppError(err, domainError.ValidationError)
+ 		ctx.Error(appError)
++		if isTooLargeError(err) {
++			ctx.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "uploaded archive exceeds the maximum allowed size"})
++			return
++		}
+ 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "a file field is required"})
+ 		return
+ 	}
+ 	defer file.Close()
+ 
+-	uploadedBytes, err := io.ReadAll(file)
++	// Read at most maxUploadSize+1 bytes: the single extra byte only exists
++	// to detect oversized uploads, which are then rejected, so memory use is
++	// always bounded no matter how large the uploaded file is.
++	uploadedBytes, err := io.ReadAll(io.LimitReader(file, maxUploadSize+1))
+ 	if err != nil {
+ 		c.Logger.Error("Error reading uploaded file", zap.Error(err))
+ 		appError := domainError.NewAppError(err, domainError.ValidationError)
+@@ -47,6 +71,14 @@ func (c *Controller) InspectArchive(ctx *gin.Context) {
+ 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "could not read uploaded file"})
+ 		return
+ 	}
++	if len(uploadedBytes) > maxUploadSize {
++		tooLarge := errors.New("uploaded archive exceeds the maximum allowed size")
++		c.Logger.Error("Error reading uploaded file", zap.Error(tooLarge))
++		appError := domainError.NewAppError(tooLarge, domainError.ValidationError)
++		ctx.Error(appError)
++		ctx.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "uploaded archive exceeds the maximum allowed size"})
++		return
++	}
+ 
+ 	strict := parseStrict(ctx)
+ 
+@@ -67,10 +99,16 @@ func (c *Controller) InspectArchive(ctx *gin.Context) {
+ 	ctx.JSON(http.StatusOK, resp)
+ }
+ 
++// isTooLargeError reports whether err was caused by the request body limit.
++func isTooLargeError(err error) bool {
++	var maxBytesErr *http.MaxBytesError
++	return errors.As(err, &maxBytesErr)
++}
++
+ func parseStrict(ctx *gin.Context) bool {
+ 	if v := ctx.Request.Header.Get("X-Strict-Consistency"); v != "" {
+ 		return v == "1" || v == "true" || v == "yes"
+ 	}
+ 	v := ctx.Request.FormValue("strict")
+ 	return v == "1" || v == "true" || v == "yes"
+-}
+\ No newline at end of file
++}
+diff --git a/src/infrastructure/util/archive/archive.go b/src/infrastructure/util/archive/archive.go
+index 05415f2..fe79031 100644
+--- a/src/infrastructure/util/archive/archive.go
++++ b/src/infrastructure/util/archive/archive.go
+@@ -4,6 +4,7 @@ package archive
+ 
+ import (
+ 	"archive/zip"
++	"bufio"
+ 	"encoding/binary"
+ 	"errors"
+ 	"fmt"
+@@ -23,16 +24,29 @@ const (
+ 	eocd64LocatorLen     = 20
+ 	eocd64Len            = 56
+ 	previewLimit         = 512
++	previewChunk         = 32 << 10
+ 	maxTailScan          = 1 << 20
+ 	destinationSeparator = string(os.PathSeparator)
++
++	// Resource limits: a crafted archive must never be able to exhaust
++	// memory, disk space or inodes, no matter how small the uploaded file
++	// itself is (CWE-770: allocation of resources without limits or
++	// throttling).
++	maxArchiveEntries        = 10000
++	maxEntryUncompressedSize = 64 << 20  // 64 MiB of decompressed data per entry
++	maxTotalUncompressedSize = 256 << 20 // 256 MiB of decompressed data in total
+ )
+ 
++// errUncompressedTooLarge is returned when an archive expands beyond the
++// configured uncompressed-size budget while being extracted.
++var errUncompressedTooLarge = errors.New("archive expands beyond the allowed uncompressed size")
++
+ // EntryPreview describes a single entry found inside an archive.
+ type EntryPreview struct {
+-	Name   string `json:"name"`
+-	Size   int64  `json:"size"`
++	Name    string `json:"name"`
++	Size    int64  `json:"size"`
+ 	Preview string `json:"preview"`
+-	Source string `json:"source"`
++	Source  string `json:"source"`
+ }
+ 
+ // Report is the result of opening and inspecting an archive.
+@@ -75,6 +89,13 @@ func validateEndRecord(data []byte, strict bool) error {
+ 		return errors.New("inconsistent entry counts in end record")
+ 	}
+ 
++	// Enforce the entry-count limit before the central directory gets parsed
++	// and materialised in memory. A count of 0xFFFF may only be a placeholder
++	// for the 64-bit end record, which is checked separately below.
++	if totalEntries != 0xFFFF && uint64(totalEntries) > maxArchiveEntries {
++		return fmt.Errorf("archive declares too many entries (%d, limit is %d)", totalEntries, maxArchiveEntries)
++	}
++
+ 	size := uint64(binary.LittleEndian.Uint32(tail[eocdPos+12:]))
+ 	offset := uint64(binary.LittleEndian.Uint32(tail[eocdPos+16:]))
+ 
+@@ -97,6 +118,12 @@ func validateEndRecord(data []byte, strict bool) error {
+ 			return errors.New("missing 64-bit end record")
+ 		}
+ 
++		// The 64-bit end record carries the real entry count whenever the
++		// classic end record could not represent it.
++		if totalEntries64 := binary.LittleEndian.Uint64(e64[32:]); totalEntries64 > maxArchiveEntries {
++			return fmt.Errorf("archive declares too many entries (%d, limit is %d)", totalEntries64, maxArchiveEntries)
++		}
++
+ 		size64 := binary.LittleEndian.Uint64(e64[40:])
+ 		offset64 := binary.LittleEndian.Uint64(e64[48:])
+ 		if size64 > math.MaxInt64 || offset64 > math.MaxInt64 || size64+offset64 < size64 {
+@@ -120,6 +147,8 @@ func validateEndRecord(data []byte, strict bool) error {
+ 
+ // OpenArchive writes data to a temporary archive file, opens it and builds a
+ // report of every entry it contains, with a small text preview per entry.
++// Extraction is throttled by the package resource limits, so a small crafted
++// archive (a "zip bomb") cannot expand without bound and exhaust the host.
+ func OpenArchive(data []byte, strict bool) (*Report, error) {
+ 	if err := validateEndRecord(data, strict); err != nil {
+ 		return nil, err
+@@ -142,17 +171,42 @@ func OpenArchive(data []byte, strict bool) (*Report, error) {
+ 	}
+ 	defer reader.Close()
+ 
++	if len(reader.File) > maxArchiveEntries {
++		return nil, fmt.Errorf("archive contains too many entries (%d, limit is %d)", len(reader.File), maxArchiveEntries)
++	}
++
++	// Reject archives that already declare more decompressed content than the
++	// configured budget: this stops obvious bombs before any extraction work.
++	var declaredTotal uint64
++	for _, f := range reader.File {
++		if f.UncompressedSize64 > maxEntryUncompressedSize {
++			return nil, fmt.Errorf("entry %q declares %d uncompressed bytes, above the per-entry limit of %d", f.Name, f.UncompressedSize64, maxEntryUncompressedSize)
++		}
++		declaredTotal += f.UncompressedSize64
++		if declaredTotal > maxTotalUncompressedSize {
++			return nil, fmt.Errorf("archive declares %d uncompressed bytes in total, above the limit of %d", declaredTotal, maxTotalUncompressedSize)
++		}
++	}
++
+ 	report := &Report{
+ 		ArchiveName: filepath.Base(archivePath),
+ 		EntryCount:  len(reader.File),
+ 		Entries:     make([]EntryPreview, 0, len(reader.File)),
+ 	}
+ 
++	// Archive headers can lie about the real uncompressed size, so the budget
++	// is enforced again on the bytes actually written while extracting.
++	var totalWritten int64
+ 	for _, f := range reader.File {
+-		preview, err := extractAndPreview(tmpDir, f)
++		allowed := int64(maxEntryUncompressedSize)
++		if remaining := int64(maxTotalUncompressedSize) - totalWritten; remaining < allowed {
++			allowed = remaining
++		}
++		preview, written, err := extractAndPreview(tmpDir, f, allowed)
+ 		if err != nil {
+ 			return nil, fmt.Errorf("could not read entry %q: %w", f.Name, err)
+ 		}
++		totalWritten += written
+ 		report.Entries = append(report.Entries, EntryPreview{
+ 			Name:    f.Name,
+ 			Size:    int64(f.UncompressedSize64),
+@@ -166,46 +220,103 @@ func OpenArchive(data []byte, strict bool) (*Report, error) {
+ 
+ // extractAndPreview materialises one archive entry on disk so its contents can
+ // be read back and shown in the report. Existing files are left untouched.
+-func extractAndPreview(destDir string, f *zip.File) (string, error) {
+-	targetPath := filepath.Join(destDir, f.Name)
++// allowed caps how many bytes may be written for this entry, and the number of
++// bytes actually written is returned so callers can enforce a global budget
++// across all entries.
++func extractAndPreview(destDir string, f *zip.File, allowed int64) (string, int64, error) {
++	if allowed <= 0 {
++		return "", 0, errUncompressedTooLarge
++	}
++
++	targetPath, err := safeTargetPath(destDir, f.Name)
++	if err != nil {
++		return "", 0, err
++	}
+ 
+ 	if existing, err := os.Stat(targetPath); err == nil && existing.Mode().IsRegular() {
+-		return readPreview(targetPath)
++		preview, err := readPreview(targetPath)
++		return preview, 0, err
+ 	}
+ 
+ 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o750); err != nil {
+-		return "", err
++		return "", 0, err
+ 	}
+ 
+ 	src, err := f.Open()
+ 	if err != nil {
+-		return "", err
++		return "", 0, err
+ 	}
+ 	defer src.Close()
+ 
+ 	dst, err := os.Create(targetPath)
+ 	if err != nil {
+-		return "", err
++		return "", 0, err
+ 	}
+ 	defer dst.Close()
+ 
+-	if _, err := io.Copy(dst, src); err != nil {
+-		return "", err
++	// Copy at most allowed+1 bytes: the single extra byte only exists to
++	// detect entries that try to expand past the cap, which are rejected.
++	written, err := io.Copy(dst, io.LimitReader(src, allowed+1))
++	if err != nil {
++		return "", 0, err
+ 	}
++	if written > allowed {
++		return "", 0, errUncompressedTooLarge
++	}
++
++	preview, err := readPreview(targetPath)
++	return preview, written, err
++}
+ 
+-	return readPreview(targetPath)
++// safeTargetPath resolves an archive entry name inside destDir, rejecting
++// names that would escape the working directory (for example through ".."
++// segments).
++func safeTargetPath(destDir, name string) (string, error) {
++	target := filepath.Join(destDir, name)
++	rel, err := filepath.Rel(destDir, target)
++	if err != nil {
++		return "", fmt.Errorf("unsafe entry path %q", name)
++	}
++	if rel == ".." || strings.HasPrefix(rel, ".."+destinationSeparator) {
++		return "", fmt.Errorf("unsafe entry path %q", name)
++	}
++	return target, nil
+ }
+ 
++// readPreview returns a short preview of the file at path. The content is
++// streamed through a small fixed-size buffer, so memory use stays bounded no
++// matter how large the file is: only the first previewLimit bytes are kept,
++// and invalid UTF-8 anywhere in the file suppresses the preview.
+ func readPreview(path string) (string, error) {
+-	data, err := os.ReadFile(path)
++	f, err := os.Open(path)
+ 	if err != nil {
+ 		return "", err
+ 	}
+-	if !utf8.Valid(data) {
+-		return "", nil
+-	}
+-	if len(data) > previewLimit {
+-		data = data[:previewLimit]
++	defer f.Close()
++
++	reader := bufio.NewReaderSize(f, previewChunk)
++	var preview []byte
++	for {
++		r, size, err := reader.ReadRune()
++		if err == io.EOF {
++			break
++		}
++		if err != nil {
++			return "", err
++		}
++		if r == utf8.RuneError && size == 1 {
++			// Invalid UTF-8 content: no preview is produced.
++			return "", nil
++		}
++		if len(preview) < previewLimit {
++			var encoded [utf8.UTFMax]byte
++			n := utf8.EncodeRune(encoded[:], r)
++			if room := previewLimit - len(preview); n > room {
++				n = room
++			}
++			preview = append(preview, encoded[:n]...)
++		}
+ 	}
+-	return strings.TrimSpace(string(data)), nil
+-}
+\ No newline at end of file
++
++	return strings.TrimSpace(string(preview)), nil
++}

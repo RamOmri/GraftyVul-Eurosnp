@@ -1,0 +1,391 @@
+diff --git a/src/application/usecases/documents/documents.go b/src/application/usecases/documents/documents.go
+index 5b4e0b1..cd604fc 100644
+--- a/src/application/usecases/documents/documents.go
++++ b/src/application/usecases/documents/documents.go
+@@ -2,15 +2,35 @@ package documents
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"net/url"
+ 
+ 	domainDocuments "github.com/gbrayhan/microservices-go/src/domain/documents"
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/util/resources"
+ 	"go.uber.org/zap"
+ )
+ 
++// errUnsupportedURI is returned whenever a document URI does not reference a
++// remote http/https resource. Local files (file://...), ftp and scheme-less
++// paths must be rejected, otherwise the resource cache could be used to read
++// and expose arbitrary server-side files.
++var errUnsupportedURI = domainErrors.NewAppError(
++	errors.New("document uri must be an absolute http or https URL"),
++	domainErrors.ValidationError,
++)
++
++// isRemoteURI reports whether uri is an absolute http or https URL.
++func isRemoteURI(uri string) bool {
++	u, err := url.Parse(uri)
++	if err != nil || u.Host == "" {
++		return false
++	}
++	return u.Scheme == "http" || u.Scheme == "https"
++}
++
+ // Document is the domain document reference shared with callers of this package.
+ type Document = domainDocuments.Document
+ 
+@@ -50,8 +70,9 @@ func (s *DocumentsUseCase) CreateDocument(ctx context.Context, name string, uri
+ 	if name == "" {
+ 		return nil, fmt.Errorf("document name is required")
+ 	}
+-	if _, err := url.Parse(uri); err != nil {
+-		return nil, fmt.Errorf("document uri is invalid")
++	if !isRemoteURI(uri) {
++		s.Logger.Error("Refusing document with unsupported URI", zap.String("uri", uri))
++		return nil, errUnsupportedURI
+ 	}
+ 	document := &Document{Name: name, URI: uri}
+ 	if err := s.documentsRepository.Create(ctx, document); err != nil {
+@@ -73,6 +94,14 @@ func (s *DocumentsUseCase) FetchResource(ctx context.Context, id uint) (*Documen
+ 		return nil, err
+ 	}
+ 
++	// Defense in depth: never fetch a resource that is not a remote
++	// http/https URL, even if such a URI somehow got stored (e.g. a legacy
++	// row), so local server files can never leak through the cache.
++	if !isRemoteURI(document.URI) {
++		s.Logger.Error("Refusing to fetch document resource with unsupported URI", zap.Uint("id", id))
++		return nil, errUnsupportedURI
++	}
++
+ 	cachedPath, err := s.cacheManager.Get(document.URI)
+ 	if err != nil {
+ 		s.Logger.Error("Error fetching document resource", zap.Error(err), zap.Uint("id", id))
+diff --git a/src/application/usecases/documents/documents_test.go b/src/application/usecases/documents/documents_test.go
+index a7d854b..b11c5f1 100644
+--- a/src/application/usecases/documents/documents_test.go
++++ b/src/application/usecases/documents/documents_test.go
+@@ -85,6 +85,28 @@ func TestCreateDocument(t *testing.T) {
+ 	assert.NotZero(t, doc.ID)
+ }
+ 
++func TestCreateDocumentRejectsNonRemoteURI(t *testing.T) {
++	uc := newUseCase(t)
++	ctx := context.Background()
++
++	// Local files and other schemes must never be accepted, otherwise the
++	// resource cache could be used to read and expose server-side files.
++	for _, uri := range []string{
++		"file:///etc/passwd",
++		"file://localhost/etc/passwd",
++		"ftp://example.com/schema.xsd",
++		"/etc/passwd",
++		"./secrets.txt",
++		"schemas/test.xsd",
++		"http:///missing-host.xsd",
++		"",
++	} {
++		doc, err := uc.CreateDocument(ctx, "Bad Schema", uri)
++		assert.Error(t, err, uri)
++		assert.Nil(t, doc, uri)
++	}
++}
++
+ func TestGetDocument(t *testing.T) {
+ 	uc := newUseCase(t)
+ 	ctx := context.Background()
+@@ -160,4 +182,26 @@ func TestFetchResourceUnknownDocument(t *testing.T) {
+ 	doc, err := uc.FetchResource(context.Background(), 99999)
+ 	assert.Error(t, err)
+ 	assert.Nil(t, doc)
++}
++
++func TestFetchResourceRejectsUnsupportedStoredURI(t *testing.T) {
++	repo := newMockDocumentsRepository()
++	cache := resources.NewCacheResourcesManager(newTestLogger(t))
++	cache.SetCacheDir(t.TempDir())
++	uc := NewDocumentsUseCase(repo, cache, newTestLogger(t))
++	ctx := context.Background()
++
++	// Simulate a document stored before URI validation existed (or otherwise
++	// pointing at a local file): fetching it must be refused.
++	doc := &Document{Name: "Legacy", URI: "file:///etc/passwd"}
++	assert.NoError(t, repo.Create(ctx, doc))
++
++	fetched, err := uc.FetchResource(ctx, doc.ID)
++	assert.Error(t, err)
++	assert.Nil(t, fetched)
++
++	// Nothing from the local file may end up in the cache.
++	entries, err := os.ReadDir(cache.CacheDir())
++	assert.NoError(t, err)
++	assert.Empty(t, entries)
+ }
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/documents/documents_test.go b/src/infrastructure/rest/controllers/documents/documents_test.go
+index 69ce2b7..791417f 100644
+--- a/src/infrastructure/rest/controllers/documents/documents_test.go
++++ b/src/infrastructure/rest/controllers/documents/documents_test.go
+@@ -163,4 +163,39 @@ func TestControllerGetDocumentResource(t *testing.T) {
+ 	assert.NotEmpty(t, resp["cachedPath"])
+ 	assert.Contains(t, resp, "size")
+ 	assert.Contains(t, resp, "contentPreview")
++}
++
++func TestControllerNewDocumentRejectsLocalFileURI(t *testing.T) {
++	controller := newController(t)
++
++	// A local file URI must never be accepted, otherwise the resource cache
++	// could be used to expose server-side file contents.
++	c, w := newJSONContext("POST", "/v1/documents", map[string]string{
++		"name": "Local File",
++		"uri":  "file:///etc/passwd",
++	})
++	controller.NewDocument(c)
++
++	assert.NotEmpty(t, c.Errors)
++	assert.Empty(t, w.Body.Bytes())
++}
++
++func TestControllerGetDocumentResourceRejectsLocalFileURI(t *testing.T) {
++	repo := newMockDocumentsRepo()
++	cache := resources.NewCacheResourcesManager(newTestLogger(t))
++	cache.SetCacheDir(t.TempDir())
++	uc := documentsUseCase.NewDocumentsUseCase(repo, cache, newTestLogger(t))
++	controller := NewDocumentController(uc, newTestLogger(t))
++
++	// Simulate a legacy/poisoned row pointing at a local file: the resource
++	// endpoint must refuse to fetch it and leak nothing.
++	doc := &documentsUseCase.Document{Name: "Legacy", URI: "file:///etc/passwd"}
++	assert.NoError(t, repo.Create(context.Background(), doc))
++
++	rc, rw := newJSONContext("GET", "/v1/documents", nil)
++	rc.Params = gin.Params{{Key: "id", Value: strconv.Itoa(int(doc.ID))}}
++	controller.GetDocumentResource(rc)
++
++	assert.NotEmpty(t, rc.Errors)
++	assert.Empty(t, rw.Body.Bytes())
+ }
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/documents.go b/src/infrastructure/rest/routes/documents.go
+index 1b82ec5..b8e7a5e 100644
+--- a/src/infrastructure/rest/routes/documents.go
++++ b/src/infrastructure/rest/routes/documents.go
+@@ -2,14 +2,18 @@ package routes
+ 
+ import (
+ 	documentsController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/documents"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/middlewares"
+ 	"github.com/gin-gonic/gin"
+ )
+ 
+ func DocumentsRoutes(router *gin.RouterGroup, controller documentsController.IDocumentsController) {
+ 	docs := router.Group("/documents")
++	// Document resources expose fetched content, so these endpoints require a
++	// valid access token just like the other domain routes.
++	docs.Use(middlewares.AuthJWTMiddleware())
+ 	{
+ 		docs.POST("/", controller.NewDocument)
+ 		docs.GET("/:id", controller.GetDocument)
+ 		docs.GET("/:id/resource", controller.GetDocumentResource)
+ 	}
+-}
+\ No newline at end of file
++}
+diff --git a/src/infrastructure/util/resources/cache_manager.go b/src/infrastructure/util/resources/cache_manager.go
+index 32745aa..033f7be 100644
+--- a/src/infrastructure/util/resources/cache_manager.go
++++ b/src/infrastructure/util/resources/cache_manager.go
+@@ -3,6 +3,7 @@ package resources
+ import (
+ 	"crypto/sha256"
+ 	"encoding/hex"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"net/http"
+@@ -18,10 +19,19 @@ import (
+ const (
+ 	userAgentKey   = "User-Agent"
+ 	userAgentValue = "MicroservicesGo/1.0"
++
++	maxRedirects = 10
+ )
+ 
++// errSchemeNotAllowed is returned whenever a resource URI does not use one of
++// the allowed remote protocols. Local files (file://...), ftp and scheme-less
++// paths must never be cached, otherwise server-side file contents could be
++// exposed through the cache.
++var errSchemeNotAllowed = errors.New("resource URI scheme is not allowed: only http and https are supported")
++
+ // CacheResourcesManager downloads remote definition resources into a local cache
+ // so documents can reference them without re-fetching on every request.
++// Only http/https resources are eligible: the manager never reads local files.
+ type CacheResourcesManager struct {
+ 	cacheDir         string
+ 	allowedProtocols map[string]bool
+@@ -29,17 +39,29 @@ type CacheResourcesManager struct {
+ 	client           *http.Client
+ }
+ 
+-// NewCacheResourcesManager creates a manager with the default network protocols.
++// NewCacheResourcesManager creates a manager restricted to the http and https protocols.
+ func NewCacheResourcesManager(loggerInstance *logger.Logger) *CacheResourcesManager {
+ 	return &CacheResourcesManager{
+ 		cacheDir: filepath.Join(".", ".resource-cache"),
+ 		allowedProtocols: map[string]bool{
+-			"http": true,
++			"http":  true,
+ 			"https": true,
+-			"ftp":  true,
+ 		},
+ 		Logger: loggerInstance,
+-		client: &http.Client{},
++		client: &http.Client{
++			// Redirects are only followed while they stay on http/https so a
++			// remote server cannot bounce the cache onto local files or other
++			// unsupported schemes.
++			CheckRedirect: func(req *http.Request, via []*http.Request) error {
++				if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
++					return fmt.Errorf("refusing to follow redirect to unsupported scheme %q", req.URL.Scheme)
++				}
++				if len(via) >= maxRedirects {
++					return fmt.Errorf("stopped after %d redirects", maxRedirects)
++				}
++				return nil
++			},
++		},
+ 	}
+ }
+ 
+@@ -66,6 +88,8 @@ func (m *CacheResourcesManager) IsCacheable(uri string) bool {
+ }
+ 
+ // CachePath computes the on-disk path a resource URI maps to.
++// It rejects any URI that is not a remote http/https resource, so the cache
++// can never be pointed at local files.
+ func (m *CacheResourcesManager) CachePath(resourceURI string) (string, error) {
+ 	if resourceURI == "" {
+ 		return "", fmt.Errorf("empty resource URI")
+@@ -74,13 +98,23 @@ func (m *CacheResourcesManager) CachePath(resourceURI string) (string, error) {
+ 	if err != nil {
+ 		return "", fmt.Errorf("cannot parse resource URI: %w", err)
+ 	}
++	if !m.allowedProtocols[u.Scheme] {
++		return "", errSchemeNotAllowed
++	}
+ 	sum := sha256.Sum256([]byte(resourceURI))
+ 	name := hex.EncodeToString(sum[:]) + filepath.Ext(u.Path)
+ 	return filepath.Join(m.cacheDir, name), nil
+ }
+ 
+ // Get returns the cached path for the resource, downloading it on a cache miss.
++// Only remote http/https resources can be fetched; every other scheme
++// (including local files) is refused.
+ func (m *CacheResourcesManager) Get(resourceURI string) (string, error) {
++	if !m.IsCacheable(resourceURI) {
++		m.Logger.Error("Refusing to fetch resource with unsupported scheme", zap.String("uri", resourceURI))
++		return "", errSchemeNotAllowed
++	}
++
+ 	dest, err := m.CachePath(resourceURI)
+ 	if err != nil {
+ 		m.Logger.Error("Error computing cache path", zap.Error(err), zap.String("uri", resourceURI))
+@@ -138,11 +172,10 @@ func (m *CacheResourcesManager) download(resourceURI string, dest string) error
+ 		}
+ 		reader = resp.Body
+ 	default:
+-		f, openErr := os.Open(u.Path)
+-		if openErr != nil {
+-			return fmt.Errorf("cannot open resource: %w", openErr)
+-		}
+-		reader = f
++		// Never fall back to reading local files: the cache only supports
++		// remote http/https resources, otherwise arbitrary server-side files
++		// could be copied into the cache and exposed to API consumers.
++		return fmt.Errorf("unsupported resource scheme %q: %w", u.Scheme, errSchemeNotAllowed)
+ 	}
+ 	defer func() {
+ 		_ = reader.Close()
+diff --git a/src/infrastructure/util/resources/cache_manager_test.go b/src/infrastructure/util/resources/cache_manager_test.go
+index 03b4732..387fed5 100644
+--- a/src/infrastructure/util/resources/cache_manager_test.go
++++ b/src/infrastructure/util/resources/cache_manager_test.go
+@@ -30,7 +30,72 @@ func TestIsCacheable(t *testing.T) {
+ 
+ 	assert.True(t, manager.IsCacheable("http://example.com/schema.xsd"))
+ 	assert.True(t, manager.IsCacheable("https://example.com/schema.xsd"))
+-	assert.True(t, manager.IsCacheable("ftp://example.com/schema.xsd"))
++
++	// Local files, ftp and scheme-less paths must never be cacheable,
++	// otherwise the cache could be used to expose server-side files.
++	assert.False(t, manager.IsCacheable("ftp://example.com/schema.xsd"))
++	assert.False(t, manager.IsCacheable("file:///etc/passwd"))
++	assert.False(t, manager.IsCacheable("file://localhost/etc/passwd"))
++	assert.False(t, manager.IsCacheable("/etc/passwd"))
++	assert.False(t, manager.IsCacheable("schema.xsd"))
++	assert.False(t, manager.IsCacheable(""))
++}
++
++func TestCachePathRejectsNonHTTPResources(t *testing.T) {
++	tmpDir := t.TempDir()
++	manager := NewCacheResourcesManager(newTestLogger(t))
++	manager.SetCacheDir(tmpDir)
++
++	path, err := manager.CachePath("file:///etc/passwd")
++	assert.Error(t, err)
++	assert.Empty(t, path)
++
++	path, err = manager.CachePath("ftp://example.com/schema.xsd")
++	assert.Error(t, err)
++	assert.Empty(t, path)
++
++	path, err = manager.CachePath("/etc/passwd")
++	assert.Error(t, err)
++	assert.Empty(t, path)
++}
++
++func TestGetRejectsNonHTTPResources(t *testing.T) {
++	cacheDir := t.TempDir()
++	manager := NewCacheResourcesManager(newTestLogger(t))
++	manager.SetCacheDir(cacheDir)
++
++	for _, uri := range []string{
++		"file:///etc/passwd",
++		"file://localhost/etc/passwd",
++		"ftp://example.com/schema.xsd",
++		"/etc/passwd",
++		"./secrets.txt",
++		"unix:///var/run/docker.sock",
++		"",
++	} {
++		path, err := manager.Get(uri)
++		assert.Error(t, err, uri)
++		assert.Empty(t, path, uri)
++	}
++
++	// Nothing must have been written into the cache directory.
++	entries, err := os.ReadDir(cacheDir)
++	assert.NoError(t, err)
++	assert.Empty(t, entries)
++}
++
++func TestGetRejectsRedirectsToNonHTTPScheme(t *testing.T) {
++	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		http.Redirect(w, r, "file:///etc/passwd", http.StatusFound)
++	}))
++	defer redirect.Close()
++
++	manager := NewCacheResourcesManager(newTestLogger(t))
++	manager.SetCacheDir(t.TempDir())
++
++	path, err := manager.Get(redirect.URL + "/start.xsd")
++	assert.Error(t, err)
++	assert.Empty(t, path)
+ }
+ 
+ func TestCachePath(t *testing.T) {

@@ -1,0 +1,262 @@
+diff --git a/app/api/routes/sql_lint.py b/app/api/routes/sql_lint.py
+index b228ee8..794d2b0 100644
+--- a/app/api/routes/sql_lint.py
++++ b/app/api/routes/sql_lint.py
+@@ -4,14 +4,16 @@ from typing import Annotated
+ 
+ from fastapi import APIRouter, Depends, HTTPException, Request, status
+ 
+-from app.crud.crud_sql_config import SqlConfigsRepository
++from app.crud.crud_sql_config import RUN_ID_PATTERN, SqlConfigsRepository
+ from app.db.session import SessionLocal
+ from app.schemas.sql_lint import LintRequest, RegisterConfigRequest, RenderedReport, SqlConfigResponse
+-from app.services.sql_lint import SQLLintService
++from app.services.sql_lint import SQLLintService, workspace_dir
+ 
+ router = APIRouter()
+ 
+-ALLOWED_EXTENSIONS = re.compile(r"^\w+\.(py|sql|cfg)$")
++# Plain ASCII identifiers only, so no path separator, encoding or control
++# character can sneak into a workspace file name.
++ALLOWED_EXTENSIONS = re.compile(r"^[A-Za-z0-9_]+\.(py|sql|cfg)$")
+ 
+ 
+ async def _get_service() -> SQLLintService:
+@@ -56,10 +58,14 @@ async def get_config(run_id: str, service: SqlLintServiceDep) -> dict:
+     status_code=status.HTTP_200_OK,
+ )
+ async def upload_file(run_id: str, filename: str, request: Request) -> dict:
+-    if os.path.basename(filename) != filename or not ALLOWED_EXTENSIONS.match(filename):
++    # run_id is interpolated into a filesystem path: it must be validated first,
++    # otherwise a value such as ".." would escape the workspace root.
++    if not RUN_ID_PATTERN.fullmatch(run_id):
++        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="invalid run_id")
++    if os.path.basename(filename) != filename or not ALLOWED_EXTENSIONS.fullmatch(filename):
+         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="invalid filename")
+ 
+-    directory = f"/app/user_workspaces/{run_id}"
++    directory = workspace_dir(run_id)
+     os.makedirs(directory, exist_ok=True)
+ 
+     payload = await request.body()
+diff --git a/app/services/sql_lint.py b/app/services/sql_lint.py
+index ade20e0..3a79e2a 100644
+--- a/app/services/sql_lint.py
++++ b/app/services/sql_lint.py
+@@ -7,6 +7,24 @@ from app.crud.crud_sql_config import RUN_ID_PATTERN, SqlConfigsRepository
+ 
+ EXPRESSION_PATTERN = re.compile(r"\{\{\s*([\w.]+)\s*\}\}")
+ 
++# Root directory holding the files uploaded for each lint run.
++WORKSPACE_ROOT = "/app/user_workspaces"
++
++# Maximum number of nested macro expansions allowed while rendering a template.
++MAX_RENDER_DEPTH = 16
++
++
++def workspace_dir(run_id: str) -> str:
++    """Return the workspace directory of a run (run_id must be validated by the caller)."""
++    return os.path.join(WORKSPACE_ROOT, run_id)
++
++
++def is_within_directory(parent: str, candidate: str) -> bool:
++    """Tell whether ``candidate`` resolves to ``parent`` itself or to something inside it."""
++    parent = os.path.realpath(parent)
++    candidate = os.path.realpath(candidate)
++    return candidate == parent or candidate.startswith(parent + os.sep)
++
+ 
+ class SQLLintService:
+     """Renders SQL templates with project macros and helper libraries, then lints the result."""
+@@ -15,9 +33,12 @@ class SQLLintService:
+         self.configs = configs
+ 
+     async def register_config(self, run_id: str, config: dict) -> dict:
+-        if not RUN_ID_PATTERN.match(run_id):
++        if not RUN_ID_PATTERN.fullmatch(run_id):
+             raise ValueError("run_id must match ^[a-zA-Z0-9_-]{1,64}$")
+-        os.makedirs(f"/app/user_workspaces/{run_id}", exist_ok=True)
++        # module_dir is user controlled: it may only designate a path located
++        # inside the workspace of the run being registered.
++        self._resolve_module_dir(run_id, (config or {}).get("module_dir"), strict=True)
++        os.makedirs(workspace_dir(run_id), exist_ok=True)
+         row = await self.configs.register(run_id, config)
+         return row.schema()
+ 
+@@ -28,12 +49,15 @@ class SQLLintService:
+         return row.schema()
+ 
+     async def lint(self, run_id: str, sql: str) -> dict:
++        if not RUN_ID_PATTERN.fullmatch(run_id):
++            # Such a run can never have been registered, so it is reported as missing.
++            raise LookupError(f"No config registered for run {run_id}")
+         row = await self.configs.get_by_run(run_id)
+         if row is None:
+             raise LookupError(f"No config registered for run {run_id}")
+         config = row.config or {}
+         macros = self._load_macros_from_config(config)
+-        helpers = self._load_libraries_from_config(config)
++        helpers = self._load_libraries_from_config(run_id, config)
+         rendered = self._render(sql, helpers, macros)
+         violations = self._lint(rendered)
+         return {
+@@ -47,16 +71,44 @@ class SQLLintService:
+     def _load_macros_from_config(self, config: dict) -> dict[str, str]:
+         return dict(config.get("macros") or {})
+ 
+-    def _load_libraries_from_config(self, config: dict) -> dict:
+-        module_dir = config.get("module_dir")
++    def _resolve_module_dir(self, run_id: str, module_dir: object, *, strict: bool = False) -> str | None:
++        """Resolve the configured ``module_dir`` to a directory inside the run workspace.
++
++        ``module_dir`` comes from the client, so it is only trusted once it has been
++        resolved to a location inside ``/app/user_workspaces/<run_id>``: absolute paths
++        pointing elsewhere, relative paths escaping the workspace (``..`` segments) and
++        symlinks leading outside of it are all rejected.
++        """
++        if not module_dir:
++            return None
++        if not isinstance(module_dir, str) or "\x00" in module_dir:
++            if strict:
++                raise ValueError("module_dir must be a path inside the run workspace")
++            return None
++
++        workspace = workspace_dir(run_id)
++        candidate = os.path.realpath(os.path.join(workspace, module_dir))
++        if not is_within_directory(workspace, candidate):
++            if strict:
++                raise ValueError("module_dir must be a path inside the run workspace")
++            return None
++        return candidate
++
++    def _load_libraries_from_config(self, run_id: str, config: dict) -> dict:
++        module_dir = self._resolve_module_dir(run_id, (config or {}).get("module_dir"))
+         if not module_dir:
+             return {}
+ 
++        workspace = workspace_dir(run_id)
+         libraries: dict = {}
+ 
+         is_library_module = os.path.exists(os.path.join(module_dir, "__init__.py"))
+         library_module_name = os.path.basename(module_dir)
+-        walk_path = os.path.join(module_dir, "..") if is_library_module else module_dir
++        walk_path = os.path.dirname(module_dir) if is_library_module else module_dir
++        # A package directory is discovered through its parent: make sure the walk
++        # never escapes the workspace of the run.
++        if not is_within_directory(workspace, walk_path):
++            walk_path = module_dir
+ 
+         for module_finder, module_name, _ in pkgutil.walk_packages([walk_path]):
+             if is_library_module and not module_name.startswith(library_module_name):
+@@ -79,13 +131,16 @@ class SQLLintService:
+                     helpers[attr_name] = attr
+         return helpers
+ 
+-    def _render(self, sql: str, helpers: dict, macros: dict) -> str:
++    def _render(self, sql: str, helpers: dict, macros: dict, depth: int = 0) -> str:
+         # Minimal expression renderer: resolves simple {{ name }} references
+         # against the registered macros and helper values, leaving anything else untouched.
+         def replace(match: re.Match[str]) -> str:
+             name = match.group(1)
+             if name in macros:
+-                return self._render(macros[name], helpers, macros)
++                if depth >= MAX_RENDER_DEPTH:
++                    # Too many nested macros (or a cyclic one): leave it as-is.
++                    return match.group(0)
++                return self._render(macros[name], helpers, macros, depth + 1)
+             if name in helpers:
+                 value = helpers[name]
+                 return str(value) if not callable(value) else match.group(0)
+@@ -103,4 +158,4 @@ class SQLLintService:
+                 violations.append(f"L{idx}: avoid SELECT * usage")
+         if rendered.strip() and not rendered.strip().endswith(";"):
+             violations.append("missing trailing semicolon")
+-        return violations
+\ No newline at end of file
++        return violations
+diff --git a/tests/api/sql_lint/test_sql_lint.py b/tests/api/sql_lint/test_sql_lint.py
+index 2620aec..b9e14cf 100644
+--- a/tests/api/sql_lint/test_sql_lint.py
++++ b/tests/api/sql_lint/test_sql_lint.py
+@@ -105,6 +105,81 @@ def test_upload_sql_file(client: TestClient) -> None:
+     assert body["bytes"] == len(payload)
+ 
+ 
++def test_register_config_rejects_invalid_run_id(client: TestClient) -> None:
++    r = client.post(
++        "/api/sql/config",
++        json={"run_id": "../etc", "config": {"macros": {}}},
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++
++def test_register_config_rejects_module_dir_outside_workspace(client: TestClient) -> None:
++    for module_dir in ("/etc", "../../app", "/app", ".."):
++        r = client.post(
++            "/api/sql/config",
++            json={"run_id": "run-6", "config": {"module_dir": module_dir}},
++        )
++        assert r.status_code == status.HTTP_400_BAD_REQUEST, module_dir
++
++
++def test_register_config_rejects_module_dir_of_another_run(client: TestClient) -> None:
++    r = client.post(
++        "/api/sql/config",
++        json={"run_id": "run-6", "config": {"module_dir": "/app/user_workspaces/run-5/helpers"}},
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++
++def test_register_config_accepts_module_dir_inside_workspace(client: TestClient) -> None:
++    r = client.post(
++        "/api/sql/config",
++        json={"run_id": "run-6", "config": {"module_dir": "helpers"}},
++    )
++    assert r.status_code == status.HTTP_200_OK
++
++    r = client.post(
++        "/api/sql/config",
++        json={"run_id": "run-6", "config": {"module_dir": "/app/user_workspaces/run-6/helpers"}},
++    )
++    assert r.status_code == status.HTTP_200_OK
++
++
++def test_upload_file_rejects_unsafe_run_id(client: TestClient) -> None:
++    for run_id in ("%2e%2e", "a.b"):
++        r = client.put(f"/api/sql/files/{run_id}/query.sql", content=b"SELECT 1")
++        assert r.status_code == status.HTTP_400_BAD_REQUEST, run_id
++
++
++def test_upload_file_rejects_unsafe_filename(client: TestClient) -> None:
++    client.post(
++        "/api/sql/config",
++        json={"run_id": "run-7", "config": {"macros": {}}},
++    )
++    for filename in ("%2e%2e", "..%2fquery.sql", "query.txt"):
++        r = client.put(f"/api/sql/files/run-7/{filename}", content=b"SELECT 1")
++        assert r.status_code == status.HTTP_400_BAD_REQUEST, filename
++
++
++def test_lint_rejects_unsafe_run_id(client: TestClient) -> None:
++    r = client.post(
++        "/api/sql/lint",
++        json={"run_id": "../etc", "sql": "SELECT 1"},
++    )
++    assert r.status_code == status.HTTP_404_NOT_FOUND
++
++
++def test_lint_cyclic_macro_does_not_crash(client: TestClient) -> None:
++    client.post(
++        "/api/sql/config",
++        json={"run_id": "run-8", "config": {"macros": {"loop": "{{ loop }}"}}},
++    )
++    r = client.post(
++        "/api/sql/lint",
++        json={"run_id": "run-8", "sql": "SELECT {{ loop }}"},
++    )
++    assert r.status_code == status.HTTP_200_OK
++
++
+ async def test_service_and_repository(db: AsyncSession) -> None:
+     repository = SqlConfigsRepository(db)
+     service = SQLLintService(repository)

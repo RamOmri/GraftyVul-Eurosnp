@@ -1,0 +1,220 @@
+diff --git a/app/controllers/favicon_controller.rb b/app/controllers/favicon_controller.rb
+index 0998aeb..fa19d39 100644
+--- a/app/controllers/favicon_controller.rb
++++ b/app/controllers/favicon_controller.rb
+@@ -1,3 +1,6 @@
++require 'ipaddr'
++require 'socket'
++
+ class FaviconController < ApplicationController
+   skip_before_action :authenticate_user!
+ 
+@@ -6,6 +9,43 @@ class FaviconController < ApplicationController
+   CONTENT_TYPE = 'image/x-icon'
+   FETCH_TIMEOUT = 2
+ 
++  # The favicon is fetched from a user supplied host, so only public hosts
++  # are allowed.  This prevents server-side request forgery (SSRF,
++  # CWE-918): the server must never be tricked into requesting loopback,
++  # private, link-local (cloud metadata), or otherwise reserved addresses.
++  HOSTNAME_PATTERN = /\A[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\z/
++  IPv4_LITERAL_PATTERN = /\A\d{1,3}(?:\.\d{1,3}){3}\z/
++
++  RESERVED_IPV4_RANGES = [
++    '0.0.0.0/8',       # "this" network, incl. the unspecified address
++    '10.0.0.0/8',      # RFC 1918 private use
++    '100.64.0.0/10',   # RFC 6598 shared address space (carrier NAT)
++    '127.0.0.0/8',     # loopback
++    '169.254.0.0/16',  # link local, incl. cloud metadata services
++    '172.16.0.0/12',   # RFC 1918 private use
++    '192.0.0.0/24',    # IETF protocol assignments
++    '192.0.2.0/24',    # TEST-NET-1
++    '192.88.99.0/24',  # 6to4 relay anycast
++    '192.168.0.0/16',  # RFC 1918 private use
++    '198.18.0.0/15',   # benchmarking
++    '198.51.100.0/24', # TEST-NET-2
++    '203.0.113.0/24',  # TEST-NET-3
++    '224.0.0.0/4',     # multicast
++    '240.0.0.0/4'      # reserved, incl. the broadcast address
++  ].map { |cidr| IPAddr.new(cidr) }.freeze
++
++  RESERVED_IPV6_RANGES = [
++    '::/128',         # unspecified
++    '::1/128',        # loopback
++    '64:ff9b::/96',   # NAT64 translation
++    '100::/64',       # discard only
++    '2001:db8::/32', # documentation
++    '2002::/16',      # 6to4
++    'fc00::/7',        # unique local addresses
++    'fe80::/10',      # link local
++    'ff00::/8'        # multicast
++  ].map { |cidr| IPAddr.new(cidr) }.freeze
++
+   def self.hits_cache
+     @hits_cache ||= {}
+   end
+@@ -26,6 +66,7 @@ class FaviconController < ApplicationController
+   private
+ 
+   def image_for_host(host)
++    return nil unless host.is_a?(String) && host.valid_encoding?
+     return nil if host.blank?
+ 
+     misses = self.class.misses_cache
+@@ -34,7 +75,7 @@ class FaviconController < ApplicationController
+     return hits[host] if hits.key?(host)
+     return nil if misses[host]
+ 
+-    bytes = fetch_favicon("http://#{host}/favicon.ico")
++    bytes = fetchable_host?(host) ? fetch_favicon("http://#{host}/favicon.ico") : nil
+ 
+     if bytes.nil?
+       misses[host] = true
+@@ -45,6 +86,43 @@ class FaviconController < ApplicationController
+     bytes
+   end
+ 
++  # Returns whether a favicon may be fetched for the given host.  Only
++  # plain, publicly routable hostnames and IPv4 literals are allowed; a
++  # host may not carry a scheme, port, path, userinfo, or similar URL
++  # syntax.
++  def fetchable_host?(host)
++    return false unless host.match?(HOSTNAME_PATTERN)
++
++    return public_ip?(host) if host.match?(IPv4_LITERAL_PATTERN)
++
++    addresses = resolved_addresses(host)
++
++    # Names that cannot be resolved do not have to be blocked here: the
++    # request below will fail on its own and will be cached as a miss.
++    return true if addresses.empty?
++
++    addresses.all? { |address| public_ip?(address) }
++  end
++
++  # Resolves the host with the same resolver the HTTP client will use and
++  # returns the addresses as strings.
++  def resolved_addresses(host)
++    Addrinfo.getaddrinfo(host, 80, Socket::AF_UNSPEC, Socket::SOCK_STREAM).map(&:ip_address)
++  rescue SocketError, ArgumentError
++    []
++  end
++
++  # Returns whether the given IP address string is publicly routable.
++  def public_ip?(address)
++    ip = IPAddr.new(address)
++    ip = ip.native if ip.ipv4_mapped?
++
++    ranges = ip.ipv4? ? RESERVED_IPV4_RANGES : RESERVED_IPV6_RANGES
++    ranges.none? { |range| range.include?(ip) }
++  rescue IPAddr::InvalidAddressError, ArgumentError
++    false
++  end
++
+   def fetch_favicon(url)
+     connection = Faraday.new(request: { timeout: FETCH_TIMEOUT, open_timeout: FETCH_TIMEOUT }) do |builder|
+       builder.adapter Faraday.default_adapter
+diff --git a/spec/controllers/favicon_controller_spec.rb b/spec/controllers/favicon_controller_spec.rb
+index 797d6fd..e7d5381 100644
+--- a/spec/controllers/favicon_controller_spec.rb
++++ b/spec/controllers/favicon_controller_spec.rb
+@@ -78,6 +78,99 @@ describe FaviconController do
+       expect(response.headers["Content-Type"]).to include("image/x-icon")
+       expect(response.body).to eq(FaviconController::DEFAULT_ICON)
+     end
++
++    it "still fetches favicons for public IP addresses" do
++      stub_request(:get, "http://8.8.8.8/favicon.ico").to_return(status: 200, body: ICON_BYTES)
++
++      get :show, params: { host: "8.8.8.8" }
++
++      expect(response.body).to eq(ICON_BYTES)
++      expect(a_request(:get, "http://8.8.8.8/favicon.ico")).to have_been_made.once
++    end
++  end
++
++  describe "server side request forgery protection" do
++    it "does not fetch favicons from loopback addresses" do
++      stub_request(:get, "http://127.0.0.1/favicon.ico").to_return(status: 200, body: "internal")
++
++      get :show, params: { host: "127.0.0.1" }
++
++      expect(response).to be_successful
++      expect(response.body).to eq(FaviconController::DEFAULT_ICON)
++      expect(FaviconController.misses_cache["127.0.0.1"]).to be_truthy
++      expect(a_request(:get, "http://127.0.0.1/favicon.ico")).not_to have_been_made
++    end
++
++    it "does not fetch favicons from private network addresses" do
++      stub_request(:get, "http://192.168.1.100/favicon.ico").to_return(status: 200, body: "internal")
++
++      get :show, params: { host: "192.168.1.100" }
++
++      expect(response).to be_successful
++      expect(response.body).to eq(FaviconController::DEFAULT_ICON)
++      expect(a_request(:get, "http://192.168.1.100/favicon.ico")).not_to have_been_made
++
++      get :show, params: { host: "10.0.0.5" }
++
++      expect(response.body).to eq(FaviconController::DEFAULT_ICON)
++    end
++
++    it "does not fetch favicons from link-local metadata addresses" do
++      stub_request(:get, "http://169.254.169.254/favicon.ico").to_return(status: 200, body: "metadata")
++
++      get :show, params: { host: "169.254.169.254" }
++
++      expect(response).to be_successful
++      expect(response.body).to eq(FaviconController::DEFAULT_ICON)
++      expect(a_request(:get, "http://169.254.169.254/favicon.ico")).not_to have_been_made
++    end
++
++    it "does not fetch favicons from local hostnames" do
++      stub_request(:get, "http://localhost/favicon.ico").to_return(status: 200, body: "internal")
++
++      get :show, params: { host: "localhost" }
++
++      expect(response).to be_successful
++      expect(response.body).to eq(FaviconController::DEFAULT_ICON)
++      expect(a_request(:get, "http://localhost/favicon.ico")).not_to have_been_made
++    end
++
++    it "does not fetch favicons for IPv6 literals" do
++      get :show, params: { host: "[::1]" }
++
++      expect(response).to be_successful
++      expect(response.body).to eq(FaviconController::DEFAULT_ICON)
++
++      get :show, params: { host: "::1" }
++
++      expect(response.body).to eq(FaviconController::DEFAULT_ICON)
++    end
++
++    it "does not fetch favicons when the host carries a port or path" do
++      get :show, params: { host: "127.0.0.1:6379/x" }
++
++      expect(response).to be_successful
++      expect(response.body).to eq(FaviconController::DEFAULT_ICON)
++
++      get :show, params: { host: "example.com:6379/x" }
++
++      expect(response.body).to eq(FaviconController::DEFAULT_ICON)
++    end
++
++    it "does not fetch favicons when the host carries a scheme or userinfo" do
++      get :show, params: { host: "file:///etc/passwd" }
++
++      expect(response).to be_successful
++      expect(response.body).to eq(FaviconController::DEFAULT_ICON)
++
++      get :show, params: { host: "http://127.0.0.1/x" }
++
++      expect(response.body).to eq(FaviconController::DEFAULT_ICON)
++
++      get :show, params: { host: "127.0.0.1@attacker.example.com" }
++
++      expect(response.body).to eq(FaviconController::DEFAULT_ICON)
++    end
+   end
+ 
+   describe "#fetch_favicon" do

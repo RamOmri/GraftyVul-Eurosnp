@@ -1,0 +1,171 @@
+diff --git a/src/api/controllers/sessionController.ts b/src/api/controllers/sessionController.ts
+index 7daeacd..a22f5d9 100644
+--- a/src/api/controllers/sessionController.ts
++++ b/src/api/controllers/sessionController.ts
+@@ -10,6 +10,21 @@ import { getSecrets, getSessionMeta } from '../models/sessionModel';
+ 
+ const SCHEMES = ['challenge', 'guest'];
+ 
++/**
++ * The privileged payload (session metadata + cluster secrets) may only be
++ * built for sessions that were authenticated with the challenge-response
++ * scheme. The check fails closed: if the authentication state cannot be
++ * resolved, the session is treated as unauthenticated.
++ */
++const isAuthenticatedSession = (handshakeId: string): boolean => {
++  try {
++    return isAuthenticated(handshakeId);
++  } catch {
++    // unknown or invalid handshake: never treat it as authenticated
++    return false;
++  }
++};
++
+ const buildSessionResponse = (
+   res: Response,
+   handshakeId: string,
+@@ -19,7 +34,7 @@ const buildSessionResponse = (
+     sessionId: handshakeId,
+     schemes: SCHEMES,
+     ...(body.challenge ? {challenge: body.challenge} : {}),
+-    ...(isAuthenticated(handshakeId)
++    ...(isAuthenticatedSession(handshakeId)
+       ? {
+           payload: {
+             session: getSessionMeta(handshakeId),
+diff --git a/src/api/services/sessionHandshakeService.ts b/src/api/services/sessionHandshakeService.ts
+index 6bd1dde..e85a05d 100644
+--- a/src/api/services/sessionHandshakeService.ts
++++ b/src/api/services/sessionHandshakeService.ts
+@@ -5,9 +5,14 @@ import CustomError from '../../classes/CustomError';
+ const PROTOCOL_VERSION = '1.0';
+ const SCHEMES = ['challenge', 'guest'];
+ 
++// maximum number of challenge answers before the handshake is locked
++const MAX_ANSWER_ATTEMPTS = 5;
++
+ type HandshakeState = {
++  scheme?: string;
+   challenge?: Buffer;
+   expected?: string;
++  attempts: number;
+   authenticated: boolean;
+ };
+ 
+@@ -19,6 +24,19 @@ const gatewayPassword = (): string =>
+ const sha256hex = (input: string): string =>
+   crypto.createHash('sha256').update(input).digest('hex');
+ 
++/**
++ * Constant-time comparison of two digests so that verifying a challenge
++ * response does not leak information about the expected value.
++ */
++const secureEquals = (a: string, b: string): boolean => {
++  const bufferA = Buffer.from(a, 'utf8');
++  const bufferB = Buffer.from(b, 'utf8');
++  if (bufferA.length !== bufferB.length) {
++    return false;
++  }
++  return crypto.timingSafeEqual(bufferA, bufferB);
++};
++
+ const getState = (handshakeId: string): HandshakeState => {
+   const state = handshakes.get(handshakeId);
+   if (!state) {
+@@ -34,7 +52,7 @@ const startHandshake = (
+     throw new CustomError('unsupported protocol version', 400);
+   }
+   const handshakeId = randomstring.generate(16);
+-  handshakes.set(handshakeId, {authenticated: false});
++  handshakes.set(handshakeId, {attempts: 0, authenticated: false});
+   return {handshakeId, schemes: [...SCHEMES]};
+ };
+ 
+@@ -46,14 +64,18 @@ const selectScheme = (
+   if (!SCHEMES.includes(scheme)) {
+     throw new CustomError('unsupported authentication scheme', 400);
+   }
++  state.scheme = scheme;
+   if (scheme === 'challenge') {
+     const challenge = crypto.randomBytes(16);
+     state.challenge = challenge;
+     state.expected = sha256hex(gatewayPassword() + challenge.toString('hex'));
+     return {challenge: challenge.toString('hex')};
+   }
+-  // guest scheme: open the session directly
+-  state.authenticated = true;
++  // guest scheme: opens an unprivileged session only.
++  // A guest is NEVER authenticated: the cluster secrets are released
++  // only after a successful challenge-response that proves knowledge
++  // of the gateway password.
++  state.authenticated = false;
+   return {};
+ };
+ 
+@@ -65,7 +87,12 @@ const answerChallenge = (
+   if (!state.challenge || !state.expected) {
+     throw new CustomError('no challenge issued for this handshake', 400);
+   }
+-  if (sha256hex(gatewayPassword() + state.challenge.toString('hex')) !== response) {
++  if (state.attempts >= MAX_ANSWER_ATTEMPTS) {
++    // too many failed answers: the handshake stays locked
++    throw new CustomError('authentication failed', 401);
++  }
++  state.attempts += 1;
++  if (!secureEquals(state.expected, response)) {
+     throw new CustomError('authentication failed', 401);
+   }
+   state.authenticated = true;
+@@ -75,4 +102,4 @@ const isAuthenticated = (handshakeId: string): boolean => {
+   return getState(handshakeId).authenticated;
+ };
+ 
+-export {startHandshake, selectScheme, answerChallenge, isAuthenticated};
+\ No newline at end of file
++export {startHandshake, selectScheme, answerChallenge, isAuthenticated};
+diff --git a/test/sessionGateway.test.ts b/test/sessionGateway.test.ts
+index db5fbe4..551b7ee 100644
+--- a/test/sessionGateway.test.ts
++++ b/test/sessionGateway.test.ts
+@@ -90,7 +90,7 @@ describe('Session gateway handshake protocol', () => {
+     expect(response.body).toBeDefined();
+   });
+ 
+-  it('guest scheme should immediately open the session', async () => {
++  it('guest scheme should open an unprivileged session without secrets', async () => {
+     const handshake = await request(app)
+       .post('/api/v1/sessions/handshake')
+       .send({version: '1.0'})
+@@ -103,8 +103,28 @@ describe('Session gateway handshake protocol', () => {
+       .expect(200);
+ 
+     expect(typeof response.body.sessionId).toBe('string');
+-    expect(response.body.payload).toBeDefined();
+-    expect(response.body.payload.session).toBeDefined();
+-    expect(response.body.payload.secrets).toBeDefined();
++    expect(Array.isArray(response.body.schemes)).toBe(true);
++    // a guest is never authenticated: no privileged payload, no secrets
++    expect(response.body.payload).toBeUndefined();
++    expect(response.body.payload?.secrets).toBeUndefined();
++  });
++
++  it('guest session cannot answer a challenge that was never issued', async () => {
++    const handshake = await request(app)
++      .post('/api/v1/sessions/handshake')
++      .send({version: '1.0'})
++      .expect(200);
++    const {handshakeId} = handshake.body;
++
++    await request(app)
++      .post('/api/v1/sessions/handshake/select')
++      .send({handshakeId, scheme: 'guest'})
++      .expect(200);
++
++    const response = await request(app)
++      .post('/api/v1/sessions/handshake/answer')
++      .send({handshakeId, response: sha256hex(password + 'whatever')})
++      .expect(400);
++    expect(response.body.error).toBeDefined();
+   });
+ });
+\ No newline at end of file

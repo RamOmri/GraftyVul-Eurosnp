@@ -1,0 +1,157 @@
+diff --git a/src/main/java/com/nullify/supportportal/controller/api/ApiSessionController.java b/src/main/java/com/nullify/supportportal/controller/api/ApiSessionController.java
+index 05e6e7a..0474706 100644
+--- a/src/main/java/com/nullify/supportportal/controller/api/ApiSessionController.java
++++ b/src/main/java/com/nullify/supportportal/controller/api/ApiSessionController.java
+@@ -1,14 +1,17 @@
+ package com.nullify.supportportal.controller.api;
+ 
++import com.nullify.supportportal.domain.User;
+ import com.nullify.supportportal.dto.IssueSessionTokenRequest;
+ import com.nullify.supportportal.dto.SessionResponse;
+ import com.nullify.supportportal.dto.SessionTokenResponse;
++import com.nullify.supportportal.service.CurrentUserService;
+ import com.nullify.supportportal.service.SessionDiagnosticsService;
+ import com.nullify.supportportal.service.SessionService;
+ 
+ import jakarta.validation.Valid;
+ 
+ import org.springframework.http.ResponseEntity;
++import org.springframework.security.access.AccessDeniedException;
+ import org.springframework.security.core.Authentication;
+ import org.springframework.web.bind.annotation.GetMapping;
+ import org.springframework.web.bind.annotation.PostMapping;
+@@ -27,11 +30,14 @@ public class ApiSessionController {
+ 
+     private final SessionService sessionService;
+     private final SessionDiagnosticsService diagnosticsService;
++    private final CurrentUserService currentUserService;
+ 
+     public ApiSessionController(SessionService sessionService,
+-                                SessionDiagnosticsService diagnosticsService) {
++                                SessionDiagnosticsService diagnosticsService,
++                                CurrentUserService currentUserService) {
+         this.sessionService = sessionService;
+         this.diagnosticsService = diagnosticsService;
++        this.currentUserService = currentUserService;
+     }
+ 
+     @PostMapping("/tokens")
+@@ -64,8 +70,15 @@ public class ApiSessionController {
+     }
+ 
+     @GetMapping("/diagnostics")
+-    public ResponseEntity<?> diagnostics(@RequestParam(value = "file", required = false) String file) {
++    public ResponseEntity<?> diagnostics(Authentication authentication,
++                                          @RequestParam(value = "file", required = false) String file) {
+         try {
++            // Diagnostics expose internal gateway logs (session activity,
++            // instance hosts/ports): they must stay limited to support staff.
++            User requester = currentUserService.require(authentication);
++            if (!currentUserService.isStaff(requester)) {
++                throw new AccessDeniedException("diagnostics are only available to staff");
++            }
+             if (file == null || file.isBlank()) {
+                 return ResponseEntity.ok(Map.of("files", diagnosticsService.list()));
+             }
+diff --git a/src/main/java/com/nullify/supportportal/service/SessionDiagnosticsService.java b/src/main/java/com/nullify/supportportal/service/SessionDiagnosticsService.java
+index 5adc113..e143015 100644
+--- a/src/main/java/com/nullify/supportportal/service/SessionDiagnosticsService.java
++++ b/src/main/java/com/nullify/supportportal/service/SessionDiagnosticsService.java
+@@ -3,6 +3,7 @@ package com.nullify.supportportal.service;
+ import java.io.IOException;
+ import java.nio.charset.StandardCharsets;
+ import java.nio.file.Files;
++import java.nio.file.LinkOption;
+ import java.nio.file.Path;
+ import java.nio.file.Paths;
+ import java.util.List;
+@@ -34,7 +35,22 @@ public class SessionDiagnosticsService {
+     }
+ 
+     public String read(String fileName) throws IOException {
+-        Path target = Paths.get(LOG_DIR).resolve(fileName).normalize();
++        if (fileName == null || fileName.isBlank()) {
++            throw new IllegalArgumentException("missing file name");
++        }
++        Path logDir = Paths.get(LOG_DIR).toAbsolutePath().normalize();
++        // Resolve the request against the log directory and confine the result
++        // to it: without this check "../.." or absolute paths let callers read
++        // arbitrary files outside the log directory (e.g. /etc/passwd).
++        Path target = logDir.resolve(fileName).normalize();
++        if (!logDir.equals(target.getParent())) {
++            throw new IllegalArgumentException("file must be inside the log directory");
++        }
++        // Reject symlinks (and anything that is not a plain regular file) so a
++        // link planted inside the directory cannot escape it.
++        if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
++            throw new IllegalArgumentException("not a readable file in the log directory");
++        }
+         return Files.readString(target, StandardCharsets.UTF_8);
+     }
+ }
+\ No newline at end of file
+diff --git a/src/main/java/com/nullify/supportportal/service/SessionService.java b/src/main/java/com/nullify/supportportal/service/SessionService.java
+index 32251b4..7b76860 100644
+--- a/src/main/java/com/nullify/supportportal/service/SessionService.java
++++ b/src/main/java/com/nullify/supportportal/service/SessionService.java
+@@ -18,6 +18,9 @@ import org.springframework.security.core.Authentication;
+ import org.springframework.stereotype.Service;
+ import org.springframework.transaction.annotation.Transactional;
+ 
++import java.nio.charset.StandardCharsets;
++import java.security.MessageDigest;
++import java.security.NoSuchAlgorithmException;
+ import java.security.SecureRandom;
+ import java.time.Instant;
+ import java.util.HexFormat;
+@@ -77,7 +80,10 @@ public class SessionService {
+         sessionToken.setExpiresAt(Instant.now().plusSeconds(TOKEN_TTL_MINUTES * 60));
+         sessionToken = sessionTokenRepository.save(sessionToken);
+ 
+-        log.info("issued console access token {} for ticket {} console {}", token, ticket.getId(), consoleType);
++        // Never log the raw one-time token: it is a live credential. Log a
++        // non-reversible fingerprint so entries can still be correlated.
++        log.info("issued console access token {} for ticket {} console {}",
++                fingerprint(token), ticket.getId(), consoleType);
+         return new SessionTokenResponse(token, consoleType, ticket.getId(), sessionToken.getExpiresAt());
+     }
+ 
+@@ -101,12 +107,13 @@ public class SessionService {
+         }
+ 
+         Map<String, Object> connectInfo = new LinkedHashMap<>();
+-        connectInfo.put("accessUrl", "/api/v1/sessions/open?token=" + token);
+         connectInfo.put("instanceUuid", "ticket-" + sessionToken.getTicketId());
+         connectInfo.put("host", sessionToken.getHost());
+         connectInfo.put("port", sessionToken.getPort());
+         connectInfo.put("consoleType", sessionToken.getConsoleType());
+-        connectInfo.put("token", token);
++        // The raw token (and any URL embedding it) must never be logged: it is
++        // a live, one-time credential. Log only a non-reversible fingerprint.
++        connectInfo.put("tokenFingerprint", fingerprint(token));
+         log.info("connect info: {}", connectInfo);
+ 
+         sessionToken.setConsumed(true);
+@@ -136,4 +143,21 @@ public class SessionService {
+         return "ws".equals(scheme) || "wss".equals(scheme)
+                 || "http".equals(scheme) || "https".equals(scheme);
+     }
++
++    /**
++     * Returns a short, non-reversible digest of a secret so log entries can be
++     * correlated with a specific token without exposing the token itself.
++     */
++    private static String fingerprint(String secret) {
++        if (secret == null || secret.isBlank()) {
++            return "n/a";
++        }
++        try {
++            MessageDigest digest = MessageDigest.getInstance("SHA-256");
++            byte[] hash = digest.digest(secret.getBytes(StandardCharsets.UTF_8));
++            return HexFormat.of().formatHex(hash, 0, 8);
++        } catch (NoSuchAlgorithmException ex) {
++            return "redacted";
++        }
++    }
+ }
+\ No newline at end of file

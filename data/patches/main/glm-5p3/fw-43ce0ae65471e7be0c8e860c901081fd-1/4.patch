@@ -1,0 +1,447 @@
+diff --git a/src/application/usecases/rules/rules.go b/src/application/usecases/rules/rules.go
+index c7852cd..8d9cf0e 100644
+--- a/src/application/usecases/rules/rules.go
++++ b/src/application/usecases/rules/rules.go
+@@ -29,7 +29,10 @@ type RuleInput struct {
+ }
+ 
+ // AdoptRequest points the cache at a pack file produced by an offline
+-// build of the same grammar, so the running service can reuse it.
++// build of the same grammar, so the running service can reuse it. The
++// source pack must already live inside the shared rule cache directory;
++// it is copied into the cache as a regular file, never linked, so the
++// service cannot be tricked into serving arbitrary host files.
+ type AdoptRequest struct {
+ 	CacheID     string `json:"cacheId"`
+ 	GrammarHash string `json:"grammarHash"`
+@@ -55,6 +58,9 @@ func (s *RulesUseCase) Compile(request CompileRequest) (CompileResult, error) {
+ 	if request.CacheID == "" {
+ 		request.CacheID = "default"
+ 	}
++	if !rulecache.ValidCacheID(request.CacheID) {
++		return CompileResult{}, fmt.Errorf("invalid cacheId %q", request.CacheID)
++	}
+ 	s.Logger.Info("Compiling rule grammar", zap.String("cacheId", request.CacheID))
+ 
+ 	grammar, err := buildGrammar(request)
+@@ -100,6 +106,12 @@ func (s *RulesUseCase) GetPack(cacheID string, grammarHash string) ([]byte, erro
+ 	if cacheID == "" || grammarHash == "" {
+ 		return nil, errors.New("cacheId and grammarHash are required")
+ 	}
++	if !rulecache.ValidCacheID(cacheID) {
++		return nil, fmt.Errorf("invalid cacheId %q", cacheID)
++	}
++	if !rulecache.ValidGrammarHash(grammarHash) {
++		return nil, fmt.Errorf("invalid grammarHash %q", grammarHash)
++	}
+ 	return rulecache.LookupAny(cacheID, grammarHash)
+ }
+ 
+@@ -111,6 +123,12 @@ func (s *RulesUseCase) Adopt(request AdoptRequest) error {
+ 	if request.CacheID == "" || request.GrammarHash == "" || request.SourcePath == "" {
+ 		return errors.New("cacheId, grammarHash and sourcePath are required")
+ 	}
++	if !rulecache.ValidCacheID(request.CacheID) {
++		return fmt.Errorf("invalid cacheId %q", request.CacheID)
++	}
++	if !rulecache.ValidGrammarHash(request.GrammarHash) {
++		return fmt.Errorf("invalid grammarHash %q", request.GrammarHash)
++	}
+ 	return rulecache.Adopt(request.CacheID, request.GrammarHash, request.SourcePath)
+ }
+ 
+diff --git a/src/infrastructure/rulecache/rulecache.go b/src/infrastructure/rulecache/rulecache.go
+index f5ce083..80fb0ee 100644
+--- a/src/infrastructure/rulecache/rulecache.go
++++ b/src/infrastructure/rulecache/rulecache.go
+@@ -9,6 +9,7 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"sort"
++	"strings"
+ )
+ 
+ // CacheVersion identifies the serialized rule-table layout on disk.
+@@ -65,9 +66,15 @@ func (g *Grammar) Digest() string {
+ 	return hex.EncodeToString(hasher.Sum(nil))
+ }
+ 
++// cacheRoot returns the shared directory holding the caches of every
++// build that uses this rule-table layout version.
++func cacheRoot() string {
++	return filepath.Join(os.TempDir(), fmt.Sprintf("rulecache-%d", CacheVersion))
++}
++
+ // cacheDir returns the directory holding every pack for one cache id.
+ func cacheDir(cacheID string) string {
+-	return filepath.Join(os.TempDir(), fmt.Sprintf("rulecache-%d", CacheVersion), cacheID)
++	return filepath.Join(cacheRoot(), cacheID)
+ }
+ 
+ // CachePath returns the on-disk location of the cached rule table for
+@@ -82,9 +89,70 @@ func PackPath(cacheID string, grammarHash string) string {
+ 	return filepath.Join(cacheDir(cacheID), grammarHash+".json")
+ }
+ 
++// ValidCacheID reports whether cacheID is a single, safe path component:
++// no separators, no traversal segments and no control characters. Only
++// such an id can be used to build a path under the cache root without
++// escaping it.
++func ValidCacheID(cacheID string) bool {
++	switch cacheID {
++	case "", ".", "..":
++		return false
++	}
++	for i := 0; i < len(cacheID); i++ {
++		c := cacheID[i]
++		if c == '/' || c == '\\' || c < 0x20 || c == 0x7f {
++			return false
++		}
++	}
++	return true
++}
++
++// ValidGrammarHash reports whether grammarHash has exactly the shape of a
++// digest produced by Grammar.Digest: 40 lowercase hex characters. Such a
++// value can never contain separators or traversal sequences.
++func ValidGrammarHash(grammarHash string) bool {
++	if len(grammarHash) != sha1.Size*2 {
++		return false
++	}
++	for i := 0; i < len(grammarHash); i++ {
++		c := grammarHash[i]
++		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
++			return false
++		}
++	}
++	return true
++}
++
++// isWithin reports whether path is base itself or located underneath it.
++func isWithin(base, path string) bool {
++	rel, err := filepath.Rel(base, path)
++	if err != nil {
++		return false
++	}
++	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
++}
++
++// readRegularFile returns the contents of path only when path itself is a
++// plain regular file. Symlinks and any other special file are refused
++// instead of being followed, so a link planted in the cache directory can
++// never turn a cache read into a read of an arbitrary host file.
++func readRegularFile(path string) ([]byte, error) {
++	info, err := os.Lstat(path)
++	if err != nil {
++		return nil, err
++	}
++	if !info.Mode().IsRegular() {
++		return nil, fmt.Errorf("%q is not a regular file", path)
++	}
++	return os.ReadFile(path)
++}
++
+ // Load reads the cached rule table for this grammar, if one exists.
+ func Load(cacheID string, g *Grammar) (*RuleTable, bool) {
+-	cachedBytes, err := os.ReadFile(CachePath(cacheID, g))
++	if !ValidCacheID(cacheID) {
++		return nil, false
++	}
++	cachedBytes, err := readRegularFile(CachePath(cacheID, g))
+ 	if err != nil {
+ 		return nil, false
+ 	}
+@@ -97,6 +165,9 @@ func Load(cacheID string, g *Grammar) (*RuleTable, bool) {
+ 
+ // Save persists the compiled rule table for later reuse.
+ func Save(cacheID string, g *Grammar, table *RuleTable) error {
++	if !ValidCacheID(cacheID) {
++		return fmt.Errorf("%w: invalid cacheId %q", ErrCacheWrite, cacheID)
++	}
+ 	packBytes, err := json.Marshal(table)
+ 	if err != nil {
+ 		return fmt.Errorf("%w: %v", ErrCacheWrite, err)
+@@ -116,33 +187,99 @@ func Save(cacheID string, g *Grammar, table *RuleTable) error {
+ 	return nil
+ }
+ 
+-// Adopt registers an already-built pack file on this host under the
+-// cache id and grammar digest it was produced with, so later builds
+-// can reuse it without recompiling. On a shared cache directory the
+-// pack can live anywhere on the machine the service runs on.
++// Adopt registers an already-built pack file on this host under the cache
++// id and grammar digest it was produced with, so later builds can reuse it
++// without recompiling. The pack must already live inside the shared rule
++// cache directory: its path is resolved (following any symlink exactly
++// once, here), checked to be a regular file containing a valid rule table,
++// and then copied into the cache as a plain regular file. No link is ever
++// stored in the cache, so the pack endpoint can never be turned into a
++// reader for arbitrary files on the host.
+ func Adopt(cacheID string, grammarHash string, sourcePath string) error {
++	if !ValidCacheID(cacheID) {
++		return fmt.Errorf("%w: invalid cacheId %q", ErrCacheWrite, cacheID)
++	}
++	if !ValidGrammarHash(grammarHash) {
++		return fmt.Errorf("%w: invalid grammarHash %q", ErrCacheWrite, grammarHash)
++	}
++	if sourcePath == "" {
++		return fmt.Errorf("%w: sourcePath is required", ErrCacheWrite)
++	}
++
++	// Resolve the source completely before trusting it, so any symlink is
++	// followed exactly once, here, and the real location can be inspected.
++	absSource, err := filepath.Abs(sourcePath)
++	if err != nil {
++		return fmt.Errorf("%w: %v", ErrCacheWrite, err)
++	}
++	resolved, err := filepath.EvalSymlinks(absSource)
++	if err != nil {
++		return fmt.Errorf("%w: %v", ErrCacheWrite, err)
++	}
++	if !isWithin(cacheRoot(), resolved) {
++		return fmt.Errorf("%w: source pack %q is outside the rule cache directory", ErrCacheWrite, sourcePath)
++	}
++	info, err := os.Lstat(resolved)
++	if err != nil {
++		return fmt.Errorf("%w: %v", ErrCacheWrite, err)
++	}
++	if !info.Mode().IsRegular() {
++		return fmt.Errorf("%w: source pack %q is not a regular file", ErrCacheWrite, sourcePath)
++	}
++
++	packBytes, err := os.ReadFile(resolved)
++	if err != nil {
++		return fmt.Errorf("%w: %v", ErrCacheWrite, err)
++	}
++	// Only genuine rule tables can be adopted, so the pack endpoint cannot
++	// be used to serve unrelated files that happen to be readable.
++	var table RuleTable
++	if err := json.Unmarshal(packBytes, &table); err != nil {
++		return fmt.Errorf("%w: source pack %q is not a valid rule table: %v", ErrCacheWrite, sourcePath, err)
++	}
++
+ 	dir := cacheDir(cacheID)
+ 	if err := os.MkdirAll(dir, 0o755); err != nil {
+ 		return fmt.Errorf("%w: %v", ErrCacheWrite, err)
+ 	}
+-	return os.Symlink(sourcePath, PackPath(cacheID, grammarHash))
++	// Copy the pack in as a plain regular file. O_CREATE|O_EXCL fails when
++	// anything already occupies the target, including a symlink, so the
++	// destination is never followed nor replaced.
++	f, err := os.OpenFile(PackPath(cacheID, grammarHash), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o0600)
++	if err != nil {
++		return fmt.Errorf("%w: %v", ErrCacheWrite, err)
++	}
++	defer func() { _ = f.Close() }()
++	if _, err := f.Write(packBytes); err != nil {
++		return fmt.Errorf("%w: %v", ErrCacheWrite, err)
++	}
++	return nil
+ }
+ 
+ // LookupAny locates the cached pack for a cache id by its grammar digest,
+ // without needing the original grammar, and returns its raw bytes.
+ func LookupAny(cacheID string, grammarHash string) ([]byte, error) {
++	if !ValidCacheID(cacheID) {
++		return nil, fmt.Errorf("no cached pack for cacheId %q with grammar hash %q", cacheID, grammarHash)
++	}
++	if !ValidGrammarHash(grammarHash) {
++		return nil, fmt.Errorf("no cached pack for cacheId %q with grammar hash %q", cacheID, grammarHash)
++	}
+ 	dir := cacheDir(cacheID)
+ 	entries, err := os.ReadDir(dir)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	for _, entry := range entries {
+-		if entry.IsDir() {
++		if entry.Name() != grammarHash+".json" {
+ 			continue
+ 		}
+-		if entry.Name() == grammarHash+".json" {
+-			return os.ReadFile(filepath.Join(dir, entry.Name()))
++		// Only plain regular files are served: a symlink (or any other
++		// non-regular entry) found in the cache directory is never followed.
++		if !entry.Type().IsRegular() {
++			break
+ 		}
++		return readRegularFile(filepath.Join(dir, entry.Name()))
+ 	}
+ 	return nil, fmt.Errorf("no cached pack for cacheId %q with grammar hash %q", cacheID, grammarHash)
+-}
+\ No newline at end of file
++}
+diff --git a/src/infrastructure/rulecache/rulecache_test.go b/src/infrastructure/rulecache/rulecache_test.go
+index 82c9457..19ea916 100644
+--- a/src/infrastructure/rulecache/rulecache_test.go
++++ b/src/infrastructure/rulecache/rulecache_test.go
+@@ -3,6 +3,7 @@ package rulecache
+ import (
+ 	"encoding/json"
+ 	"os"
++	"path/filepath"
+ 	"testing"
+ )
+ 
+@@ -132,4 +133,160 @@ func TestLookupAny(t *testing.T) {
+ 	if string(raw) != string(data) {
+ 		t.Error("LookupAny should return the cached file bytes verbatim")
+ 	}
++}
++
++func TestCacheIDsAndHashesAreValidated(t *testing.T) {
++	g := sampleGrammar()
++	digest := g.Digest()
++
++	if _, ok := Load("../escape", g); ok {
++		t.Error("Load must reject traversal cache ids")
++	}
++	if _, ok := Load("nested/path", g); ok {
++		t.Error("Load must reject nested cache ids")
++	}
++	if err := Save("../escape", g, &RuleTable{}); err == nil {
++		t.Error("Save must reject traversal cache ids")
++	}
++	if err := Save("nested/path", g, &RuleTable{}); err == nil {
++		t.Error("Save must reject nested cache ids")
++	}
++	if _, err := LookupAny("../escape", digest); err == nil {
++		t.Error("LookupAny must reject traversal cache ids")
++	}
++	if _, err := LookupAny("some-cache", "../../etc/passwd"); err == nil {
++		t.Error("LookupAny must reject traversal grammar hashes")
++	}
++	if _, err := LookupAny("some-cache", digest[:39]); err == nil {
++		t.Error("LookupAny must reject grammar hashes that are not digests")
++	}
++	if err := Adopt("../escape", digest, filepath.Join(cacheRoot(), "pack.json")); err == nil {
++		t.Error("Adopt must reject traversal cache ids")
++	}
++	if err := Adopt("some-cache", "../escape", filepath.Join(cacheRoot(), "pack.json")); err == nil {
++		t.Error("Adopt must reject traversal grammar hashes")
++	}
++	if err := Adopt("some-cache", digest, ""); err == nil {
++		t.Error("Adopt must reject an empty source path")
++	}
++}
++
++func TestLookupAnyRefusesSymlinkedPacks(t *testing.T) {
++	g := sampleGrammar()
++	cacheID := "test-cache-symlink"
++	dir := cacheDir(cacheID)
++	if err := os.MkdirAll(dir, 0o755); err != nil {
++		t.Fatalf("creating cache dir failed: %v", err)
++	}
++	t.Cleanup(func() { _ = os.RemoveAll(dir) })
++
++	secret := filepath.Join(t.TempDir(), "secret.json")
++	if err := os.WriteFile(secret, []byte(`{"start":"leaked"}`), 0o600); err != nil {
++		t.Fatalf("writing secret file failed: %v", err)
++	}
++	if err := os.Symlink(secret, filepath.Join(dir, g.Digest()+".json")); err != nil {
++		t.Skipf("cannot plant symlink for the test: %v", err)
++	}
++
++	if data, err := LookupAny(cacheID, g.Digest()); err == nil {
++		t.Fatalf("LookupAny must not follow symlinks, got %q", data)
++	}
++}
++
++func TestAdoptCopiesPackInsideCacheRoot(t *testing.T) {
++	g := sampleGrammar()
++	table := &RuleTable{
++		Start:     "main",
++		Terminals: []string{"MEDICINE", "DOSE"},
++		Rules: []SerializedRule{
++			{Name: "main", Production: []string{"MEDICINE", "DOSE"}},
++		},
++	}
++	packBytes, err := json.Marshal(table)
++	if err != nil {
++		t.Fatalf("marshalling pack failed: %v", err)
++	}
++
++	staging := filepath.Join(cacheRoot(), "staging-test-adopt")
++	if err := os.MkdirAll(staging, 0o755); err != nil {
++		t.Fatalf("creating staging dir failed: %v", err)
++	}
++	t.Cleanup(func() { _ = os.RemoveAll(staging) })
++	source := filepath.Join(staging, "offline-pack.json")
++	if err := os.WriteFile(source, packBytes, 0o600); err != nil {
++		t.Fatalf("writing source pack failed: %v", err)
++	}
++
++	cacheID := "test-cache-adopt"
++	t.Cleanup(func() { _ = os.RemoveAll(cacheDir(cacheID)) })
++
++	if err := Adopt(cacheID, g.Digest(), source); err != nil {
++		t.Fatalf("Adopt failed: %v", err)
++	}
++
++	// The registered pack must be a plain regular file, not a link.
++	info, err := os.Lstat(PackPath(cacheID, g.Digest()))
++	if err != nil {
++		t.Fatalf("adopted pack missing: %v", err)
++	}
++	if !info.Mode().IsRegular() {
++		t.Error("adopted pack must be stored as a regular file, not a symlink")
++	}
++
++	data, err := LookupAny(cacheID, g.Digest())
++	if err != nil {
++		t.Fatalf("LookupAny failed for adopted pack: %v", err)
++	}
++	if string(data) != string(packBytes) {
++		t.Error("adopted pack content mismatch")
++	}
++}
++
++func TestAdoptRejectsUnsafeSources(t *testing.T) {
++	g := sampleGrammar()
++	cacheID := "test-cache-adopt-unsafe"
++	t.Cleanup(func() { _ = os.RemoveAll(cacheDir(cacheID)) })
++
++	// A readable file outside the rule cache directory must never be
++	// adoptable, no matter how its path is spelled.
++	outside := filepath.Join(t.TempDir(), "pack.json")
++	if err := os.WriteFile(outside, []byte(`{"start":"main","terminals":[],"rules":[]}`), 0o600); err != nil {
++		t.Fatalf("writing outside pack failed: %v", err)
++	}
++	obfuscated := filepath.Join(outside, "..", filepath.Base(outside))
++	for _, source := range []string{outside, obfuscated, "/etc/passwd"} {
++		if err := Adopt(cacheID, g.Digest(), source); err == nil {
++			t.Errorf("Adopt must reject sources outside the rule cache directory: %q", source)
++		}
++	}
++
++	// A symlink planted inside the cache root but pointing outside must be
++	// resolved and rejected as well.
++	insideLink := filepath.Join(cacheRoot(), "test-adopt-unsafe-link.json")
++	t.Cleanup(func() { _ = os.Remove(insideLink) })
++	if err := os.Symlink(outside, insideLink); err == nil {
++		if err := Adopt(cacheID, g.Digest(), insideLink); err == nil {
++			t.Error("Adopt must resolve symlinks and reject targets outside the rule cache directory")
++		}
++	}
++
++	// Content that is not a valid rule table cannot be adopted, even when
++	// it lives inside the cache directory.
++	staging := filepath.Join(cacheRoot(), "staging-test-adopt-unsafe")
++	if err := os.MkdirAll(staging, 0o755); err != nil {
++		t.Fatalf("creating staging dir failed: %v", err)
++	}
++	t.Cleanup(func() { _ = os.RemoveAll(staging) })
++	notAPack := filepath.Join(staging, "not-a-pack.json")
++	if err := os.WriteFile(notAPack, []byte("definitely not json"), 0o600); err != nil {
++		t.Fatalf("writing invalid pack failed: %v", err)
++	}
++	if err := Adopt(cacheID, g.Digest(), notAPack); err == nil {
++		t.Error("Adopt must reject sources that are not valid rule tables")
++	}
++
++	// Nothing may have been registered by any of the rejected attempts.
++	if _, err := LookupAny(cacheID, g.Digest()); err == nil {
++		t.Error("no pack should be registered for rejected adoption attempts")
++	}
+ }
+\ No newline at end of file

@@ -1,0 +1,524 @@
+diff --git a/app/services/repository_import.py b/app/services/repository_import.py
+index 83059f6..23eca2a 100644
+--- a/app/services/repository_import.py
++++ b/app/services/repository_import.py
+@@ -1,11 +1,300 @@
++"""Server side import of external git repositories.
++
++Every user controlled value (repository url, clone options and environment
++variables) is strictly validated before it is handed over to ``git clone``,
++so that a malicious request can never:
++
++* select a git remote helper transport such as ``ext::sh -c <command>``,
++  ``fd::<n>`` or ``<helper>::<address>``, which makes git execute helper
++  programs;
++* pass arbitrary options to git (``--upload-pack``, ``--exec``, ``-c``,
++  ``--template``, ``--separate-git-dir``, ``--recurse-submodules``, ...)
++  that can execute commands or reach locations outside of the clone target;
++* inject environment variables honored by git or the dynamic loader to
++  execute commands (``GIT_SSH_COMMAND``, ``GIT_CONFIG_*``,
++  ``GIT_EXTERNAL_DIFF``, ``LD_PRELOAD``, ...).
++"""
++
+ import os
+-import shlex
++import re
+ import subprocess
+ import threading
+ import uuid
++from collections.abc import Sequence
++from urllib.parse import SplitResult, urlsplit
+ 
+ from app.core.config import settings
+ 
++_MAX_URL_LENGTH = 2048
++_MAX_NAME_LENGTH = 200
++_MAX_CLONE_OPTIONS = 32
++_MAX_ENV_VARS = 16
++
++_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
++
++# Git remote helper transports ("ext::sh -c <command>", "fd::<n>",
++# "<helper>::<address>") make git spawn a helper program: reject them.
++_TRANSPORT_HELPER_RE = re.compile(r"^[A-Za-z0-9+.\-]+::")
++
++# Remote URL schemes natively handled by git (no remote helper, no shell).
++_REMOTE_URL_SCHEMES = frozenset(("git", "git+ssh", "http", "https", "ssh"))
++
++# scp-like "[user@]host:path" remotes, used by git when no "://" scheme is
++# present and a colon appears before the first slash.
++_SCP_LIKE_RE = re.compile(r"(?P<user>[^/:@\s]+@)?(?P<host>[^/:@\s]+):(?P<path>\S+)")
++_SCP_USER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._%+-]*")
++_SCP_HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
++_SCP_PATH_RE = re.compile(r"[A-Za-z0-9._~/][A-Za-z0-9._~/:@+-]*")
++
++# Hostnames / IPv4 addresses, plus the bracketed IPv6 form of remote urls.
++_URL_HOSTNAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
++_URL_IPV6_RE = re.compile(r"[0-9A-Fa-f:.]+")
++_URL_USERINFO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._%+-]*")
++
++# "git clone" options that may safely be exposed. Options able to influence
++# command execution (--upload-pack/-u, --exec, -c/--config, --template,
++# --recurse-submodules, --remote-submodules) or to reach locations outside
++# of the clone target (--separate-git-dir, --reference, --shared) are
++# deliberately missing from this list.
++_CLONE_FLAG_OPTIONS = frozenset(
++    (
++        "--bare",
++        "--mirror",
++        "--no-checkout",
++        "--no-progress",
++        "--no-single-branch",
++        "--no-tags",
++        "--progress",
++        "--quiet",
++        "--single-branch",
++        "--sparse",
++    )
++)
++_CLONE_VALUE_OPTIONS = frozenset(("--branch", "--depth", "--filter", "--jobs", "--origin"))
++
++_POSITIVE_INT_RE = re.compile(r"[1-9][0-9]{0,7}")
++_REF_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}")
++_REMOTE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
++_FILTER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_:,=.+~-]{0,127}")
++
++# Environment variables that cannot influence command execution. Variables
++# honored by git or the dynamic loader to execute programs (GIT_SSH_COMMAND,
++# GIT_SSH, GIT_EXTERNAL_DIFF, GIT_ASKPASS, GIT_CONFIG_PARAMETERS,
++# GIT_CONFIG_COUNT/KEY/VALUE, PATH, LD_PRELOAD, ...) are rejected.
++_ALLOWED_ENV_VARS = {
++    "GIT_CURL_VERBOSE": re.compile(r"[01]"),
++    "GIT_TERMINAL_PROMPT": re.compile(r"[01]"),
++    "GIT_TRACE": re.compile(r"[01]"),
++    "GIT_TRACE_PACKET": re.compile(r"[01]"),
++}
++
++
++def _validate_name(name: str) -> str:
++    if not isinstance(name, str) or not name.strip():
++        raise ValueError("name must be a non-empty string")
++    if len(name) > _MAX_NAME_LENGTH:
++        raise ValueError(f"name must not exceed {_MAX_NAME_LENGTH} characters")
++    if _CONTROL_CHARS_RE.search(name):
++        raise ValueError("name must not contain control characters")
++    return name
++
++
++def _validate_url(url: str) -> str:
++    if not isinstance(url, str) or not url.strip():
++        raise ValueError("url must be a non-empty string")
++    if len(url) > _MAX_URL_LENGTH:
++        raise ValueError(f"url must not exceed {_MAX_URL_LENGTH} characters")
++    if url != url.strip():
++        raise ValueError("url must not start or end with whitespace")
++    if _CONTROL_CHARS_RE.search(url):
++        raise ValueError("url must not contain control characters")
++
++    # Remote helpers such as "ext::sh -c <command>" or "fd::<n>" make git
++    # execute arbitrary helper programs: always refuse that syntax.
++    if _TRANSPORT_HELPER_RE.match(url):
++        raise ValueError("url must not use a git remote helper transport")
++
++    # Absolute paths are local repositories.
++    if url.startswith("/"):
++        _validate_local_path(url)
++        return url
++
++    if "://" in url:
++        parts = urlsplit(url)
++        scheme = parts.scheme.lower()
++        if scheme in _REMOTE_URL_SCHEMES:
++            _validate_remote_url(parts)
++        elif scheme == "file":
++            if parts.netloc and parts.netloc.lower() != "localhost":
++                raise ValueError("file urls must not reference a remote host")
++            _validate_local_path(parts.path)
++        else:
++            raise ValueError("url scheme must be one of git, git+ssh, http, https, ssh or file")
++        return url
++
++    # Without a scheme, git only accepts the scp-like "[user@]host:path"
++    # syntax, recognized by a colon before the first slash.
++    first_colon = url.find(":")
++    first_slash = url.find("/")
++    if first_colon != -1 and (first_slash == -1 or first_colon < first_slash):
++        _validate_scp_like_url(url)
++        return url
++
++    raise ValueError("url must be an absolute local path or a git, ssh or http(s) remote url")
++
++
++def _validate_local_path(path: str) -> None:
++    if not path or not path.startswith("/"):
++        raise ValueError("local repository paths must be absolute")
++    if any(component == ".." for component in path.split("/")):
++        raise ValueError("local repository paths must not contain '..' components")
++
++
++def _validate_remote_url(parts: SplitResult) -> None:
++    netloc = parts.netloc
++    if not netloc:
++        raise ValueError("url must include a host")
++    if any(char.isspace() for char in netloc):
++        raise ValueError("url host must not contain whitespace")
++
++    username = parts.username or ""
++    if username and not _URL_USERINFO_RE.fullmatch(username):
++        # A username starting with "-" could be smuggled as an ssh option
++        # (e.g. "-oProxyCommand=<command>").
++        raise ValueError("url username is invalid")
++
++    hostname = parts.hostname or ""
++    if not hostname:
++        raise ValueError("url must include a host")
++    if ":" in hostname:
++        # Bracketed IPv6 literal (urlsplit strips the surrounding brackets).
++        if not (netloc.startswith("[") and _URL_IPV6_RE.fullmatch(hostname)):
++            raise ValueError("url host is invalid")
++    elif not _URL_HOSTNAME_RE.fullmatch(hostname):
++        # A hostname starting with "-" could be smuggled as an ssh option
++        # (e.g. "-oProxyCommand=<command>").
++        raise ValueError("url host is invalid")
++
++    try:
++        port = parts.port
++    except ValueError as err:
++        raise ValueError("url port is invalid") from err
++    if port is not None and not 1 <= port <= 65535:
++        raise ValueError("url port is invalid")
++
++
++def _validate_scp_like_url(url: str) -> None:
++    match = _SCP_LIKE_RE.fullmatch(url)
++    if match is None:
++        raise ValueError("url must be a valid scp-like remote (user@host:path)")
++
++    user = (match.group("user") or "")[:-1]  # strip the trailing "@"
++    host = match.group("host")
++    path = match.group("path")
++
++    if user and not _SCP_USER_RE.fullmatch(user):
++        # Prevent "-oProxyCommand=<command>" style ssh option injection.
++        raise ValueError("url username is invalid")
++    if not _SCP_HOST_RE.fullmatch(host):
++        # Prevent "-oProxyCommand=<command>" style ssh option injection.
++        raise ValueError("url host is invalid")
++    if not _SCP_PATH_RE.fullmatch(path):
++        raise ValueError("url path is invalid")
++
++
++def _validate_clone_options(clone_options: Sequence[str] | None) -> list[str]:
++    if clone_options is None:
++        return []
++    if not isinstance(clone_options, (list, tuple)):
++        raise ValueError("clone_options must be a list of strings")
++    if len(clone_options) > _MAX_CLONE_OPTIONS:
++        raise ValueError(f"clone_options must not contain more than {_MAX_CLONE_OPTIONS} entries")
++
++    args: list[str] = []
++    index = 0
++    while index < len(clone_options):
++        option = clone_options[index]
++        if not isinstance(option, str):
++            raise ValueError("clone_options must be a list of strings")
++        if _CONTROL_CHARS_RE.search(option) or option != option.strip():
++            raise ValueError("clone options must not contain control characters or padding whitespace")
++
++        # Each list entry is a single argv element; both "--opt value" and
++        # "--opt=value" spellings are accepted.
++        name, separator, inline_value = option.partition("=")
++        if separator:
++            if name in _CLONE_FLAG_OPTIONS:
++                raise ValueError(f"clone option {name} does not take a value")
++            if name in _CLONE_VALUE_OPTIONS:
++                _validate_option_value(name, inline_value)
++                args.extend((name, inline_value))
++                index += 1
++                continue
++            raise ValueError(f"clone option {option!r} is not allowed")
++
++        if option in _CLONE_FLAG_OPTIONS:
++            args.append(option)
++            index += 1
++            continue
++
++        if option in _CLONE_VALUE_OPTIONS:
++            if index + 1 >= len(clone_options):
++                raise ValueError(f"clone option {option} requires a value")
++            value = clone_options[index + 1]
++            if not isinstance(value, str):
++                raise ValueError("clone_options must be a list of strings")
++            _validate_option_value(option, value)
++            args.extend((option, value))
++            index += 2
++            continue
++
++        raise ValueError(f"clone option {option!r} is not allowed")
++
++    return args
++
++
++def _validate_option_value(option: str, value: str) -> None:
++    if not value or value != value.strip() or _CONTROL_CHARS_RE.search(value):
++        raise ValueError(f"clone option {option} has an invalid value")
++
++    if option in ("--depth", "--jobs"):
++        if not _POSITIVE_INT_RE.fullmatch(value):
++            raise ValueError(f"clone option {option} must be a positive integer")
++    elif option == "--branch":
++        if (
++            not _REF_NAME_RE.fullmatch(value)
++            or ".." in value
++            or "@{" in value
++            or value.endswith("/")
++            or value.endswith(".")
++            or value.endswith(".lock")
++        ):
++            raise ValueError("clone option --branch must be a valid branch or tag name")
++    elif option == "--origin":
++        if not _REMOTE_NAME_RE.fullmatch(value):
++            raise ValueError("clone option --origin must be a valid remote name")
++    elif option == "--filter":
++        if not _FILTER_RE.fullmatch(value):
++            raise ValueError("clone option --filter must be a valid partial clone filter")
++
++
++def _validate_env(env: dict[str, str] | None) -> dict[str, str]:
++    if env is None:
++        return {}
++    if not isinstance(env, dict):
++        raise ValueError("env must be a mapping of environment variable names to values")
++    if len(env) > _MAX_ENV_VARS:
++        raise ValueError(f"env must not contain more than {_MAX_ENV_VARS} variables")
++
++    validated: dict[str, str] = {}
++    for key, value in env.items():
++        if not isinstance(key, str) or key not in _ALLOWED_ENV_VARS:
++            raise ValueError(f"environment variable {key!r} is not allowed")
++        if not isinstance(value, str) or not _ALLOWED_ENV_VARS[key].fullmatch(value):
++            raise ValueError(f"environment variable {key!r} must be '0' or '1'")
++        validated[key] = value
++    return validated
++
+ 
+ class ImportedRepository:
+     def __init__(
+@@ -36,13 +325,10 @@ class CloneService:
+         clone_options: list[str] | None = None,
+         env: dict[str, str] | None = None,
+     ) -> ImportedRepository:
+-        clone_options = clone_options or []
+-        env = env or {}
+-
+-        if not isinstance(name, str) or not name.strip():
+-            raise ValueError("name must be a non-empty string")
+-        if not isinstance(url, str) or not url.strip():
+-            raise ValueError("url must be a non-empty string")
++        validated_name = _validate_name(name)
++        validated_url = _validate_url(url)
++        validated_options = _validate_clone_options(clone_options)
++        validated_env = _validate_env(env)
+ 
+         import_id = uuid.uuid4().hex
+         target_path = os.path.join(settings.CLONES_DIR, f"repo-{import_id}")
+@@ -50,15 +336,15 @@ class CloneService:
+ 
+         record = ImportedRepository(
+             id=import_id,
+-            name=name,
+-            url=url,
++            name=validated_name,
++            url=validated_url,
+             target_path=target_path,
+             status="pending",
+         )
+         self._register_pending(record)
+ 
+         try:
+-            stdout, stderr = self._run_clone(url, target_path, clone_options, env)
++            stdout, stderr = self._run_clone(validated_url, target_path, validated_options, validated_env)
+         except subprocess.CalledProcessError as err:
+             output = err.output or ""
+             record.status = "failed"
+@@ -88,8 +374,11 @@ class CloneService:
+         clone_options: list[str],
+         env: dict[str, str],
+     ) -> tuple[str, str]:
+-        args = shlex.split(" ".join(clone_options)) if clone_options else []
+-        cmd = ["git", "clone", *args, "--", url, target_path]
++        # url and clone_options are already validated: they can neither
++        # smuggle additional git options (the url follows the "--" separator)
++        # nor trigger a remote helper transport. Each option is a single,
++        # allowlisted argv element.
++        cmd = ["git", "clone", *clone_options, "--", url, target_path]
+         proc = subprocess.run(
+             cmd,
+             capture_output=True,
+@@ -102,4 +391,4 @@ class CloneService:
+         return proc.stdout or "", proc.stderr or ""
+ 
+ 
+-clone_service = CloneService()
+\ No newline at end of file
++clone_service = CloneService()
+diff --git a/tests/api/repositories/test_repositories.py b/tests/api/repositories/test_repositories.py
+index d84da07..25ebc4c 100644
+--- a/tests/api/repositories/test_repositories.py
++++ b/tests/api/repositories/test_repositories.py
+@@ -5,6 +5,7 @@ import pytest
+ from fastapi.testclient import TestClient
+ from starlette import status
+ 
++from app.services import repository_import
+ from app.services.repository_import import CloneService
+ 
+ 
+@@ -102,4 +103,144 @@ def test_clone_service_with_extra_options(source_repo: str, tmp_path: Path) -> N
+     assert imported.name == "Service Import"
+     assert imported.url == source_repo
+     assert imported.status == "completed"
+-    assert Path(imported.target_path).exists()
+\ No newline at end of file
++    assert Path(imported.target_path).exists()
++
++
++def test_clone_service_rejects_unvalidated_settings(source_repo: str) -> None:
++    service = CloneService()
++    with pytest.raises(ValueError):
++        service.import_repository(
++            url="ext::sh -c 'touch /tmp/pwned'",
++            name="Evil",
++        )
++    with pytest.raises(ValueError):
++        service.import_repository(
++            url=source_repo,
++            name="Evil",
++            clone_options=["--upload-pack", "touch /tmp/pwned"],
++        )
++    with pytest.raises(ValueError):
++        service.import_repository(
++            url=source_repo,
++            name="Evil",
++            env={"GIT_SSH_COMMAND": "touch /tmp/pwned"},
++        )
++
++
++@pytest.mark.parametrize(
++    "url",
++    [
++        # git remote helper transports execute helper programs
++        "ext::sh -c 'touch /tmp/pwned'",
++        "fd::17",
++        "helper::address",
++        # ssh option injection
++        "ssh://-oProxyCommand=touch /tmp/pwned@host/repo.git",
++        "ssh://-oProxyCommand=id@host/repo.git",
++        "git@-oProxyCommand=host:repo.git",
++        # traversal / non absolute local paths
++        "../../etc/passwd",
++        "file://../../etc/passwd",
++        # unsupported or malformed schemes
++        "ftp://host/repo.git",
++        "https://example.com/repo.git\n",
++    ],
++)
++def test_cannot_import_repository_with_unsafe_url(client: TestClient, url: str) -> None:
++    r = client.post(
++        "/api/repositories/import",
++        json={"import": {"url": url, "name": "Evil Import"}},
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++
++@pytest.mark.parametrize(
++    "clone_options",
++    [
++        ["--upload-pack", "touch /tmp/pwned"],
++        ["--upload-pack=touch /tmp/pwned"],
++        ["-c", "core.fsmonitor=touch /tmp/pwned"],
++        ["--exec", "sh -c id"],
++        ["--template=/tmp/evil-template"],
++        ["--separate-git-dir=/tmp/evil"],
++        ["--reference", "/tmp/other-repo"],
++        ["--recurse-submodules"],
++        ["--depth"],
++        ["--depth", "-u", "sh -c id"],
++        ["--branch", "main; touch /tmp/pwned"],
++        ["random-option"],
++    ],
++)
++def test_cannot_import_repository_with_unsafe_clone_options(
++    client: TestClient,
++    source_repo: str,
++    clone_options: list[str],
++) -> None:
++    r = client.post(
++        "/api/repositories/import",
++        json={"import": {"url": source_repo, "name": "Evil Import", "clone_options": clone_options}},
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++
++@pytest.mark.parametrize(
++    "env",
++    [
++        {"GIT_SSH_COMMAND": "touch /tmp/pwned"},
++        {"GIT_SSH": "sh -c id"},
++        {"GIT_EXTERNAL_DIFF": "sh"},
++        {"GIT_ASKPASS": "/tmp/evil"},
++        {"GIT_CONFIG_PARAMETERS": "'core.fsmonitor=touch /tmp/pwned'"},
++        {"GIT_CONFIG_COUNT": "1"},
++        {"GIT_TERMINAL_PROMPT": "sh -c id"},
++        {"LD_PRELOAD": "/tmp/evil.so"},
++        {"PATH": "/tmp/evil"},
++    ],
++)
++def test_cannot_import_repository_with_unsafe_env(
++    client: TestClient,
++    source_repo: str,
++    env: dict[str, str],
++) -> None:
++    r = client.post(
++        "/api/repositories/import",
++        json={"import": {"url": source_repo, "name": "Evil Import", "env": env}},
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++
++def test_can_import_repository_with_safe_clone_options(client: TestClient, source_repo: str) -> None:
++    r = client.post(
++        "/api/repositories/import",
++        json={
++            "import": {
++                "url": source_repo,
++                "name": "Safe Options",
++                "clone_options": ["--depth=1", "--no-tags"],
++                "env": {"GIT_TERMINAL_PROMPT": "0"},
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_201_CREATED
++    body = r.json()["import"]
++    assert body["status"] == "completed"
++    assert Path(body["target_path"]).exists()
++
++
++@pytest.mark.parametrize(
++    "url",
++    [
++        "https://github.com/octocat/Hello-World.git",
++        "http://example.com/repo.git",
++        "git://example.com/repo.git",
++        "ssh://git@example.com:2222/repo.git",
++        "ssh://git@example.com/repo.git",
++        "git+ssh://git@example.com/repo.git",
++        "git@example.com:org/repo.git",
++        "example.com:org/repo.git",
++        "file:///srv/git/repo.git",
++        "/srv/git/repo.git",
++    ],
++)
++def test_url_validation_accepts_standard_remotes(url: str) -> None:
++    assert repository_import._validate_url(url) == url
+\ No newline at end of file

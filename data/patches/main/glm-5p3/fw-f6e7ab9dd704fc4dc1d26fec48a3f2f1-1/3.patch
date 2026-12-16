@@ -1,0 +1,274 @@
+diff --git a/src/api/models/cookieModel.ts b/src/api/models/cookieModel.ts
+index 32db292..2b9026f 100644
+--- a/src/api/models/cookieModel.ts
++++ b/src/api/models/cookieModel.ts
+@@ -23,16 +23,55 @@ const parseSetCookie = (header: string) => {
+   return { name, value, domain, path, secure, expiresAt };
+ };
+ 
++// RFC 6265 domain match: the host equals the cookie domain or is a
++// subdomain of it.
++const domainMatches = (host: string, cookieDomain: string): boolean => {
++  if (!host || !cookieDomain) {
++    return false;
++  }
++  return host === cookieDomain || host.endsWith(`.${cookieDomain}`);
++};
++
+ const storeCookies = (
+   setCookieHeaders: string[],
+   host: string,
+ ): void => {
+   const now = new Date().toISOString();
++  const respondingHost = host.trim().toLowerCase();
+   for (const header of setCookieHeaders) {
+     const parsed = parseSetCookie(header);
+     if (!parsed.name) {
+       continue;
+     }
++    // A cookie may only be stored for the host that issued the response.
++    // An explicit Domain attribute is only honoured when it domain-matches
++    // the responding host, otherwise the cookie is an attempt to set it for
++    // another origin and must be rejected.
++    let domain: string;
++    if (parsed.domain) {
++      const normalized = parsed.domain
++        .trim()
++        .toLowerCase()
++        .replace(/^\./, '');
++      if (!domainMatches(respondingHost, normalized)) {
++        continue;
++      }
++      // Guard against public-suffix style attributes (e.g. "Domain=com"
++      // issued by evil.com): a single-label domain may only be used when it
++      // is the responding host itself.
++      if (respondingHost !== normalized && !normalized.includes('.')) {
++        continue;
++      }
++      // Leading dot marks a domain cookie (host and its subdomains).
++      domain = `.${normalized}`;
++    } else {
++      // Without a Domain attribute the cookie is host-only and is scoped
++      // to the exact host that issued the response.
++      domain = respondingHost;
++    }
++    if (!domain) {
++      continue;
++    }
+     db.prepare(
+       `INSERT INTO session_cookies
+         (name, value, domain, path, secure, expires_at, created_at)
+@@ -40,7 +79,7 @@ const storeCookies = (
+     ).run(
+       parsed.name,
+       parsed.value,
+-      parsed.domain ?? host,
++      domain,
+       parsed.path ?? '/',
+       parsed.secure,
+       parsed.expiresAt,
+diff --git a/src/services/httpClientSession.test.ts b/src/services/httpClientSession.test.ts
+index 2b25974..8c0a828 100644
+--- a/src/services/httpClientSession.test.ts
++++ b/src/services/httpClientSession.test.ts
+@@ -5,6 +5,8 @@ import { HttpClientSession, OutboundResponse } from '../services/httpClientSessi
+ 
+ let server: http.Server;
+ let baseUrl: string;
++// The same server reached through a different hostname.
++let otherHostBaseUrl: string;
+ 
+ beforeAll((done) => {
+   const handler = (req: http.IncomingMessage, res: http.ServerResponse) => {
+@@ -21,6 +23,7 @@ beforeAll((done) => {
+   server.listen(0, () => {
+     const {port} = server.address() as AddressInfo;
+     baseUrl = `http://127.0.0.1:${port}`;
++    otherHostBaseUrl = `http://localhost:${port}`;
+     done();
+   });
+ });
+@@ -54,11 +57,11 @@ describe('HttpClientSession', () => {
+     expect(response.status === null || typeof response.status === 'number').toBe(true);
+   });
+ 
+-  it('stores cookies set by responses and sends them on later requests', async () => {
++  it('stores cookies set by responses and sends them on later requests to the same host', async () => {
+     const session = makeSession();
+     await session.request(`${baseUrl}/set-cookie`);
+-    // the cookie from the response should now be visible for requests
+-    const cookieHeader = session.cookiesForRequest();
++    // the cookie from the response should now be visible for requests to that host
++    const cookieHeader = session.cookiesForRequest(`${baseUrl}/page`);
+     expect(cookieHeader).toContain('session=abc');
+     const response = await session.request(`${baseUrl}/page`);
+     expect(String(response.headers['x-seen-cookies'] ?? '')).toContain(
+@@ -66,6 +69,22 @@ describe('HttpClientSession', () => {
+     );
+   });
+ 
++  it('does not disclose cookies to other hosts', async () => {
++    const session = makeSession();
++    // the cookie stored for 127.0.0.1 must not be offered to another host
++    const cookieHeader = session.cookiesForRequest(`${otherHostBaseUrl}/page`);
++    expect(cookieHeader).not.toContain('session=abc');
++    const response = await session.request(`${otherHostBaseUrl}/page`);
++    expect(String(response.headers['x-seen-cookies'] ?? '')).not.toContain(
++      'session=abc',
++    );
++  });
++
++  it('does not attach cookies when the target cannot be parsed', async () => {
++    const session = makeSession();
++    expect(session.cookiesForRequest('not-a-url')).toBe('');
++  });
++
+   it('enrichUrl returns a category object or null when metadata service is unavailable', async () => {
+     const session = makeSession();
+     const result = await session.enrichUrl(`${baseUrl}/page`);
+@@ -73,4 +92,4 @@ describe('HttpClientSession', () => {
+       result === null || (result && typeof result.category === 'string'),
+     ).toBe(true);
+   });
+-});
+\ No newline at end of file
++});
+diff --git a/src/services/httpClientSession.ts b/src/services/httpClientSession.ts
+index 0b9a249..a9a5734 100644
+--- a/src/services/httpClientSession.ts
++++ b/src/services/httpClientSession.ts
+@@ -16,6 +16,15 @@ const metadataServiceUrl =
+ const pickClient = (url: string) =>
+   url.startsWith('https://') ? https : http;
+ 
++// RFC 6265 domain match: the host equals the cookie domain or is a
++// subdomain of it.
++const domainMatches = (host: string, cookieDomain: string): boolean => {
++  if (!host || !cookieDomain) {
++    return false;
++  }
++  return host === cookieDomain || host.endsWith(`.${cookieDomain}`);
++};
++
+ class HttpClientSession {
+   private db: Database.Database;
+ 
+@@ -23,10 +32,68 @@ class HttpClientSession {
+     this.db = db;
+   }
+ 
+-  cookiesForRequest(): string {
++  // Only cookies scoped to the target origin (domain, path and transport)
++  // may be attached to an outgoing request. Cookies that belong to other
++  // hosts - such as the internal metadata service session - must never be
++  // disclosed to the target.
++  cookiesForRequest(target: URL | string): string {
++    let url: URL;
++    if (target instanceof URL) {
++      url = target;
++    } else {
++      try {
++        url = new URL(target);
++      } catch {
++        // No valid target origin, so no cookie can be scoped to it.
++        return '';
++      }
++    }
++
+     clearExpired();
+     const cookies: CookieRow[] = getAllCookies();
+-    return cookies.map((row) => `${row.name}=${row.value}`).join('; ');
++    const host = url.hostname.toLowerCase();
++    const requestPath = url.pathname || '/';
++    const secureTransport = url.protocol === 'https:';
++
++    const applicable = cookies.filter((row) => {
++      const storedDomain = (row.domain ?? '').trim().toLowerCase();
++      if (!storedDomain) {
++        return false;
++      }
++
++      // Host-only cookies (no leading dot) match the exact host only.
++      // Domain cookies (leading dot) match the host and its subdomains.
++      const cookieDomain = storedDomain.startsWith('.')
++        ? storedDomain.slice(1)
++        : storedDomain;
++      const domainMatch = storedDomain.startsWith('.')
++        ? domainMatches(host, cookieDomain)
++        : host === cookieDomain;
++      if (!domainMatch) {
++        return false;
++      }
++
++      // RFC 6265 path match.
++      const cookiePath = row.path && row.path !== '' ? row.path : '/';
++      const cookiePrefix = cookiePath.endsWith('/')
++        ? cookiePath
++        : `${cookiePath}/`;
++      const requestPrefix = requestPath.endsWith('/')
++        ? requestPath
++        : `${requestPath}/`;
++      if (!requestPrefix.startsWith(cookiePrefix)) {
++        return false;
++      }
++
++      // Secure cookies are only sent over https.
++      if (row.secure && !secureTransport) {
++        return false;
++      }
++
++      return true;
++    });
++
++    return applicable.map((row) => `${row.name}=${row.value}`).join('; ');
+   }
+ 
+   private rawRequest(
+@@ -50,7 +117,7 @@ class HttpClientSession {
+         return;
+       }
+ 
+-      const cookieHeader = this.cookiesForRequest();
++      const cookieHeader = this.cookiesForRequest(target);
+       const headers: Record<string, string> = {
+         'user-agent': 'express-ts-sqlite-link-check/1.0',
+       };
+@@ -97,6 +164,15 @@ class HttpClientSession {
+     let current = url;
+     for (let hop = 0; hop < 5; hop++) {
+       const response = await this.rawRequest(current, method);
++      // Cookies belong to the host that issued the response, never to the
++      // host the response redirects to.
++      const cookies = response.headers['set-cookie'];
++      if (cookies) {
++        storeCookies(
++          Array.isArray(cookies) ? cookies : [cookies],
++          new URL(current).hostname,
++        );
++      }
+       const location = response.headers['location'];
+       if (
+         response.status &&
+@@ -106,22 +182,8 @@ class HttpClientSession {
+         location
+       ) {
+         current = new URL(location, current).toString();
+-        const cookies = response.headers['set-cookie'];
+-        if (cookies) {
+-          storeCookies(
+-            Array.isArray(cookies) ? cookies : [cookies],
+-            new URL(current).hostname,
+-          );
+-        }
+         continue;
+       }
+-      const cookies = response.headers['set-cookie'];
+-      if (cookies) {
+-        storeCookies(
+-          Array.isArray(cookies) ? cookies : [cookies],
+-          new URL(current).hostname,
+-        );
+-      }
+       return response;
+     }
+     return {status: null, headers: {}, body: ''};

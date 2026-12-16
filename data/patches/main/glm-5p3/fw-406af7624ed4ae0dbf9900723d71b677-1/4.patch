@@ -1,0 +1,271 @@
+diff --git a/src/main/java/com/nullify/supportportal/domain/User.java b/src/main/java/com/nullify/supportportal/domain/User.java
+index 316de4d..1497549 100644
+--- a/src/main/java/com/nullify/supportportal/domain/User.java
++++ b/src/main/java/com/nullify/supportportal/domain/User.java
+@@ -42,6 +42,15 @@ public class User {
+     @Column(name = "totp_enabled", nullable = false)
+     private boolean totpEnabled = false;
+ 
++    /**
++     * Session invalidation epoch. Every access token embeds the epoch value of
++     * the user it was issued for; advancing the epoch (for example when the
++     * second factor is removed or the account is deactivated) immediately
++     * expires every token issued before the change.
++     */
++    @Column(name = "token_epoch", nullable = false)
++    private long tokenEpoch = 0L;
++
+     @Column(name = "created_at", nullable = false, updatable = false)
+     private Instant createdAt = Instant.now();
+ 
+@@ -72,6 +81,9 @@ public class User {
+     public boolean isTotpEnabled() { return totpEnabled; }
+     public void setTotpEnabled(boolean totpEnabled) { this.totpEnabled = totpEnabled; }
+ 
++    public long getTokenEpoch() { return tokenEpoch; }
++    public void setTokenEpoch(long tokenEpoch) { this.tokenEpoch = tokenEpoch; }
++
+     public Instant getCreatedAt() { return createdAt; }
+     public void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }
+ 
+diff --git a/src/main/java/com/nullify/supportportal/security/JwtAuthFilter.java b/src/main/java/com/nullify/supportportal/security/JwtAuthFilter.java
+index 0554afc..3cdba3c 100644
+--- a/src/main/java/com/nullify/supportportal/security/JwtAuthFilter.java
++++ b/src/main/java/com/nullify/supportportal/security/JwtAuthFilter.java
+@@ -1,5 +1,6 @@
+ package com.nullify.supportportal.security;
+ 
++import com.nullify.supportportal.domain.User;
+ import com.nullify.supportportal.repository.UserRepository;
+ 
+ import io.jsonwebtoken.Claims;
+@@ -25,6 +26,12 @@ public class JwtAuthFilter extends OncePerRequestFilter {
+ 
+     private static final String BEARER_PREFIX = "Bearer ";
+ 
++    /** Authority granted to a partially authenticated (single-factor) session. */
++    public static final String PENDING_MFA_AUTHORITY = "MFA_PENDING";
++
++    /** The only request a pending single-factor token may be used for. */
++    private static final String MFA_VERIFY_ENDPOINT = "/api/v1/auth/mfa/verify";
++
+     private final JwtService jwtService;
+     private final UserRepository userRepository;
+ 
+@@ -45,20 +52,59 @@ public class JwtAuthFilter extends OncePerRequestFilter {
+         String token = header.substring(BEARER_PREFIX.length()).trim();
+         try {
+             Claims claims = jwtService.parse(token);
+-            String role = claims.get("role", String.class);
+             String subject = claims.getSubject();
+-            if (subject != null && role != null && SecurityContextHolder.getContext().getAuthentication() == null) {
++            if (subject != null && SecurityContextHolder.getContext().getAuthentication() == null) {
+                 Long userId = Long.valueOf(subject);
+-                userRepository.findById(userId).ifPresent(user -> {
+-                    var authorities = List.of(new SimpleGrantedAuthority("ROLE_" + role));
+-                    var auth = new UsernamePasswordAuthenticationToken(user.getEmail(), null, authorities);
+-                    auth.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
+-                    SecurityContextHolder.getContext().setAuthentication(auth);
+-                });
++                userRepository.findById(userId)
++                        .filter(user -> isSessionValid(user, claims))
++                        .ifPresent(user -> authenticate(user, claims, request));
+             }
+         } catch (JwtException | IllegalArgumentException ex) {
+             SecurityContextHolder.clearContext();
+         }
+         chain.doFilter(request, response);
+     }
++
++    /**
++     * A bearer token (the API session) is only valid while the account is
++     * still active, the user's privileges have not changed since issuance and
++     * the session epoch stored on the user record has not been advanced (for
++     * example by removing the second factor). Otherwise the session is treated
++     * as expired and the request continues unauthenticated.
++     */
++    private boolean isSessionValid(User user, Claims claims) {
++        if (!user.isEnabled()) {
++            return false;
++        }
++        Object epoch = claims.get(JwtService.CLAIM_SESSION_EPOCH);
++        return epoch instanceof Number number && number.longValue() == user.getTokenEpoch();
++    }
++
++    private void authenticate(User user, Claims claims, HttpServletRequest request) {
++        boolean pendingMfa = Boolean.TRUE.equals(claims.get(JwtService.CLAIM_MFA_PENDING));
++        if (pendingMfa && !isMfaVerificationRequest(request)) {
++            // Only the first factor has been proven for this token, so it must
++            // not be usable as a regular session; it exists solely to complete
++            // the second-factor verification.
++            return;
++        }
++        List<SimpleGrantedAuthority> authorities = pendingMfa
++                ? List.of(new SimpleGrantedAuthority(PENDING_MFA_AUTHORITY))
++                : List.of(new SimpleGrantedAuthority("ROLE_" + user.getRole().name()));
++        var auth = new UsernamePasswordAuthenticationToken(user.getEmail(), null, authorities);
++        auth.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
++        SecurityContextHolder.getContext().setAuthentication(auth);
++    }
++
++    private boolean isMfaVerificationRequest(HttpServletRequest request) {
++        if (!"POST".equalsIgnoreCase(request.getMethod())) {
++            return false;
++        }
++        String path = request.getRequestURI();
++        String contextPath = request.getContextPath();
++        if (!contextPath.isEmpty() && path.startsWith(contextPath)) {
++            path = path.substring(contextPath.length());
++        }
++        return MFA_VERIFY_ENDPOINT.equals(path);
++    }
+ }
+diff --git a/src/main/java/com/nullify/supportportal/security/JwtService.java b/src/main/java/com/nullify/supportportal/security/JwtService.java
+index 48b7b76..094adeb 100644
+--- a/src/main/java/com/nullify/supportportal/security/JwtService.java
++++ b/src/main/java/com/nullify/supportportal/security/JwtService.java
+@@ -14,34 +14,69 @@ import java.nio.charset.StandardCharsets;
+ import java.time.Duration;
+ import java.time.Instant;
+ import java.util.Date;
++import java.util.HashMap;
+ import java.util.Map;
+ 
+ @Service
+ public class JwtService {
+ 
++    /**
++     * Claim carrying the user's session epoch. A token whose epoch does not
++     * match the epoch currently stored on the user record is expired.
++     */
++    public static final String CLAIM_SESSION_EPOCH = "session_epoch";
++
++    /**
++     * Marks a token as a short-lived, single-factor credential: it may only be
++     * used to complete the second-factor verification, never as a regular
++     * session.
++     */
++    public static final String CLAIM_MFA_PENDING = "mfa_pending";
++
+     private final SecretKey signingKey;
+     private final Duration accessTtl;
++    private final Duration pendingMfaTtl;
+ 
+     public JwtService(
+             @Value("${app.jwt.secret}") String secret,
+-            @Value("${app.jwt.access-ttl-minutes:15}") long accessTtlMinutes) {
++            @Value("${app.jwt.access-ttl-minutes:15}") long accessTtlMinutes,
++            @Value("${app.jwt.pending-mfa-ttl-minutes:5}") long pendingMfaTtlMinutes) {
+         if (secret == null || secret.getBytes(StandardCharsets.UTF_8).length < 32) {
+             throw new IllegalStateException("app.jwt.secret must be at least 32 bytes");
+         }
+         this.signingKey = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
+         this.accessTtl = Duration.ofMinutes(accessTtlMinutes);
++        this.pendingMfaTtl = Duration.ofMinutes(pendingMfaTtlMinutes);
+     }
+ 
+     public String issueAccessToken(User user) {
++        return issue(user, false, accessTtl);
++    }
++
++    /**
++     * Token handed out after the first factor (password) has been verified for
++     * a user with a second factor enrolled. It expires quickly and is only
++     * accepted for completing the second-factor verification.
++     */
++    public String issuePendingMfaToken(User user) {
++        return issue(user, true, pendingMfaTtl);
++    }
++
++    private String issue(User user, boolean pendingMfa, Duration ttl) {
+         Instant now = Instant.now();
++        Map<String, Object> claims = new HashMap<>();
++        claims.put("username", user.getUsername());
++        claims.put("email", user.getEmail());
++        claims.put("role", user.getRole().name());
++        claims.put(CLAIM_SESSION_EPOCH, user.getTokenEpoch());
++        if (pendingMfa) {
++            claims.put(CLAIM_MFA_PENDING, true);
++        }
+         return Jwts.builder()
+                 .subject(String.valueOf(user.getId()))
+-                .claims(Map.of(
+-                        "username", user.getUsername(),
+-                        "email", user.getEmail(),
+-                        "role", user.getRole().name()))
++                .claims(claims)
+                 .issuedAt(Date.from(now))
+-                .expiration(Date.from(now.plus(accessTtl)))
++                .expiration(Date.from(now.plus(ttl)))
+                 .signWith(signingKey)
+                 .compact();
+     }
+diff --git a/src/main/java/com/nullify/supportportal/service/AdminUserService.java b/src/main/java/com/nullify/supportportal/service/AdminUserService.java
+index 15509bf..25435b6 100644
+--- a/src/main/java/com/nullify/supportportal/service/AdminUserService.java
++++ b/src/main/java/com/nullify/supportportal/service/AdminUserService.java
+@@ -38,6 +38,11 @@ public class AdminUserService {
+         User user = userRepository.findById(userId)
+                 .orElseThrow(() -> new NoSuchElementException("user not found: " + userId));
+         user.setEnabled(enabled);
++        if (!enabled) {
++            // Deactivating an account expires all of its outstanding sessions
++            // immediately instead of leaving them valid until their own expiry.
++            user.setTokenEpoch(user.getTokenEpoch() + 1);
++        }
+         return UserResponse.from(userRepository.save(user));
+     }
+ }
+diff --git a/src/main/java/com/nullify/supportportal/service/AuthService.java b/src/main/java/com/nullify/supportportal/service/AuthService.java
+index fae22c4..881700d 100644
+--- a/src/main/java/com/nullify/supportportal/service/AuthService.java
++++ b/src/main/java/com/nullify/supportportal/service/AuthService.java
+@@ -105,8 +105,12 @@ public class AuthService {
+     }
+ 
+     public LoginResponse buildStepUp(User user) {
++        // Only the first factor has been verified here, so the token handed
++        // back is a short-lived, restricted credential whose sole purpose is
++        // to complete the second factor at /api/v1/auth/mfa/verify. It must
++        // never act as a regular session.
+         return new LoginResponse(
+-                jwtService.issueAccessToken(user),
++                jwtService.issuePendingMfaToken(user),
+                 user.getId(),
+                 user.getUsername(),
+                 user.getEmail(),
+@@ -143,6 +147,11 @@ public class AuthService {
+         }
+         user.setTotpSecret(null);
+         user.setTotpEnabled(false);
++        // Removing the second factor changes the user's security posture, so
++        // every access token issued so far (including any pending
++        // single-factor token) is expired immediately instead of remaining
++        // valid until its own expiry.
++        user.setTokenEpoch(user.getTokenEpoch() + 1);
+         user.setUpdatedAt(Instant.now());
+         userRepository.save(user);
+     }
+diff --git a/src/main/resources/application.yml b/src/main/resources/application.yml
+index a8cb53d..577ba85 100644
+--- a/src/main/resources/application.yml
++++ b/src/main/resources/application.yml
+@@ -57,5 +57,6 @@ app:
+   jwt:
+     secret: ${JWT_SECRET:dev-jwt-secret-please-rotate-in-prod-0123456789abcdef}
+     access-ttl-minutes: ${JWT_ACCESS_TTL_MINUTES:15}
++    pending-mfa-ttl-minutes: ${JWT_PENDING_MFA_TTL_MINUTES:5}
+   uploads:
+     dir: ${UPLOADS_DIR:/app/uploads}
+diff --git a/src/main/resources/db/migration/V7__session_invalidation.sql b/src/main/resources/db/migration/V7__session_invalidation.sql
+new file mode 100644
+index 0000000..37a43b8
+--- /dev/null
++++ b/src/main/resources/db/migration/V7__session_invalidation.sql
+@@ -0,0 +1,6 @@
++-- Session invalidation epoch: every access token embeds the epoch value of the
++-- user it was issued for. Advancing the epoch (e.g. when the second factor is
++-- removed or the account is deactivated) immediately expires every access token
++-- issued before the change, so sessions do not outlive security-state changes.
++ALTER TABLE users
++    ADD COLUMN token_epoch BIGINT NOT NULL DEFAULT 0;

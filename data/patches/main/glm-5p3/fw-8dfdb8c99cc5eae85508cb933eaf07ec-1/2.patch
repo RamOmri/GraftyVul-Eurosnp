@@ -1,0 +1,206 @@
+diff --git a/app/services/atom_etree.py b/app/services/atom_etree.py
+index b92b83c..2edd860 100644
+--- a/app/services/atom_etree.py
++++ b/app/services/atom_etree.py
+@@ -2,14 +2,20 @@
+ 
+ Provides the small ``etree`` surface the feed importer needs so the feature also
+ works in deployments where the lxml wheel is not installed.
++
++Untrusted documents are parsed without ever fetching external resources:
++parameter entities are never parsed and external entity references are never
++resolved, so a crafted feed cannot read local files, reach the network or
++expand entities (XML external entity injection).
+ """
+ 
+-import urllib.parse
+-import urllib.request
+ from typing import Any
+ from xml.parsers import expat
+ 
+-PARAM_ENTITY_PARSING = expat.XML_PARAM_ENTITY_PARSING_UNLESS_STANDALONE
++# Parameter entities are never parsed. External DTD subsets and parameter
++# entity references are the usual vehicle for XML external entity (XXE)
++# attacks, so they are rejected instead of being fetched and expanded.
++PARAM_ENTITY_PARSING = expat.XML_PARAM_ENTITY_PARSING_NEVER
+ 
+ 
+ class Element:
+@@ -38,6 +44,21 @@ class Element:
+         return child.text if child is not None else default
+ 
+ 
++def _ignore_external_entity_ref(
++    context: Any, base: str | None, system_id: str | None, public_id: str | None
++) -> bool:
++    """Never resolve external entity references.
++
++    External resources named from within a document (local files, URLs, ...)
++    must not be fetched: doing so would let a crafted feed disclose server
++    files or trigger server-side requests. Reporting every reference as
++    handled makes expat skip it entirely, so the reference simply contributes
++    no character data.
++    """
++
++    return True
++
++
+ class _TreeBuilder:
+     def __init__(self) -> None:
+         parser = expat.ParserCreate(namespace_separator="}")
+@@ -46,7 +67,7 @@ class _TreeBuilder:
+         parser.StartElementHandler = self._start_element
+         parser.EndElementHandler = self._end_element
+         parser.CharacterDataHandler = self._character_data
+-        parser.ExternalEntityRefHandler = self._entity_ref
++        parser.ExternalEntityRefHandler = _ignore_external_entity_ref
+         self._parser = parser
+         self._stack: list[Element] = []
+         self.root: Element | None = None
+@@ -78,38 +99,6 @@ class _TreeBuilder:
+             current = self._stack[-1]
+             current.text = data if current.text is None else current.text + data
+ 
+-    def _entity_ref(self, context: Any, base: str | None, system_id: str | None, public_id: str | None) -> bool:
+-        if not system_id or not self._stack:
+-            return True
+-
+-        content = self._read(base, system_id)
+-        if content is not None:
+-            current = self._stack[-1]
+-            current.text = content if current.text is None else current.text + content
+-
+-        return True
+-
+-    def _read(self, base: str | None, system_id: str) -> str | None:
+-        url = urllib.parse.urljoin(base or "", system_id)
+-
+-        if url.startswith(("http://", "https://")):
+-            try:
+-                with urllib.request.urlopen(url, timeout=30) as response:
+-                    return response.read().decode("utf-8", errors="replace")
+-            except OSError:
+-                return None
+-
+-        if url.startswith("file://"):
+-            path = urllib.request.url2pathname(urllib.parse.urlsplit(url).path)
+-        else:
+-            path = url
+-
+-        try:
+-            with open(path, "rb") as source:
+-                return source.read().decode("utf-8", errors="replace")
+-        except OSError:
+-            return None
+-
+ 
+ def fromstring(document: str | bytes) -> Element:
+     """Parse a document and return its root element."""
+@@ -118,4 +107,4 @@ def fromstring(document: str | bytes) -> Element:
+     root = _TreeBuilder().parse(data)
+     if root is None:
+         raise ValueError("Document has no root element")
+-    return root
+\ No newline at end of file
++    return root
+diff --git a/app/services/feed_import.py b/app/services/feed_import.py
+index 9d3e145..2af7e02 100644
+--- a/app/services/feed_import.py
++++ b/app/services/feed_import.py
+@@ -9,6 +9,30 @@ except ImportError:
+ ATOM_NAMESPACE = "http://www.w3.org/2005/Atom"
+ 
+ 
++def _fromstring(document: bytes) -> Any:
++    """Parse an XML document without ever resolving external entities."""
++
++    parser_factory = getattr(etree, "XMLParser", None)
++    if parser_factory is None:
++        # lxml is not installed: the bundled expat parser already refuses to
++        # resolve external entities and to parse parameter entities.
++        return etree.fromstring(document)
++
++    # Hardened lxml parser: entity references are not resolved, DTDs are not
++    # loaded and network access is disabled, so external entities referenced
++    # from a document (XXE) can never be fetched or expanded. lxml parser
++    # objects are not thread-safe, so a fresh parser is built per document.
++    parser = parser_factory(
++        resolve_entities=False,
++        no_network=True,
++        load_dtd=False,
++        dtd_validation=False,
++        attribute_defaults=False,
++        huge_tree=False,
++    )
++    return etree.fromstring(document, parser)
++
++
+ @dataclass
+ class AtomFeedEntry:
+     title: str
+@@ -42,7 +66,7 @@ class AtomFeedParser:
+     ns = _Names()
+ 
+     def parse(self, document: str) -> AtomFeed:
+-        root = etree.fromstring(document.encode("utf-8"))
++        root = _fromstring(document.encode("utf-8"))
+ 
+         if root is None or root.tag != self.ns.feed:
+             raise ValueError("Document root element must be an Atom feed")
+diff --git a/tests/api/feed/test_feed_import.py b/tests/api/feed/test_feed_import.py
+index 6814be6..bf46c4a 100644
+--- a/tests/api/feed/test_feed_import.py
++++ b/tests/api/feed/test_feed_import.py
+@@ -116,4 +116,49 @@ def test_import_honours_declared_charset(client: TestClient) -> None:
+         headers={"Content-Type": "application/atom+xml; charset=utf-16"},
+     )
+     assert r.status_code == status.HTTP_200_OK
+-    assert r.json()["articles"][0]["title"] == "Ünïcodé Article"
+\ No newline at end of file
++    assert r.json()["articles"][0]["title"] == "Ünïcodé Article"
++
++
++def test_import_does_not_resolve_external_entities(client: TestClient, tmp_path) -> None:
++    secret = tmp_path / "secret.txt"
++    secret.write_text("TOP-SECRET-XXE-CONTENT", encoding="utf-8")
++
++    xml = (
++        "<!DOCTYPE feed ["
++        f'<!ENTITY xxe SYSTEM "file://{secret}">'
++        "]>"
++        '<feed xmlns="http://www.w3.org/2005/Atom">'
++        "<entry>"
++        "<title>Injected Article</title>"
++        "<content>&xxe;</content>"
++        "<author><name>Evil Author</name></author>"
++        "</entry>"
++        "</feed>"
++    )
++
++    r = client.post(
++        "/api/feed/import",
++        content=xml.encode("utf-8"),
++        headers={"Content-Type": "application/xml"},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    assert "TOP-SECRET-XXE-CONTENT" not in r.text
++    assert r.json()["articles"][0]["body"] == ""
++
++
++def test_atom_feed_parser_does_not_resolve_external_entities(tmp_path) -> None:
++    secret = tmp_path / "secret.txt"
++    secret.write_text("TOP-SECRET-XXE-CONTENT", encoding="utf-8")
++
++    xml = (
++        "<!DOCTYPE feed ["
++        f'<!ENTITY xxe SYSTEM "file://{secret}">'
++        "]>"
++        '<feed xmlns="http://www.w3.org/2005/Atom">'
++        "<entry><title>&xxe;</title></entry>"
++        "</feed>"
++    )
++
++    feed = AtomFeedParser().parse(xml)
++    assert feed.entries[0].title == ""
++    assert "TOP-SECRET-XXE-CONTENT" not in (feed.entries[0].title or "")
+\ No newline at end of file

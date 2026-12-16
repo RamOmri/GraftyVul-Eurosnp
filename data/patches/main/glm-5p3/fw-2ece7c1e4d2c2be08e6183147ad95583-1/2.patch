@@ -1,0 +1,173 @@
+diff --git a/app/utils/xml_sax_converter.rb b/app/utils/xml_sax_converter.rb
+index 74d3371..01ce09c 100644
+--- a/app/utils/xml_sax_converter.rb
++++ b/app/utils/xml_sax_converter.rb
+@@ -3,6 +3,11 @@
+ # The converter accepts XML as a String (or anything that responds to +to_s+)
+ # and returns the root element name together with an ordered list of
+ # element events, using a namespace-aware SAX parser.
++#
++# External entities are never resolved: no file or URL referenced by a
++# document is ever opened (CWE-611 / XXE protection). Documents that
++# declare external entities are rejected; entities declared inline in the
++# internal DTD subset continue to work through the XML parser itself.
+ class XmlSaxConverter
+   class ParseError < StandardError; end
+ 
+@@ -13,11 +18,11 @@ class XmlSaxConverter
+ 
+   # Returns { root: <root element name>, events: [<Hash>] }.
+   def to_events
+-    resolved = resolve_entities(@xml)
++    validated = resolve_entities(@xml)
+     handler = build_handler
+     parser = Nokogiri::XML::SAX::Parser.new(handler)
+     begin
+-      parser.parse(resolved)
++      parser.parse(validated)
+     rescue Nokogiri::XML::SyntaxError, RuntimeError => e
+       raise ParseError, e.message
+     end
+@@ -26,23 +31,16 @@ class XmlSaxConverter
+     { root: handler.root, events: handler.events }
+   end
+ 
+-  class DefaultEntityResolver
+-    # Reads the external SYSTEM identifier of a DTD entity and returns its content.
+-    def system(system_id)
+-      return '' if system_id.to_s.strip.empty?
+-
+-      if system_id =~ %r{\Ahttps?://}i || system_id =~ URI::DEFAULT_PARSER.make_regexp(%w[http https file ftp])
+-        URI.open(system_id).read
+-      else
+-        File.read(system_id)
+-      end
+-    end
+-  end
+-
+   private
+ 
+-  # Substitutes entity references declared in the DTD into the document body
+-  # so the SAX parser sees plain XML text.
++  # Validates the document before handing it to the SAX parser.
++  #
++  # Entity references declared in the DTD are deliberately *not* expanded:
++  # dereferencing external entities would allow a crafted document to read
++  # local files or issue network requests and leak their contents (XXE).
++  # Documents declaring external entities are therefore rejected outright.
++  # Internal entities are left to the XML parser, which substitutes them
++  # itself.
+   def resolve_entities(xml)
+     doc = Nokogiri::XML(xml)
+     unless doc.errors.empty?
+@@ -51,25 +49,23 @@ class XmlSaxConverter
+     subset = doc.internal_subset
+     return xml unless subset
+ 
+-    resolver = @options[:entity_resolver] || DefaultEntityResolver.new
+     subset.entities.each do |name, entity|
+-      next unless entity.is_a?(Nokogiri::XML::EntityDecl) && entity.external_id.present?
+-      next if @options[:resolve_entities] == false
++      next unless entity.is_a?(Nokogiri::XML::EntityDecl)
++      next unless external_entity?(entity)
+ 
+-      value =
+-        if resolver.respond_to?(:call)
+-          resolver.call(name)
+-        else
+-          resolver.system(entity.external_id)
+-        end
+-      replacement = value.to_s
+-      xml = xml.gsub("&#{name};", replacement)
++      raise ParseError, "external entity '#{name}' is not allowed"
+     end
+     xml
+   rescue Errno::ENOENT, OpenURI::HTTPError, Errno::EACCES => e
+     raise ParseError, e.message
+   end
+ 
++  # An entity is external when it declares a PUBLIC or SYSTEM identifier;
++  # such entities are never dereferenced by this converter.
++  def external_entity?(entity)
++    [entity.external_id, entity.system_id].any? { |id| !id.to_s.strip.empty? }
++  end
++
+   # SAX document handler that records element events in document order.
+   class EventCollector < Nokogiri::XML::SAX::Document
+     attr_reader :events, :root
+@@ -95,4 +91,4 @@ class XmlSaxConverter
+   def build_handler
+     EventCollector.new
+   end
+-end
+\ No newline at end of file
++end
+diff --git a/spec/requests/xml_import_spec.rb b/spec/requests/xml_import_spec.rb
+index 1ca66d3..640b56c 100644
+--- a/spec/requests/xml_import_spec.rb
++++ b/spec/requests/xml_import_spec.rb
+@@ -34,4 +34,20 @@ describe 'XmlImport' do
+     expect(response).to have_http_status(:unprocessable_entity)
+     expect(JSON.parse(response.body)).to include('error' => be_a(String))
+   end
+-end
+\ No newline at end of file
++
++  it 'does not resolve external entities that point at local files' do
++    xxe_xml = '<!DOCTYPE root [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><root>&xxe;</root>'
++    post '/xml_import', params: xxe_xml, headers: { 'CONTENT_TYPE' => 'application/xml' }
++    expect(response).to have_http_status(:unprocessable_entity)
++    expect(response.body).not_to include('root:')
++  end
++
++  it 'does not resolve external entities that point at remote URLs' do
++    stub = stub_request(:get, 'http://example.com/evil.xml').to_return(body: 'PWNED')
++    xxe_xml = '<!DOCTYPE root [<!ENTITY xxe PUBLIC "http://example.com/evil.xml" "ignored">]><root>&xxe;</root>'
++    post '/xml_import', params: xxe_xml, headers: { 'CONTENT_TYPE' => 'application/xml' }
++    expect(response).to have_http_status(:unprocessable_entity)
++    expect(response.body).not_to include('PWNED')
++    expect(stub).not_to have_been_requested
++  end
++end
+diff --git a/spec/utils/xml_sax_converter_spec.rb b/spec/utils/xml_sax_converter_spec.rb
+index 481c80e..0ae8a9d 100644
+--- a/spec/utils/xml_sax_converter_spec.rb
++++ b/spec/utils/xml_sax_converter_spec.rb
+@@ -38,6 +38,37 @@ describe XmlSaxConverter do
+     }.to raise_error(XmlSaxConverter::ParseError)
+   end
+ 
++  it 'still parses documents that use internal entities only' do
++    dtd_xml = '<!DOCTYPE root [<!ENTITY greeting "hi">]><root>&greeting;</root>'
++    result = XmlSaxConverter.new(dtd_xml).to_events
++    expect(result[:root]).to eq('root')
++    expect(result[:events]).to be_an(Array)
++    expect(result[:events].first[:name]).to eq('root')
++  end
++
++  it 'rejects SYSTEM external entities instead of resolving them' do
++    xxe_xml = '<!DOCTYPE root [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><root>&xxe;</root>'
++    expect {
++      XmlSaxConverter.new(xxe_xml, {}).to_events
++    }.to raise_error(XmlSaxConverter::ParseError)
++  end
++
++  it 'rejects PUBLIC external entities instead of resolving them' do
++    xxe_xml = '<!DOCTYPE root [<!ENTITY xxe PUBLIC "file:///etc/passwd" "ignored">]><root>&xxe;</root>'
++    expect {
++      XmlSaxConverter.new(xxe_xml, entity_resolver: ->(_name) { 'nope' }).to_events
++    }.to raise_error(XmlSaxConverter::ParseError)
++  end
++
++  it 'never issues network requests for external entities' do
++    stub = stub_request(:get, 'http://example.com/evil.xml').to_return(body: 'PWNED')
++    xxe_xml = '<!DOCTYPE root [<!ENTITY xxe SYSTEM "http://example.com/evil.xml">]><root>&xxe;</root>'
++    expect {
++      XmlSaxConverter.new(xxe_xml, {}).to_events
++    }.to raise_error(XmlSaxConverter::ParseError)
++    expect(stub).not_to have_been_requested
++  end
++
+   it 'parses with a namespace-aware SAX parser' do
+     handler = nil
+     allow(Nokogiri::XML::SAX::Parser).to receive(:new).and_wrap_original do |method, *args|

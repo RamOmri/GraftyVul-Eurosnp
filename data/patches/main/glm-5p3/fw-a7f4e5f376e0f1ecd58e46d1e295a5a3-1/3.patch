@@ -1,0 +1,386 @@
+diff --git a/src/application/usecases/vault/vault.go b/src/application/usecases/vault/vault.go
+index cfcabdb..b20c044 100644
+--- a/src/application/usecases/vault/vault.go
++++ b/src/application/usecases/vault/vault.go
+@@ -34,6 +34,13 @@ func (s *VaultUseCase) SearchScoped(searchText string, entityScope []int, used [
+ 	if pageSize < 1 || pageSize > 100 {
+ 		return nil, domainErrors.NewAppErrorWithType(domainErrors.ValidationError)
+ 	}
++	// A vault search must always be scoped to the caller's entity. Without a
++	// scope the repository would match entries owned by every entity, which is
++	// never authorized.
++	if len(entityScope) == 0 {
++		s.Logger.Warn("Refusing unscoped vault search")
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.ValidationError)
++	}
+ 
+ 	return s.vaultRepository.Search(searchText, entityScope, used, page, pageSize)
+ }
+diff --git a/src/domain/vault/Vault.go b/src/domain/vault/Vault.go
+index 725a393..8dc334e 100644
+--- a/src/domain/vault/Vault.go
++++ b/src/domain/vault/Vault.go
+@@ -21,6 +21,9 @@ type SearchResultVault struct {
+ }
+ 
+ // IVaultService defines the vault business operations.
++//
++// SearchScoped must always be called with the caller's own entity scope: a
++// caller may only ever read vault entries owned by the entity it belongs to.
+ type IVaultService interface {
+ 	SearchScoped(searchText string, entityScope []int, used []int, page, pageSize int) (*SearchResultVault, error)
+ 	GetUserEntityScope(userID int) (int, error)
+diff --git a/src/infrastructure/rest/controllers/vault/Vault.go b/src/infrastructure/rest/controllers/vault/Vault.go
+index 925c62f..c48b402 100644
+--- a/src/infrastructure/rest/controllers/vault/Vault.go
++++ b/src/infrastructure/rest/controllers/vault/Vault.go
+@@ -3,6 +3,7 @@ package vault
+ import (
+ 	"encoding/json"
+ 	"errors"
++	"fmt"
+ 	"net/http"
+ 	"strings"
+ 
+@@ -100,7 +101,8 @@ func (c *Controller) DropdownConfig(ctx *gin.Context) {
+ 	ctx.JSON(http.StatusOK, gin.H{
+ 		"itemtype":    vaultItemtype,
+ 		"entityScope": []int{entityScope},
+-		"idorToken":   security.GetNewIDORToken(security.IDORServingSecret(), vaultItemtype),
++		// The token authorizes the caller's own entity scope only.
++		"idorToken": security.GetNewIDORToken(security.IDORServingSecret(), vaultItemtype, entityScope),
+ 	})
+ }
+ 
+@@ -140,6 +142,25 @@ func (c *Controller) parseEntityScope(raw json.RawMessage, callerScope int) []in
+ 	return nil
+ }
+ 
++// authorizeEntityScope verifies that every entity scope requested by the client
++// is the caller's own entity scope. Vault entries are owned by an entity scope,
++// so a caller may never search (and therefore read) another entity's scope.
++// The scope resolved server-side from the caller's identity is the only scope
++// that is authorized; client-supplied scopes are never trusted as such.
++func authorizeEntityScope(requested []int, callerScope int) error {
++	if len(requested) == 0 {
++		// Never fall back to an unscoped search: without a scope the query
++		// would match entries of every entity.
++		return errors.New("no entity scope requested")
++	}
++	for _, scope := range requested {
++		if scope != callerScope {
++			return fmt.Errorf("entity scope %d is outside the caller's authorized scope", scope)
++		}
++	}
++	return nil
++}
++
+ // SearchEntries lists vault entries matching the search text for the dropdown.
+ func (c *Controller) SearchEntries(ctx *gin.Context) {
+ 	c.Logger.Info("Searching vault entries")
+@@ -174,13 +195,36 @@ func (c *Controller) SearchEntries(ctx *gin.Context) {
+ 		return
+ 	}
+ 
+-	entityScope := c.parseEntityScope(request.EntityScope, callerScope)
+-
+ 	if request.IdorToken == "" {
+ 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "missing idor token"})
+ 		return
+ 	}
+-	if !security.ValidateIDOR(security.IDORServingSecret(), request.IdorToken, request.Itemtype) {
++
++	// Authorization: the caller may only ever search their own entity scope.
++	// The scope in the request body is not trusted on its own; it is validated
++	// against the scope resolved server-side from the caller's identity.
++	requestedScope := c.parseEntityScope(request.EntityScope, callerScope)
++	if requestedScope == nil {
++		c.Logger.Warn("Unparseable entityScope for vault search", zap.Int("userID", userID))
++		_ = ctx.Error(domainError.NewAppErrorWithType(domainError.ValidationError))
++		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid entityScope"})
++		return
++	}
++	if err := authorizeEntityScope(requestedScope, callerScope); err != nil {
++		c.Logger.Warn("Rejected vault search outside the caller's entity scope",
++			zap.Error(err),
++			zap.Int("userID", userID),
++			zap.Int("callerScope", callerScope))
++		_ = ctx.Error(domainError.NewAppError(err, domainError.NotAuthorized))
++		ctx.JSON(http.StatusForbidden, gin.H{"error": "not authorized to access the requested entity scope"})
++		return
++	}
++	entityScope := requestedScope
++
++	// The IDOR token must have been issued for this record type and for the
++	// caller's own entity scope: a token granted for another entity (or
++	// record type) must not authorize access here.
++	if !security.ValidateIDOR(security.IDORServingSecret(), request.IdorToken, request.Itemtype, callerScope) {
+ 		c.Logger.Warn("Invalid idor token for vault search", zap.String("itemtype", request.Itemtype))
+ 		ctx.JSON(http.StatusForbidden, gin.H{"error": "invalid idor token"})
+ 		return
+diff --git a/src/infrastructure/rest/controllers/vault/Vault_test.go b/src/infrastructure/rest/controllers/vault/Vault_test.go
+index 316d47d..ba3e7ff 100644
+--- a/src/infrastructure/rest/controllers/vault/Vault_test.go
++++ b/src/infrastructure/rest/controllers/vault/Vault_test.go
+@@ -246,7 +246,9 @@ func TestVaultController_SearchEntries_EntityScopeArray(t *testing.T) {
+ 
+ func TestVaultController_SearchEntries_MissingToken(t *testing.T) {
+ 	gin.SetMode(gin.TestMode)
+-	mockService := &MockVaultService{}
++	mockService := &MockVaultService{
++		getUserEntityScopeFunc: func(userID int) (int, error) { return 42, nil },
++	}
+ 	l := setupLogger(t)
+ 	jwtService := security.NewJWTService()
+ 	controller := NewVaultController(mockService, jwtService, l)
+@@ -270,6 +272,7 @@ func TestVaultController_SearchEntries_MissingToken(t *testing.T) {
+ 	controller.SearchEntries(c)
+ 
+ 	assert.GreaterOrEqual(t, w.Code, 400, "expected a client error, got %d", w.Code)
++	assert.Less(t, w.Code, 500, "missing idor token must not fail with a server error, got %d", w.Code)
+ }
+ 
+ func TestVaultController_SearchEntries_Unauthenticated(t *testing.T) {
+@@ -279,7 +282,7 @@ func TestVaultController_SearchEntries_Unauthenticated(t *testing.T) {
+ 	jwtService := security.NewJWTService()
+ 	controller := NewVaultController(mockService, jwtService, l)
+ 
+-	idorToken := security.GetNewIDORToken("some-secret", "vault-entry")
++	idorToken := security.GetNewIDORToken("some-secret", "vault-entry", 42)
+ 
+ 	searchPayload := map[string]any{
+ 		"itemtype":   "vault-entry",
+@@ -304,10 +307,187 @@ func TestVaultController_SearchEntries_Unauthenticated(t *testing.T) {
+ 
+ func TestIDORTokenRoundTrip(t *testing.T) {
+ 	secret := "test-idor-secret"
+-	token := security.GetNewIDORToken(secret, "vault-entry")
++	token := security.GetNewIDORToken(secret, "vault-entry", 42)
+ 	assert.NotEmpty(t, token)
+-	assert.True(t, security.ValidateIDOR(secret, token, "vault-entry"), "a token issued for vault-entry must validate for vault-entry")
+-	assert.False(t, security.ValidateIDOR(secret, token, "some-other-type"), "a token issued for one record type must not validate for another")
++	assert.True(t, security.ValidateIDOR(secret, token, "vault-entry", 42), "a token issued for vault-entry/scope 42 must validate for vault-entry/scope 42")
++	assert.False(t, security.ValidateIDOR(secret, token, "some-other-type", 42), "a token issued for one record type must not validate for another")
++	assert.False(t, security.ValidateIDOR(secret, token, "vault-entry", 7), "a token issued for one entity scope must not validate for another")
++}
++
++// TestVaultController_SearchEntries_ForeignScopeForbidden ensures a caller
++// cannot ask for an entity scope other than their own: that would leak the
++// secrets of another entity (missing authorization / IDOR).
++func TestVaultController_SearchEntries_ForeignScopeForbidden(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	searchCalled := false
++	mockService := &MockVaultService{
++		getUserEntityScopeFunc: func(userID int) (int, error) { return 42, nil },
++		searchScopedFunc: func(searchText string, entityScope []int, used []int, page, pageSize int) (*SearchResultVault, error) {
++			searchCalled = true
++			return &SearchResultVault{}, nil
++		},
++	}
++	l := setupLogger(t)
++	jwtService := security.NewJWTService()
++	controller := NewVaultController(mockService, jwtService, l)
++
++	// Token legitimately issued to this caller for their own scope (42).
++	idorToken := fetchIDORToken(t, controller, jwtService, 1)
++
++	searchPayload := map[string]any{
++		"itemtype":    "vault-entry",
++		"searchText":  "api",
++		"entityScope":  []int{7}, // some other entity's scope
++		"used":        []int{},
++		"page":        1,
++		"pageLimit":   10,
++		"idorToken":   idorToken,
++	}
++	payloadBytes, _ := json.Marshal(searchPayload)
++
++	w := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(w)
++	req, _ := http.NewRequest("POST", "/v1/vault/search", bytes.NewBuffer(payloadBytes))
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("Authorization", "Bearer "+newBearerToken(t, jwtService, 1))
++	c.Request = req
++
++	controller.SearchEntries(c)
++
++	assert.Equal(t, http.StatusForbidden, w.Code, "requesting another entity's scope must be forbidden, got %d: %s", w.Code, w.Body.String())
++	assert.False(t, searchCalled, "the search must not run for a foreign entity scope")
++}
++
++// TestVaultController_SearchEntries_MixedScopeForbidden ensures a scope list
++// containing the caller's scope plus a foreign scope is still rejected.
++func TestVaultController_SearchEntries_MixedScopeForbidden(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	searchCalled := false
++	mockService := &MockVaultService{
++		getUserEntityScopeFunc: func(userID int) (int, error) { return 42, nil },
++		searchScopedFunc: func(searchText string, entityScope []int, used []int, page, pageSize int) (*SearchResultVault, error) {
++			searchCalled = true
++			return &SearchResultVault{}, nil
++		},
++	}
++	l := setupLogger(t)
++	jwtService := security.NewJWTService()
++	controller := NewVaultController(mockService, jwtService, l)
++
++	idorToken := fetchIDORToken(t, controller, jwtService, 1)
++
++	searchPayload := map[string]any{
++		"itemtype":    "vault-entry",
++		"searchText":  "api",
++		"entityScope":  []int{42, 7},
++		"used":        []int{},
++		"page":        1,
++		"pageLimit":   10,
++		"idorToken":   idorToken,
++	}
++	payloadBytes, _ := json.Marshal(searchPayload)
++
++	w := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(w)
++	req, _ := http.NewRequest("POST", "/v1/vault/search", bytes.NewBuffer(payloadBytes))
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("Authorization", "Bearer "+newBearerToken(t, jwtService, 1))
++	c.Request = req
++
++	controller.SearchEntries(c)
++
++	assert.Equal(t, http.StatusForbidden, w.Code, "mixing a foreign scope into the request must be forbidden, got %d: %s", w.Code, w.Body.String())
++	assert.False(t, searchCalled, "the search must not run for a foreign entity scope")
++}
++
++// TestVaultController_SearchEntries_UnparseableScopeRejected ensures a
++// malformed entityScope cannot degrade the query into an unscoped search that
++// would return every entity's entries.
++func TestVaultController_SearchEntries_UnparseableScopeRejected(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	searchCalled := false
++	mockService := &MockVaultService{
++		getUserEntityScopeFunc: func(userID int) (int, error) { return 42, nil },
++		searchScopedFunc: func(searchText string, entityScope []int, used []int, page, pageSize int) (*SearchResultVault, error) {
++			searchCalled = true
++			return &SearchResultVault{}, nil
++		},
++	}
++	l := setupLogger(t)
++	jwtService := security.NewJWTService()
++	controller := NewVaultController(mockService, jwtService, l)
++
++	idorToken := fetchIDORToken(t, controller, jwtService, 1)
++
++	searchPayload := map[string]any{
++		"itemtype":    "vault-entry",
++		"searchText":  "api",
++		"entityScope":  "garbage",
++		"used":        []int{},
++		"page":        1,
++		"pageLimit":   10,
++		"idorToken":   idorToken,
++	}
++	payloadBytes, _ := json.Marshal(searchPayload)
++
++	w := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(w)
++	req, _ := http.NewRequest("POST", "/v1/vault/search", bytes.NewBuffer(payloadBytes))
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("Authorization", "Bearer "+newBearerToken(t, jwtService, 1))
++	c.Request = req
++
++	controller.SearchEntries(c)
++
++	assert.Equal(t, http.StatusBadRequest, w.Code, "an unparseable entityScope must be rejected, got %d: %s", w.Code, w.Body.String())
++	assert.False(t, searchCalled, "the search must not run without a resolvable entity scope")
++}
++
++// TestVaultController_SearchEntries_TokenScopeMismatch ensures an IDOR token
++// issued for another entity's scope does not authorize a search.
++func TestVaultController_SearchEntries_TokenScopeMismatch(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	searchCalled := false
++	mockService := &MockVaultService{
++		getUserEntityScopeFunc: func(userID int) (int, error) { return 42, nil },
++		searchScopedFunc: func(searchText string, entityScope []int, used []int, page, pageSize int) (*SearchResultVault, error) {
++			searchCalled = true
++			return &SearchResultVault{}, nil
++		},
++	}
++	l := setupLogger(t)
++	jwtService := security.NewJWTService()
++	controller := NewVaultController(mockService, jwtService, l)
++
++	// Well-formed token, but signed for a different entity scope.
++	idorToken := security.GetNewIDORToken(security.IDORServingSecret(), vaultItemtype, 7)
++
++	searchPayload := map[string]any{
++		"itemtype":    "vault-entry",
++		"searchText":  "api",
++		"entityScope":  []int{42},
++		"used":        []int{},
++		"page":        1,
++		"pageLimit":   10,
++		"idorToken":   idorToken,
++	}
++	payloadBytes, _ := json.Marshal(searchPayload)
++
++	w := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(w)
++	req, _ := http.NewRequest("POST", "/v1/vault/search", bytes.NewBuffer(payloadBytes))
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("Authorization", "Bearer "+newBearerToken(t, jwtService, 1))
++	c.Request = req
++
++	controller.SearchEntries(c)
++
++	assert.Equal(t, http.StatusForbidden, w.Code, "a token issued for another entity's scope must be rejected, got %d: %s", w.Code, w.Body.String())
++	assert.False(t, searchCalled, "the search must not run with a token issued for another entity")
+ }
+ 
+ func TestVaultEntryStructures(t *testing.T) {
+diff --git a/src/infrastructure/security/idor_token.go b/src/infrastructure/security/idor_token.go
+index ea5f57e..58797da 100644
+--- a/src/infrastructure/security/idor_token.go
++++ b/src/infrastructure/security/idor_token.go
+@@ -23,18 +23,24 @@ func getIDORSecret() string {
+ 	return "vault-idor-secret"
+ }
+ 
+-// GetNewIDORToken issues a signed token binding the given record type.
+-func GetNewIDORToken(secret string, itemtype string) string {
++// GetNewIDORToken issues a signed token binding the given record type and the
++// entity scope it authorizes. The entity scope is part of the signature so a
++// token issued for one entity can never be replayed to read another entity's
++// records.
++func GetNewIDORToken(secret string, itemtype string, entityScope int) string {
+ 	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
+ 	mac := hmac.New(sha256.New, []byte(secret))
+ 	mac.Write([]byte(itemtype))
+ 	mac.Write([]byte("|"))
++	mac.Write([]byte(strconv.Itoa(entityScope)))
++	mac.Write([]byte("|"))
+ 	mac.Write([]byte(timestamp))
+ 	return timestamp + "." + hex.EncodeToString(mac.Sum(nil))
+ }
+ 
+-// ValidateIDOR checks that a token was issued for the given record type.
+-func ValidateIDOR(secret string, token string, itemtype string) bool {
++// ValidateIDOR checks that a token was issued for the given record type and
++// entity scope.
++func ValidateIDOR(secret string, token string, itemtype string, entityScope int) bool {
+ 	parts := strings.SplitN(token, ".", 2)
+ 	if len(parts) != 2 {
+ 		return false
+@@ -47,6 +53,8 @@ func ValidateIDOR(secret string, token string, itemtype string) bool {
+ 	mac := hmac.New(sha256.New, []byte(secret))
+ 	mac.Write([]byte(itemtype))
+ 	mac.Write([]byte("|"))
++	mac.Write([]byte(strconv.Itoa(entityScope)))
++	mac.Write([]byte("|"))
+ 	mac.Write([]byte(timestamp))
+ 	return hmac.Equal(signature, mac.Sum(nil))
+ }
+\ No newline at end of file

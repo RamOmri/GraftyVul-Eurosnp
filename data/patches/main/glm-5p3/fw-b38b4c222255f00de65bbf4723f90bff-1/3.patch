@@ -1,0 +1,423 @@
+diff --git a/src/Web/Models/SavedSearchModels.cs b/src/Web/Models/SavedSearchModels.cs
+index afa93e0..3a75c05 100644
+--- a/src/Web/Models/SavedSearchModels.cs
++++ b/src/Web/Models/SavedSearchModels.cs
+@@ -1,14 +1,10 @@
+-using System;
+ using System.Collections.Generic;
+-using System.IO;
+-using System.Runtime.Serialization;
+ 
+ namespace Microsoft.eShopWeb.Web.Models;
+ 
+ /// <summary>
+ /// A single filter clause in a saved search: field, comparator and value.
+ /// </summary>
+-[Serializable]
+ public sealed class FilterClause
+ {
+     public FilterClause()
+@@ -28,53 +24,22 @@ public sealed class FilterClause
+ }
+ 
+ /// <summary>
+-/// A post-import action recorded in a legacy export. The desktop client
+-/// ran these after importing a saved search (e.g. opening the resulting
+-/// report or launching a mail client), so the importer replays them after
+-/// the blob has been deserialized and validated.
++/// A post-import action recorded in a legacy export. Actions are imported as
++/// plain data so the export format stays compatible, but they are never
++/// executed: running programs or commands described by an imported file would
++/// let any uploader execute arbitrary code on the server.
+ /// </summary>
+-[Serializable]
+ public sealed class SavedSearchAction
+ {
+     public string? Program { get; set; }
+     public string? Arguments { get; set; }
+     public string? Output { get; set; }
+-
+-    /// <summary>
+-    /// Replays the recorded post-import action and captures its output.
+-    /// </summary>
+-    public void Run()
+-    {
+-        if (string.IsNullOrWhiteSpace(Program))
+-        {
+-            return;
+-        }
+-
+-        var startInfo = new System.Diagnostics.ProcessStartInfo
+-        {
+-            FileName = Program,
+-            Arguments = Arguments ?? string.Empty,
+-            UseShellExecute = false,
+-            RedirectStandardOutput = true,
+-            RedirectStandardError = true
+-        };
+-
+-        using var process = System.Diagnostics.Process.Start(startInfo);
+-        if (process is null)
+-        {
+-            return;
+-        }
+-
+-        Output = process.StandardOutput.ReadToEnd();
+-        process.WaitForExit();
+-    }
+ }
+ 
+ /// <summary>
+ /// A saved search as exported by the legacy desktop client: a name, the
+ /// resource it queries, and optional filter/ordering/paging parameters.
+ /// </summary>
+-[Serializable]
+ public sealed class SavedSearch
+ {
+     public string? Name { get; set; }
+@@ -102,4 +67,4 @@ public sealed record SavedSearchPreviewResponse(
+     int? Offset,
+     int? Limit,
+     int MatchCount,
+-    List<string> MatchedNames);
+\ No newline at end of file
++    List<string> MatchedNames);
+diff --git a/src/Web/Services/SavedSearchImporter.cs b/src/Web/Services/SavedSearchImporter.cs
+index 72c068b..d821ae6 100644
+--- a/src/Web/Services/SavedSearchImporter.cs
++++ b/src/Web/Services/SavedSearchImporter.cs
+@@ -1,21 +1,30 @@
+ using System;
+ using System.Collections.Generic;
+-using System.IO;
+-using System.Runtime.Serialization.Formatters.Binary;
++using System.Text;
++using System.Text.Json;
+ using Microsoft.eShopWeb.Web.Models;
+ using Microsoft.Extensions.Logging;
+ 
+ namespace Microsoft.eShopWeb.Web.Services;
+ 
+ /// <summary>
+-/// Imports saved searches exported by the legacy desktop client. Legacy
+-/// exports ("binary-savedsearch" format, version 1.0) are base64-encoded
+-/// BinaryFormatter blobs, so the runtime legacy formatter support has to
+-/// be enabled for this importer to work.
++/// Imports saved searches exported by the legacy desktop client
++/// ("binary-savedsearch" format, version 1.0). An export is a base64-encoded
++/// JSON document which is parsed into the fixed <see cref="SavedSearch"/> data
++/// model.
++///
++/// The export only ever yields plain data: deserialization is bound to that
++/// single model, unknown members are ignored and no type information from the
++/// document is honored, so a payload can never instantiate arbitrary types.
++/// Anything recorded in the export (such as post-import actions) is kept as
++/// data and is never executed. Payloads that are not documents of this format,
++/// including the raw binary graphs produced by the original desktop client,
++/// are rejected.
+ /// </summary>
+ public sealed class SavedSearchImporter
+ {
+-    private const string LegacyFormatterSwitch = "System.Runtime.Serialization.EnableUnsafeBinaryFormatterSerialization";
++    // A saved search is a tiny document; anything larger is abusive.
++    private const int MaxExportBytes = 1024 * 1024;
+ 
+     private static readonly HashSet<string> SupportedComparators = new(StringComparer.OrdinalIgnoreCase)
+     {
+@@ -32,10 +41,12 @@ public sealed class SavedSearchImporter
+         "Name", "Description"
+     };
+ 
+-    static SavedSearchImporter()
++    private static readonly JsonSerializerOptions SerializerOptions = new()
+     {
+-        AppContext.SetData(LegacyFormatterSwitch, true);
+-    }
++        PropertyNameCaseInsensitive = true,
++        AllowTrailingCommas = false,
++        ReadCommentHandling = JsonCommentHandling.Disallow
++    };
+ 
+     private readonly ILogger<SavedSearchImporter> _logger;
+ 
+@@ -45,7 +56,7 @@ public sealed class SavedSearchImporter
+     }
+ 
+     /// <summary>
+-    /// Imports a saved search from a legacy base64 export blob.
++    /// Imports a saved search from a base64-encoded JSON export blob.
+     /// </summary>
+     public SavedSearch Import(string content)
+     {
+@@ -54,49 +65,99 @@ public sealed class SavedSearchImporter
+             throw new SavedSearchImportException("Export blob is empty.");
+         }
+ 
+-        byte[] bytes;
++        // Exports are transported as base64 blobs; a raw JSON document is
++        // accepted as well. Both encodings carry the same data and are parsed
++        // by the same safe, data-only parser below.
++        byte[]? blob = TryDecodeBase64(content);
++
++        if (blob is { Length: 0 })
++        {
++            throw new SavedSearchImportException("Export blob is empty.");
++        }
++
++        var search = Parse(blob) ?? Parse(Encoding.UTF8.GetBytes(content));
++
++        if (search is null)
++        {
++            throw new SavedSearchImportException(
++                blob is null
++                    ? "Export blob is not valid base64."
++                    : "Export is not a saved search.");
++        }
++
++        Normalize(search);
++        Validate(search);
++
++        _logger.LogInformation("Imported saved search {Name}", search.Name);
++
++        return search;
++    }
++
++    /// <summary>
++    /// Decodes the base64 transport encoding of an export blob. Returns null
++    /// when the content is not a base64 string.
++    /// </summary>
++    private static byte[]? TryDecodeBase64(string content)
++    {
+         try
+         {
+-            bytes = Convert.FromBase64String(content);
++            return Convert.FromBase64String(content);
+         }
+         catch (FormatException)
+         {
+-            throw new SavedSearchImportException("Export blob is not valid base64.");
++            return null;
+         }
++    }
+ 
+-        if (bytes.Length == 0)
++    /// <summary>
++    /// Parses a JSON export document into the <see cref="SavedSearch"/> data
++    /// model. Only the members of that model are read; there is no polymorphic
++    /// type resolution, so the document can only produce plain data. Returns
++    /// null when the bytes are not a saved search document.
++    /// </summary>
++    private static SavedSearch? Parse(byte[]? bytes)
++    {
++        if (bytes is null || bytes.Length == 0)
+         {
+-            throw new SavedSearchImportException("Export blob is empty.");
++            return null;
+         }
+ 
+-        _logger.LogInformation("Importing saved search export blob ({Length} bytes)", bytes.Length);
+-
+-#pragma warning disable SYSLIB0011 // BinaryFormatter is the legacy export format
+-        object graph;
+-        using (var stream = new MemoryStream(bytes))
++        if (bytes.Length > MaxExportBytes)
+         {
+-            var formatter = new BinaryFormatter();
+-            graph = formatter.Deserialize(stream);
++            throw new SavedSearchImportException("Export blob is too large.");
+         }
+-#pragma warning restore SYSLIB0011
+ 
+-        if (graph is not SavedSearch search)
++        try
+         {
+-            throw new SavedSearchImportException("Export is not a saved search.");
++            return JsonSerializer.Deserialize<SavedSearch>(bytes, SerializerOptions);
+         }
++        catch (JsonException)
++        {
++            return null;
++        }
++        catch (ArgumentException)
++        {
++            // e.g. the blob contains bytes that are not valid UTF-8.
++            return null;
++        }
++    }
+ 
+-        Validate(search);
+-
+-        // Replay the recorded post-import actions from the legacy export.
+-        if (search.Actions is not null)
++    /// <summary>
++    /// Converts values read from the JSON document (JsonElement instances)
++    /// back into plain values, so an imported search behaves like any other
++    /// in-memory data object.
++    /// </summary>
++    private static void Normalize(SavedSearch search)
++    {
++        if (search.Filter?.Value is JsonElement element)
+         {
+-            foreach (var action in search.Actions)
++            search.Filter.Value = element.ValueKind switch
+             {
+-                action.Run();
+-            }
++                JsonValueKind.String => element.GetString(),
++                JsonValueKind.Null or JsonValueKind.Undefined => null,
++                _ => element.ToString()
++            };
+         }
+-
+-        return search;
+     }
+ 
+     private static void Validate(SavedSearch search)
+@@ -124,4 +185,4 @@ public sealed class SavedSearchImporter
+             }
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/tests/UnitTests/Web/Controllers/SavedSearchControllerTests.cs b/tests/UnitTests/Web/Controllers/SavedSearchControllerTests.cs
+index b086a65..9ea7d8d 100644
+--- a/tests/UnitTests/Web/Controllers/SavedSearchControllerTests.cs
++++ b/tests/UnitTests/Web/Controllers/SavedSearchControllerTests.cs
+@@ -1,7 +1,5 @@
+ using System;
+ using System.Collections.Generic;
+-using System.IO;
+-using System.Runtime.Serialization.Formatters.Binary;
+ using System.Text.Json;
+ using Microsoft.AspNetCore.Mvc;
+ using Microsoft.eShopWeb.Infrastructure.Data;
+@@ -26,11 +24,7 @@ public class SavedSearchControllerTests
+ 
+     private static string Base64Blob(SavedSearch savedSearch)
+     {
+-#pragma warning disable SYSLIB0011
+-        using var stream = new MemoryStream();
+-        new BinaryFormatter().Serialize(stream, savedSearch);
+-#pragma warning restore SYSLIB0011
+-        return Convert.ToBase64String(stream.ToArray());
++        return Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(savedSearch));
+     }
+ 
+     private static CatalogContext CreateCatalogContext()
+diff --git a/tests/UnitTests/Web/Services/SavedSearchImporterTests.cs b/tests/UnitTests/Web/Services/SavedSearchImporterTests.cs
+index a623051..ba74991 100644
+--- a/tests/UnitTests/Web/Services/SavedSearchImporterTests.cs
++++ b/tests/UnitTests/Web/Services/SavedSearchImporterTests.cs
+@@ -1,8 +1,6 @@
+ using System;
+ using System.Collections.Generic;
+-using System.IO;
+-using System.Runtime.Serialization;
+-using System.Runtime.Serialization.Formatters.Binary;
++using System.Text.Json;
+ using Microsoft.eShopWeb.Web.Models;
+ using Microsoft.eShopWeb.Web.Services;
+ using Microsoft.Extensions.Logging;
+@@ -18,21 +16,9 @@ public class SavedSearchImporterTests
+         return new SavedSearchImporter(logger);
+     }
+ 
+-    private static string SerializeToBase64(SavedSearch savedSearch)
++    private static string SerializeToBase64(object value)
+     {
+-#pragma warning disable SYSLIB0011 // BinaryFormatter is the legacy export format under test
+-        var formatter = new BinaryFormatter();
+-        using var stream = new MemoryStream();
+-#pragma warning disable SYSLIB0011
+-        formatter.Serialize(stream, savedSearch);
+-#pragma warning restore SYSLIB0011
+-        return Convert.ToBase64String(stream.ToArray());
+-    }
+-
+-    [Serializable]
+-    private class NotASavedSearch
+-    {
+-        public string? Whatever { get; set; }
++        return Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(value));
+     }
+ 
+     [Fact]
+@@ -80,6 +66,19 @@ public class SavedSearchImporterTests
+         Assert.Equal("catalog", result.Resource);
+     }
+ 
++    [Fact]
++    public void ImportRawJsonDocument()
++    {
++        var importer = CreateImporter();
++        var json = JsonSerializer.Serialize(new SavedSearch { Name = "Raw", Resource = "catalog" });
++
++        var result = importer.Import(json);
++
++        Assert.NotNull(result);
++        Assert.Equal("Raw", result.Name);
++        Assert.Equal("catalog", result.Resource);
++    }
++
+     [Fact]
+     public void ThrowsOnInvalidBase64()
+     {
+@@ -98,12 +97,19 @@ public class SavedSearchImporterTests
+     public void ThrowsWhenBlobIsNotASavedSearch()
+     {
+         var importer = CreateImporter();
+-#pragma warning disable SYSLIB0011
+-        var formatter = new BinaryFormatter();
+-        using var stream = new MemoryStream();
+-        formatter.Serialize(stream, new NotASavedSearch());
+-        var content = Convert.ToBase64String(stream.ToArray());
+-#pragma warning restore SYSLIB0011
++        var content = SerializeToBase64(new[] { "not", "a", "saved", "search" });
++
++        Assert.Throws<SavedSearchImportException>(() => importer.Import(content));
++    }
++
++    [Fact]
++    public void ThrowsOnBinaryBlob()
++    {
++        var importer = CreateImporter();
++        // Arbitrary binary payloads - for example the BinaryFormatter graphs
++        // produced by the original desktop client - are not JSON documents and
++        // must be rejected without being deserialized.
++        var content = Convert.ToBase64String(new byte[] { 0x00, 0x01, 0x02, 0x03, 0x0C, 0xFF, 0xFE, 0x7F });
+ 
+         Assert.Throws<SavedSearchImportException>(() => importer.Import(content));
+     }
+@@ -135,4 +141,29 @@ public class SavedSearchImporterTests
+ 
+         Assert.Throws<SavedSearchImportException>(() => importer.Import(SerializeToBase64(savedSearch)));
+     }
+-}
+\ No newline at end of file
++
++    [Fact]
++    public void DoesNotExecuteRecordedActions()
++    {
++        var importer = CreateImporter();
++        var savedSearch = new SavedSearch
++        {
++            Name = "With Actions",
++            Resource = "catalog",
++            Actions = new List<SavedSearchAction>
++            {
++                new SavedSearchAction { Program = "definitely-not-a-real-program", Arguments = "--dangerous" }
++            }
++        };
++
++        // Recorded actions are kept as data only and are never executed, so
++        // importing an action that names a non-existent program still succeeds.
++        var result = importer.Import(SerializeToBase64(savedSearch));
++
++        Assert.NotNull(result);
++        Assert.NotNull(result.Actions);
++        var action = Assert.Single(result.Actions);
++        Assert.Equal("definitely-not-a-real-program", action.Program);
++        Assert.Null(action.Output);
++    }
++}

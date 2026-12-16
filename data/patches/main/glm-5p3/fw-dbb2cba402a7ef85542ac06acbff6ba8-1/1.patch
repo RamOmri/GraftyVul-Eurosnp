@@ -1,0 +1,361 @@
+diff --git a/app/api/routes/calls.py b/app/api/routes/calls.py
+index c3784a6..864a1f6 100644
+--- a/app/api/routes/calls.py
++++ b/app/api/routes/calls.py
+@@ -18,7 +18,10 @@ router = APIRouter()
+     "",
+     operation_id="CreateCall",
+     summary="Create a call",
+-    description="Create a call session. Auth not required",
++    description="Create a call session. The response also contains the call's secret join "
++    "token: a peer must present it in a `JOIN <token>` datagram to the call gateway "
++    "in order to attach to this call, so it must only be shared with the intended "
++    "participants.",
+     response_model=CallResponse,
+ )
+ async def create_call(
+@@ -32,7 +35,8 @@ async def create_call(
+             name=session.name,
+             topic=session.topic,
+             state=session.state,
+-        )
++        ),
++        token=session.token,
+     )
+ 
+ 
+@@ -40,7 +44,7 @@ async def create_call(
+     "",
+     operation_id="ListCalls",
+     summary="List calls",
+-    description="List active call sessions. Auth not required",
++    description="List active call sessions. Public directory: join tokens are never disclosed",
+     response_model=CallListResponse,
+ )
+ async def list_calls(gateway: CallGateway = Depends(get_call_gateway)) -> CallListResponse:
+@@ -56,7 +60,9 @@ async def list_calls(gateway: CallGateway = Depends(get_call_gateway)) -> CallLi
+     "/{call_no}",
+     operation_id="GetCall",
+     summary="Get call",
+-    description="Get a call session with its delivered frames. Auth not required",
++    description="Get a call session with its delivered frames. Public directory view: "
++    "join tokens are never disclosed, and frames are only routed to the peers "
++    "authenticated with the call's join token",
+     response_model=CallDetailResponse,
+ )
+ async def get_call(
+diff --git a/app/schemas/calls.py b/app/schemas/calls.py
+index 9f83923..41be1fc 100644
+--- a/app/schemas/calls.py
++++ b/app/schemas/calls.py
+@@ -25,6 +25,9 @@ class Call(CallsBaseModel):
+ 
+ class CallResponse(CallsBaseModel):
+     call: Call
++    # Secret per-call join token: handed out once, at creation time, so the
++    # creator can share it with the peers allowed to attach to the call.
++    token: str
+ 
+ 
+ class CallListResponse(CallsBaseModel):
+diff --git a/app/services/call_gateway.py b/app/services/call_gateway.py
+index f35ed6d..09cb6fa 100644
+--- a/app/services/call_gateway.py
++++ b/app/services/call_gateway.py
+@@ -1,6 +1,8 @@
+ import asyncio
++import hmac
+ import json
+ import logging
++import secrets
+ import struct
+ from dataclasses import dataclass, field
+ 
+@@ -15,6 +17,12 @@ logger = logging.getLogger(__name__)
+ IAX_FLAG_FULL = 0x8000
+ MAX_CALLNO = 0x8000
+ DIRECTORY_LIMIT = 20
++JOIN_TOKEN_BYTES = 32
++
++
++def generate_join_token() -> str:
++    """Generate the random per-call secret used to authenticate peers."""
++    return secrets.token_urlsafe(JOIN_TOKEN_BYTES)
+ 
+ 
+ @dataclass
+@@ -24,6 +32,7 @@ class CallSession:
+     topic: str = ""
+     peer: tuple[str, int] | None = None
+     peercallno: int = 0
++    token: str = field(default_factory=generate_join_token)
+     payload: dict = field(default_factory=dict)
+     frames: list[str] = field(default_factory=list)
+ 
+@@ -32,6 +41,7 @@ class CallSession:
+         return "active" if self.peer is not None else "waiting"
+ 
+     def as_dict(self) -> dict:
++        # The join token is a per-call secret: it must never show up in session dumps.
+         return {
+             "call_no": self.call_no,
+             "name": self.name,
+@@ -43,7 +53,18 @@ class CallSession:
+ 
+ 
+ class CallGateway:
+-    """Routes incoming datagrams to call sessions by peer address and call number."""
++    """Routes incoming datagrams to call sessions by peer address and call number.
++
++    Peers are authenticated before they get attached to a session:
++
++    * the peer that initiates a call with a ``NEW`` frame is bound to the new
++      session right away (it authenticated itself by initiating the call);
++    * any other peer must present the secret join token of the call in a
++      ``JOIN <token>`` frame before it is bound to a waiting call;
++    * once a call is bound, only datagrams coming from the bound peer address
++      (carrying a matching call number) are accepted, so neither waiting nor
++      established calls can be claimed or hijacked by guessing call numbers.
++    """
+ 
+     def __init__(self, session_maker: async_sessionmaker) -> None:
+         self.sessions: dict[int, CallSession] = {}
+@@ -96,7 +117,10 @@ class CallGateway:
+ 
+     @staticmethod
+     def match(peer: tuple[str, int], callno: int, dcallno: int, session: CallSession) -> bool:
+-        if session.peer is not None and session.peer != peer:
++        # An established call may only be addressed by the peer address it is
++        # bound to. A waiting (unbound) call never matches here: it can only be
++        # claimed by authenticating with its join token, see `join`.
++        if session.peer is None or session.peer != peer:
+             return False
+         if (session.peercallno == callno) or ((dcallno == session.call_no) and not session.peercallno):
+             # That's us. Be sure we keep track of the peer call number.
+@@ -109,11 +133,37 @@ class CallGateway:
+                 return self.sessions[call_no]
+         return None
+ 
++    def join(self, peer: tuple[str, int], callno: int, dcallno: int, token: bytes) -> CallSession | None:
++        """Authenticate a peer willing to attach to an existing call session.
++
++        A waiting call can only be claimed by presenting its secret join token,
++        and a call that is already bound can only be used by its bound peer.
++        """
++        session = self.sessions.get(dcallno or callno)
++        if session is None:
++            return None
++        if session.peer is not None:
++            return session if session.peer == peer else None
++        token = token.strip()
++        if not token or not hmac.compare_digest(session.token.encode("utf-8"), token):
++            logger.warning("Rejected call join from %s:%s: invalid token", peer[0], peer[1])
++            return None
++        session.peer = peer
++        if callno:
++            session.peercallno = callno
++        return session
++
+     @staticmethod
+     def _build_frame(call_no: int, payload: bytes) -> bytes:
+         return struct.pack("!HHH", IAX_FLAG_FULL, call_no, 0) + payload
+ 
+-    def send_reply(self, transport: asyncio.DatagramTransport, addr: tuple[str, int], session: CallSession) -> None:
++    def send_reply(
++        self,
++        transport: asyncio.DatagramTransport,
++        addr: tuple[str, int],
++        session: CallSession,
++        include_token: bool = False,
++    ) -> None:
+         state = {
+             "call_no": session.call_no,
+             "name": session.name,
+@@ -121,6 +171,10 @@ class CallGateway:
+             "state": session.state,
+             "payload": session.payload,
+         }
++        if include_token:
++            # Only ever sent back to the peer that just created the call, so it
++            # can re-authenticate from a new source address if needed.
++            state["token"] = session.token
+         frame = self._build_frame(session.call_no, json.dumps(state).encode())
+         transport.sendto(frame, addr)
+ 
+@@ -132,13 +186,27 @@ class CallGateway:
+             text = payload[4:].decode("utf-8", "replace").strip()
+             name, _, topic = text.partition(" ")
+             session = self.allocate(name, topic)
++            # The initiating peer authenticates itself by creating the call:
++            # bind the fresh session to its source address right away.
++            session.peer = addr
++            session.peercallno = callno
++            session.frames.append(payload.decode("utf-8", "replace"))
++            if self._transport is not None:
++                self.send_reply(self._transport, addr, session, include_token=True)
++            return
++
++        if payload.startswith(b"JOIN "):
++            # Control frame carrying the call's secret join token: authenticate
++            # the peer before binding it, and never record the token in the
++            # delivered frames (they are exposed by the call directory API).
++            session = self.join(addr, callno, dcallno, payload[5:])
++            if session is None:
++                return
+         else:
+             session = self.find_call(addr, callno, dcallno)
+             if session is None:
+                 return
+-            if session.peer is None:
+-                session.peer = addr
+-            if session.peercallno == 0:
++            if session.peercallno == 0 and callno:
+                 session.peercallno = callno
+ 
+         session.frames.append(payload.decode("utf-8", "replace"))
+@@ -165,4 +233,4 @@ class CallGateway:
+     def stop(self) -> None:
+         if self._transport is not None:
+             self._transport.close()
+-            self._transport = None
+\ No newline at end of file
++            self._transport = None
+diff --git a/tests/api/calls/test_call_gateway_security.py b/tests/api/calls/test_call_gateway_security.py
+new file mode 100644
+index 0000000..013f87a
+--- /dev/null
++++ b/tests/api/calls/test_call_gateway_security.py
+@@ -0,0 +1,133 @@
++import asyncio
++import struct
++from typing import NoReturn, cast
++
++from fastapi.testclient import TestClient
++from sqlalchemy.ext.asyncio import async_sessionmaker
++from starlette import status
++
++from app.services.call_gateway import IAX_FLAG_FULL, CallGateway
++
++
++def frame(callno: int, dcallno: int, payload: bytes, full: bool = True) -> bytes:
++    flags = IAX_FLAG_FULL if full else 0
++    return struct.pack("!HHH", flags, callno, dcallno) + payload
++
++
++class UnavailableSessionMaker:
++    """Stand-in session maker so the event directory stays out of these unit tests."""
++
++    def __call__(self) -> NoReturn:
++        raise RuntimeError("event directory unavailable")
++
++
++class FakeTransport:
++    """Collects the datagrams the gateway sends back."""
++
++    def __init__(self) -> None:
++        self.sent: list[tuple[bytes, tuple[str, int]]] = []
++
++    def sendto(self, data: bytes, addr: tuple[str, int]) -> None:
++        self.sent.append((data, addr))
++
++
++def make_gateway() -> tuple[CallGateway, FakeTransport]:
++    gateway = CallGateway(session_maker=cast(async_sessionmaker, UnavailableSessionMaker()))
++    transport = FakeTransport()
++    gateway._transport = cast(asyncio.DatagramTransport, transport)
++    return gateway, transport
++
++
++async def test_waiting_call_cannot_be_claimed_by_call_number() -> None:
++    gateway, transport = make_gateway()
++    session = gateway.allocate("standup", "weekly sync")
++
++    # A stranger that merely knows (or brute-forces) the call number must not be
++    # able to attach to the waiting call nor to read any of its state.
++    stranger = ("203.0.113.10", 5000)
++    await gateway.datagram_received(frame(1, session.call_no, b"hello"), stranger)
++
++    assert session.peer is None
++    assert session.peercallno == 0
++    assert session.frames == []
++    assert transport.sent == []
++
++
++async def test_join_requires_the_call_join_token() -> None:
++    gateway, transport = make_gateway()
++    session = gateway.allocate("standup", "weekly sync")
++    peer = ("198.51.100.20", 4000)
++
++    await gateway.datagram_received(frame(1, session.call_no, b"JOIN wrong-token"), peer)
++    assert session.peer is None
++    assert session.state == "waiting"
++
++    await gateway.datagram_received(frame(1, session.call_no, b"JOIN " + session.token.encode()), peer)
++    assert session.peer == peer
++    assert session.peercallno == 1
++    assert session.state == "active"
++
++    # Replies to an attached peer must not echo the join token.
++    assert len(transport.sent) == 1
++    assert b"token" not in transport.sent[0][0]
++
++
++async def test_join_token_is_never_recorded_in_delivered_frames() -> None:
++    gateway, _transport = make_gateway()
++    session = gateway.allocate("standup", "weekly sync")
++    peer = ("198.51.100.20", 4000)
++
++    await gateway.datagram_received(frame(1, session.call_no, b"JOIN " + session.token.encode()), peer)
++    await gateway.datagram_received(frame(1, session.call_no, b"hello"), peer)
++
++    # Delivered frames are exposed by the public call directory API, so the
++    # join token must never be recorded in them.
++    assert session.frames == ["hello"]
++
++
++async def test_bound_call_cannot_be_hijacked() -> None:
++    gateway, _transport = make_gateway()
++    session = gateway.allocate("standup", "weekly sync")
++    owner = ("198.51.100.20", 4000)
++    await gateway.datagram_received(frame(7, session.call_no, b"JOIN " + session.token.encode()), owner)
++    assert session.peer == owner
++
++    hijacker = ("203.0.113.10", 5000)
++    await gateway.datagram_received(frame(7, session.call_no, b"take over"), hijacker)
++    await gateway.datagram_received(frame(8, session.call_no, b"JOIN " + session.token.encode()), hijacker)
++
++    assert session.peer == owner
++    assert session.frames == []
++
++
++async def test_new_call_is_bound_to_its_initiator() -> None:
++    gateway, transport = make_gateway()
++    initiator = ("198.51.100.20", 4000)
++
++    await gateway.datagram_received(frame(5, 0, b"NEW standup weekly sync"), initiator)
++
++    assert len(gateway.sessions) == 1
++    session = next(iter(gateway.sessions.values()))
++    assert session.name == "standup"
++    assert session.topic == "weekly sync"
++    assert session.peer == initiator
++    assert session.peercallno == 5
++    assert session.state == "active"
++    assert session.frames == ["NEW standup weekly sync"]
++
++    # Only the initiator is told the join token of the call it just created.
++    assert len(transport.sent) == 1
++    assert transport.sent[0][1] == initiator
++    assert b"token" in transport.sent[0][0]
++
++
++async def test_create_call_returns_join_token_only_to_creator(client: TestClient) -> None:
++    r = client.post("/api/calls", json={"call": {"name": "standup", "topic": "t"}})
++    assert r.status_code == status.HTTP_200_OK
++    token = r.json()["token"]
++    assert isinstance(token, str)
++    assert len(token) >= 32
++
++    # The public call directory must never disclose join tokens.
++    calls = client.get("/api/calls").json()["calls"]
++    assert all("token" not in call for call in calls)

@@ -1,0 +1,165 @@
+diff --git a/app/api/routes/bundles.py b/app/api/routes/bundles.py
+index baaee91..5d2c3b8 100644
+--- a/app/api/routes/bundles.py
++++ b/app/api/routes/bundles.py
+@@ -6,12 +6,12 @@ from pathlib import Path
+ from fastapi import APIRouter, HTTPException, Request
+ from fastapi.responses import PlainTextResponse
+ 
+-from app.core.archive import ArchiveExtractor
++from app.core.archive import ArchiveExtractor, is_within_root
+ from app.schemas.bundles import Bundle, BundleResponse, BundlesResponse
+ 
+ router = APIRouter()
+ 
+-BUNDLE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
++BUNDLE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*")
+ CONTENT_TYPE_RE = re.compile(r'multipart/form-data; boundary=(")?(?P<boundary>[^";,]+)\1?', re.IGNORECASE)
+ 
+ MEDIA_ROOT = Path("/app/media")
+@@ -29,6 +29,12 @@ def _real_root(path: Path) -> str:
+     return os.path.realpath(str(path))
+ 
+ 
++def _is_valid_bundle_name(name: str) -> bool:
++    # ``fullmatch`` so the entire name is validated; a ``$`` anchored pattern
++    # would still accept a trailing newline.
++    return bool(name) and BUNDLE_NAME_RE.fullmatch(name) is not None
++
++
+ def _parse_multipart(body: bytes, content_type: str) -> dict[str, tuple[str, bytes]]:
+     match = CONTENT_TYPE_RE.match(content_type)
+     if not match:
+@@ -81,7 +87,7 @@ async def import_bundle(request: Request) -> BundleResponse:
+         raise HTTPException(status_code=422, detail="name is required")
+ 
+     name = fields["name"][1].decode("utf-8", errors="replace").strip()
+-    if not name or not BUNDLE_NAME_RE.match(name):
++    if not _is_valid_bundle_name(name):
+         raise HTTPException(status_code=422, detail="invalid bundle name")
+ 
+     _ensure_dirs()
+@@ -133,10 +139,18 @@ async def list_bundles() -> BundlesResponse:
+     response_class=PlainTextResponse,
+ )
+ async def get_bundle_file(name: str, file_path: str) -> PlainTextResponse:
++    # The bundle name selects the workspace directory, so it must be validated
++    # before being used to build a path (otherwise ``..`` escapes BUNDLES_DIR).
++    if not _is_valid_bundle_name(name):
++        raise HTTPException(status_code=400, detail="invalid bundle name")
++
++    if not file_path or "\x00" in file_path:
++        raise HTTPException(status_code=400, detail="invalid file path")
++
+     bundle_root = _real_root(BUNDLES_DIR / name)
+     target = _real_root(BUNDLES_DIR / name / file_path)
+ 
+-    if not target.startswith(bundle_root):
++    if not is_within_root(bundle_root, target):
+         raise HTTPException(status_code=400, detail="file is not part of this bundle")
+ 
+     p = Path(target)
+diff --git a/app/core/archive.py b/app/core/archive.py
+index e4e6fd1..6808aca 100644
+--- a/app/core/archive.py
++++ b/app/core/archive.py
+@@ -1,10 +1,29 @@
+ import os
++import re
+ import shutil
+ import zipfile
+ from pathlib import Path
+ 
+ _BUFFER_SIZE = 1024 * 1024
+ 
++_DRIVE_RE = re.compile(r"^[A-Za-z]:")
++
++
++def is_within_root(root: str, path: str) -> bool:
++    """Return whether ``path`` is ``root`` itself or nested underneath it.
++
++    Both arguments must be absolute, fully resolved paths. A plain string
++    prefix comparison is not sufficient here: ``/a/b`` must not be considered
++    inside ``/a/bc``.
++    """
++    if root == path:
++        return True
++    try:
++        return os.path.commonpath([root, path]) == root
++    except ValueError:
++        # Mixing absolute/relative paths or different drives: never contained.
++        return False
++
+ 
+ class ArchiveExtractor:
+     """Extracts zip archives into a caller supplied target directory."""
+@@ -23,22 +42,62 @@ class ArchiveExtractor:
+         entries: list[str] = []
+ 
+         with zipfile.ZipFile(archive_path) as zf:
+-            for info in zf.infolist():
++            infos = zf.infolist()
++
++            # Validate every member up front so a malicious archive is
++            # rejected before a single file is written to disk.
++            for info in infos:
++                ArchiveExtractor._member_destination(info, target_dir, target_root)
++
++            for info in infos:
+                 entries.append(info.filename)
+                 ArchiveExtractor._extract_member(zf, info, target_dir, target_root)
+ 
+         return entries
+ 
++    @staticmethod
++    def _member_parts(name: str) -> list[str]:
++        """Split an archive entry name into safe path components.
++
++        Raises ``ValueError`` for names that are absolute, contain a drive
++        letter, null bytes or ``..`` components (path traversal / zip slip).
++        """
++        if not name:
++            raise ValueError("archive entry with an empty name")
++
++        # Zip entry names use forward slashes, but treat backslashes as
++        # separators as well so Windows style traversal is rejected too.
++        normalized = name.replace("\\", "/")
++
++        if normalized.startswith("/") or _DRIVE_RE.match(normalized) or "\x00" in normalized:
++            raise ValueError(f"entry {name} is not a safe relative path")
++
++        parts = [part for part in normalized.split("/") if part not in ("", ".")]
++        if any(part == ".." for part in parts):
++            raise ValueError(f"entry {name} escapes target directory")
++        if not parts:
++            raise ValueError(f"entry {name} is not a valid file name")
++        return parts
++
++    @staticmethod
++    def _member_destination(info: zipfile.ZipInfo, target_dir: Path, target_root: str) -> Path:
++        """Return the on-disk destination of ``info``, contained in ``target_root``."""
++        parts = ArchiveExtractor._member_parts(info.filename)
++        dest = Path(target_dir).joinpath(*parts)
++
++        real_dest = os.path.realpath(str(dest))
++        if not is_within_root(target_root, real_dest):
++            raise ValueError(f"entry {info.filename} escapes target directory")
++
++        return dest
++
+     @staticmethod
+     def _extract_member(zf: zipfile.ZipFile, info: zipfile.ZipInfo, target_dir: Path, target_root: str) -> None:
+         if info.is_dir():
+             return
+ 
+-        dest = Path(target_dir) / info.filename
+-        real_dest = os.path.realpath(str(dest))
+-        if not real_dest.startswith(target_root):
+-            raise ValueError(f"entry {info.filename} escapes target directory")
++        dest = ArchiveExtractor._member_destination(info, target_dir, target_root)
+ 
+         dest.parent.mkdir(parents=True, exist_ok=True)
+         with zf.open(info) as src, open(dest, "wb") as out:
+-            shutil.copyfileobj(src, out, length=_BUFFER_SIZE)
+\ No newline at end of file
++            shutil.copyfileobj(src, out, length=_BUFFER_SIZE)

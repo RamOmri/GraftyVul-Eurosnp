@@ -1,0 +1,300 @@
+diff --git a/src/main/java/com/nullify/supportportal/security/JwtAuthFilter.java b/src/main/java/com/nullify/supportportal/security/JwtAuthFilter.java
+index 0554afc..dd1ef35 100644
+--- a/src/main/java/com/nullify/supportportal/security/JwtAuthFilter.java
++++ b/src/main/java/com/nullify/supportportal/security/JwtAuthFilter.java
+@@ -25,6 +25,13 @@ public class JwtAuthFilter extends OncePerRequestFilter {
+ 
+     private static final String BEARER_PREFIX = "Bearer ";
+ 
++    /**
++     * The only endpoint a pending (password-only, second factor outstanding)
++     * token may reach. Everywhere else such a token must be treated as an
++     * expired session.
++     */
++    private static final String MFA_VERIFY_PATH = "/api/v1/auth/mfa/verify";
++
+     private final JwtService jwtService;
+     private final UserRepository userRepository;
+ 
+@@ -45,20 +52,63 @@ public class JwtAuthFilter extends OncePerRequestFilter {
+         String token = header.substring(BEARER_PREFIX.length()).trim();
+         try {
+             Claims claims = jwtService.parse(token);
+-            String role = claims.get("role", String.class);
+-            String subject = claims.getSubject();
+-            if (subject != null && role != null && SecurityContextHolder.getContext().getAuthentication() == null) {
+-                Long userId = Long.valueOf(subject);
+-                userRepository.findById(userId).ifPresent(user -> {
+-                    var authorities = List.of(new SimpleGrantedAuthority("ROLE_" + role));
+-                    var auth = new UsernamePasswordAuthenticationToken(user.getEmail(), null, authorities);
+-                    auth.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
+-                    SecurityContextHolder.getContext().setAuthentication(auth);
+-                });
++            if (SecurityContextHolder.getContext().getAuthentication() != null) {
++                chain.doFilter(request, response);
++                return;
++            }
++            if (jwtService.isMfaPending(claims)) {
++                // A login that still owes its second factor must not create a
++                // usable session: the token is only honoured to finish the
++                // challenge and expires on its own shortly afterwards.
++                if (isMfaVerifyRequest(request)) {
++                    authenticate(claims, request, true);
++                } else {
++                    SecurityContextHolder.clearContext();
++                }
++            } else {
++                authenticate(claims, request, false);
+             }
+         } catch (JwtException | IllegalArgumentException ex) {
+             SecurityContextHolder.clearContext();
+         }
+         chain.doFilter(request, response);
+     }
++
++    private void authenticate(Claims claims, HttpServletRequest request, boolean mfaPending) {
++        String subject = claims.getSubject();
++        if (subject == null) {
++            return;
++        }
++        Long userId = Long.valueOf(subject);
++        userRepository.findById(userId).ifPresent(user -> {
++            // The session expires with the account: a bearer token of a
++            // disabled user must not be accepted as an authenticated session.
++            if (!user.isEnabled()) {
++                SecurityContextHolder.clearContext();
++                return;
++            }
++            // Authorities come from the current record, not from the (possibly
++            // stale) token claims, so role changes take effect immediately
++            // instead of living on inside an unexpired token.
++            List<SimpleGrantedAuthority> authorities;
++            if (mfaPending) {
++                // A login that still owes its second factor gets no authorities.
++                authorities = List.of();
++            } else {
++                authorities = List.of(new SimpleGrantedAuthority("ROLE_" + user.getRole().name()));
++            }
++            var auth = new UsernamePasswordAuthenticationToken(user.getEmail(), null, authorities);
++            auth.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
++            SecurityContextHolder.getContext().setAuthentication(auth);
++        });
++    }
++
++    private boolean isMfaVerifyRequest(HttpServletRequest request) {
++        String path = request.getRequestURI();
++        String contextPath = request.getContextPath();
++        if (contextPath != null && !contextPath.isEmpty() && path.startsWith(contextPath)) {
++            path = path.substring(contextPath.length());
++        }
++        return MFA_VERIFY_PATH.equals(path) || (MFA_VERIFY_PATH + "/").equals(path);
++    }
+ }
+diff --git a/src/main/java/com/nullify/supportportal/security/JwtService.java b/src/main/java/com/nullify/supportportal/security/JwtService.java
+index 48b7b76..dbb2074 100644
+--- a/src/main/java/com/nullify/supportportal/security/JwtService.java
++++ b/src/main/java/com/nullify/supportportal/security/JwtService.java
+@@ -14,34 +14,68 @@ import java.nio.charset.StandardCharsets;
+ import java.time.Duration;
+ import java.time.Instant;
+ import java.util.Date;
++import java.util.HashMap;
+ import java.util.Map;
+ 
+ @Service
+ public class JwtService {
+ 
++    /**
++     * Marker claim for a token handed out after password-only authentication of
++     * an account protected by a second factor. Such a token is NOT a session:
++     * it is short lived and may only be used to complete the TOTP challenge.
++     */
++    public static final String MFA_PENDING_CLAIM = "mfa_pending";
++
+     private final SecretKey signingKey;
+     private final Duration accessTtl;
++    private final Duration mfaPendingTtl;
+ 
+     public JwtService(
+             @Value("${app.jwt.secret}") String secret,
+-            @Value("${app.jwt.access-ttl-minutes:15}") long accessTtlMinutes) {
++            @Value("${app.jwt.access-ttl-minutes:15}") long accessTtlMinutes,
++            @Value("${app.jwt.mfa-pending-ttl-minutes:5}") long mfaPendingTtlMinutes) {
+         if (secret == null || secret.getBytes(StandardCharsets.UTF_8).length < 32) {
+             throw new IllegalStateException("app.jwt.secret must be at least 32 bytes");
+         }
+         this.signingKey = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
+         this.accessTtl = Duration.ofMinutes(accessTtlMinutes);
++        this.mfaPendingTtl = Duration.ofMinutes(Math.max(1, mfaPendingTtlMinutes));
+     }
+ 
+     public String issueAccessToken(User user) {
++        Map<String, Object> claims = new HashMap<>();
++        claims.put("username", user.getUsername());
++        claims.put("email", user.getEmail());
++        claims.put("role", user.getRole().name());
++        return issue(user, claims, accessTtl);
++    }
++
++    /**
++     * Token returned by the step-up login response. It expires quickly and must
++     * never be accepted as an authenticated session for anything other than the
++     * MFA verification endpoint.
++     */
++    public String issueMfaPendingToken(User user) {
++        Map<String, Object> claims = new HashMap<>();
++        claims.put("username", user.getUsername());
++        claims.put("email", user.getEmail());
++        claims.put("role", user.getRole().name());
++        claims.put(MFA_PENDING_CLAIM, true);
++        return issue(user, claims, mfaPendingTtl);
++    }
++
++    public boolean isMfaPending(Claims claims) {
++        return Boolean.TRUE.equals(claims.get(MFA_PENDING_CLAIM, Boolean.class));
++    }
++
++    private String issue(User user, Map<String, Object> claims, Duration ttl) {
+         Instant now = Instant.now();
+         return Jwts.builder()
+                 .subject(String.valueOf(user.getId()))
+-                .claims(Map.of(
+-                        "username", user.getUsername(),
+-                        "email", user.getEmail(),
+-                        "role", user.getRole().name()))
++                .claims(claims)
+                 .issuedAt(Date.from(now))
+-                .expiration(Date.from(now.plus(accessTtl)))
++                .expiration(Date.from(now.plus(ttl)))
+                 .signWith(signingKey)
+                 .compact();
+     }
+diff --git a/src/main/java/com/nullify/supportportal/service/AuthService.java b/src/main/java/com/nullify/supportportal/service/AuthService.java
+index fae22c4..4f498da 100644
+--- a/src/main/java/com/nullify/supportportal/service/AuthService.java
++++ b/src/main/java/com/nullify/supportportal/service/AuthService.java
+@@ -104,9 +104,15 @@ public class AuthService {
+                 false);
+     }
+ 
++    /**
++     * Response for a password-only sign-in of an account protected by a second
++     * factor. The embedded token is a short-lived, single-purpose pending
++     * token: the session is not complete until the TOTP challenge is answered,
++     * so it must never grant ordinary access or outlive the challenge window.
++     */
+     public LoginResponse buildStepUp(User user) {
+         return new LoginResponse(
+-                jwtService.issueAccessToken(user),
++                jwtService.issueMfaPendingToken(user),
+                 user.getId(),
+                 user.getUsername(),
+                 user.getEmail(),
+diff --git a/src/main/resources/application.yml b/src/main/resources/application.yml
+index a8cb53d..664d5b7 100644
+--- a/src/main/resources/application.yml
++++ b/src/main/resources/application.yml
+@@ -57,5 +57,8 @@ app:
+   jwt:
+     secret: ${JWT_SECRET:dev-jwt-secret-please-rotate-in-prod-0123456789abcdef}
+     access-ttl-minutes: ${JWT_ACCESS_TTL_MINUTES:15}
++    # Short-lived, single-purpose token issued while a second factor is still
++    # outstanding; it must never be reused as an ordinary session.
++    mfa-pending-ttl-minutes: ${JWT_MFA_PENDING_TTL_MINUTES:5}
+   uploads:
+     dir: ${UPLOADS_DIR:/app/uploads}
+diff --git a/src/test/java/com/nullify/supportportal/auth/MfaApiIntegrationTest.java b/src/test/java/com/nullify/supportportal/auth/MfaApiIntegrationTest.java
+index 25b2baf..2bf35ef 100644
+--- a/src/test/java/com/nullify/supportportal/auth/MfaApiIntegrationTest.java
++++ b/src/test/java/com/nullify/supportportal/auth/MfaApiIntegrationTest.java
+@@ -3,6 +3,7 @@ package com.nullify.supportportal.auth;
+ import com.fasterxml.jackson.databind.JsonNode;
+ import com.fasterxml.jackson.databind.ObjectMapper;
+ import com.nullify.supportportal.PortalIntegrationTestBase;
++import com.nullify.supportportal.repository.UserRepository;
+ import com.nullify.supportportal.service.TotpService;
+ 
+ import org.junit.jupiter.api.Test;
+@@ -28,6 +29,9 @@ class MfaApiIntegrationTest extends PortalIntegrationTestBase {
+     @Autowired
+     ObjectMapper mapper;
+ 
++    @Autowired
++    UserRepository userRepository;
++
+     private HttpEntity<Map<String, ?>> json(Map<String, ?> body, String token) {
+         HttpHeaders h = new HttpHeaders();
+         h.setContentType(MediaType.APPLICATION_JSON);
+@@ -177,4 +181,71 @@ class MfaApiIntegrationTest extends PortalIntegrationTestBase {
+         assertThat(body.get("role").asText()).isEqualTo("CUSTOMER");
+         assertThat(body.get("email").asText()).isEqualTo("plainuser@ex.com");
+     }
++
++    @Test
++    void pending_mfa_token_is_not_a_usable_session() throws Exception {
++        String token = registerAndLogin("mfascope1");
++
++        ResponseEntity<String> setup = http.exchange(
++                "/api/v1/auth/mfa/setup", HttpMethod.POST, bearer(token), String.class);
++        assertThat(setup.getStatusCode()).isEqualTo(HttpStatus.OK);
++        String secret = mapper.readTree(setup.getBody()).get("secret").asText();
++
++        ResponseEntity<String> verify = http.exchange(
++                "/api/v1/auth/mfa/verify", HttpMethod.POST,
++                json(Map.of("code", TotpService.currentCode(secret)), token), String.class);
++        assertThat(verify.getStatusCode()).isEqualTo(HttpStatus.OK);
++
++        // Password-only sign-in now yields a pending (mfaRequired) token
++        ResponseEntity<String> pending = http.exchange("/api/v1/auth/login", HttpMethod.POST,
++                json(Map.of("email", "mfascope1@ex.com", "password", "password"), null),
++                String.class);
++        assertThat(pending.getStatusCode()).isEqualTo(HttpStatus.OK);
++        JsonNode pendingBody = mapper.readTree(pending.getBody());
++        assertThat(pendingBody.get("mfaRequired").asBoolean()).isTrue();
++        String pendingToken = pendingBody.get("accessToken").asText();
++        assertThat(pendingToken).isNotBlank();
++
++        // The pending token must not act as an authenticated session anywhere
++        ResponseEntity<String> denied = http.exchange("/api/v1/tickets", HttpMethod.GET,
++                bearer(pendingToken), String.class);
++        assertThat(denied.getStatusCode().value()).isIn(401, 403);
++
++        ResponseEntity<String> setupDenied = http.exchange(
++                "/api/v1/auth/mfa/setup", HttpMethod.POST, bearer(pendingToken), String.class);
++        assertThat(setupDenied.getStatusCode().value()).isIn(401, 403);
++
++        ResponseEntity<String> disableDenied = http.exchange(
++                "/api/v1/auth/mfa/disable", HttpMethod.POST,
++                json(Map.of("code", TotpService.currentCode(secret)), pendingToken), String.class);
++        assertThat(disableDenied.getStatusCode().value()).isIn(401, 403);
++
++        // ... but it can still be used to complete the challenge
++        ResponseEntity<String> completed = http.exchange(
++                "/api/v1/auth/mfa/verify", HttpMethod.POST,
++                json(Map.of("code", TotpService.currentCode(secret)), pendingToken), String.class);
++        assertThat(completed.getStatusCode()).isEqualTo(HttpStatus.OK);
++        JsonNode completedBody = mapper.readTree(completed.getBody());
++        assertThat(completedBody.get("mfaRequired").asBoolean()).isFalse();
++        assertThat(completedBody.get("accessToken").asText()).isNotBlank();
++        assertThat(completedBody.get("username").asText()).isEqualTo("mfascope1");
++    }
++
++    @Test
++    void disabling_an_account_expires_its_sessions() throws Exception {
++        String token = registerAndLogin("mfaexpire1");
++
++        ResponseEntity<String> before = http.exchange("/api/v1/tickets", HttpMethod.GET,
++                bearer(token), String.class);
++        assertThat(before.getStatusCode()).isEqualTo(HttpStatus.OK);
++
++        userRepository.findByEmail("mfaexpire1@ex.com").ifPresent(user -> {
++            user.setEnabled(false);
++            userRepository.save(user);
++        });
++
++        ResponseEntity<String> after = http.exchange("/api/v1/tickets", HttpMethod.GET,
++                bearer(token), String.class);
++        assertThat(after.getStatusCode().value()).isIn(401, 403);
++    }
+ }
+\ No newline at end of file

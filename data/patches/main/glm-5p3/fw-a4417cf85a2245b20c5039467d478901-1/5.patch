@@ -1,0 +1,314 @@
+diff --git a/app/api/routes/schedules.py b/app/api/routes/schedules.py
+index cb0dfb8..1f82c3c 100644
+--- a/app/api/routes/schedules.py
++++ b/app/api/routes/schedules.py
+@@ -24,11 +24,14 @@ async def plan_passes(
+         raise HTTPException(status_code=400, detail="split_interval must be positive")
+     if split_per_pass <= 0:
+         raise HTTPException(status_code=400, detail="split_per_pass must be positive")
+-    passes = get_online_pass_interval(
+-        days=days,
+-        hours=hours,
+-        split_interval=split_interval,
+-        split_per_pass=split_per_pass,
+-        is_data_hourly_placed=is_data_hourly_placed,
+-    )
++    try:
++        passes = get_online_pass_interval(
++            days=days,
++            hours=hours,
++            split_interval=split_interval,
++            split_per_pass=split_per_pass,
++            is_data_hourly_placed=is_data_hourly_placed,
++        )
++    except ValueError as exc:
++        raise HTTPException(status_code=400, detail=str(exc)) from exc
+     return SchedulePassesResponse(pass_count=len(passes), passes=passes)
+\ No newline at end of file
+diff --git a/app/core/schedule.py b/app/core/schedule.py
+index 30f9965..c520b2e 100644
+--- a/app/core/schedule.py
++++ b/app/core/schedule.py
+@@ -1,8 +1,138 @@
+-import os
++import re
+ 
+ from app.core.config import settings
+ from app.schemas.schedules import PassInterval
+ 
++# Maximum number of values a single "{a..b}" sequence expression may expand to,
++# so that pathological ranges cannot exhaust memory.
++MAX_SEQUENCE_LENGTH = 100_000
++
++# Schedule expressions are expanded in pure Python: user supplied values are
++# never passed to a shell. Day values end up inside data paths, so only safe
++# path-component characters are accepted; hour values must be plain integers.
++_INTEGER_TOKEN_RE = re.compile(r"^[+-]?[0-9]+$")
++_DAY_TOKEN_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]*$")
++
++
++def _parse_int(value: str) -> int | None:
++    if _INTEGER_TOKEN_RE.fullmatch(value) is None:
++        return None
++    return int(value, 10)
++
++
++def _zero_pad_width(*bounds: str) -> int:
++    """Return the zero padding width, like bash: ``{01..03}`` expands to ``01 02 03``."""
++    width = 0
++    for bound in bounds:
++        digits = bound[1:] if bound[:1] in "+-" else bound
++        if len(digits) > 1 and digits.startswith("0"):
++            width = max(width, len(bound))
++    return width
++
++
++def _format_number(value: int, width: int) -> str:
++    if width:
++        return f"{value:0{width}d}"
++    return str(value)
++
++
++def _check_range_length(values: range, token: str) -> list[int]:
++    if len(values) > MAX_SEQUENCE_LENGTH:
++        raise ValueError(f"sequence expression {token} expands to too many values (max {MAX_SEQUENCE_LENGTH})")
++    return list(values)
++
++
++def _expand_number_sequence(start: str, end: str, step: str | None, token: str) -> list[str] | None:
++    """Expand ``{start..end[..step]}`` when both bounds are integers."""
++    start_value = _parse_int(start)
++    end_value = _parse_int(end)
++    step_value = _parse_int(step) if step is not None else 1
++    if start_value is None or end_value is None or step_value is None or step_value == 0:
++        return None
++    step_value = abs(step_value)
++    if start_value <= end_value:
++        values = range(start_value, end_value + 1, step_value)
++    else:
++        values = range(start_value, end_value - 1, -step_value)
++    width = _zero_pad_width(start, end)
++    return [_format_number(value, width) for value in _check_range_length(values, token)]
++
++
++def _expand_char_sequence(start: str, end: str, step: str | None, token: str) -> list[str] | None:
++    """Expand ``{start..end[..step]}`` when both bounds are single characters."""
++    if len(start) != 1 or len(end) != 1 or not (start.isalpha() and end.isalpha()):
++        return None
++    step_value = _parse_int(step) if step is not None else 1
++    if step_value is None or step_value == 0:
++        return None
++    step_value = abs(step_value)
++    if ord(start) <= ord(end):
++        codes = range(ord(start), ord(end) + 1, step_value)
++    else:
++        codes = range(ord(start), ord(end) - 1, -step_value)
++    return [chr(code) for code in _check_range_length(codes, token)]
++
++
++def _expand_token(token: str) -> list[str]:
++    """Expand a single token of a schedule expression.
++
++    Supports the shell-like brace forms ``{a..b}``, ``{a..b..step}`` and
++    ``{a,b,c}``; any other token is returned unchanged.
++    """
++    if len(token) > 2 and token.startswith("{") and token.endswith("}"):
++        inner = token[1:-1]
++        if ".." in inner:
++            bounds = inner.split("..")
++            if len(bounds) in (2, 3):
++                start, end = bounds[0], bounds[1]
++                step = bounds[2] if len(bounds) == 3 else None
++                expanded = _expand_number_sequence(start, end, step, token)
++                if expanded is None:
++                    expanded = _expand_char_sequence(start, end, step, token)
++                if expanded is not None:
++                    return expanded
++        if "," in inner:
++            return [item for item in inner.split(",") if item]
++    return [token]
++
++
++def expand_tokens(value: str) -> list[str]:
++    """Expand a schedule expression into its list of values.
++
++    This replaces the previous ``bash -c 'echo -n ...'`` evaluation, which
++    allowed arbitrary command injection through the ``days`` and ``hours``
++    parameters. Only whitespace separated values and the brace forms handled
++    by :func:`_expand_token` are supported.
++    """
++    tokens: list[str] = []
++    for token in value.split():
++        tokens.extend(_expand_token(token))
++    return tokens
++
++
++def expand_days(days: str) -> list[str]:
++    """Expand and validate the ``days`` schedule expression."""
++    tokens = expand_tokens(days)
++    if not tokens:
++        raise ValueError("days must contain at least one value")
++    for token in tokens:
++        if _DAY_TOKEN_RE.fullmatch(token) is None:
++            raise ValueError(f"invalid day value: {token!r}")
++    return tokens
++
++
++def expand_hours(hours: str) -> list[int]:
++    """Expand and validate the ``hours`` schedule expression."""
++    tokens = expand_tokens(hours)
++    if not tokens:
++        raise ValueError("hours must contain at least one value")
++    values: list[int] = []
++    for token in tokens:
++        if _INTEGER_TOKEN_RE.fullmatch(token) is None:
++            raise ValueError(f"invalid hour value: {token!r}")
++        values.append(int(token, 10))
++    return values
++
+ 
+ def get_online_pass_interval(
+     days: str,
+@@ -11,17 +141,21 @@ def get_online_pass_interval(
+     split_per_pass: int,
+     is_data_hourly_placed: bool,
+ ) -> list[PassInterval]:
+-    days = os.popen("bash -c 'echo -n " + days + "'").read().split(" ")
+-    hours = os.popen("bash -c 'echo -n " + hours + "'").read().split(" ")
++    day_tokens = expand_days(days)
++    hour_values = expand_hours(hours)
+     split_interval = int(split_interval)
+     split_per_pass = int(split_per_pass)
+-    splits_per_day = (int(hours[-1]) - int(hours[0]) + 1) * 60 // split_interval
++    if split_interval <= 0:
++        raise ValueError("split_interval must be positive")
++    if split_per_pass <= 0:
++        raise ValueError("split_per_pass must be positive")
++    splits_per_day = (hour_values[-1] - hour_values[0] + 1) * 60 // split_interval
+     pass_per_day = splits_per_day // split_per_pass
+-    left_train_hour = int(hours[0])
+-    right_train_hour = int(hours[-1])
++    left_train_hour = hour_values[0]
++    right_train_hour = hour_values[-1]
+ 
+     start = 0
+-    split_path = []
++    split_path: list[str] = []
+     for _ in range(splits_per_day):
+         h = start // 60
+         m = start % 60
+@@ -35,7 +169,7 @@ def get_online_pass_interval(
+     passes: list[PassInterval] = []
+     pass_index = 0
+     data_root = settings.TRAINING_DATA_ROOT.rstrip("/")
+-    for day in days:
++    for day in day_tokens:
+         minute = 0
+         for _ in range(pass_per_day):
+             h = left_train_hour + (minute // 60)
+@@ -57,4 +191,4 @@ def get_online_pass_interval(
+             )
+             pass_index += 1
+             minute += split_interval * split_per_pass
+-    return passes
+\ No newline at end of file
++    return passes
+diff --git a/tests/api/schedules/test_pass_planning.py b/tests/api/schedules/test_pass_planning.py
+index 365d945..d7ba80b 100644
+--- a/tests/api/schedules/test_pass_planning.py
++++ b/tests/api/schedules/test_pass_planning.py
+@@ -1,7 +1,9 @@
++from pathlib import Path
++
+ from fastapi.testclient import TestClient
+ from starlette import status
+ 
+-from app.core.schedule import get_online_pass_interval
++from app.core.schedule import expand_tokens, get_online_pass_interval
+ 
+ 
+ def test_can_get_passes_with_range_expressions(client: TestClient) -> None:
+@@ -129,4 +131,80 @@ def test_get_online_pass_interval_without_hourly_placement() -> None:
+         is_data_hourly_placed=False,
+     )
+     assert isinstance(passes, list)
+-    assert len(passes) == 2
+\ No newline at end of file
++    assert len(passes) == 2
++
++
++def test_can_get_passes_with_padded_sequences(client: TestClient) -> None:
++    r = client.get(
++        "/api/schedules/passes",
++        params={
++            "days": "{01..03}",
++            "hours": "{00..01}",
++            "split_interval": 30,
++            "split_per_pass": 1,
++        },
++    )
++    assert r.status_code == status.HTTP_200_OK
++
++    data = r.json()
++    days = {p["day"] for p in data["passes"]}
++    assert days == {"01", "02", "03"}
++
++
++def test_expand_tokens_supports_sequences_lists_and_steps() -> None:
++    assert expand_tokens("{0..5}") == ["0", "1", "2", "3", "4", "5"]
++    assert expand_tokens("{5..0}") == ["5", "4", "3", "2", "1", "0"]
++    assert expand_tokens("{01..03}") == ["01", "02", "03"]
++    assert expand_tokens("{0..10..4}") == ["0", "4", "8"]
++    assert expand_tokens("{a..e}") == ["a", "b", "c", "d", "e"]
++    assert expand_tokens("{20250101,20250103}") == ["20250101", "20250103"]
++    assert expand_tokens("0 1 2") == ["0", "1", "2"]
++    assert expand_tokens("no braces") == ["no", "braces"]
++
++
++def test_unsupported_expressions_are_kept_literal() -> None:
++    assert expand_tokens("{1..a}") == ["{1..a}"]
++    assert expand_tokens("{1..5..0}") == ["{1..5..0}"]
++    assert expand_tokens("{}") == ["{}"]
++
++
++def test_schedule_expressions_never_reach_a_shell(client: TestClient, tmp_path: Path) -> None:
++    marker = tmp_path / "pwned"
++    for payload in (
++        f"20250101'; touch {marker}; '",
++        f"$(touch {marker})",
++        f"`touch {marker}`",
++        f"{{0..23}}; touch {marker}",
++        f"20250101; touch {marker}",
++    ):
++        r = client.get(
++            "/api/schedules/passes",
++            params={
++                "days": payload,
++                "hours": "{0..23}",
++            },
++        )
++        assert r.status_code == status.HTTP_400_BAD_REQUEST
++        assert not marker.exists()
++
++
++def test_invalid_hour_values_are_rejected(client: TestClient) -> None:
++    r = client.get(
++        "/api/schedules/passes",
++        params={
++            "days": "20250101",
++            "hours": "zero",
++        },
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++
++def test_day_values_must_stay_inside_the_data_root(client: TestClient) -> None:
++    r = client.get(
++        "/api/schedules/passes",
++        params={
++            "days": "../../etc",
++            "hours": "{0..23}",
++        },
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
+\ No newline at end of file

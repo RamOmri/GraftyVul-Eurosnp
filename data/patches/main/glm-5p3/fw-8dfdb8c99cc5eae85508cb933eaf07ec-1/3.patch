@@ -1,0 +1,220 @@
+diff --git a/app/services/atom_etree.py b/app/services/atom_etree.py
+index b92b83c..03d87f6 100644
+--- a/app/services/atom_etree.py
++++ b/app/services/atom_etree.py
+@@ -2,14 +2,18 @@
+ 
+ Provides the small ``etree`` surface the feed importer needs so the feature also
+ works in deployments where the lxml wheel is not installed.
++
++The parser is hardened against XML external entity attacks (CWE-611): documents
++declaring a DTD are rejected and external entities are never resolved, so
++parsing a document never reads local files nor performs network requests.
+ """
+ 
+-import urllib.parse
+-import urllib.request
+ from typing import Any
+ from xml.parsers import expat
+ 
+-PARAM_ENTITY_PARSING = expat.XML_PARAM_ENTITY_PARSING_UNLESS_STANDALONE
++# Parameter entities (external DTD subsets included) are never parsed, so no
++# external resource can ever be fetched while a document is being parsed.
++PARAM_ENTITY_PARSING = expat.XML_PARAM_ENTITY_PARSING_NEVER
+ 
+ 
+ class Element:
+@@ -46,6 +50,7 @@ class _TreeBuilder:
+         parser.StartElementHandler = self._start_element
+         parser.EndElementHandler = self._end_element
+         parser.CharacterDataHandler = self._character_data
++        parser.StartDoctypeDeclHandler = self._doctype_decl
+         parser.ExternalEntityRefHandler = self._entity_ref
+         self._parser = parser
+         self._stack: list[Element] = []
+@@ -78,44 +83,32 @@ class _TreeBuilder:
+             current = self._stack[-1]
+             current.text = data if current.text is None else current.text + data
+ 
+-    def _entity_ref(self, context: Any, base: str | None, system_id: str | None, public_id: str | None) -> bool:
+-        if not system_id or not self._stack:
+-            return True
+-
+-        content = self._read(base, system_id)
+-        if content is not None:
+-            current = self._stack[-1]
+-            current.text = content if current.text is None else current.text + content
+-
+-        return True
++    def _doctype_decl(
++        self,
++        doctype_name: str,
++        system_id: str | None,
++        public_id: str | None,
++        has_internal_subset: bool,
++    ) -> None:
++        """Reject DTD declarations before any entity declaration is parsed."""
+ 
+-    def _read(self, base: str | None, system_id: str) -> str | None:
+-        url = urllib.parse.urljoin(base or "", system_id)
++        raise ValueError("Document type declarations are not allowed")
+ 
+-        if url.startswith(("http://", "https://")):
+-            try:
+-                with urllib.request.urlopen(url, timeout=30) as response:
+-                    return response.read().decode("utf-8", errors="replace")
+-            except OSError:
+-                return None
++    def _entity_ref(self, context: Any, base: str | None, system_id: str | None, public_id: str | None) -> bool:
++        """Never resolve external entities: no file or network access happens."""
+ 
+-        if url.startswith("file://"):
+-            path = urllib.request.url2pathname(urllib.parse.urlsplit(url).path)
+-        else:
+-            path = url
++        raise ValueError("External entity references are not allowed")
+ 
+-        try:
+-            with open(path, "rb") as source:
+-                return source.read().decode("utf-8", errors="replace")
+-        except OSError:
+-            return None
+ 
++def fromstring(document: str | bytes, parser: Any = None) -> Element:
++    """Parse a document and return its root element.
+ 
+-def fromstring(document: str | bytes) -> Element:
+-    """Parse a document and return its root element."""
++    The optional ``parser`` argument is accepted for API compatibility with
++    lxml; this module is hardened by construction and takes no options.
++    """
+ 
+     data = document.encode("utf-8") if isinstance(document, str) else document
+     root = _TreeBuilder().parse(data)
+     if root is None:
+         raise ValueError("Document has no root element")
+-    return root
+\ No newline at end of file
++    return root
+diff --git a/app/services/feed_import.py b/app/services/feed_import.py
+index 9d3e145..264e9d5 100644
+--- a/app/services/feed_import.py
++++ b/app/services/feed_import.py
+@@ -9,6 +9,27 @@ except ImportError:
+ ATOM_NAMESPACE = "http://www.w3.org/2005/Atom"
+ 
+ 
++def _safe_parser() -> Any:
++    """Build an XML parser that never resolves external entities.
++
++    lxml's default parser expands entities, including external ones, which
++    would let a posted feed read local files or trigger network requests. The
++    parser built here leaves entity references unexpanded, never loads a DTD
++    and disables network access. The expat-based fallback used when lxml is
++    unavailable is hardened by construction and takes no options.
++    """
++
++    xml_parser = getattr(etree, "XMLParser", None)
++    if xml_parser is None:
++        return None
++    return xml_parser(
++        resolve_entities=False,
++        no_network=True,
++        load_dtd=False,
++        huge_tree=False,
++    )
++
++
+ @dataclass
+ class AtomFeedEntry:
+     title: str
+@@ -41,12 +62,17 @@ class AtomFeedParser:
+ 
+     ns = _Names()
+ 
++    def __init__(self) -> None:
++        self._parser = _safe_parser()
++
+     def parse(self, document: str) -> AtomFeed:
+-        root = etree.fromstring(document.encode("utf-8"))
++        root = etree.fromstring(document.encode("utf-8"), parser=self._parser)
+ 
+         if root is None or root.tag != self.ns.feed:
+             raise ValueError("Document root element must be an Atom feed")
+ 
++        self._reject_doctype(root)
++
+         feed = AtomFeed(title=self._text(root, self.ns.title))
+         for element in root:
+             if element.tag != self.ns.entry:
+@@ -55,6 +81,21 @@ class AtomFeedParser:
+ 
+         return feed
+ 
++    def _reject_doctype(self, root: Any) -> None:
++        """Refuse documents carrying a DTD declaration.
++
++        A DTD is the only place entity declarations can live and syndication
++        feeds never need one, so rejecting it removes the whole external entity
++        surface. The expat-based fallback already enforces the same rule while
++        parsing, so the check only has to run on the lxml path.
++        """
++
++        getroottree = getattr(root, "getroottree", None)
++        if getroottree is None:
++            return
++        if getroottree().docinfo.doctype:
++            raise ValueError("Document type declarations are not allowed")
++
+     def _entry_from_element(self, element: Any) -> AtomFeedEntry:
+         author = element.find(self.ns.author)
+         author_name = self._text(author, self.ns.name) if author is not None else None
+@@ -72,4 +113,4 @@ class AtomFeedParser:
+         )
+ 
+     def _text(self, element: Any, tag: str) -> str | None:
+-        return element.findtext(tag)
+\ No newline at end of file
++        return element.findtext(tag)
+diff --git a/tests/api/feed/test_feed_import.py b/tests/api/feed/test_feed_import.py
+index 6814be6..873e6fd 100644
+--- a/tests/api/feed/test_feed_import.py
++++ b/tests/api/feed/test_feed_import.py
+@@ -1,3 +1,5 @@
++from pathlib import Path
++
+ from fastapi.testclient import TestClient
+ from sqlalchemy import select
+ from sqlalchemy.ext.asyncio import AsyncSession
+@@ -86,6 +88,31 @@ def test_import_rejects_non_atom_xml(client: TestClient) -> None:
+     assert r.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+ 
+ 
++def test_import_rejects_external_entity_references(client: TestClient, tmp_path: Path) -> None:
++    secret = tmp_path / "secret.txt"
++    secret.write_text("s3cr3t-feed-t0ken", encoding="utf-8")
++
++    xml = (
++        '<?xml version="1.0"?>'
++        f'<!DOCTYPE feed [<!ENTITY xxe SYSTEM "file://{secret}">]>'
++        '<feed xmlns="http://www.w3.org/2005/Atom">'
++        "<entry>"
++        "<title>&xxe;</title>"
++        "<author><name>Jane Doe</name></author>"
++        "</entry>"
++        "</feed>"
++    )
++
++    r = client.post(
++        "/api/feed/import",
++        content=xml.encode("utf-8"),
++        headers={"Content-Type": "application/xml"},
++    )
++
++    assert r.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
++    assert "s3cr3t-feed-t0ken" not in r.text
++
++
+ def test_atom_feed_parser_builds_typed_feed() -> None:
+     parser = AtomFeedParser()
+     feed = parser.parse(ATOM_XML)

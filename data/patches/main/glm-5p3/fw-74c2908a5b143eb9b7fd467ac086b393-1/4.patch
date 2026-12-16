@@ -1,0 +1,325 @@
+diff --git a/app/api/routes/tokens.py b/app/api/routes/tokens.py
+index 3efb295..fb42a50 100644
+--- a/app/api/routes/tokens.py
++++ b/app/api/routes/tokens.py
+@@ -1,7 +1,13 @@
+ from fastapi import APIRouter, Body, Depends
+ 
+ from app.core.config import settings
+-from app.core.token_decoder import HmacVerifier, TokenDecodeError, token_decoder
++from app.core.token_decoder import (
++    HmacVerifier,
++    InvalidSignatureError,
++    MissingVerifierError,
++    TokenDecodeError,
++    token_decoder,
++)
+ from app.crud.crud_user import UsersRepository
+ from app.api.deps import get_users_service
+ from app.schemas.tokens import IntrospectedUser, IntrospectionResponse, TokenIntrospect
+@@ -23,7 +29,7 @@ async def introspect(
+     verifiers = [HmacVerifier(settings.JWT_SECRET_KEY)]
+     try:
+         claims = token_decoder.decode(body.token, verifiers)
+-    except TokenDecodeError:
++    except (TokenDecodeError, MissingVerifierError, InvalidSignatureError):
+         return IntrospectionResponse(active=False)
+ 
+     subject = claims.get("sub")
+@@ -32,7 +38,7 @@ async def introspect(
+ 
+     try:
+         user = await users.get(id=int(subject))
+-    except (TypeError, ValueError):
++    except (TypeError, ValueError, OverflowError):
+         return IntrospectionResponse(active=False, claims=claims)
+     if not user:
+         return IntrospectionResponse(active=False, claims=claims)
+diff --git a/app/core/token_decoder.py b/app/core/token_decoder.py
+index 314f157..54ede8e 100644
+--- a/app/core/token_decoder.py
++++ b/app/core/token_decoder.py
+@@ -2,20 +2,21 @@ import base64
+ import hashlib
+ import hmac
+ import json
++import math
+ from datetime import UTC, datetime
+-from typing import Any, Callable, Protocol
++from typing import Any, Protocol
+ 
+ 
+-class MissingVerifierError(Exception):
+-    pass
++class TokenDecodeError(Exception):
++    """The token is malformed, not properly encoded or fails validation."""
+ 
+ 
+-class InvalidSignatureError(Exception):
+-    pass
++class MissingVerifierError(TokenDecodeError):
++    """The token carries a signature that no provided verifier is able to verify."""
+ 
+ 
+-class TokenDecodeError(Exception):
+-    pass
++class InvalidSignatureError(TokenDecodeError):
++    """The token is missing a signature while verification is required, or its signature is invalid."""
+ 
+ 
+ class Verifier(Protocol):
+@@ -43,6 +44,8 @@ class HmacVerifier:
+ 
+ class TokenDecoder:
+     def _get_parts(self, encoded_token: str) -> list[str]:
++        if not isinstance(encoded_token, str):
++            raise TokenDecodeError("The encoded token must be a string.")
+         parts = encoded_token.split(".")
+         # Secured token XXXXX.YYYYY.ZZZZZ, unsecured token XXXXX.YYYYY.
+         if len(parts) == 3 or (len(parts) == 2 and encoded_token.endswith(".")):
+@@ -57,13 +60,47 @@ class TokenDecoder:
+         except Exception as e:
+             raise TokenDecodeError("The encoded token is not properly Base64 encoded.") from e
+ 
++    def _reject_json_constant(self, value: str) -> Any:
++        # JSON constants such as NaN or Infinity are not valid JSON values.
++        raise ValueError(f"[{value}] is not a valid JSON value.")
++
++    def _parse_json_float(self, value: str) -> float:
++        number = float(value)
++        if not math.isfinite(number):
++            raise ValueError(f"[{value}] is not a valid JSON number.")
++        return number
++
++    def _decode_json_segment(self, part: str, segment: str) -> dict[str, Any]:
++        decoded = self._b64decode(part)
++        try:
++            payload = json.loads(
++                decoded.decode("utf-8"),
++                parse_constant=self._reject_json_constant,
++                parse_float=self._parse_json_float,
++            )
++        except (ValueError, RecursionError) as e:
++            raise TokenDecodeError(f"The token {segment} is not properly JSON encoded.") from e
++        if not isinstance(payload, dict):
++            raise TokenDecodeError(f"The token {segment} must be a JSON object.")
++        return payload
++
++    def _get_datetime(self, value: Any, claim: str) -> datetime:
++        if isinstance(value, bool) or not isinstance(value, (int, float)):
++            raise TokenDecodeError(f"The token claim [{claim}] is not a valid date.")
++        try:
++            return datetime.fromtimestamp(value, tz=UTC)
++        except (OverflowError, OSError, TypeError, ValueError) as e:
++            raise TokenDecodeError(f"The token claim [{claim}] is not a valid date.") from e
++
+     def decode(self, encoded_token: str, verifiers: list[Verifier]) -> dict[str, Any]:
+         if encoded_token is None or verifiers is None:
+             raise TokenDecodeError("Encoded token and verifiers are required.")
+ 
+         parts = self._get_parts(encoded_token)
+-        header = json.loads(self._b64decode(parts[0]).decode())
++        header = self._decode_json_segment(parts[0], "header")
+         algorithm = header.get("alg")
++        if not isinstance(algorithm, str) or not algorithm:
++            raise TokenDecodeError("The token header does not declare a valid [alg] algorithm.")
+ 
+         # If no verifier supports the declared algorithm, none is selected.
+         verifier = None
+@@ -71,7 +108,7 @@ class TokenDecoder:
+             if v.can_verify(algorithm):
+                 verifier = v
+ 
+-        return self._decode(encoded_token, header, parts, verifier)
++        return self._decode(encoded_token, header, parts, verifier, bool(verifiers))
+ 
+     def _decode(
+         self,
+@@ -79,40 +116,42 @@ class TokenDecoder:
+         header: dict[str, Any],
+         parts: list[str],
+         verifier: Verifier | None,
++        require_signature: bool,
+     ) -> dict[str, Any]:
+         index = encoded_token.rindex(".")
+         # The message comprises the first two segments, the signature is the last.
+         message = encoded_token[:index].encode()
++        # A token without a signature ends with an empty (or missing) last segment.
++        signature = parts[2] if len(parts) == 3 else ""
+ 
+         # If a signature is provided, a verifier must be provided.
+-        if len(parts) == 3 and parts[2] and verifier is None:
++        if signature and verifier is None:
+             raise MissingVerifierError(
+                 f"No verifier has been provided to verify a signature using [{header.get('alg')}]"
+             )
+ 
+         # A verifier was provided but no signature exists.
+-        if len(parts) == 2 and verifier is not None:
++        if require_signature and not signature:
+             raise InvalidSignatureError()
+ 
+-        if len(parts) == 3 and parts[2] and verifier is not None:
+-            signature = self._b64decode(parts[2])
+-            verifier.verify(header.get("alg"), message, signature)
++        if signature and verifier is not None:
++            verifier.verify(header.get("alg"), message, self._b64decode(signature))
+ 
+-        claims = json.loads(self._b64decode(parts[1]).decode())
++        claims = self._decode_json_segment(parts[1], "claims")
+ 
+         expiration = claims.get("exp")
+         if expiration is not None:
+-            expire = datetime.fromtimestamp(expiration, tz=UTC)
++            expire = self._get_datetime(expiration, "exp")
+             if expire < datetime.now(UTC):
+                 raise TokenDecodeError("Token is expired.")
+ 
+         not_before = claims.get("nbf")
+         if not_before is not None:
+-            nbf = datetime.fromtimestamp(not_before, tz=UTC)
++            nbf = self._get_datetime(not_before, "nbf")
+             if nbf > datetime.now(UTC):
+                 raise TokenDecodeError("Token is not yet valid.")
+ 
+         return claims
+ 
+ 
+-token_decoder = TokenDecoder()
+\ No newline at end of file
++token_decoder = TokenDecoder()
+diff --git a/tests/api/tokens/test_token_introspect.py b/tests/api/tokens/test_token_introspect.py
+index 789b605..fe5b85f 100644
+--- a/tests/api/tokens/test_token_introspect.py
++++ b/tests/api/tokens/test_token_introspect.py
+@@ -1,11 +1,37 @@
++import base64
++import hashlib
++import hmac
++import json
++from typing import Any
++
++import pytest
+ from fastapi.testclient import TestClient
+ from sqlalchemy.ext.asyncio import AsyncSession
+ from starlette import status
+ 
++from app.core.config import settings
+ from app.core.security import create_access_token
+ from app.models.user import User
+ 
+ 
++def _b64(raw: bytes | str) -> str:
++    if isinstance(raw, str):
++        raw = raw.encode()
++    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
++
++
++def _sign(message: str) -> str:
++    digest = hmac.new(settings.JWT_SECRET_KEY.encode(), message.encode(), hashlib.sha256).digest()
++    return _b64(digest)
++
++
++def _make_signed_token(claims: Any) -> str:
++    header = _b64(json.dumps({"alg": "HS256", "typ": "JWT"}))
++    payload = _b64(json.dumps(claims))
++    message = f"{header}.{payload}"
++    return f"{message}.{_sign(message)}"
++
++
+ def test_introspect_returns_inactive_for_invalid_token(client: TestClient) -> None:
+     r = client.post("/api/tokens/introspect", json={"token": "not-a-real-token"})
+     assert r.status_code == status.HTTP_200_OK
+@@ -13,6 +39,92 @@ def test_introspect_returns_inactive_for_invalid_token(client: TestClient) -> No
+     assert data["active"] is False
+ 
+ 
++@pytest.mark.parametrize(
++    "token",
++    [
++        "",
++        ".",
++        "a.b",
++        # Header segment is not JSON encoded.
++        f"{_b64('not json')}.{_b64('{}')}.",
++        # Header segment is not a JSON object.
++        f"{_b64('[1, 2]')}.{_b64('{}')}.",
++        # Unsecured token, no verifier can validate it.
++        f"{_b64(json.dumps({'alg': 'none'}))}.{_b64(json.dumps({'sub': 1}))}.",
++    ],
++)
++def test_introspect_returns_inactive_for_malformed_tokens(client: TestClient, token: str) -> None:
++    r = client.post("/api/tokens/introspect", json={"token": token})
++    assert r.status_code == status.HTTP_200_OK
++    data = r.json()
++    assert data["active"] is False
++
++
++@pytest.mark.parametrize(
++    "claims",
++    [
++        # Claims segment is not a JSON object.
++        [1, 2],
++        # Date claims are not valid dates.
++        {"sub": "1", "exp": "not-a-date"},
++        {"sub": "1", "exp": [1]},
++        {"sub": "1", "exp": 1e400},
++        {"sub": "1", "nbf": "not-a-date"},
++    ],
++)
++def test_introspect_returns_inactive_for_tokens_with_invalid_claims(
++    client: TestClient, claims: Any
++) -> None:
++    r = client.post("/api/tokens/introspect", json={"token": _make_signed_token(claims)})
++    assert r.status_code == status.HTTP_200_OK
++    data = r.json()
++    assert data["active"] is False
++
++
++def test_introspect_returns_inactive_for_tampered_signature(client: TestClient) -> None:
++    token = _make_signed_token({"sub": "1"})
++    header, payload, _ = token.split(".")
++    tampered = f"{header}.{payload}.{_b64(b'0' * 32)}"
++
++    r = client.post("/api/tokens/introspect", json={"token": tampered})
++    assert r.status_code == status.HTTP_200_OK
++    data = r.json()
++    assert data["active"] is False
++
++
++def test_introspect_returns_inactive_for_unsupported_algorithm(client: TestClient) -> None:
++    header = _b64(json.dumps({"alg": "RS256", "typ": "JWT"}))
++    payload = _b64(json.dumps({"sub": "1"}))
++    token = f"{header}.{payload}.{_b64(b'0' * 32)}"
++
++    r = client.post("/api/tokens/introspect", json={"token": token})
++    assert r.status_code == status.HTTP_200_OK
++    data = r.json()
++    assert data["active"] is False
++
++
++async def test_introspect_rejects_forged_unsigned_token(
++    client: TestClient, db: AsyncSession
++) -> None:
++    db_obj = User(
++        name="John Doe",
++        email="john.doe@readwell.io",
++    )
++    db.add(db_obj)
++    await db.flush()
++    user_id = db_obj.id
++    await db.commit()
++
++    # Forged token claiming to be the user without any signature at all.
++    token = f"{_b64(json.dumps({'alg': 'none'}))}.{_b64(json.dumps({'sub': str(user_id), 'exp': 9999999999}))}."
++
++    r = client.post("/api/tokens/introspect", json={"token": token})
++    assert r.status_code == status.HTTP_200_OK
++    data = r.json()
++    assert data["active"] is False
++    assert data.get("user") is None
++
++
+ async def test_can_introspect_token_from_login_flow(client: TestClient, db: AsyncSession) -> None:
+     r = client.post(
+         "/api/users",

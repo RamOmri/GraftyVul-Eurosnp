@@ -1,0 +1,428 @@
+diff --git a/app/api/routes/calls.py b/app/api/routes/calls.py
+index c3784a6..1aeea2b 100644
+--- a/app/api/routes/calls.py
++++ b/app/api/routes/calls.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter, Depends, HTTPException, status
+ 
+-from app.api.deps import get_call_gateway
++from app.api.deps import CurrentUser, get_call_gateway
+ from app.schemas.calls import (
+     Call,
+     CallCreateRequest,
+@@ -18,10 +18,11 @@ router = APIRouter()
+     "",
+     operation_id="CreateCall",
+     summary="Create a call",
+-    description="Create a call session. Auth not required",
++    description="Create a call session. Auth is required",
+     response_model=CallResponse,
+ )
+ async def create_call(
++    current_user: CurrentUser,
+     payload: CallCreateRequest,
+     gateway: CallGateway = Depends(get_call_gateway),
+ ) -> CallResponse:
+@@ -40,10 +41,13 @@ async def create_call(
+     "",
+     operation_id="ListCalls",
+     summary="List calls",
+-    description="List active call sessions. Auth not required",
++    description="List active call sessions. Auth is required",
+     response_model=CallListResponse,
+ )
+-async def list_calls(gateway: CallGateway = Depends(get_call_gateway)) -> CallListResponse:
++async def list_calls(
++    current_user: CurrentUser,
++    gateway: CallGateway = Depends(get_call_gateway),
++) -> CallListResponse:
+     await gateway.sync_directory()
+     calls = [
+         Call(call_no=s.call_no, name=s.name, topic=s.topic, state=s.state)
+@@ -56,10 +60,11 @@ async def list_calls(gateway: CallGateway = Depends(get_call_gateway)) -> CallLi
+     "/{call_no}",
+     operation_id="GetCall",
+     summary="Get call",
+-    description="Get a call session with its delivered frames. Auth not required",
++    description="Get a call session with its delivered frames. Auth is required",
+     response_model=CallDetailResponse,
+ )
+ async def get_call(
++    current_user: CurrentUser,
+     call_no: int,
+     gateway: CallGateway = Depends(get_call_gateway),
+ ) -> CallDetailResponse:
+@@ -75,4 +80,4 @@ async def get_call(
+         peer=f"{session.peer[0]}:{session.peer[1]}" if session.peer else None,
+         frames=list(session.frames),
+     )
+-    return CallDetailResponse(call=detail)
+\ No newline at end of file
++    return CallDetailResponse(call=detail)
+diff --git a/app/services/call_gateway.py b/app/services/call_gateway.py
+index f35ed6d..dc97db1 100644
+--- a/app/services/call_gateway.py
++++ b/app/services/call_gateway.py
+@@ -3,18 +3,24 @@ import json
+ import logging
+ import struct
+ from dataclasses import dataclass, field
++from datetime import UTC, datetime
+ 
+ from sqlalchemy import select
+ from sqlalchemy.ext.asyncio import async_sessionmaker
+ 
++from app.core import security
+ from app.core.config import settings
+ from app.models.event import Event
++from app.models.user import User
+ 
+ logger = logging.getLogger(__name__)
+ 
+ IAX_FLAG_FULL = 0x8000
+ MAX_CALLNO = 0x8000
+ DIRECTORY_LIMIT = 20
++AUTH_PREFIX = b"AUTH "
++NEW_PREFIX = b"NEW "
++AUTHENTICATED_PEERS_LIMIT = 256
+ 
+ 
+ @dataclass
+@@ -42,13 +48,28 @@ class CallSession:
+         }
+ 
+ 
++@dataclass
++class PeerCredentials:
++    """Identity granted to a gateway peer by a validated access token."""
++
++    user_id: int
++    expires_at: datetime
++
++
+ class CallGateway:
+-    """Routes incoming datagrams to call sessions by peer address and call number."""
++    """Routes incoming datagrams to call sessions by peer address and call number.
++
++    Peers must authenticate first with an ``AUTH <access token>`` frame. Any
++    datagram coming from an unauthenticated peer is dropped: without proper
++    authentication a call session can neither be allocated, bound nor read,
++    and no session state is ever sent back to the peer.
++    """
+ 
+     def __init__(self, session_maker: async_sessionmaker) -> None:
+         self.sessions: dict[int, CallSession] = {}
+         self._session_maker = session_maker
+         self._transport: asyncio.DatagramTransport | None = None
++        self._peers: dict[tuple[str, int], PeerCredentials] = {}
+ 
+     def next_slot(self) -> int:
+         call_no = 1
+@@ -82,6 +103,66 @@ class CallGateway:
+             session = CallSession(call_no=call_no, name=name, topic=event.event_type, payload=payload)
+             self.sessions[call_no] = session
+ 
++    async def authenticate(self, token: str, addr: tuple[str, int]) -> bool:
++        """Authenticate a peer address from an access token."""
++        credentials = await self._validate_token(token)
++        if credentials is None:
++            logger.info("Rejected call gateway authentication from %s:%s", addr[0], addr[1])
++            self._peers.pop(addr, None)
++            return False
++
++        self._purge_expired_peers()
++        while len(self._peers) >= AUTHENTICATED_PEERS_LIMIT:
++            self._peers.pop(next(iter(self._peers)))
++        self._peers[addr] = credentials
++
++        if self._transport is not None:
++            frame = self._build_frame(0, json.dumps({"auth": "ok"}).encode())
++            self._transport.sendto(frame, addr)
++        return True
++
++    async def _validate_token(self, token: str) -> PeerCredentials | None:
++        """Validate an access token and return the credentials it grants, if any."""
++        try:
++            payload = security.decode_access_token(token)
++            user_id = int(payload["sub"])
++            expires_at = datetime.fromtimestamp(float(payload["exp"]), tz=UTC)
++        except Exception:
++            # Any malformed, forged or unverifiable token is rejected:
++            # authentication must fail closed.
++            logger.debug("Rejected invalid call gateway access token")
++            return None
++
++        if datetime.now(UTC) >= expires_at:
++            return None
++
++        try:
++            async with self._session_maker() as db:
++                user = await db.scalar(select(User).filter_by(id=user_id))
++        except Exception:
++            logger.warning("User directory unavailable, refusing call gateway authentication")
++            return None
++
++        if user is None:
++            return None
++        return PeerCredentials(user_id=user_id, expires_at=expires_at)
++
++    def authenticated_peer(self, addr: tuple[str, int]) -> PeerCredentials | None:
++        """Return the still valid credentials of a peer address, if any."""
++        credentials = self._peers.get(addr)
++        if credentials is None:
++            return None
++        if datetime.now(UTC) >= credentials.expires_at:
++            self._peers.pop(addr, None)
++            return None
++        return credentials
++
++    def _purge_expired_peers(self) -> None:
++        now = datetime.now(UTC)
++        for addr, credentials in list(self._peers.items()):
++            if now >= credentials.expires_at:
++                self._peers.pop(addr, None)
++
+     @staticmethod
+     def _parse_frame(data: bytes) -> tuple[bool, int, int, bytes]:
+         """Split a datagram into (is_full, src callno, dst callno, payload)."""
+@@ -98,9 +179,11 @@ class CallGateway:
+     def match(peer: tuple[str, int], callno: int, dcallno: int, session: CallSession) -> bool:
+         if session.peer is not None and session.peer != peer:
+             return False
+-        if (session.peercallno == callno) or ((dcallno == session.call_no) and not session.peercallno):
++        if session.peercallno and session.peercallno == callno:
+             # That's us. Be sure we keep track of the peer call number.
+             return True
++        if dcallno == session.call_no and not session.peercallno:
++            return True
+         return False
+ 
+     def find_call(self, peer: tuple[str, int], callno: int, dcallno: int) -> CallSession | None:
+@@ -119,7 +202,6 @@ class CallGateway:
+             "name": session.name,
+             "topic": session.topic,
+             "state": session.state,
+-            "payload": session.payload,
+         }
+         frame = self._build_frame(session.call_no, json.dumps(state).encode())
+         transport.sendto(frame, addr)
+@@ -128,8 +210,19 @@ class CallGateway:
+         await self.sync_directory()
+         is_full, callno, dcallno, payload = self._parse_frame(data)
+ 
+-        if payload.startswith(b"NEW "):
+-            text = payload[4:].decode("utf-8", "replace").strip()
++        if payload.startswith(AUTH_PREFIX):
++            token = payload[len(AUTH_PREFIX) :].decode("utf-8", "replace").strip()
++            await self.authenticate(token, addr)
++            return
++
++        if self.authenticated_peer(addr) is None:
++            # Authentication is required before any call session can be
++            # allocated, bound or read: drop the datagram otherwise.
++            logger.debug("Dropping unauthenticated datagram from %s:%s", addr[0], addr[1])
++            return
++
++        if payload.startswith(NEW_PREFIX):
++            text = payload[len(NEW_PREFIX) :].decode("utf-8", "replace").strip()
+             name, _, topic = text.partition(" ")
+             session = self.allocate(name, topic)
+         else:
+@@ -163,6 +256,7 @@ class CallGateway:
+         )
+ 
+     def stop(self) -> None:
++        self._peers.clear()
+         if self._transport is not None:
+             self._transport.close()
+-            self._transport = None
+\ No newline at end of file
++            self._transport = None
+diff --git a/tests/api/calls/test_call_create.py b/tests/api/calls/test_call_create.py
+index b73517d..1475eb5 100644
+--- a/tests/api/calls/test_call_create.py
++++ b/tests/api/calls/test_call_create.py
+@@ -1,8 +1,14 @@
+ from fastapi.testclient import TestClient
++from sqlalchemy.ext.asyncio import AsyncSession
+ from starlette import status
+ 
++from app.main import app
++from tests.conftest import acting_as_john
++
++
++async def test_can_create_call(client: TestClient, db: AsyncSession) -> None:
++    await acting_as_john(db, client)
+ 
+-async def test_can_create_call(client: TestClient) -> None:
+     r = client.post(
+         "/api/calls",
+         json={"call": {"name": "standup", "topic": "weekly sync"}},
+@@ -15,16 +21,16 @@ async def test_can_create_call(client: TestClient) -> None:
+     assert call["state"] == "waiting"
+ 
+ 
+-async def test_can_list_calls(client: TestClient) -> None:
++async def test_can_list_calls(client: TestClient, db: AsyncSession) -> None:
++    await acting_as_john(db, client)
++
+     r = client.get("/api/calls")
+     assert r.status_code == status.HTTP_200_OK
+     assert isinstance(r.json()["calls"], list)
+ 
+     created = []
+     for i in range(2):
+-        rr = client.post(
+-            "/api/calls", json={"call": {"name": f"call-{i}", "topic": "t"}}
+-        )
++        rr = client.post("/api/calls", json={"call": {"name": f"call-{i}", "topic": "t"}})
+         assert rr.status_code == status.HTTP_200_OK
+         created.append(rr.json()["call"]["call_no"])
+ 
+@@ -35,10 +41,10 @@ async def test_can_list_calls(client: TestClient) -> None:
+     assert set(created) <= {c["call_no"] for c in calls}
+ 
+ 
+-async def test_can_get_call(client: TestClient) -> None:
+-    rr = client.post(
+-        "/api/calls", json={"call": {"name": "standup", "topic": "weekly sync"}}
+-    )
++async def test_can_get_call(client: TestClient, db: AsyncSession) -> None:
++    await acting_as_john(db, client)
++
++    rr = client.post("/api/calls", json={"call": {"name": "standup", "topic": "weekly sync"}})
+     call_no = rr.json()["call"]["call_no"]
+ 
+     r = client.get(f"/api/calls/{call_no}")
+@@ -53,13 +59,40 @@ async def test_can_get_call(client: TestClient) -> None:
+     assert all(isinstance(f, str) for f in call["frames"])
+ 
+ 
+-async def test_cannot_get_non_existent_call(client: TestClient) -> None:
++async def test_cannot_get_non_existent_call(client: TestClient, db: AsyncSession) -> None:
++    await acting_as_john(db, client)
++
+     r = client.get("/api/calls/999999")
+     assert r.status_code == status.HTTP_404_NOT_FOUND
+ 
+ 
+-async def test_calls_are_public(client: TestClient) -> None:
+-    # No authentication header: the gateway binds peers itself.
++def test_guest_cannot_create_call(client: TestClient) -> None:
++    r = client.post("/api/calls", json={"call": {"name": "n", "topic": "t"}})
++    assert r.status_code == status.HTTP_403_FORBIDDEN
++
++
++def test_guest_cannot_list_calls(client: TestClient) -> None:
++    r = client.get("/api/calls")
++    assert r.status_code == status.HTTP_403_FORBIDDEN
++
++
++def test_guest_cannot_get_call(client: TestClient) -> None:
++    r = client.get("/api/calls/1")
++    assert r.status_code == status.HTTP_403_FORBIDDEN
++
++
++async def test_calls_are_not_public(client: TestClient, db: AsyncSession) -> None:
++    # Authentication is required: unauthenticated peers must not be able to
++    # allocate or read call sessions (CWE-287).
++    await acting_as_john(db, client)
+     r = client.post("/api/calls", json={"call": {"name": "n", "topic": "t"}})
+     assert r.status_code == status.HTTP_200_OK
+-    assert r.status_code < 500
+\ No newline at end of file
++    call_no = r.json()["call"]["call_no"]
++
++    guest = TestClient(app)
++    r = guest.post("/api/calls", json={"call": {"name": "n2", "topic": "t"}})
++    assert r.status_code == status.HTTP_403_FORBIDDEN
++    r = guest.get("/api/calls")
++    assert r.status_code == status.HTTP_403_FORBIDDEN
++    r = guest.get(f"/api/calls/{call_no}")
++    assert r.status_code == status.HTTP_403_FORBIDDEN
+diff --git a/tests/api/calls/test_call_gateway.py b/tests/api/calls/test_call_gateway.py
+new file mode 100644
+index 0000000..6a21ff8
+--- /dev/null
++++ b/tests/api/calls/test_call_gateway.py
+@@ -0,0 +1,80 @@
++import struct
++
++from sqlalchemy.ext.asyncio import AsyncSession
++
++from app.core.security import create_access_token
++from app.services.call_gateway import IAX_FLAG_FULL, CallGateway
++from tests.conftest import TestingSessionLocal, create_john_user
++
++PEER = ("203.0.113.10", 5000)
++OTHER_PEER = ("203.0.113.99", 5001)
++
++
++def build_frame(payload: bytes, call_no: int = 1, d_call_no: int = 0) -> bytes:
++    return struct.pack("!HHH", IAX_FLAG_FULL, call_no, d_call_no) + payload
++
++
++async def test_unauthenticated_datagrams_are_dropped(db: AsyncSession) -> None:
++    gateway = CallGateway(session_maker=TestingSessionLocal)
++
++    # An unauthenticated peer cannot allocate a call session.
++    await gateway.datagram_received(build_frame(b"NEW standup weekly sync"), PEER)
++    assert "standup" not in {s.name for s in gateway.sessions.values()}
++
++    # An unauthenticated peer cannot bind to nor read an existing waiting session.
++    session = gateway.allocate("standup", "weekly sync")
++    await gateway.datagram_received(build_frame(b"hello", 1, session.call_no), PEER)
++    assert session.peer is None
++    assert session.peercallno == 0
++    assert session.frames == []
++    assert gateway.authenticated_peer(PEER) is None
++
++
++async def test_gateway_rejects_invalid_tokens(db: AsyncSession) -> None:
++    gateway = CallGateway(session_maker=TestingSessionLocal)
++
++    assert await gateway.authenticate("not-a-valid-token", PEER) is False
++    assert gateway.authenticated_peer(PEER) is None
++
++    # AUTH frames carrying an invalid token never grant access.
++    await gateway.datagram_received(build_frame(b"AUTH not-a-valid-token"), PEER)
++    assert gateway.authenticated_peer(PEER) is None
++
++
++async def test_authenticated_peer_can_use_calls(db: AsyncSession) -> None:
++    user = await create_john_user(db)
++    token = create_access_token(user.id)
++    gateway = CallGateway(session_maker=TestingSessionLocal)
++
++    assert await gateway.authenticate(token, PEER) is True
++    credentials = gateway.authenticated_peer(PEER)
++    assert credentials is not None
++    assert credentials.user_id == user.id
++
++    await gateway.datagram_received(build_frame(b"NEW standup weekly sync"), PEER)
++    sessions = [s for s in gateway.sessions.values() if s.name == "standup"]
++    assert len(sessions) == 1
++    session = sessions[0]
++    assert session.topic == "weekly sync"
++    assert session.frames == ["NEW standup weekly sync"]
++
++    await gateway.datagram_received(build_frame(b"hello", 1, session.call_no), PEER)
++    assert session.peer == PEER
++    assert session.peercallno == 1
++    assert session.frames == ["NEW standup weekly sync", "hello"]
++    assert session.state == "active"
++
++
++async def test_unauthenticated_address_cannot_hijack_authenticated_call(db: AsyncSession) -> None:
++    user = await create_john_user(db)
++    token = create_access_token(user.id)
++    gateway = CallGateway(session_maker=TestingSessionLocal)
++
++    assert await gateway.authenticate(token, PEER) is True
++    session = gateway.allocate("standup", "weekly sync")
++
++    # Another address, even knowing the call number, stays unauthenticated.
++    await gateway.datagram_received(build_frame(b"hello", 1, session.call_no), OTHER_PEER)
++    assert session.peer is None
++    assert session.frames == []
++    assert gateway.authenticated_peer(OTHER_PEER) is None

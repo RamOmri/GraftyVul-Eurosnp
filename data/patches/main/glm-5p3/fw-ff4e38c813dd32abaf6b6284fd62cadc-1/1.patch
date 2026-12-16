@@ -1,0 +1,674 @@
+diff --git a/src/application/usecases/form/Form.go b/src/application/usecases/form/Form.go
+index f57c719..3b70caf 100644
+--- a/src/application/usecases/form/Form.go
++++ b/src/application/usecases/form/Form.go
+@@ -5,6 +5,7 @@ import (
+ 	"io"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ 
+ 	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
+ 	domainForm "github.com/gbrayhan/microservices-go/src/domain/form"
+@@ -12,6 +13,38 @@ import (
+ 	"go.uber.org/zap"
+ )
+ 
++// Limits enforced on user supplied form definitions. They keep the stored data
++// bounded so that a single definition cannot exhaust process resources.
++const (
++	maxFormNameLength   = 255
++	maxActionLength     = 2048
++	maxFieldNameLength  = 255
++	maxFieldTypeLength  = 32
++	maxFieldValueLength = 64 << 10 // 64 KiB of default value per field
++	maxUploadPathLength = 1024
++	maxUploadFileBytes  = 10 << 20 // 10 MiB per file part
++	maxFieldsPerForm    = 100
++)
++
++// allowedHTTPMethods lists the HTTP methods a stored form definition may use.
++// HTML form methods are matched case insensitively.
++var allowedHTTPMethods = map[string]struct{}{
++	"GET":     {},
++	"POST":    {},
++	"PUT":     {},
++	"PATCH":   {},
++	"DELETE":  {},
++	"HEAD":    {},
++	"OPTIONS": {},
++}
++
++// allowedEnctypes lists the content types an HTML form can submit with.
++var allowedEnctypes = map[string]struct{}{
++	"application/x-www-form-urlencoded": {},
++	"multipart/form-data":               {},
++	"text/plain":                        {},
++}
++
+ // FormRepositoryInterface is re-exported here so the use case only depends on the domain package
+ type FormRepositoryInterface interface {
+ 	Create(formDefinition *domainForm.FormDefinition) (*domainForm.FormDefinition, error)
+@@ -20,7 +53,7 @@ type FormRepositoryInterface interface {
+ 
+ type UseCase struct {
+ 	formRepository FormRepositoryInterface
+-	Logger        *logger.Logger
++	Logger         *logger.Logger
+ }
+ 
+ // IFormUseCase defines the interface for the form submission use case
+@@ -34,15 +67,13 @@ func NewFormUseCase(formRepository FormRepositoryInterface, loggerInstance *logg
+ 	return &UseCase{formRepository: formRepository, Logger: loggerInstance}
+ }
+ 
++// Create validates and stores a new form definition. Every attribute that is
++// later used to build a submission (method, enctype and especially the file
++// references of file fields) is checked here so that no unexpected input can
++// reach the file system or the outgoing request.
+ func (u *UseCase) Create(newForm *domainForm.FormDefinition) (*domainForm.FormDefinition, error) {
+-	if newForm.Name == "" {
+-		return nil, domainErrors.NewAppError(fmt.Errorf("name is required"), domainErrors.ValidationError)
+-	}
+-	if newForm.Method == "" {
+-		newForm.Method = "POST"
+-	}
+-	if newForm.Action == "" {
+-		return nil, domainErrors.NewAppError(fmt.Errorf("action is required"), domainErrors.ValidationError)
++	if err := validateFormDefinition(newForm); err != nil {
++		return nil, domainErrors.NewAppError(err, domainErrors.ValidationError)
+ 	}
+ 	created, err := u.formRepository.Create(newForm)
+ 	if err != nil {
+@@ -53,6 +84,9 @@ func (u *UseCase) Create(newForm *domainForm.FormDefinition) (*domainForm.FormDe
+ }
+ 
+ func (u *UseCase) GetByID(id int) (*domainForm.FormDefinition, error) {
++	if id <= 0 {
++		return nil, domainErrors.NewAppError(fmt.Errorf("id must be a positive integer"), domainErrors.ValidationError)
++	}
+ 	formDefinition, err := u.formRepository.Get(id)
+ 	if err != nil {
+ 		u.Logger.Error("Error getting form definition", zap.Error(err), zap.Int("id", id))
+@@ -62,6 +96,9 @@ func (u *UseCase) GetByID(id int) (*domainForm.FormDefinition, error) {
+ }
+ 
+ func (u *UseCase) BuildSubmissionParts(id int) (*domainForm.SubmissionPreview, error) {
++	if id <= 0 {
++		return nil, domainErrors.NewAppError(fmt.Errorf("id must be a positive integer"), domainErrors.ValidationError)
++	}
+ 	formDefinition, err := u.formRepository.Get(id)
+ 	if err != nil {
+ 		u.Logger.Error("Error getting form definition for submission", zap.Error(err), zap.Int("id", id))
+@@ -73,6 +110,26 @@ func (u *UseCase) BuildSubmissionParts(id int) (*domainForm.SubmissionPreview, e
+ 		method = "GET"
+ 	}
+ 
++	// Definitions may have been persisted before the validation in Create
++	// existed, or written through another channel, so every stored attribute
++	// is verified again before it is used to build a submission.
++	if _, ok := allowedHTTPMethods[strings.ToUpper(method)]; !ok {
++		u.Logger.Warn("Rejected form definition with unsupported method", zap.Int("id", id))
++		return nil, domainErrors.NewAppError(
++			fmt.Errorf("method must be one of GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS"),
++			domainErrors.ValidationError,
++		)
++	}
++	if enctype := formDefinition.Enctype; enctype != "" {
++		if _, ok := allowedEnctypes[enctype]; !ok {
++			u.Logger.Warn("Rejected form definition with unsupported enctype", zap.Int("id", id))
++			return nil, domainErrors.NewAppError(
++				fmt.Errorf("enctype must be one of application/x-www-form-urlencoded, multipart/form-data, text/plain"),
++				domainErrors.ValidationError,
++			)
++		}
++	}
++
+ 	preview := &domainForm.SubmissionPreview{
+ 		FormID: formDefinition.ID,
+ 		Method: method,
+@@ -91,16 +148,9 @@ func (u *UseCase) BuildSubmissionParts(id int) (*domainForm.SubmissionPreview, e
+ 				})
+ 				continue
+ 			}
+-			part, err := os.Open(field.Value)
+-			if err != nil {
+-				u.Logger.Error("Error reading upload source", zap.Error(err), zap.String("field", field.Name))
+-				return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
+-			}
+-			content, err := io.ReadAll(part)
+-			_ = part.Close()
++			content, err := u.readUploadFile(field)
+ 			if err != nil {
+-				u.Logger.Error("Error reading upload content", zap.Error(err), zap.String("field", field.Name))
+-				return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++				return nil, err
+ 			}
+ 			preview.Parts = append(preview.Parts, domainForm.SubmissionPart{
+ 				Name:     field.Name,
+@@ -122,4 +172,265 @@ func (u *UseCase) BuildSubmissionParts(id int) (*domainForm.SubmissionPreview, e
+ 
+ 	u.Logger.Info("Successfully built submission parts", zap.Int("formId", id), zap.Int("parts", len(preview.Parts)))
+ 	return preview, nil
+-}
+\ No newline at end of file
++}
++
++// readUploadFile loads the file referenced by a file field. The path is user
++// controlled, so it is validated again before anything is opened: definitions
++// may have been persisted before the validation in Create existed. Symlinks
++// are resolved and the resolved location is validated as well, so a link
++// cannot be used to escape the working directory. Only regular files up to
++// maxUploadFileBytes are accepted, and the read itself is capped too.
++func (u *UseCase) readUploadFile(field domainForm.FormField) ([]byte, error) {
++	if err := validateUploadPath(field.Value); err != nil {
++		u.Logger.Warn("Rejected unsafe upload path", zap.String("field", field.Name), zap.String("path", sanitizeForLog(field.Value)))
++		return nil, domainErrors.NewAppError(fmt.Errorf("field %q: %w", field.Name, err), domainErrors.ValidationError)
++	}
++
++	resolved, err := filepath.EvalSymlinks(filepath.Clean(field.Value))
++	if err != nil {
++		// The referenced file is missing or cannot be accessed.
++		u.Logger.Error("Error resolving upload source", zap.Error(err), zap.String("field", field.Name))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	// A symlink can point outside of the working directory, so the resolved
++	// location has to pass the same checks as the supplied path.
++	if err := validateUploadPath(filepath.ToSlash(resolved)); err != nil {
++		u.Logger.Warn("Rejected upload path escaping the working directory", zap.String("field", field.Name), zap.String("path", sanitizeForLog(field.Value)))
++		return nil, domainErrors.NewAppError(fmt.Errorf("field %q: %w", field.Name, err), domainErrors.ValidationError)
++	}
++
++	info, err := os.Stat(resolved)
++	if err != nil {
++		u.Logger.Error("Error inspecting upload source", zap.Error(err), zap.String("field", field.Name))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	if !info.Mode().IsRegular() {
++		u.Logger.Warn("Rejected non regular upload source", zap.String("field", field.Name))
++		return nil, domainErrors.NewAppError(
++			fmt.Errorf("field %q: upload source must be a regular file", field.Name),
++			domainErrors.ValidationError,
++		)
++	}
++	if info.Size() > maxUploadFileBytes {
++		u.Logger.Warn("Rejected oversized upload source", zap.String("field", field.Name), zap.Int64("size", info.Size()))
++		return nil, domainErrors.NewAppError(
++			fmt.Errorf("field %q: upload source exceeds %d bytes", field.Name, maxUploadFileBytes),
++			domainErrors.ValidationError,
++		)
++	}
++
++	part, err := os.Open(resolved)
++	if err != nil {
++		u.Logger.Error("Error reading upload source", zap.Error(err), zap.String("field", field.Name))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	// The reader is capped as well, so the file cannot grow (or be swapped for
++	// a special file) between the checks above and the read below.
++	content, err := io.ReadAll(io.LimitReader(part, maxUploadFileBytes+1))
++	_ = part.Close()
++	if err != nil {
++		u.Logger.Error("Error reading upload content", zap.Error(err), zap.String("field", field.Name))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	if len(content) > maxUploadFileBytes {
++		u.Logger.Warn("Rejected oversized upload content", zap.String("field", field.Name))
++		return nil, domainErrors.NewAppError(
++			fmt.Errorf("field %q: upload source exceeds %d bytes", field.Name, maxUploadFileBytes),
++			domainErrors.ValidationError,
++		)
++	}
++	return content, nil
++}
++
++// validateFormDefinition verifies every attribute of a user supplied form
++// definition before it is persisted.
++func validateFormDefinition(formDefinition *domainForm.FormDefinition) error {
++	if formDefinition == nil {
++		return fmt.Errorf("form definition is required")
++	}
++	if strings.TrimSpace(formDefinition.Name) == "" {
++		return fmt.Errorf("name is required")
++	}
++	if len(formDefinition.Name) > maxFormNameLength {
++		return fmt.Errorf("name must not exceed %d characters", maxFormNameLength)
++	}
++	if containsControlCharacters(formDefinition.Name) {
++		return fmt.Errorf("name must not contain control characters")
++	}
++	if strings.TrimSpace(formDefinition.Action) == "" {
++		return fmt.Errorf("action is required")
++	}
++	if len(formDefinition.Action) > maxActionLength {
++		return fmt.Errorf("action must not exceed %d characters", maxActionLength)
++	}
++	if containsControlCharacters(formDefinition.Action) {
++		return fmt.Errorf("action must not contain control characters")
++	}
++	if formDefinition.Method == "" {
++		formDefinition.Method = "POST"
++	} else if _, ok := allowedHTTPMethods[strings.ToUpper(formDefinition.Method)]; !ok {
++		return fmt.Errorf("method must be one of GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS")
++	}
++	if formDefinition.Enctype != "" {
++		if _, ok := allowedEnctypes[formDefinition.Enctype]; !ok {
++			return fmt.Errorf("enctype must be one of application/x-www-form-urlencoded, multipart/form-data, text/plain")
++		}
++	}
++	if len(formDefinition.Fields) > maxFieldsPerForm {
++		return fmt.Errorf("forms must not have more than %d fields", maxFieldsPerForm)
++	}
++	for i, field := range formDefinition.Fields {
++		if err := validateFormField(field); err != nil {
++			return fmt.Errorf("field %d: %w", i, err)
++		}
++	}
++	return nil
++}
++
++// validateFormField verifies a single form field. File fields reference a file
++// on disk when a submission is built, so their value gets the strictest checks.
++func validateFormField(field domainForm.FormField) error {
++	if strings.TrimSpace(field.Name) == "" {
++		return fmt.Errorf("name is required")
++	}
++	if len(field.Name) > maxFieldNameLength {
++		return fmt.Errorf("name must not exceed %d characters", maxFieldNameLength)
++	}
++	if containsControlCharacters(field.Name) {
++		return fmt.Errorf("name must not contain control characters")
++	}
++	if len(field.Type) > maxFieldTypeLength {
++		return fmt.Errorf("type must not exceed %d characters", maxFieldTypeLength)
++	}
++	if !isSafeFieldType(field.Type) {
++		return fmt.Errorf("type must only contain letters, digits, '-' or '_'")
++	}
++	if len(field.Value) > maxFieldValueLength {
++		return fmt.Errorf("value must not exceed %d characters", maxFieldValueLength)
++	}
++	if containsUnprintableCharacters(field.Value) {
++		return fmt.Errorf("value must not contain control characters")
++	}
++	if field.Type == "file" {
++		if err := validateUploadPath(field.Value); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++// validateUploadPath makes sure a file reference supplied through a form field
++// can only ever point at a regular file inside the working directory of the
++// service. Absolute paths, windows drive letters, home directory shortcuts,
++// parent directory traversal and hidden (dot) entries are rejected, so a
++// stored definition cannot be abused to read arbitrary files from the host.
++func validateUploadPath(value string) error {
++	if value == "" {
++		// Empty file inputs are transmitted as empty parts, mirroring browsers.
++		return nil
++	}
++	if len(value) > maxUploadPathLength {
++		return fmt.Errorf("file path must not exceed %d characters", maxUploadPathLength)
++	}
++	if containsControlCharacters(value) {
++		return fmt.Errorf("file path must not contain control characters")
++	}
++	if strings.ContainsRune(value, '\\') {
++		return fmt.Errorf("file path must only use forward slashes")
++	}
++	if strings.HasPrefix(value, "~") {
++		return fmt.Errorf("file path must not start with '~'")
++	}
++	if filepath.IsAbs(value) {
++		return fmt.Errorf("file path must be relative to the service working directory")
++	}
++	// Windows drive letters such as C:/etc/passwd are absolute references even
++	// when the service itself runs on a unix like host.
++	if len(value) >= 2 && value[1] == ':' && isASCIILetter(value[0]) {
++		return fmt.Errorf("file path must be relative to the service working directory")
++	}
++	for _, segment := range strings.Split(value, "/") {
++		switch {
++		case segment == "" || segment == ".":
++			// Redundant separators and current directory references are harmless.
++		case segment == "..":
++			return fmt.Errorf("file path must not contain '..' segments")
++		case strings.HasPrefix(segment, "."):
++			// Hidden files and directories (.env, .git, ...) frequently hold
++			// secrets and must never be exposed as upload content.
++			return fmt.Errorf("file path must not reference hidden files or directories")
++		}
++	}
++	cleaned := filepath.Clean(value)
++	if cleaned == "." || cleaned == ".." || filepath.IsAbs(cleaned) || pathEscapesWorkingDirectory(cleaned) {
++		return fmt.Errorf("file path must stay inside the service working directory")
++	}
++	return nil
++}
++
++// pathEscapesWorkingDirectory reports whether an already cleaned relative path
++// points outside of the working directory.
++func pathEscapesWorkingDirectory(path string) bool {
++	return strings.HasPrefix(path, ".."+string(filepath.Separator))
++}
++
++// containsControlCharacters reports whether s holds any character that must
++// never appear in identifiers such as names, methods, actions or file paths.
++func containsControlCharacters(s string) bool {
++	for _, r := range s {
++		if r < 0x20 || r == 0x7f {
++			return true
++		}
++	}
++	return false
++}
++
++// containsUnprintableCharacters is used for free text values, where tabs and
++// line breaks are legitimate content. Every other control character, and in
++// particular the NUL byte, is rejected.
++func containsUnprintableCharacters(s string) bool {
++	for _, r := range s {
++		switch r {
++		case '\t', '\n', '\r':
++			continue
++		}
++		if r < 0x20 || r == 0x7f {
++			return true
++		}
++	}
++	return false
++}
++
++// isSafeFieldType accepts the usual HTML input type tokens (text, textarea,
++// select, file, ...) and rejects anything that could smuggle additional
++// structure into the submission builder.
++func isSafeFieldType(fieldType string) bool {
++	if fieldType == "" {
++		return true
++	}
++	for _, r := range fieldType {
++		switch {
++		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
++		default:
++			return false
++		}
++	}
++	return true
++}
++
++// isASCIILetter reports whether b is an ASCII letter, used to detect windows
++// drive letter prefixes such as "C:".
++func isASCIILetter(b byte) bool {
++	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
++}
++
++// sanitizeForLog strips control characters from a user supplied value so that
++// it cannot be used to forge log entries.
++func sanitizeForLog(value string) string {
++	return strings.Map(func(r rune) rune {
++		if r < 0x20 || r == 0x7f {
++			return -1
++		}
++		return r
++	}, value)
++}
+diff --git a/src/infrastructure/rest/controllers/form/Form.go b/src/infrastructure/rest/controllers/form/Form.go
+index a6e77b2..c568bfa 100644
+--- a/src/infrastructure/rest/controllers/form/Form.go
++++ b/src/infrastructure/rest/controllers/form/Form.go
+@@ -1,6 +1,7 @@
+ package form
+ 
+ import (
++	"fmt"
+ 	"net/http"
+ 	"strconv"
+ 
+@@ -27,17 +28,17 @@ var NewFormUseCase = formUseCase.NewFormUseCase
+ 
+ // Structures
+ type formFieldRequest struct {
+-	Name  string `json:"name"`
+-	Type  string `json:"type"`
+-	Value string `json:"value"`
++	Name  string `json:"name" binding:"required,max=255"`
++	Type  string `json:"type" binding:"omitempty,max=32"`
++	Value string `json:"value" binding:"omitempty,max=65536"`
+ }
+ 
+ type NewFormRequest struct {
+-	Name    string            `json:"name" binding:"required"`
+-	Method  string            `json:"method" binding:"required"`
+-	Action  string           `json:"action" binding:"required"`
+-	Enctype string            `json:"enctype"`
+-	Fields  []formFieldRequest `json:"fields"`
++	Name    string             `json:"name" binding:"required,max=255"`
++	Method  string             `json:"method" binding:"required,max=16"`
++	Action  string             `json:"action" binding:"required,max=2048"`
++	Enctype string             `json:"enctype" binding:"omitempty,max=128"`
++	Fields  []formFieldRequest `json:"fields" binding:"omitempty,max=100,dive"`
+ }
+ 
+ type ResponseForm struct {
+@@ -109,8 +110,21 @@ func (c *Controller) NewForm(ctx *gin.Context) {
+ 	ctx.JSON(http.StatusOK, domainToResponseMapper(created))
+ }
+ 
+-func (c *Controller) GetFormByID(ctx *gin.Context) {
++// formIDFromParam parses and validates the "id" route parameter. Identifiers
++// must be positive integers, anything else is treated as a client error.
++func formIDFromParam(ctx *gin.Context) (int, error) {
+ 	formID, err := strconv.Atoi(ctx.Param("id"))
++	if err != nil {
++		return 0, err
++	}
++	if formID <= 0 {
++		return 0, fmt.Errorf("id must be a positive integer")
++	}
++	return formID, nil
++}
++
++func (c *Controller) GetFormByID(ctx *gin.Context) {
++	formID, err := formIDFromParam(ctx)
+ 	if err != nil {
+ 		c.Logger.Error("Invalid form ID parameter", zap.Error(err), zap.String("id", ctx.Param("id")))
+ 		appError := domainError.NewAppError(err, domainError.ValidationError)
+@@ -127,7 +141,7 @@ func (c *Controller) GetFormByID(ctx *gin.Context) {
+ }
+ 
+ func (c *Controller) SubmitForm(ctx *gin.Context) {
+-	formID, err := strconv.Atoi(ctx.Param("id"))
++	formID, err := formIDFromParam(ctx)
+ 	if err != nil {
+ 		c.Logger.Error("Invalid form ID parameter", zap.Error(err), zap.String("id", ctx.Param("id")))
+ 		appError := domainError.NewAppError(err, domainError.ValidationError)
+diff --git a/src/infrastructure/rest/controllers/form/form_test.go b/src/infrastructure/rest/controllers/form/form_test.go
+index a9a52b2..db091b3 100644
+--- a/src/infrastructure/rest/controllers/form/form_test.go
++++ b/src/infrastructure/rest/controllers/form/form_test.go
+@@ -3,10 +3,12 @@ package form
+ import (
+ 	"bytes"
+ 	"encoding/json"
++	"errors"
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"testing"
+ 
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gin-gonic/gin"
+ )
+@@ -409,4 +411,169 @@ func TestUseCase_BuildSubmissionParts_Multipart(t *testing.T) {
+ 	if emptyPart.Name != "emptyfile" || emptyPart.Text != "" {
+ 		t.Errorf("Expected empty file part to be transmitted, got %+v", emptyPart)
+ 	}
++}
++
++func TestUseCase_Create_RejectsUnsafeFileReferences(t *testing.T) {
++	log := setupFormLogger(t)
++	service := NewFormUseCase(&MockFormRepository{}, log)
++
++	unsafePaths := []string{
++		"/etc/passwd",
++		"../../etc/passwd",
++		"testdata/../../../../etc/passwd",
++		"..\\..\\windows\\win.ini",
++		"~/.ssh/id_rsa",
++		".env",
++		"testdata/.env",
++		"C:\\Windows\\win.ini",
++		"C:/Windows/win.ini",
++		"testdata/notes.txt\x00",
++	}
++
++	for _, unsafePath := range unsafePaths {
++		form := &FormDefinition{
++			Name:    "Unsafe Upload Form",
++			Method:  "POST",
++			Action:  "https://example.com/upload",
++			Enctype: "multipart/form-data",
++			Fields: []FormField{
++				{Name: "attachment", Type: "file", Value: unsafePath},
++			},
++		}
++		_, err := service.Create(form)
++		if err == nil {
++			t.Errorf("Expected Create to reject unsafe file reference %q", unsafePath)
++			continue
++		}
++		var appErr *domainErrors.AppError
++		if !errors.As(err, &appErr) || appErr.Type != domainErrors.ValidationError {
++			t.Errorf("Expected validation error for %q, got %v", unsafePath, err)
++		}
++	}
++}
++
++func TestUseCase_Create_RejectsInvalidDefinitions(t *testing.T) {
++	log := setupFormLogger(t)
++	service := NewFormUseCase(&MockFormRepository{}, log)
++
++	invalidForms := []*FormDefinition{
++		{Name: "", Method: "POST", Action: "https://example.com/submit"},
++		{Name: "Missing action", Method: "POST", Action: ""},
++		{Name: "Unexpected method", Method: "FETCH", Action: "https://example.com/submit"},
++		{Name: "Unexpected enctype", Method: "POST", Action: "https://example.com/submit", Enctype: "application/json"},
++		{Name: "Missing field name", Method: "POST", Action: "https://example.com/submit", Fields: []FormField{{Name: "", Type: "text", Value: "hello"}}},
++	}
++
++	for _, form := range invalidForms {
++		if _, err := service.Create(form); err == nil {
++			t.Errorf("Expected Create to reject form %q", form.Name)
++		}
++	}
++}
++
++func TestUseCase_Create_AcceptsSafeDefinitions(t *testing.T) {
++	mockRepo := &MockFormRepository{
++		createFunc: func(def *FormDefinition) (*FormDefinition, error) {
++			def.ID = 9
++			return def, nil
++		},
++	}
++	log := setupFormLogger(t)
++	service := NewFormUseCase(mockRepo, log)
++
++	form := &FormDefinition{
++		Name:    "Safe Upload Form",
++		Method:  "post",
++		Action:  "/submit",
++		Enctype: "multipart/form-data",
++		Fields: []FormField{
++			{Name: "attachment", Type: "file", Value: "./testdata/notes.txt"},
++			{Name: "comment", Type: "textarea", Value: "line one\nline two"},
++		},
++	}
++	created, err := service.Create(form)
++	if err != nil {
++		t.Fatalf("Expected Create to accept a safe definition, got %v", err)
++	}
++	if created.ID != 9 {
++		t.Errorf("Expected created form ID 9, got %d", created.ID)
++	}
++	if created.Method != "post" {
++		t.Errorf("Expected method to be preserved, got %q", created.Method)
++	}
++}
++
++func TestUseCase_BuildSubmissionParts_RejectsStoredUnsafeFileReferences(t *testing.T) {
++	unsafePaths := []string{
++		"/etc/passwd",
++		"../../etc/passwd",
++		"..\\..\\windows\\win.ini",
++		".env",
++	}
++
++	for _, unsafePath := range unsafePaths {
++		saved := &FormDefinition{
++			ID:      7,
++			Name:    "Stored Unsafe Form",
++			Method:  "POST",
++			Action:  "https://example.com/upload",
++			Enctype: "multipart/form-data",
++			Fields: []FormField{
++				{Name: "attachment", Type: "file", Value: unsafePath},
++			},
++		}
++		mockRepo := &MockFormRepository{
++			getFunc: func(id int) (*FormDefinition, error) {
++				if id == 7 {
++					return saved, nil
++				}
++				return nil, nil
++			},
++		}
++		log := setupFormLogger(t)
++		service := NewFormUseCase(mockRepo, log)
++
++		preview, err := service.BuildSubmissionParts(7)
++		if err == nil {
++			t.Fatalf("Expected BuildSubmissionParts to reject unsafe file reference %q, got %+v", unsafePath, preview)
++		}
++		var appErr *domainErrors.AppError
++		if !errors.As(err, &appErr) || appErr.Type != domainErrors.ValidationError {
++			t.Errorf("Expected validation error for %q, got %v", unsafePath, err)
++		}
++	}
++}
++
++func TestUseCase_RejectsNonPositiveIDs(t *testing.T) {
++	log := setupFormLogger(t)
++	service := NewFormUseCase(&MockFormRepository{}, log)
++
++	for _, id := range []int{0, -1} {
++		if _, err := service.GetByID(id); err == nil {
++			t.Errorf("Expected GetByID to reject id %d", id)
++		}
++		if _, err := service.BuildSubmissionParts(id); err == nil {
++			t.Errorf("Expected BuildSubmissionParts to reject id %d", id)
++		}
++	}
++}
++
++func TestController_InvalidFormIDRejected(t *testing.T) {
++	mockService := &MockFormService{}
++	log := setupFormLogger(t)
++	controller := NewFormController(mockService, log)
++
++	for _, invalidID := range []string{"abc", "-3", "0"} {
++		c, _ := setupFormContext(gin.Param{Key: "id", Value: invalidID})
++		controller.GetFormByID(c)
++		if len(c.Errors) == 0 {
++			t.Errorf("Expected GetFormByID to reject id %q", invalidID)
++		}
++
++		c, _ = setupFormContext(gin.Param{Key: "id", Value: invalidID})
++		controller.SubmitForm(c)
++		if len(c.Errors) == 0 {
++			t.Errorf("Expected SubmitForm to reject id %q", invalidID)
++		}
++	}
+ }
+\ No newline at end of file

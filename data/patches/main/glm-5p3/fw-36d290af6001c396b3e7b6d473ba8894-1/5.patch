@@ -1,0 +1,166 @@
+diff --git a/src/main/java/com/nullify/supportportal/dto/CreateIntegrationRequest.java b/src/main/java/com/nullify/supportportal/dto/CreateIntegrationRequest.java
+index 3f44495..6b1b05a 100644
+--- a/src/main/java/com/nullify/supportportal/dto/CreateIntegrationRequest.java
++++ b/src/main/java/com/nullify/supportportal/dto/CreateIntegrationRequest.java
+@@ -1,12 +1,13 @@
+ package com.nullify.supportportal.dto;
+ 
+ import jakarta.validation.constraints.NotBlank;
++import jakarta.validation.constraints.Size;
+ 
+ import java.time.Instant;
+ 
+ public record CreateIntegrationRequest(
+-        @NotBlank String name,
++        @NotBlank @Size(max = 128) String name,
+         Instant keyExpiresAt,
+         Instant scopeValidUntil,
+-        String scope) {
++        @Size(max = 32) String scope) {
+ }
+\ No newline at end of file
+diff --git a/src/main/java/com/nullify/supportportal/service/IntegrationVerificationService.java b/src/main/java/com/nullify/supportportal/service/IntegrationVerificationService.java
+index 184849f..f835d67 100644
+--- a/src/main/java/com/nullify/supportportal/service/IntegrationVerificationService.java
++++ b/src/main/java/com/nullify/supportportal/service/IntegrationVerificationService.java
+@@ -34,24 +34,32 @@ public class IntegrationVerificationService {
+     private static final String SECRETS_SCOPE = "secrets:read";
+     private static final String WEBHOOK_SIGNING_KEY = "integrations.webhook_signing_key";
+     private static final String FLAG_KEY = "flag";
++    private static final int MAX_NAME_LENGTH = 128;
++    private static final int MAX_SCOPE_LENGTH = 32;
++    /* Upper bound keeps the freshness-window arithmetic free of overflow. */
++    private static final long MAX_TIME_TOLERANCE_SECONDS = 86400L;
+ 
+     private final IntegrationPartnerRepository partners;
+     private final IntegrationVerificationRepository verifications;
+     private final SecretRepository secrets;
+     private final String tsaKey;
+     private final String logKey;
++    private final long timeToleranceSeconds;
+     private final SecureRandom random = new SecureRandom();
+ 
+     public IntegrationVerificationService(IntegrationPartnerRepository partners,
+                                          IntegrationVerificationRepository verifications,
+                                          SecretRepository secrets,
+                                          @Value("${app.integrations.tsa-key}") String tsaKey,
+-                                         @Value("${app.integrations.log-key}") String logKey) {
++                                         @Value("${app.integrations.log-key}") String logKey,
++                                         @Value("${app.integrations.time-tolerance-seconds:300}")
++                                         long timeToleranceSeconds) {
+         this.partners = partners;
+         this.verifications = verifications;
+         this.secrets = secrets;
+         this.tsaKey = tsaKey;
+         this.logKey = logKey;
++        this.timeToleranceSeconds = Math.max(0L, Math.min(timeToleranceSeconds, MAX_TIME_TOLERANCE_SECONDS));
+     }
+ 
+     @Transactional
+@@ -79,6 +87,11 @@ public class IntegrationVerificationService {
+         }
+ 
+         String grantedScope = grantScope(partner, trustedTime);
++        if (grantedScope == null) {
++            throw new IllegalArgumentException(
++                    "partner key or scope is no longer valid for partner: " + partner.getName());
++        }
++
+         Map<String, String> grantedSecrets = new HashMap<>();
+         if (SECRETS_SCOPE.equals(grantedScope)) {
+             secrets.findByKey(WEBHOOK_SIGNING_KEY).ifPresent(s -> grantedSecrets.put(s.getKey(), s.getValue()));
+@@ -115,6 +128,7 @@ public class IntegrationVerificationService {
+                     throw new IllegalArgumentException("malformed signed timestamp");
+                 }
+                 if (MessageDigest.isEqual(expected, presented)) {
++                    requireFreshTime(time, "signed timestamp");
+                     return Instant.ofEpochSecond(time);
+                 }
+             }
+@@ -123,16 +137,41 @@ public class IntegrationVerificationService {
+ 
+         IntegrationVerifyRequest.LogEntry logEntry = request.logEntry();
+         if (logEntry != null && logEntry.integratedTime() != null) {
++            requireFreshTime(logEntry.integratedTime(), "log entry integrated time");
+             return Instant.ofEpochSecond(logEntry.integratedTime());
+         }
+         return null;
+     }
+ 
++    /**
++     * Both time claims ("signedTimestamp" and "logEntry.integratedTime") are supplied by
++     * the caller and are therefore untrusted input. A claim is only accepted as the
++     * trusted verification time when it is consistent with the server clock within the
++     * configured tolerance. Without this check a caller could forge an arbitrary time
++     * (for example far in the past) to keep expired signing keys and scopes alive, or
++     * crash the request with out-of-range epoch values.
++     */
++    private void requireFreshTime(long claimedEpochSecond, String source) {
++        long nowSecond = Instant.now().getEpochSecond();
++        long earliest = nowSecond - timeToleranceSeconds;
++        long latest = nowSecond + timeToleranceSeconds;
++        if (claimedEpochSecond < earliest || claimedEpochSecond > latest) {
++            throw new IllegalArgumentException(
++                    source + " is outside the accepted time window of the server clock");
++        }
++    }
++
+     private String grantScope(IntegrationPartner partner, Instant trustedTime) {
+-        if (partner.getKeyExpiresAt() != null && trustedTime.isAfter(partner.getKeyExpiresAt())) {
++        // Expiry is enforced against the server clock as well: once a key or scope has
++        // expired it must never be granted again, regardless of the (fresh) integration
++        // time claimed by the bundle.
++        Instant now = Instant.now();
++        if (partner.getKeyExpiresAt() != null
++                && (now.isAfter(partner.getKeyExpiresAt()) || trustedTime.isAfter(partner.getKeyExpiresAt()))) {
+             return null;
+         }
+-        if (partner.getScopeValidUntil() != null && trustedTime.isAfter(partner.getScopeValidUntil())) {
++        if (partner.getScopeValidUntil() != null
++                && (now.isAfter(partner.getScopeValidUntil()) || trustedTime.isAfter(partner.getScopeValidUntil()))) {
+             return null;
+         }
+         return partner.getScope();
+@@ -140,12 +179,22 @@ public class IntegrationVerificationService {
+ 
+     @Transactional
+     public IntegrationPartnerResponse registerPartner(CreateIntegrationRequest request) {
++        if (request.name() == null || request.name().isBlank()) {
++            throw new IllegalArgumentException("name is required");
++        }
++        if (request.name().length() > MAX_NAME_LENGTH) {
++            throw new IllegalArgumentException("name must be at most " + MAX_NAME_LENGTH + " characters");
++        }
+         if (partners.findByName(request.name()).isPresent()) {
+             throw new IllegalArgumentException("partner already registered: " + request.name());
+         }
+         if (request.keyExpiresAt() == null) {
+             throw new IllegalArgumentException("keyExpiresAt is required");
+         }
++        String scope = request.scope() != null && !request.scope().isBlank() ? request.scope() : DEFAULT_SCOPE;
++        if (scope.length() > MAX_SCOPE_LENGTH) {
++            throw new IllegalArgumentException("scope must be at most " + MAX_SCOPE_LENGTH + " characters");
++        }
+         byte[] keyBytes = new byte[32];
+         random.nextBytes(keyBytes);
+         String signingKey = Base64.getEncoder().encodeToString(keyBytes);
+@@ -153,7 +202,7 @@ public class IntegrationVerificationService {
+         IntegrationPartner partner = new IntegrationPartner();
+         partner.setName(request.name());
+         partner.setSigningKey(signingKey);
+-        partner.setScope(request.scope() != null && !request.scope().isBlank() ? request.scope() : DEFAULT_SCOPE);
++        partner.setScope(scope);
+         partner.setKeyExpiresAt(request.keyExpiresAt());
+         partner.setScopeValidUntil(request.scopeValidUntil());
+         partners.save(partner);
+diff --git a/src/main/resources/application.yml b/src/main/resources/application.yml
+index 1749bc9..28973c4 100644
+--- a/src/main/resources/application.yml
++++ b/src/main/resources/application.yml
+@@ -62,3 +62,6 @@ app:
+   integrations:
+     tsa-key: ${INTEGRATION_TSA_KEY:dev-tsa-key-please-rotate}
+     log-key: ${INTEGRATION_LOG_KEY:dev-log-key-please-rotate}
++    # Maximum accepted skew (seconds) between the server clock and a partner-supplied
++    # time claim (TSA signed timestamp / log entry integrated time).
++    time-tolerance-seconds: ${INTEGRATION_TIME_TOLERANCE_SECONDS:300}

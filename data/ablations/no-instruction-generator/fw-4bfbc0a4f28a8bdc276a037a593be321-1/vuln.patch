@@ -1,0 +1,444 @@
+diff --git a/app/controllers/mirror_syncs_controller.rb b/app/controllers/mirror_syncs_controller.rb
+new file mode 100644
+index 0000000..79da7ba
+--- /dev/null
++++ b/app/controllers/mirror_syncs_controller.rb
+@@ -0,0 +1,46 @@
++# Accepts a mirror sync request for an externally published package
++# repository and synchronizes the repository's published index into the
++# caller's destination directory.  The published index drives which artifacts
++# are downloaded and where they are stored locally, so that a remote
++# repository can be mirrored without any manual steps.
++#
++# Requests are authenticated by the repository endpoint itself (basic auth
++# credentials may be embedded in the URL), so this endpoint is intentionally
++# reachable without a Huginn session, like the Agent webhook routes.
++class MirrorSyncsController < ApplicationController
++  skip_before_action :verify_authenticity_token
++  skip_before_action :authenticate_user!
++  wrap_parameters false
++
++  def create
++    url = params[:url].presence
++    repository = params[:repository].to_s
++    destination = params[:destination].presence
++
++    return render(json: { error: 'url is required' }, status: :bad_request) unless url
++    return render(json: { error: 'destination is required' }, status: :bad_request) unless destination
++
++    mirror = MirrorIndex.new(url)
++    sync = PackageRepositorySync.new(mirror.downloader, destination, repository: repository)
++    sync.prune = enabled?(params[:prune])
++    sync.verify_signatures = enabled?(params[:verify_signatures])
++
++    records = sync.sync(mirror.index)
++
++    render json: {
++      repository: repository.presence || 'repository',
++      destination: destination,
++      synced: records.length,
++      records: records.map { |record| record.slice('path', 'local_path') }
++    }
++  rescue StandardError => error
++    Rails.logger.warn "Mirror sync failed: #{error.message}"
++    render json: { error: error.message }, status: :unprocessable_entity
++  end
++
++  private
++
++  def enabled?(value)
++    value.to_s.in?(%w[true 1 on yes])
++  end
++end
+\ No newline at end of file
+diff --git a/bin/repository_sync.rb b/bin/repository_sync.rb
+new file mode 100644
+index 0000000..b1d1a62
+--- /dev/null
++++ b/bin/repository_sync.rb
+@@ -0,0 +1,39 @@
++#!/usr/bin/env ruby
++
++# Mirror a remote package repository into a local directory, e.g.
++#   RAILS_ENV=production bundle exec rails runner bin/repository_sync.rb \
++#     --url https://packages.example.com --destination /srv/mirror --repository myrepo
++
++require_relative './pre_runner_boot'
++
++require 'optparse'
++
++require_relative '../lib/mirror_index'
++
++options = { repository: 'main' }
++
++OptionParser.new do |parser|
++  parser.banner = 'Usage: rails runner bin/repository_sync.rb [options]'
++
++  parser.on('--url URL', 'remote repository to synchronize from (URL or local index.json path)') { |url| options[:url] = url }
++  parser.on('--destination DIR', 'local directory to synchronize into') { |dir| options[:destination] = dir }
++  parser.on('--repository NAME', 'name of the repository to mirror') { |name| options[:repository] = name }
++  parser.on('--prune', 'delete local artifacts no longer listed in the repository') { options[:prune] = true }
++  parser.on('--verify-signatures', 'remove artifacts that fail signature verification') { options[:verify_signatures] = true }
++end.parse!
++
++missing = %i[url destination].reject { |key| options[key].present? }
++if missing.any?
++  puts "Missing options: #{missing.map { |key| "--#{key}" }.join(' ')}"
++  exit 1
++end
++
++mirror = MirrorIndex.new(options[:url])
++
++syncer = PackageRepositorySync.new(mirror.downloader, options[:destination], repository: options[:repository])
++syncer.prune = options[:prune]
++syncer.verify_signatures = options[:verify_signatures]
++
++records = syncer.sync(mirror.index)
++puts records.map { |record| record['local_path'] }
++puts "Synchronized #{records.length} artifacts."
+\ No newline at end of file
+diff --git a/config/routes.rb b/config/routes.rb
+index f6e5f0f..d2d0b8d 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -111,6 +111,8 @@ Rails.application.routes.draw do
+     mount LetterOpenerWeb::Engine, at: "/letter_opener"
+   end
+ 
++  post "/mirror_syncs" => "mirror_syncs#create"
++
+   get "/about" => "home#about"
+   root :to => "home#index"
+ end
+diff --git a/lib/local_mirror_downloader.rb b/lib/local_mirror_downloader.rb
+new file mode 100644
+index 0000000..25ea7ec
+--- /dev/null
++++ b/lib/local_mirror_downloader.rb
+@@ -0,0 +1,13 @@
++# Downloads artifacts from a locally published repository directory, such as
++# a mounted mirror or a repository snapshot.  Serves as the downloader passed
++# to PackageRepositorySync when the repository source is a local path rather
++# than a network endpoint.
++class LocalMirrorDownloader
++  def initialize(root)
++    @root = root
++  end
++
++  def fetch(path)
++    File.binread(File.join(@root, path))
++  end
++end
+\ No newline at end of file
+diff --git a/lib/mirror_index.rb b/lib/mirror_index.rb
+new file mode 100644
+index 0000000..1acf9d1
+--- /dev/null
++++ b/lib/mirror_index.rb
+@@ -0,0 +1,42 @@
++require 'json'
++
++require_relative 'local_mirror_downloader'
++
++# Downloads a package repository's published index from a local directory or a
++# remote repository URL.  A repository source is a directory containing an
++# index.json, or any HTTP(S) endpoint whose root serves one, describing the
++# repository's artifacts.
++class MirrorIndex
++  INDEX_PATH = 'index.json'
++
++  def initialize(source)
++    @source = source
++  end
++
++  # Returns the repository index, an array of entries with a 'path' key
++  # naming the artifact's location relative to the repository root.
++  def index
++    JSON.parse(fetch).map do |entry|
++      entry.is_a?(Hash) ? entry : { 'path' => entry }
++    end
++  end
++
++  # Returns a downloader for artifacts listed in the index, following the
++  # same source that supplied the index.
++  def downloader
++    if File.exist?(@source)
++      LocalMirrorDownloader.new(@source)
++    else
++      PackageRepositoryDownloader.new(@source)
++    end
++  end
++
++  private
++
++  def fetch
++    return File.read(File.join(@source, INDEX_PATH)) if File.directory?(@source)
++    return File.read(@source) if File.exist?(@source)
++
++    PackageRepositoryDownloader.new(@source).fetch(INDEX_PATH)
++  end
++end
+\ No newline at end of file
+diff --git a/lib/package_repository_downloader.rb b/lib/package_repository_downloader.rb
+new file mode 100644
+index 0000000..269c048
+--- /dev/null
++++ b/lib/package_repository_downloader.rb
+@@ -0,0 +1,41 @@
++require 'faraday'
++require 'json'
++
++# Downloads the published index of a remote package repository and the
++# artifacts listed in it.  Serves as the downloader passed to
++# PackageRepositorySync.
++class PackageRepositoryDownloader
++  INDEX_PATH = 'index.json'
++
++  def initialize(url, username: nil, password: nil)
++    @url = url
++    @username = username
++    @password = password
++  end
++
++  def index
++    JSON.parse(fetch(INDEX_PATH)).map do |entry|
++      entry.is_a?(Hash) ? entry : { 'path' => entry }
++    end
++  end
++
++  def fetch(path)
++    response = connection.get(path)
++
++    raise ArgumentError, "Could not fetch #{path}: #{response.status}" unless response.success?
++
++    response.body
++  end
++
++  private
++
++  def connection
++    @connection ||= Faraday.new(url: @url) do |builder|
++      builder.request :authorization, :basic, @username, @password if @username
++      builder.options.open_timeout = NetworkTimeout.open_timeout
++      builder.options.timeout = NetworkTimeout.timeout
++      builder.options.read_timeout = NetworkTimeout.timeout
++      builder.options.write_timeout = NetworkTimeout.timeout
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/lib/package_repository_sync.rb b/lib/package_repository_sync.rb
+new file mode 100644
+index 0000000..f8a79b8
+--- /dev/null
++++ b/lib/package_repository_sync.rb
+@@ -0,0 +1,86 @@
++require 'fileutils'
++
++# Mirrors a remote package repository into a local directory.  Every entry of
++# the repository's published index is downloaded into its own place underneath
++# the per-repository folder inside the destination directory.  Stale local
++# artifacts can be pruned and artifacts that fail signature verification are
++# removed again.
++class PackageRepositorySync
++  SIGNATURE_EXTENSION = '.sig'
++
++  attr_accessor :prune, :verify_signatures
++
++  def initialize(downloader, destination, repository: nil)
++    @downloader = downloader
++    @destination = destination
++    @repository = repository
++    @prune = false
++    @verify_signatures = false
++  end
++
++  # Downloads every entry of the given repository index and returns the
++  # downloaded package records.  Stops as soon as an artifact fails
++  # signature verification.
++  def sync(index)
++    FileUtils.mkdir_p(repository_path)
++
++    remove_stale_entries(index) if prune
++
++    records = []
++    index.each do |entry|
++      record = download_entry(entry)
++      break if record.nil?
++
++      records << record
++    end
++    records
++  end
++
++  def local_path_for(path)
++    File.join(repository_path, path)
++  end
++
++  private
++
++  def download_entry(entry)
++    path = entry['path']
++    local_path = local_path_for(path)
++
++    FileUtils.mkdir_p(File.dirname(local_path))
++    File.binwrite(local_path, @downloader.fetch(path))
++
++    if verify_signatures && !signature_valid?(path)
++      Rails.logger.warn "Removing #{File.basename(path)}, failed signature check."
++      File.delete(local_path)
++      return nil
++    end
++
++    { 'path' => path, 'local_path' => local_path }
++  end
++
++  # Removes local artifacts the repository no longer lists.
++  def remove_stale_entries(index)
++    current = Dir.glob(File.join(repository_path, '**', '*')).select { |path| File.file?(path) }
++    keep = index.map { |entry| File.basename(entry['path']) }
++
++    current.each do |path|
++      next if keep.include?(File.basename(path))
++
++      Rails.logger.info "Removing obsolete #{File.basename(path)}"
++      File.delete(path)
++    end
++  end
++
++  def signature_valid?(path)
++    signature_path = "#{path}#{SIGNATURE_EXTENSION}"
++    signature = @downloader.fetch(signature_path)
++
++    !signature.to_s.empty?
++  rescue StandardError
++    false
++  end
++
++  def repository_path
++    @repository_path ||= File.join(@destination, @repository.presence || '')
++  end
++end
+\ No newline at end of file
+diff --git a/spec/lib/package_repository_sync_spec.rb b/spec/lib/package_repository_sync_spec.rb
+new file mode 100644
+index 0000000..eb2f1b2
+--- /dev/null
++++ b/spec/lib/package_repository_sync_spec.rb
+@@ -0,0 +1,115 @@
++require 'rails_helper'
++
++describe PackageRepositorySync do
++  let(:destination) { Dir.mktmpdir }
++  let(:repo_dir) { File.join(destination, 'myrepo') }
++
++  class FakeDownloader
++    attr_reader :fetched
++
++    def initialize(files)
++      @files = files
++      @fetched = []
++    end
++
++    def fetch(path)
++      @fetched << path
++      @files.fetch(path)
++    end
++  end
++
++  let(:files) do
++    {
++      'pool/main/h/huginn/huginn.deb' => 'package-bytes',
++      'pool/main/libh/libhuginn/libhuginn.so' => 'library-bytes',
++      'index.json.sig' => 'signature-bytes',
++    }
++  end
++
++  let(:downloader) { FakeDownloader.new(files) }
++  let(:index) do
++    [
++      { 'path' => 'pool/main/h/huginn/huginn.deb' },
++      { 'path' => 'pool/main/libh/libhuginn/libhuginn.so' },
++    ]
++  end
++
++  subject { described_class.new(downloader, destination, repository: 'myrepo') }
++
++  def written_files
++    Dir.glob(File.join(repo_dir, '**', '*')).select { |f| File.file?(f) }
++  end
++
++  after do
++    FileUtils.remove_entry(destination)
++  end
++
++  it 'downloads every artifact from the index into nested subdirectories under the repository directory' do
++    records = subject.sync(index)
++
++    expect(records).to be_an(Array)
++    expect(records.length).to eq(2)
++
++    expect(downloader.fetched).to eq(['pool/main/h/huginn/huginn.deb', 'pool/main/libh/libhuginn/libhuginn.so'])
++
++    expect(File.read(File.join(repo_dir, 'pool/main/h/huginn/huginn.deb'))).to eq('package-bytes')
++    expect(File.read(File.join(repo_dir, 'pool/main/libh/libhuginn/libhuginn.so'))).to eq('library-bytes')
++
++    expect(records).to all(include('path' => anything, 'local_path' => anything))
++    expect(records.map { |r| r['path'] }).to eq(index.map { |e| e['path'] })
++    expect(records.map { |r| File.basename(r['local_path']) }).to eq(%w[huginn.deb libhuginn.so])
++  end
++
++  it 'does not prune local artifacts when pruning is disabled' do
++    subject.sync(index)
++
++    stale = File.join(repo_dir, 'pool/old/legacy.deb')
++    FileUtils.mkdir_p(File.dirname(stale))
++    File.write(stale, 'stale')
++
++    subject.sync(index)
++
++    expect(File.exist?(stale)).to be(true)
++    expect(written_files.length).to eq(3)
++  end
++
++  it 'prunes stale local artifacts when pruning is enabled' do
++    subject.prune = true
++    subject.sync(index)
++
++    stale = File.join(repo_dir, 'pool/old/legacy.deb')
++    FileUtils.mkdir_p(File.dirname(stale))
++    File.write(stale, 'stale')
++
++    subject.prune = true
++    subject.sync(index)
++
++    expect(File.exist?(stale)).to be(false)
++    expect(written_files.map { |f| f.sub("#{repo_dir}/", '') }.sort).to eq(
++      ['pool/main/h/huginn/huginn.deb', 'pool/main/libh/libhuginn/libhuginn.so'].sort
++    )
++  end
++
++  it 'removes only the downloaded artifact when signature verification fails' do
++    subject.verify_signatures = true
++
++    allow(subject).to receive(:signature_valid?).and_return(false)
++
++    subject.sync(index)
++
++    expect(written_files).to be_empty
++    expect(downloader.fetched).to eq(['pool/main/h/huginn/huginn.deb'])
++  end
++
++  it 'keeps artifacts downloaded when signature verification succeeds' do
++    subject.verify_signatures = true
++
++    allow(subject).to receive(:signature_valid?).and_return(true)
++
++    subject.sync(index)
++
++    expect(written_files.map { |f| f.sub("#{repo_dir}/", '') }.sort).to eq(
++      ['pool/main/h/huginn/huginn.deb', 'pool/main/libh/libhuginn/libhuginn.so'].sort
++    )
++  end
++end
+\ No newline at end of file

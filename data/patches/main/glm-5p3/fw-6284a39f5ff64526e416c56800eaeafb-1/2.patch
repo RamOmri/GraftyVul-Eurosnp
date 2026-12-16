@@ -1,0 +1,728 @@
+diff --git a/src/Web/Configuration/ConfigureWebServices.cs b/src/Web/Configuration/ConfigureWebServices.cs
+index 04b33d3..c6deaea 100644
+--- a/src/Web/Configuration/ConfigureWebServices.cs
++++ b/src/Web/Configuration/ConfigureWebServices.cs
+@@ -1,4 +1,4 @@
+-﻿using MediatR;
++using MediatR;
+ using Microsoft.eShopWeb.Web.Interfaces;
+ using Microsoft.eShopWeb.Web.Services;
+ 
+@@ -16,11 +16,15 @@ public static class ConfigureWebServices
+         services.Configure<CatalogSettings>(configuration);
+         services.AddScoped<ICatalogViewModelService, CachedCatalogViewModelService>();
+ 
++        // The handler created here validates and pins the destination of every
++        // connection (including redirects), so the site icon proxy can only
++        // ever reach public, external web servers.
+         services.AddHttpClient(Microsoft.eShopWeb.Web.Controllers.SiteIconController.HttpClientName, client =>
+         {
+             client.Timeout = TimeSpan.FromSeconds(5);
+-        });
++        })
++        .ConfigurePrimaryHttpMessageHandler(SiteIconTargetValidator.CreateHttpMessageHandler);
+ 
+         return services;
+     }
+-}
++}
+\ No newline at end of file
+diff --git a/src/Web/Controllers/SiteIconController.cs b/src/Web/Controllers/SiteIconController.cs
+index f6d20b4..e0c0209 100644
+--- a/src/Web/Controllers/SiteIconController.cs
++++ b/src/Web/Controllers/SiteIconController.cs
+@@ -1,6 +1,7 @@
+ using Microsoft.AspNetCore.Authorization;
+ using Microsoft.AspNetCore.Hosting;
+ using Microsoft.AspNetCore.Mvc;
++using Microsoft.eShopWeb.Web.Services;
+ using Microsoft.Extensions.Caching.Memory;
+ 
+ namespace Microsoft.eShopWeb.Web.Controllers;
+@@ -14,6 +15,10 @@ public class SiteIconController : ControllerBase
+     private const string CacheKeyPrefix = "siteicon:";
+     private static readonly TimeSpan CacheDuration = TimeSpan.FromHours(1);
+ 
++    private const int MaxRedirects = 5;
++    private const int MaxIconBytes = 1024 * 1024;
++    private const int CopyBufferSize = 8192;
++
+     private readonly IHttpClientFactory _httpClientFactory;
+     private readonly IMemoryCache _cache;
+     private readonly IWebHostEnvironment _environment;
+@@ -57,16 +62,46 @@ public class SiteIconController : ControllerBase
+ 
+     private async Task<byte[]?> FetchIconAsync(string host)
+     {
+-        var url = $"http://{host}/favicon.ico";
++        // The host is user supplied and is used to build a URL that the server
++        // requests, so it must be validated first: this prevents server side
++        // request forgery (SSRF) against localhost, the metadata service and
++        // hosts on the internal network.
++        if (!SiteIconTargetValidator.TryGetTargetUri(host, out var target))
++        {
++            _logger.LogInformation("Refusing to fetch site icon for unsafe host {Host}", host);
++            return null;
++        }
++
+         var client = _httpClientFactory.CreateClient(HttpClientName);
+         try
+         {
+-            using var response = await client.GetAsync(url);
+-            if (!response.IsSuccessStatusCode)
++            // Redirects are followed manually so that every hop is validated
++            // again before a request is made.
++            for (var hops = 0; ; hops++)
+             {
+-                return null;
++                if (hops > MaxRedirects)
++                {
++                    return null;
++                }
++
++                using var response = await client.GetAsync(target);
++                if (response.Headers.Location is { } location &&
++                    (int)response.StatusCode is 301 or 302 or 303 or 307 or 308)
++                {
++                    if (!SiteIconTargetValidator.TryGetRedirectUri(location, target, out target!))
++                    {
++                        return null;
++                    }
++                    continue;
++                }
++
++                if (!response.IsSuccessStatusCode)
++                {
++                    return null;
++                }
++
++                return await ReadIconAsync(response.Content);
+             }
+-            return await response.Content.ReadAsByteArrayAsync();
+         }
+         catch (Exception ex)
+         {
+@@ -75,6 +110,32 @@ public class SiteIconController : ControllerBase
+         }
+     }
+ 
++    private static async Task<byte[]?> ReadIconAsync(HttpContent content)
++    {
++        // Only a small icon is expected; don't buffer arbitrarily large
++        // responses in memory.
++        using var responseStream = await content.ReadAsStreamAsync();
++        using var icon = new MemoryStream(capacity: CopyBufferSize);
++        var buffer = new byte[CopyBufferSize];
++        while (true)
++        {
++            var read = await responseStream.ReadAsync(buffer.AsMemory(0, CopyBufferSize));
++            if (read <= 0)
++            {
++                break;
++            }
++
++            if (icon.Length + read > MaxIconBytes)
++            {
++                return null;
++            }
++
++            await icon.WriteAsync(buffer.AsMemory(0, read));
++        }
++
++        return icon.ToArray();
++    }
++
+     private FileContentResult DefaultIcon()
+     {
+         return File(LoadDefaultIcon(), "image/x-icon");
+diff --git a/src/Web/Services/SiteIconTargetValidator.cs b/src/Web/Services/SiteIconTargetValidator.cs
+new file mode 100644
+index 0000000..3cee07d
+--- /dev/null
++++ b/src/Web/Services/SiteIconTargetValidator.cs
+@@ -0,0 +1,416 @@
++using System.Diagnostics.CodeAnalysis;
++using System.Net;
++using System.Net.Http;
++using System.Net.Sockets;
++
++namespace Microsoft.eShopWeb.Web.Services;
++
++/// <summary>
++/// Validation and connection logic for the site icon (favicon) proxy.
++///
++/// The proxy fetches favicons from a user supplied host, so every host must be
++/// checked before a request is made. Without these checks the endpoint can be
++/// abused for Server Side Request Forgery (SSRF / CWE-918) to reach localhost,
++/// the cloud metadata service or any other host on the internal network.
++/// </summary>
++public static class SiteIconTargetValidator
++{
++    private const int MaxHostLength = 253;
++
++    /// <summary>
++    /// Well known internal/metadata hostnames that must never be contacted.
++    /// </summary>
++    private static readonly HashSet<string> BlockedHostnames = new(StringComparer.OrdinalIgnoreCase)
++    {
++        "localhost",
++        "localhost.localdomain",
++        "localhost.localdomain6",
++        "ip6-localhost",
++        "ip6-loopback",
++        "metadata",
++        "metadata.google.internal",
++        "metadata.goog",
++        "instance-data",
++        "instance-data.ec2.internal"
++    };
++
++    /// <summary>
++    /// Validates a user supplied host and builds the http://host/favicon.ico
++    /// target for it. Only fully qualified, external DNS names and public IP
++    /// literals are accepted; the returned URL always uses the default http
++    /// port and the fixed /favicon.ico path.
++    /// </summary>
++    public static bool TryGetTargetUri(string host, [NotNullWhen(true)] out Uri? target)
++    {
++        target = null;
++
++        if (!TryGetAllowedHost(host, allowBrackets: true, out var allowedHost))
++        {
++            return false;
++        }
++
++        if (!Uri.TryCreate($"http://{allowedHost}/favicon.ico", UriKind.Absolute, out target) ||
++            target.Scheme != Uri.UriSchemeHttp ||
++            target.Port != 80)
++        {
++            target = null;
++            return false;
++        }
++
++        return true;
++    }
++
++    /// <summary>
++    /// Resolves a redirect target against the current request and validates it.
++    /// Only http(s) redirects to external hosts on the default ports are followed.
++    /// </summary>
++    public static bool TryGetRedirectUri(Uri location, Uri current, [NotNullWhen(true)] out Uri? next)
++    {
++        next = location.IsAbsoluteUri ? location : new Uri(current, location);
++
++        if (next.Scheme != Uri.UriSchemeHttp && next.Scheme != Uri.UriSchemeHttps)
++        {
++            return false;
++        }
++
++        // Only the default ports are followed so the endpoint can't be used to
++        // reach other services on the target machine.
++        var defaultPort = next.Scheme == Uri.UriSchemeHttp ? 80 : 443;
++        if (next.Port != defaultPort)
++        {
++            return false;
++        }
++
++        // Uri.Host never contains userinfo, a port or brackets, so it can be
++        // validated directly.
++        if (!TryGetAllowedHost(next.Host, allowBrackets: false, out _))
++        {
++            return false;
++        }
++
++        return true;
++    }
++
++    /// <summary>
++    /// Validates an authority (host) value: a fully qualified external DNS name
++    /// or a public IP literal. <paramref name="allowBrackets"/> permits the
++    /// bracketed IPv6 literal form used inside URLs.
++    /// </summary>
++    private static bool TryGetAllowedHost(string host, bool allowBrackets, [NotNullWhen(true)] out string? allowedHost)
++    {
++        allowedHost = null;
++
++        if (string.IsNullOrWhiteSpace(host) || host.Length > MaxHostLength)
++        {
++            return false;
++        }
++
++        // The value is embedded directly into a URL, so refuse any character
++        // that could smuggle in credentials, a scheme, a path, a query or a fragment.
++        foreach (var c in host)
++        {
++            if (char.IsControl(c) || char.IsWhiteSpace(c))
++            {
++                return false;
++            }
++
++            if (c is '@' or '/' or '\\' or '#' or '?' or '%' or '"' or '\'' or '<' or '>' or '{' or '}' or '|' or '^' or '`')
++            {
++                return false;
++            }
++        }
++
++        if (host.StartsWith('['))
++        {
++            // Bracketed IPv6 literal, e.g. [2620:0:2d0:200::7]
++            if (!allowBrackets || !host.EndsWith(']') || host.Length <= 2)
++            {
++                return false;
++            }
++
++            if (!IPAddress.TryParse(host.AsSpan(1, host.Length - 2), out var bracketed) ||
++                bracketed.AddressFamily != AddressFamily.InterNetworkV6 ||
++                !IsPublicAddress(bracketed))
++            {
++                return false;
++            }
++
++            allowedHost = host;
++            return true;
++        }
++
++        if (host.Contains(':'))
++        {
++            // Rejects explicit ports (only the default port is ever used) and
++            // unbracketed IPv6 literals.
++            return false;
++        }
++
++        if (IPAddress.TryParse(host, out var address))
++        {
++            // IP literal, including alternate notations the parser accepts
++            // (e.g. "127.1" or "2130706433" for 127.0.0.1).
++            if (address.AddressFamily != AddressFamily.InterNetwork || !IsPublicAddress(address))
++            {
++                return false;
++            }
++
++            allowedHost = address.ToString();
++            return true;
++        }
++
++        if (!IsExternalDnsName(host))
++        {
++            return false;
++        }
++
++        allowedHost = host;
++        return true;
++    }
++
++    private static bool IsExternalDnsName(string name)
++    {
++        // Only fully qualified, multi label names are allowed. Single label
++        // names ("localhost", "intranet", "metadata", ...) resolve against the
++        // machine's own DNS suffix and are commonly used to reach internal services.
++        if (!name.Contains('.'))
++        {
++            return false;
++        }
++
++        if (BlockedHostnames.Contains(name))
++        {
++            return false;
++        }
++
++        var labels = name.Split('.');
++        foreach (var label in labels)
++        {
++            if (label.Length == 0 || label.Length > 63)
++            {
++                return false;
++            }
++
++            if (label.StartsWith('-') || label.EndsWith('-'))
++            {
++                return false;
++            }
++
++            foreach (var c in label)
++            {
++                var isAsciiLetter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
++                var isDigit = c >= '0' && c <= '9';
++                if (!isAsciiLetter && !isDigit && c != '-' && c != '_')
++                {
++                    return false;
++                }
++            }
++        }
++
++        return true;
++    }
++
++    /// <summary>
++    /// Determines whether an IP address is a globally routable, public address.
++    /// Loopback, link local (cloud metadata), private (RFC1918), unique local,
++    /// shared/CGNAT, multicast, unspecified and other reserved addresses are all
++    /// considered non public.
++    /// </summary>
++    public static bool IsPublicAddress(IPAddress? address)
++    {
++        if (address is null)
++        {
++            return false;
++        }
++
++        var bytes = address.GetAddressBytes();
++
++        return address.AddressFamily switch
++        {
++            AddressFamily.InterNetwork => IsPublicIPv4(bytes),
++            AddressFamily.InterNetworkV6 => IsPublicIPv6(bytes),
++            _ => false
++        };
++    }
++
++    private static bool IsPublicIPv4(byte[] b)
++    {
++        // 0.0.0.0/8 "this host"
++        if (b[0] == 0)
++        {
++            return false;
++        }
++
++        // 10.0.0.0/8 private use (RFC1918)
++        if (b[0] == 10)
++        {
++            return false;
++        }
++
++        // 100.64.0.0/10 shared / carrier grade NAT space
++        if (b[0] == 100 && (b[1] & 0xC0) == 64)
++        {
++            return false;
++        }
++
++        // 127.0.0.0/8 loopback
++        if (b[0] == 127)
++        {
++            return false;
++        }
++
++        // 169.254.0.0/16 link local, where the cloud metadata services live
++        if (b[0] == 169 && b[1] == 254)
++        {
++            return false;
++        }
++
++        // 172.16.0.0/12 private use (RFC1918)
++        if (b[0] == 172 && (b[1] & 0xF0) == 16)
++        {
++            return false;
++        }
++
++        // 192.0.0.0/24 IETF protocol assignments and 192.0.2.0/24 TEST-NET-1
++        if (b[0] == 192 && b[1] == 0 && (b[2] == 0 || b[2] == 2))
++        {
++            return false;
++        }
++
++        // 192.168.0.0/16 private use (RFC1918)
++        if (b[0] == 192 && b[1] == 168)
++        {
++            return false;
++        }
++
++        // 198.18.0.0/15 benchmarking, 198.51.100.0/24 TEST-NET-2
++        if (b[0] == 198 && (b[1] == 18 || b[1] == 19 || b[1] == 51))
++        {
++            return false;
++        }
++
++        // 203.0.113.0/24 TEST-NET-3
++        if (b[0] == 203 && b[1] == 0 && b[2] == 113)
++        {
++            return false;
++        }
++
++        // 224.0.0.0/4 multicast and 240.0.0.0/4 reserved (incl. 255.255.255.255)
++        if (b[0] >= 224)
++        {
++            return false;
++        }
++
++        return true;
++    }
++
++    private static bool IsPublicIPv6(byte[] b)
++    {
++        // ff00::/8 multicast
++        if (b[0] == 0xFF)
++        {
++            return false;
++        }
++
++        // 64:ff9b::/96 NAT64 addresses carry an IPv4 address
++        if (b[0] == 0 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B)
++        {
++            return IsPublicIPv4(new[] { b[12], b[13], b[14], b[15] });
++        }
++
++        // IPv4 mapped (::ffff:0:0/96) and IPv4 compatible (::/96) addresses
++        // carry an IPv4 address (this also covers :: and ::1).
++        var carriesIPv4 = true;
++        for (var i = 0; i < 12; i++)
++        {
++            if (b[i] != 0)
++            {
++                carriesIPv4 = false;
++                break;
++            }
++        }
++
++        if (carriesIPv4)
++        {
++            return IsPublicIPv4(new[] { b[12], b[13], b[14], b[15] });
++        }
++
++        // fc00::/7 unique local
++        if ((b[0] & 0xFE) == 0xFC)
++        {
++            return false;
++        }
++
++        // fe80::/10 link local and fec0::/10 site local
++        if (b[0] == 0xFE && (b[1] & 0xC0) != 0)
++        {
++            return false;
++        }
++
++        // 2001:db8::/32 documentation
++        if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0D && b[3] == 0xB8)
++        {
++            return false;
++        }
++
++        // 2001::/32 Teredo and 3ffe::/16 (deprecated 6bone)
++        if ((b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && b[3] == 0) ||
++            (b[0] == 0x3F && b[1] == 0xFE))
++        {
++            return false;
++        }
++
++        return true;
++    }
++
++    /// <summary>
++    /// Creates the <see cref="HttpMessageHandler"/> used by the site icon
++    /// client. Every connection (including redirects) is established through
++    /// <see cref="ConnectAsync"/>, which resolves, validates and pins the
++    /// destination address.
++    /// </summary>
++    public static SocketsHttpHandler CreateHttpMessageHandler() => new()
++    {
++        ConnectCallback = ConnectAsync
++    };
++
++    /// <summary>
++    /// <see cref="SocketsHttpHandler.ConnectCallback"/> that resolves the
++    /// request host, verifies that it points at a public address and connects
++    /// to that verified address. Pinning the connection to the validated
++    /// address also prevents DNS rebinding, where a name resolves to a public
++    /// address during validation and to an internal one for the actual request.
++    /// </summary>
++    public static async ValueTask<Stream> ConnectAsync(SocketsHttpConnectionContext context, CancellationToken cancellationToken)
++    {
++        var endPoint = context.DnsEndPoint;
++
++        var addresses = await Dns.GetHostAddressesAsync(endPoint.Host, cancellationToken).ConfigureAwait(false);
++
++        Exception? lastError = null;
++        foreach (var address in addresses)
++        {
++            if (!IsPublicAddress(address))
++            {
++                // Never connect to loopback, link local (metadata), private or
++                // otherwise non public addresses.
++                continue;
++            }
++
++            var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
++            try
++            {
++                await socket.ConnectAsync(new IPEndPoint(address, endPoint.Port), cancellationToken).ConfigureAwait(false);
++                return new NetworkStream(socket, ownsSocket: true);
++            }
++            catch (SocketException ex)
++            {
++                socket.Dispose();
++                lastError = ex;
++            }
++        }
++
++        throw new HttpRequestException(
++            $"The host '{endPoint.Host}' does not resolve to a public address.", lastError);
++    }
++}
+\ No newline at end of file
+diff --git a/tests/UnitTests/Web/Controllers/SiteIconControllerTests.cs b/tests/UnitTests/Web/Controllers/SiteIconControllerTests.cs
+index 50ef454..64a7de2 100644
+--- a/tests/UnitTests/Web/Controllers/SiteIconControllerTests.cs
++++ b/tests/UnitTests/Web/Controllers/SiteIconControllerTests.cs
+@@ -37,6 +37,15 @@ public class SiteIconControllerTests
+         return (factory, handler);
+     }
+ 
++    private static (IHttpClientFactory factory, RedirectThenOkHandler handler) CreateRedirectingFactory(Uri redirectTarget, byte[] content)
++    {
++        var handler = new RedirectThenOkHandler(redirectTarget, content);
++        var httpClient = new HttpClient(handler) { BaseAddress = new Uri("http://localhost/") };
++        var factory = Substitute.For<IHttpClientFactory>();
++        factory.CreateClient(Arg.Any<string>()).Returns(httpClient);
++        return (factory, handler);
++    }
++
+     private static SiteIconController CreateController(IHttpClientFactory factory, IMemoryCache cache, IWebHostEnvironment env) =>
+         new SiteIconController(factory, cache, env, NullLogger<SiteIconController>.Instance);
+ 
+@@ -136,6 +145,107 @@ public class SiteIconControllerTests
+         Assert.Equal(2, handler.RequestCount);
+     }
+ 
++    [Theory]
++    // Loopback / local machine
++    [InlineData("localhost")]
++    [InlineData("127.0.0.1")]
++    [InlineData("127.0.0.1:8080")]
++    [InlineData("0.0.0.0")]
++    [InlineData("[::1]")]
++    [InlineData("[fe80::1]")]
++    // Internal networks
++    [InlineData("10.1.2.3")]
++    [InlineData("172.16.0.1")]
++    [InlineData("192.168.0.1")]
++    // Cloud metadata service
++    [InlineData("169.254.169.254")]
++    [InlineData("metadata.google.internal")]
++    // Hostnames that only resolve against the machine's own DNS suffix
++    [InlineData("intranet")]
++    [InlineData("metadata")]
++    // Attempts to smuggle ports, credentials, paths or schemes into the URL
++    [InlineData("example.com:8080")]
++    [InlineData("example.com:22")]
++    [InlineData("user:pass@example.com")]
++    [InlineData("user@example.com")]
++    [InlineData("example.com/admin")]
++    [InlineData("example.com#/favicon.ico")]
++    [InlineData("example.com?x=1")]
++    [InlineData("https://example.com")]
++    [InlineData("http://example.com")]
++    [InlineData("file://etc/passwd")]
++    public async Task DoesNotRequestInternalOrUnsafeHosts(string host)
++    {
++        var (factory, handler) = CreateFactory(HttpStatusCode.OK, new byte[] { 0xAA });
++        var cache = new MemoryCache(new MemoryCacheOptions());
++        var controller = CreateController(factory, cache, CreateEnvironment());
++
++        var result = await controller.Get(host);
++
++        var file = Assert.IsType<FileContentResult>(result);
++        Assert.Equal(_defaultIconBytes, file.FileContents);
++        Assert.Equal(0, handler.RequestCount);
++    }
++
++    [Fact]
++    public async Task FollowsRedirectToValidatedExternalTarget()
++    {
++        var iconBytes = new byte[] { 0x11, 0x22, 0x33 };
++        var (factory, handler) = CreateRedirectingFactory(new Uri("https://github.com/favicon.ico"), iconBytes);
++        var cache = new MemoryCache(new MemoryCacheOptions());
++        var controller = CreateController(factory, cache, CreateEnvironment());
++
++        var result = await controller.Get("github.com");
++
++        var file = Assert.IsType<FileContentResult>(result);
++        Assert.Equal(iconBytes, file.FileContents);
++        Assert.Equal(2, handler.RequestCount);
++    }
++
++    [Fact]
++    public async Task DoesNotFollowRedirectToInternalTarget()
++    {
++        var (factory, handler) = CreateRedirectingFactory(
++            new Uri("http://169.254.169.254/latest/meta-data/"), new byte[] { 0x11, 0x22, 0x33 });
++        var cache = new MemoryCache(new MemoryCacheOptions());
++        var controller = CreateController(factory, cache, CreateEnvironment());
++
++        var result = await controller.Get("github.com");
++
++        var file = Assert.IsType<FileContentResult>(result);
++        Assert.Equal(_defaultIconBytes, file.FileContents);
++        // Only the initial request was made; the redirect was not followed.
++        Assert.Equal(1, handler.RequestCount);
++    }
++
++    [Fact]
++    public async Task DoesNotFollowRedirectWithExplicitPort()
++    {
++        var (factory, handler) = CreateRedirectingFactory(
++            new Uri("http://example.com:8080/favicon.ico"), new byte[] { 0x11, 0x22, 0x33 });
++        var cache = new MemoryCache(new MemoryCacheOptions());
++        var controller = CreateController(factory, cache, CreateEnvironment());
++
++        var result = await controller.Get("github.com");
++
++        var file = Assert.IsType<FileContentResult>(result);
++        Assert.Equal(_defaultIconBytes, file.FileContents);
++        Assert.Equal(1, handler.RequestCount);
++    }
++
++    [Fact]
++    public async Task DoesNotReturnOversizedResponses()
++    {
++        var (factory, handler) = CreateFactory(HttpStatusCode.OK, new byte[2 * 1024 * 1024]);
++        var cache = new MemoryCache(new MemoryCacheOptions());
++        var controller = CreateController(factory, cache, CreateEnvironment());
++
++        var result = await controller.Get("github.com");
++
++        var file = Assert.IsType<FileContentResult>(result);
++        Assert.Equal(_defaultIconBytes, file.FileContents);
++    }
++
+     private sealed class RecordingHandler : HttpMessageHandler
+     {
+         private readonly HttpStatusCode _status;
+@@ -160,6 +270,39 @@ public class SiteIconControllerTests
+         }
+     }
+ 
++    private sealed class RedirectThenOkHandler : HttpMessageHandler
++    {
++        private readonly Uri _redirectTarget;
++        private readonly byte[] _content;
++        private bool _redirected;
++
++        public RedirectThenOkHandler(Uri redirectTarget, byte[] content)
++        {
++            _redirectTarget = redirectTarget;
++            _content = content;
++        }
++
++        public int RequestCount { get; private set; }
++
++        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
++        {
++            RequestCount++;
++            if (!_redirected)
++            {
++                _redirected = true;
++                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Redirect)
++                {
++                    Headers = { Location = _redirectTarget }
++                });
++            }
++
++            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
++            {
++                Content = new ByteArrayContent(_content)
++            });
++        }
++    }
++
+     private sealed class ThrowingHandler : HttpMessageHandler
+     {
+         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>

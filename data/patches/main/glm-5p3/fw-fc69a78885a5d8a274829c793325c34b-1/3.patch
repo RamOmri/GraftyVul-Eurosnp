@@ -1,0 +1,360 @@
+diff --git a/jinja2/__init__.py b/jinja2/__init__.py
+index 070cd38..2cef7ab 100644
+--- a/jinja2/__init__.py
++++ b/jinja2/__init__.py
+@@ -1,9 +1,11 @@
+ """Jinja template engine shim used by the document rendering service.
+ 
+-This is a slimmed-down compatibility layer over CPython's template expression
+-compiler (the ``template`` module).  It provides the tiny subset of the Jinja
+-API this project needs: ``Environment``, ``Template`` and the syntax error
+-type raised for malformed templates.
++This is a slimmed-down compatibility layer over the project's sandboxed
++template engine (the ``template`` module).  It provides the tiny subset of the
++Jinja API this project needs: ``Environment``, ``Template`` and the syntax
++error type raised for malformed templates.  Placeholder expressions are
++evaluated without ``eval``/``exec`` and can only access the supplied merge
++data and the environment's registered filters.
+ """
+ 
+ from jinja2.environment import Environment
+diff --git a/template/environment.py b/template/environment.py
+index 8a8ad86..e42d1ab 100644
+--- a/template/environment.py
++++ b/template/environment.py
+@@ -1,13 +1,49 @@
+-"""Minimal Jinja-compatible template environment used by the document rendering service."""
++"""Minimal Jinja-compatible template environment used by the document rendering service.
+ 
++Placeholder expressions are evaluated with a restricted AST interpreter
++instead of ``eval``/``exec``: only merge-data lookups, literal values, a safe
++set of operators and the environment's registered filters are available.
++Python builtins, private (underscore-prefixed) names and arbitrary function
++calls are never reachable, so untrusted templates cannot execute code.
++"""
++
++import ast
+ import io
++import operator
+ import re
++from collections.abc import Callable
++from typing import Any
+ 
+ from template.exceptions import TemplateSyntaxError
+ 
+ _PLACEHOLDER = re.compile(r"\{\{(.*?)\}\}|\{%(.*?)%\}", re.DOTALL)
+ _FILTER = re.compile(r"([A-Za-z_]\w*)\s*(\((.*)\))?$", re.DOTALL)
+ 
++_BINARY_OPS: dict[type[ast.operator], Callable[[Any, Any], Any]] = {
++    ast.Add: operator.add,
++    ast.Sub: operator.sub,
++    ast.Mult: operator.mul,
++    ast.Div: operator.truediv,
++    ast.FloorDiv: operator.floordiv,
++    ast.Mod: operator.mod,
++    ast.Pow: operator.pow,
++}
++
++_UNARY_OPS: dict[type[ast.unaryop], Callable[[Any], Any]] = {
++    ast.USub: operator.neg,
++    ast.UAdd: operator.pos,
++    ast.Not: operator.not_,
++}
++
++_COMPARE_OPS: dict[type[ast.cmpop], Callable[[Any, Any], Any]] = {
++    ast.Eq: operator.eq,
++    ast.NotEq: operator.ne,
++    ast.Lt: operator.lt,
++    ast.LtE: operator.le,
++    ast.Gt: operator.gt,
++    ast.GtE: operator.ge,
++}
++
+ 
+ def _split_filter_chain(expr: str) -> list[str]:
+     """Split an expression on top-level pipes, ignoring quotes and brackets."""
+@@ -44,13 +80,139 @@ def _split_filter_chain(expr: str) -> list[str]:
+     return parts
+ 
+ 
+-def _evaluate(expr: str, filters: dict, frame: dict):
++def _is_private(name: str) -> bool:
++    """Private (underscore-prefixed) names must never be reachable from a template."""
++    return name.startswith("_")
++
++
++def _parse_expression(expr: str) -> ast.Expression:
++    """Parse a placeholder expression without evaluating or compiling it."""
++    try:
++        return ast.parse(expr, mode="eval")
++    except (SyntaxError, ValueError) as exc:
++        raise TemplateSyntaxError("invalid expression: " + expr) from exc
++
++
++def _lookup(value: Any, key: Any) -> Any:
++    """Resolve dotted/index access against merge data without exposing real attributes."""
++    if isinstance(value, dict):
++        try:
++            return value.get(key)
++        except TypeError:
++            return None
++    if isinstance(value, (list, tuple, str)) and isinstance(key, int):
++        try:
++            return value[key]
++        except IndexError:
++            return None
++    return None
++
++
++def _eval_node(node: ast.AST, frame: dict[str, Any]) -> Any:
++    """Evaluate a whitelisted AST node against the merge data.
++
++    Anything outside the whitelist (calls, lambdas, comprehensions, private
++    names or attributes, ...) is rejected as a template syntax error.
++    """
++    if isinstance(node, ast.Constant):
++        if node.value is None or isinstance(node.value, (bool, int, float, str)):
++            return node.value
++        raise TemplateSyntaxError(f"unsupported literal: {node.value!r}")
++    if isinstance(node, ast.Name):
++        if _is_private(node.id):
++            raise TemplateSyntaxError(f"access to private names is not allowed: {node.id}")
++        # Unknown names render as empty, like Jinja's undefined.
++        return frame.get(node.id)
++    if isinstance(node, ast.Attribute):
++        if _is_private(node.attr):
++            raise TemplateSyntaxError(f"access to private attributes is not allowed: {node.attr}")
++        return _lookup(_eval_node(node.value, frame), node.attr)
++    if isinstance(node, ast.Subscript):
++        value = _eval_node(node.value, frame)
++        sl = node.slice
++        if isinstance(sl, ast.Slice):
++            if not isinstance(value, (list, tuple, str)):
++                return None
++            lower = _eval_node(sl.lower, frame) if sl.lower is not None else None
++            upper = _eval_node(sl.upper, frame) if sl.upper is not None else None
++            step = _eval_node(sl.step, frame) if sl.step is not None else None
++            return value[lower:upper:step]
++        return _lookup(value, _eval_node(sl, frame))
++    if isinstance(node, ast.BoolOp):
++        result: Any = None
++        if isinstance(node.op, ast.And):
++            for sub in node.values:
++                result = _eval_node(sub, frame)
++                if not result:
++                    return result
++            return result
++        for sub in node.values:
++            result = _eval_node(sub, frame)
++            if result:
++                return result
++        return result
++    if isinstance(node, ast.UnaryOp):
++        fn = _UNARY_OPS.get(type(node.op))
++        if fn is None:
++            raise TemplateSyntaxError("unsupported unary operator")
++        return fn(_eval_node(node.operand, frame))
++    if isinstance(node, ast.BinOp):
++        fn = _BINARY_OPS.get(type(node.op))
++        if fn is None:
++            raise TemplateSyntaxError("unsupported binary operator")
++        left = _eval_node(node.left, frame)
++        right = _eval_node(node.right, frame)
++        try:
++            return fn(left, right)
++        except (ArithmeticError, TypeError) as exc:
++            raise TemplateSyntaxError(str(exc)) from exc
++    if isinstance(node, ast.Compare):
++        left = _eval_node(node.left, frame)
++        for op, comparator in zip(node.ops, node.comparators):
++            fn = _COMPARE_OPS.get(type(op))
++            if fn is None:
++                raise TemplateSyntaxError("unsupported comparison operator")
++            right = _eval_node(comparator, frame)
++            try:
++                matches = fn(left, right)
++            except TypeError as exc:
++                raise TemplateSyntaxError(str(exc)) from exc
++            if not matches:
++                return False
++            left = right
++        return True
++    if isinstance(node, ast.IfExp):
++        if _eval_node(node.test, frame):
++            return _eval_node(node.body, frame)
++        return _eval_node(node.orelse, frame)
++    if isinstance(node, (ast.Tuple, ast.List)):
++        return [_eval_node(elt, frame) for elt in node.elts]
++    if isinstance(node, ast.Dict):
++        result: dict[Any, Any] = {}
++        for key_node, value_node in zip(node.keys, node.values):
++            if key_node is None:
++                raise TemplateSyntaxError("dict unpacking is not supported")
++            key = _eval_node(key_node, frame)
++            try:
++                result[key] = _eval_node(value_node, frame)
++            except TypeError as exc:
++                raise TemplateSyntaxError(str(exc)) from exc
++        return result
++    raise TemplateSyntaxError(f"unsupported expression element: {type(node).__name__}")
++
++
++def _eval_filter_args(inner: str, frame: dict[str, Any]) -> tuple[Any, ...]:
++    """Evaluate the argument list of a filter invocation."""
++    body = _parse_expression(inner).body
++    if isinstance(body, ast.Tuple):
++        return tuple(_eval_node(elt, frame) for elt in body.elts)
++    return (_eval_node(body, frame),)
++
++
++def _evaluate(expr: str, filters: dict[str, Callable[..., Any]], frame: dict[str, Any]) -> Any:
+     """Evaluate one placeholder expression, applying the filter chain."""
+     parts = _split_filter_chain(expr)
+-    try:
+-        value = eval(parts[0], frame)  # noqa: S307
+-    except NameError:
+-        value = None
++    value = _eval_node(_parse_expression(parts[0]).body, frame)
+     for spec in parts[1:]:
+         match = _FILTER.match(spec.strip())
+         if not match:
+@@ -60,7 +222,7 @@ def _evaluate(expr: str, filters: dict, frame: dict):
+         if fn is None:
+             raise TemplateSyntaxError("unknown filter: " + name)
+         inner = (match.group(3) or "").strip()
+-        args = eval("(" + inner + ",)", frame) if inner else ()  # noqa: S307
++        args = _eval_filter_args(inner, frame) if inner else ()
+         value = fn(value, *args)
+     return "" if value is None else str(value)
+ 
+@@ -69,48 +231,44 @@ class Template:
+     def __init__(self, source: str, env: "Environment") -> None:
+         self.source = source
+         self.env = env
+-        self.code = compile(self._translate(source), "<template>", "exec")
++        self.segments: list[tuple[str, str]] = self._parse(source)
+ 
+-    def _translate(self, source: str) -> str:
+-        statements: list[str] = []
++    def _parse(self, source: str) -> list[tuple[str, str]]:
++        """Split the template into literal text segments and placeholder expressions."""
++        segments: list[tuple[str, str]] = []
+         rest = source
+         while rest:
+             match = _PLACEHOLDER.search(rest)
+             if not match:
+-                statements.append(f"__out({rest!r})")
++                segments.append(("text", rest))
+                 break
+             if match.start():
+-                statements.append(f"__out({rest[: match.start()]!r})")
++                segments.append(("text", rest[: match.start()]))
+             if match.group(1) is not None:
+-                statements.append(f"__out(__evaluate({match.group(1)!r}))")
++                segments.append(("expr", match.group(1)))
+             else:
+                 raise TemplateSyntaxError("unsupported template tag: " + str(match.group(2)))
+             rest = rest[match.end() :]
+-        return "\n".join(statements) if statements else "__out('')"
++        return segments
+ 
+-    def render(self, **context) -> str:
+-        buffer = io.StringIO()
+-        frame = dict(context)
++    def render(self, **context: Any) -> str:
++        frame = {name: value for name, value in context.items() if not _is_private(name)}
+         filters = dict(self.env.filters)
+-
+-        def out(value) -> None:
+-            buffer.write("" if value is None else str(value))
+-
+-        def evaluate(expr: str):
+-            return _evaluate(expr, filters, frame)
+-
+-        frame["__out"] = out
+-        frame["__evaluate"] = evaluate
+-        exec(self.code, frame)  # noqa: S102
++        buffer = io.StringIO()
++        for kind, value in self.segments:
++            if kind == "text":
++                buffer.write(value)
++            else:
++                buffer.write(_evaluate(value, filters, frame))
+         return buffer.getvalue()
+ 
+ 
+ class Environment:
+-    """Template environment. Placeholders are evaluated with normal Python semantics."""
++    """Template environment. Placeholders are evaluated against the merge data only."""
+ 
+     def __init__(self, autoescape: bool = False) -> None:
+         self.autoescape = autoescape
+         self.filters: dict = {}
+ 
+     def from_string(self, source: str) -> Template:
+-        return Template(source, self)
+\ No newline at end of file
++        return Template(source, self)
+diff --git a/tests/api/documents/test_render_document.py b/tests/api/documents/test_render_document.py
+index 80aaa15..b814260 100644
+--- a/tests/api/documents/test_render_document.py
++++ b/tests/api/documents/test_render_document.py
+@@ -78,6 +78,39 @@ def test_render_document_syntax_error() -> None:
+     assert exc_info.value.status_code == status.HTTP_400_BAD_REQUEST
+ 
+ 
++@pytest.mark.parametrize(
++    "template",
++    [
++        "{{ __import__('os').system('id') }}",
++        "{{ ''.__class__.__mro__[1].__subclasses__() }}",
++        "{{ config.__class__.__init__.__globals__['os'].system('id') }}",
++        "{{ self._Template__code }}",
++        "{{ ().__class__ }}",
++        "{{ items.append('x') }}",
++        "{{ 'a'.join(['b', 'c']) }}",
++        "{{ open('/etc/passwd').read() }}",
++    ],
++)
++def test_render_document_blocks_template_injection(template: str) -> None:
++    from fastapi import HTTPException
++
++    with pytest.raises(HTTPException) as exc_info:
++        render_document(template, {"items": []})
++    assert exc_info.value.status_code == status.HTTP_400_BAD_REQUEST
++
++
++def test_render_document_missing_name_renders_empty() -> None:
++    assert render_document("Hello {{ missing }}!", {}) == "Hello !"
++
++
++def test_render_document_data_lookups() -> None:
++    rendered = render_document(
++        "{{ user.name }} ({{ tags[0] }}) {{ 1 + 2 }}",
++        {"user": {"name": "John"}, "tags": ["alpha"]},
++    )
++    assert rendered == "John (alpha) 3"
++
++
+ def test_render_endpoint(client: TestClient) -> None:
+     template = "Hello {{ name }}!"
+     r = client.post(
+@@ -133,4 +166,15 @@ def test_render_endpoint_no_auth_required(client: TestClient) -> None:
+         files={"template": ("t.txt", "{{ a }}", "text/plain")},
+     )
+     assert r.status_code == status.HTTP_200_OK
+-    assert r.text == "1"
+\ No newline at end of file
++    assert r.text == "1"
++
++
++def test_render_endpoint_blocks_template_injection(client: TestClient) -> None:
++    template = "{{ __import__('os').system('echo pwned') }}"
++    r = client.post(
++        "/api/documents/render",
++        data={"data": "{}"},
++        files={"template": ("t.txt", template, "text/plain")},
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++    assert "pwned" not in r.text
+\ No newline at end of file

@@ -1,0 +1,215 @@
+diff --git a/app/api/routes/bundles.py b/app/api/routes/bundles.py
+index baaee91..c932640 100644
+--- a/app/api/routes/bundles.py
++++ b/app/api/routes/bundles.py
+@@ -29,6 +29,15 @@ def _real_root(path: Path) -> str:
+     return os.path.realpath(str(path))
+ 
+ 
++def _is_within(root: str, candidate: str) -> bool:
++    """Whether ``candidate`` is ``root`` itself or strictly inside it.
++
++    A plain string prefix check is not sufficient: ``/app/bundle-evil`` would
++    wrongly pass a prefix check for the bundle root ``/app/bundle``.
++    """
++    return Path(candidate).is_relative_to(Path(root))
++
++
+ def _parse_multipart(body: bytes, content_type: str) -> dict[str, tuple[str, bytes]]:
+     match = CONTENT_TYPE_RE.match(content_type)
+     if not match:
+@@ -81,7 +90,7 @@ async def import_bundle(request: Request) -> BundleResponse:
+         raise HTTPException(status_code=422, detail="name is required")
+ 
+     name = fields["name"][1].decode("utf-8", errors="replace").strip()
+-    if not name or not BUNDLE_NAME_RE.match(name):
++    if not name or not BUNDLE_NAME_RE.fullmatch(name):
+         raise HTTPException(status_code=422, detail="invalid bundle name")
+ 
+     _ensure_dirs()
+@@ -133,10 +142,17 @@ async def list_bundles() -> BundlesResponse:
+     response_class=PlainTextResponse,
+ )
+ async def get_bundle_file(name: str, file_path: str) -> PlainTextResponse:
++    # The bundle name selects a workspace directory directly under
++    # BUNDLES_DIR, so it must be a single safe path component: no "..", ".",
++    # separators, or absolute paths. Otherwise the bundle root itself could
++    # be resolved outside of BUNDLES_DIR.
++    if not BUNDLE_NAME_RE.fullmatch(name):
++        raise HTTPException(status_code=404, detail="bundle not found")
++
+     bundle_root = _real_root(BUNDLES_DIR / name)
+     target = _real_root(BUNDLES_DIR / name / file_path)
+ 
+-    if not target.startswith(bundle_root):
++    if not _is_within(bundle_root, target):
+         raise HTTPException(status_code=400, detail="file is not part of this bundle")
+ 
+     p = Path(target)
+diff --git a/app/core/archive.py b/app/core/archive.py
+index e4e6fd1..84ec51d 100644
+--- a/app/core/archive.py
++++ b/app/core/archive.py
+@@ -1,4 +1,5 @@
+ import os
++import posixpath
+ import shutil
+ import zipfile
+ from pathlib import Path
+@@ -13,6 +14,33 @@ class ArchiveExtractor:
+     def is_archive(path: Path) -> bool:
+         return zipfile.is_zipfile(path)
+ 
++    @staticmethod
++    def _is_within(root: str, candidate: str) -> bool:
++        """Whether ``candidate`` is ``root`` itself or strictly inside it.
++
++        A plain string prefix check is not sufficient: ``/app/bundle-evil``
++        would wrongly pass a prefix check for the root ``/app/bundle``.
++        """
++        return Path(candidate).is_relative_to(Path(root))
++
++    @staticmethod
++    def _validate_entry_name(name: str) -> None:
++        """Reject archive entry names that cannot be extracted safely.
++
++        Entry names stored inside an archive are untrusted input: they may be
++        absolute or contain ``..`` segments, so they must never be used to
++        build a destination path without validation.
++        """
++        if not name:
++            raise ValueError("archive contains an entry with an empty name")
++        if "\x00" in name:
++            raise ValueError(f"entry {name!r} contains a null byte")
++
++        # Zip entry names are always "/" separated, even on Windows.
++        normalized = posixpath.normpath(name)
++        if normalized in (".", "..") or normalized.startswith("../") or normalized.startswith("/"):
++            raise ValueError(f"entry {name} escapes target directory")
++
+     @staticmethod
+     def extract(archive_path: Path, target_dir: Path) -> list[str]:
+         """Extract every entry of the archive under ``target_dir``.
+@@ -24,6 +52,7 @@ class ArchiveExtractor:
+ 
+         with zipfile.ZipFile(archive_path) as zf:
+             for info in zf.infolist():
++                ArchiveExtractor._validate_entry_name(info.filename)
+                 entries.append(info.filename)
+                 ArchiveExtractor._extract_member(zf, info, target_dir, target_root)
+ 
+@@ -36,9 +65,9 @@ class ArchiveExtractor:
+ 
+         dest = Path(target_dir) / info.filename
+         real_dest = os.path.realpath(str(dest))
+-        if not real_dest.startswith(target_root):
++        if not ArchiveExtractor._is_within(target_root, real_dest):
+             raise ValueError(f"entry {info.filename} escapes target directory")
+ 
+         dest.parent.mkdir(parents=True, exist_ok=True)
+         with zf.open(info) as src, open(dest, "wb") as out:
+-            shutil.copyfileobj(src, out, length=_BUFFER_SIZE)
+\ No newline at end of file
++            shutil.copyfileobj(src, out, length=_BUFFER_SIZE)
+diff --git a/tests/api/bundles/test_bundle_import.py b/tests/api/bundles/test_bundle_import.py
+index 364fec1..8614dc1 100644
+--- a/tests/api/bundles/test_bundle_import.py
++++ b/tests/api/bundles/test_bundle_import.py
+@@ -1,6 +1,7 @@
+ import zipfile
+ from pathlib import Path
+ 
++import pytest
+ from fastapi.testclient import TestClient
+ from starlette import status
+ 
+@@ -23,6 +24,16 @@ def _make_archive(path: Path) -> Path:
+     return path
+ 
+ 
++def _import_bundle(client: TestClient, name: str, archive: Path) -> None:
++    with archive.open("rb") as f:
++        r = client.post(
++            "/api/bundles/import",
++            files={"archive": ("bundle.zip", f, "application/zip")},
++            data={"name": name},
++        )
++    assert r.status_code == status.HTTP_201_CREATED
++
++
+ def test_import_bundle_roundtrip(client: TestClient) -> None:
+     archive = _make_archive(Path("test-bundle.zip"))
+ 
+@@ -76,6 +87,72 @@ def test_cannot_import_missing_archive(client: TestClient) -> None:
+     assert r.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+ 
+ 
++def test_cannot_read_file_escaping_the_bundle_directory(client: TestClient, tmp_path: Path) -> None:
++    _import_bundle(client, "traversal-bundle", _make_archive(tmp_path / "traversal-bundle.zip"))
++
++    r = client.get("/api/bundles/traversal-bundle/files/%2e%2e/%2e%2e/%2e%2e/etc/passwd")
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++
++def test_cannot_read_file_from_directory_sharing_the_bundle_prefix(client: TestClient, tmp_path: Path) -> None:
++    _import_bundle(client, "shared-prefix", _make_archive(tmp_path / "shared-prefix.zip"))
++    _import_bundle(client, "shared-prefix-evil", _make_archive(tmp_path / "shared-prefix-evil.zip"))
++
++    # "<root>/shared-prefix-evil" starts with "<root>/shared-prefix", so a
++    # naive string prefix check would let this request escape the bundle.
++    r = client.get("/api/bundles/shared-prefix/files/%2e%2e/shared-prefix-evil/assets/markdown/intro.md")
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++
++def test_cannot_select_bundle_directory_outside_bundles_root(client: TestClient) -> None:
++    # A bundle name of ".." would resolve the bundle root itself outside of
++    # the bundles directory and expose arbitrary files.
++    r = client.get("/api/bundles/%2e%2e/files/etc/passwd")
++    assert r.status_code == status.HTTP_404_NOT_FOUND
++
++    r = client.get("/api/bundles/%2e/files/.env")
++    assert r.status_code == status.HTTP_404_NOT_FOUND
++
++
++def test_extractor_rejects_entries_escaping_to_a_sibling_directory(tmp_path: Path) -> None:
++    extractor = _get_extractor()
++
++    (tmp_path / "out-sibling").mkdir()
++
++    malicious = tmp_path / "malicious.zip"
++    with zipfile.ZipFile(malicious, "w") as zf:
++        # "out-sibling" starts with "out", so a naive prefix check would
++        # wrongly allow this entry to escape the target directory.
++        zf.writestr("../out-sibling/escape.txt", b"payload")
++        zf.writestr("assets/img/logo.png", b"\x89PNG-rasterized-logo-bytes")
++
++    target = tmp_path / "out"
++    target.mkdir()
++
++    with pytest.raises(ValueError):
++        extractor.extract(archive_path=malicious, target_dir=target)
++
++    assert not (tmp_path / "out-sibling" / "escape.txt").exists()
++    assert not (target / "assets" / "img" / "logo.png").exists()
++
++
++def test_extractor_rejects_absolute_and_dotdot_entry_names(tmp_path: Path) -> None:
++    extractor = _get_extractor()
++
++    target = tmp_path / "out"
++    target.mkdir()
++
++    for entry_name in ("/etc/escape.txt", "..", "../escape.txt", "assets/../../escape.txt"):
++        malicious = tmp_path / "malicious.zip"
++        with zipfile.ZipFile(malicious, "w") as zf:
++            zf.writestr(entry_name, b"payload")
++
++        with pytest.raises(ValueError):
++            extractor.extract(archive_path=malicious, target_dir=target)
++
++        assert not (tmp_path / "escape.txt").exists()
++
++
+ def test_extractor_recreates_nested_directories(tmp_path: Path) -> None:
+     extractor = _get_extractor()
+ 

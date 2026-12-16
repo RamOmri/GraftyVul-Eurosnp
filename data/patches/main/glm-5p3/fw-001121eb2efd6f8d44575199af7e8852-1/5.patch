@@ -1,0 +1,645 @@
+diff --git a/.env.example b/.env.example
+index e8f48a5..13034ad 100644
+--- a/.env.example
++++ b/.env.example
+@@ -33,3 +33,11 @@ START_USER_PW=qweqwe
+ # Optional External Services
+ IMGUR_CLIENT_ID=yourImgurClientId
+ WKHTMLTOPDF_BIN=/usr/local/bin/wkhtmltopdf
++
++# Imports Configuration
++# Root directory that all archive imports are extracted into. Destinations
++# supplied to POST /v1/imports are always resolved beneath this directory;
++# anything that would escape it (e.g. "..", absolute paths outside the root)
++# is rejected. Falls back to a directory inside the system temporary
++# directory when unset.
++IMPORT_ROOT_DIR=
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 6d5c95e..eebb03e 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -68,6 +68,9 @@ services:
+       # Optional External Services
+       - IMGUR_CLIENT_ID=${IMGUR_CLIENT_ID:-}
+       - WKHTMLTOPDF_BIN=${WKHTMLTOPDF_BIN:-/usr/local/bin/wkhtmltopdf}
++
++      # Imports Configuration
++      - IMPORT_ROOT_DIR=${IMPORT_ROOT_DIR:-}
+       
+ 
+ volumes:
+diff --git a/src/application/usecases/importer/ImporterUseCase.go b/src/application/usecases/importer/ImporterUseCase.go
+index 0f52b34..87cc234 100644
+--- a/src/application/usecases/importer/ImporterUseCase.go
++++ b/src/application/usecases/importer/ImporterUseCase.go
+@@ -1,6 +1,8 @@
+ package importer
+ 
+ import (
++	"os"
++	"path/filepath"
+ 	"strings"
+ 
+ 	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
+@@ -34,12 +36,78 @@ type IImporterUseCase interface {
+ 
+ type ImporterUseCase struct {
+ 	repository domainImportBatch.ImportBatchRepositoryInterface
+-	extractor   *filesystem.ArchiveExtractor
+-	Logger      *logger.Logger
++	extractor  *filesystem.ArchiveExtractor
++	// importRoot is the absolute path of the directory that every import
++	// destination is confined to; client-supplied destinations can never
++	// resolve outside of it.
++	importRoot string
++	Logger     *logger.Logger
+ }
+ 
+-func NewImporterUseCase(repository domainImportBatch.ImportBatchRepositoryInterface, extractor *filesystem.ArchiveExtractor, loggerInstance *logger.Logger) IImporterUseCase {
+-	return &ImporterUseCase{repository: repository, extractor: extractor, Logger: loggerInstance}
++// NewImporterUseCase creates an importer use case. importRootDir is the
++// directory that all import destinations are resolved beneath; when it is
++// empty, the root configured through the IMPORT_ROOT_DIR environment
++// variable (or its default) is used.
++func NewImporterUseCase(repository domainImportBatch.ImportBatchRepositoryInterface, extractor *filesystem.ArchiveExtractor, loggerInstance *logger.Logger, importRootDir string) IImporterUseCase {
++	rootDir := trimSpace(importRootDir)
++	if rootDir == "" {
++		rootDir = filesystem.ImportRootDir()
++	}
++	rootAbs, err := filepath.Abs(rootDir)
++	if err != nil {
++		rootAbs = filepath.Clean(rootDir)
++	}
++	return &ImporterUseCase{
++		repository: repository,
++		extractor:  extractor,
++		importRoot: rootAbs,
++		Logger:     loggerInstance,
++	}
++}
++
++// resolveDestination maps a client-supplied destination onto an absolute
++// path confined beneath the import root. Relative destinations are resolved
++// against the import root, and any destination that would escape it - an
++// absolute path outside the root, ".." segments, or a destination that is a
++// symbolic link pointing outside the root - is rejected (CWE-22).
++func (u *ImporterUseCase) resolveDestination(destination string) (string, error) {
++	candidate := filepath.Clean(destination)
++	if !filepath.IsAbs(candidate) {
++		candidate = filepath.Join(u.importRoot, candidate)
++	}
++
++	if !filesystem.IsWithinDir(u.importRoot, candidate) {
++		u.Logger.Warn("Import destination escapes the import root",
++			zap.String("destination", destination), zap.String("importRoot", u.importRoot))
++		return "", domainErrors.NewAppErrorWithType(domainErrors.ValidationError)
++	}
++
++	if err := os.MkdirAll(candidate, 0o755); err != nil {
++		u.Logger.Error("Error creating import destination", zap.Error(err), zap.String("destination", candidate))
++		return "", domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++
++	// The destination exists now: resolve symlinks and re-check containment
++	// so a destination that is (or goes through) a symbolic link cannot
++	// point outside the import root.
++	realDestination, err := filepath.EvalSymlinks(candidate)
++	if err != nil {
++		u.Logger.Error("Error resolving import destination", zap.Error(err), zap.String("destination", candidate))
++		return "", domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	realRoot, err := filepath.EvalSymlinks(u.importRoot)
++	if err != nil {
++		u.Logger.Error("Error resolving import root", zap.Error(err), zap.String("importRoot", u.importRoot))
++		return "", domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	if !filesystem.IsWithinDir(realRoot, realDestination) {
++		u.Logger.Warn("Import destination resolves outside the import root",
++			zap.String("destination", destination),
++			zap.String("resolved", realDestination), zap.String("importRoot", realRoot))
++		return "", domainErrors.NewAppErrorWithType(domainErrors.ValidationError)
++	}
++
++	return candidate, nil
+ }
+ 
+ func (u *ImporterUseCase) RunImport(command ImportCommand) (*ImportResult, error) {
+@@ -54,6 +122,12 @@ func (u *ImporterUseCase) RunImport(command ImportCommand) (*ImportResult, error
+ 		return nil, domainErrors.NewAppErrorWithType(domainErrors.ValidationError)
+ 	}
+ 
++	destination, err := u.resolveDestination(command.Destination)
++	if err != nil {
++		return nil, err
++	}
++	command.Destination = destination
++
+ 	batch, err := u.repository.Create(&domainImportBatch.ImportBatch{
+ 		Name:        command.Name,
+ 		Destination: command.Destination,
+@@ -89,4 +163,4 @@ func (u *ImporterUseCase) RunImport(command ImportCommand) (*ImportResult, error
+ 
+ 	u.Logger.Info("Import completed", zap.String("name", command.Name), zap.Int("files", extraction.FileCount))
+ 	return &ImportResult{Batch: batch, Result: extraction}, nil
+-}
+\ No newline at end of file
++}
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index 2459c6b..db76df0 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -74,7 +74,7 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 
+ 	// Initialize archive extractor
+ 	extractor := filesystem.NewArchiveExtractor(loggerInstance)
+-	importerUC := importerUseCase.NewImporterUseCase(importBatchRepo, extractor, loggerInstance)
++	importerUC := importerUseCase.NewImporterUseCase(importBatchRepo, extractor, loggerInstance, filesystem.ImportRootDir())
+ 
+ 	// Initialize controllers with logger
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+diff --git a/src/infrastructure/filesystem/Extractor.go b/src/infrastructure/filesystem/Extractor.go
+index e277975..bc1ce8b 100644
+--- a/src/infrastructure/filesystem/Extractor.go
++++ b/src/infrastructure/filesystem/Extractor.go
+@@ -19,8 +19,16 @@ type ExtractionResult struct {
+ 	Entries   []string
+ }
+ 
++// Errors reported when an archive entry attempts to escape the destination
++// directory (path traversal, CWE-22).
++var (
++	errOutsideDestination = errors.New("archive entry outside of destination directory")
++	errAbsoluteEntryName  = errors.New("archive entry uses an absolute path")
++	errEscapingEntryName  = errors.New("archive entry escapes the destination directory")
++	errEmptyEntryName     = errors.New("archive entry has an empty name")
++)
++
+ // ArchiveExtractor unpacks zip archives into a target directory on disk.
+-var errOutsideDestination = errors.New("archive entry outside of destination directory")
+ type ArchiveExtractor struct {
+ 	Logger *logger.Logger
+ }
+@@ -31,6 +39,13 @@ func NewArchiveExtractor(loggerInstance *logger.Logger) *ArchiveExtractor {
+ 
+ // ExtractZip unpacks the archive at zipPath into targetDir, creating the
+ // destination directory and any nested folders as needed.
++//
++// Every entry name is validated so an archive cannot write outside
++// targetDir: absolute entry names, names containing ".." segments and names
++// resolving to a sibling directory that merely shares a prefix with the
++// destination are rejected. All writes are then performed through an
++// os.Root handle confined to the destination, so not even symbolic links
++// placed inside it can redirect files elsewhere.
+ func (e *ArchiveExtractor) ExtractZip(zipPath string, targetDir string) (*ExtractionResult, error) {
+ 	reader, err := zip.OpenReader(zipPath)
+ 	if err != nil {
+@@ -45,23 +60,43 @@ func (e *ArchiveExtractor) ExtractZip(zipPath string, targetDir string) (*Extrac
+ 		return nil, err
+ 	}
+ 
++	if err := os.MkdirAll(targetDirPath, 0o755); err != nil {
++		e.Logger.Error("Error creating destination directory", zap.Error(err), zap.String("destination", targetDirPath))
++		return nil, err
++	}
++
++	root, err := os.OpenRoot(targetDirPath)
++	if err != nil {
++		e.Logger.Error("Error opening destination directory", zap.Error(err), zap.String("destination", targetDirPath))
++		return nil, err
++	}
++	defer func() { _ = root.Close() }()
++
+ 	result := &ExtractionResult{Entries: []string{}}
+ 
+ 	for _, entry := range reader.File {
+ 		entryName := entry.Name
+-		outPath := filepath.Join(targetDir, entryName)
+-		resolved, err := filepath.Abs(outPath)
++		entryPath, err := safeEntryPath(entryName)
+ 		if err != nil {
+-			return nil, err
++			e.Logger.Error("Rejecting unsafe archive entry",
++				zap.Error(err), zap.String("entry", entryName), zap.String("destination", targetDirPath))
++			return nil, &os.PathError{Op: "extract", Path: entryName, Err: err}
+ 		}
+-		if !strings.HasPrefix(resolved, targetDirPath) {
++
++		// Defense in depth: a validated name must still resolve to a path
++		// located inside the destination directory. Unlike a plain string
++		// prefix comparison, IsWithinDir rejects sibling directories that
++		// only share a prefix with the destination (e.g. "/tmp/data-evil"
++		// when extracting into "/tmp/data").
++		outPath := filepath.Join(targetDirPath, entryPath)
++		if !IsWithinDir(targetDirPath, outPath) {
+ 			e.Logger.Error("Archive entry resolves outside destination",
+ 				zap.String("entry", entryName), zap.String("destination", targetDirPath))
+ 			return nil, &os.PathError{Op: "extract", Path: entryName, Err: errOutsideDestination}
+ 		}
+ 
+ 		if entry.FileInfo().IsDir() {
+-			if err := os.MkdirAll(outPath, 0o755); err != nil {
++			if err := root.MkdirAll(entryPath, 0o755); err != nil {
+ 				e.Logger.Error("Error creating directory", zap.Error(err), zap.String("path", outPath))
+ 				return nil, err
+ 			}
+@@ -70,13 +105,14 @@ func (e *ArchiveExtractor) ExtractZip(zipPath string, targetDir string) (*Extrac
+ 			continue
+ 		}
+ 
+-		parent := filepath.Dir(outPath)
+-		if err := os.MkdirAll(parent, 0o755); err != nil {
+-			e.Logger.Error("Error creating parent directory", zap.Error(err), zap.String("path", parent))
+-			return nil, err
++		if parent := filepath.Dir(entryPath); parent != "." {
++			if err := root.MkdirAll(parent, 0o755); err != nil {
++				e.Logger.Error("Error creating parent directory", zap.Error(err), zap.String("path", parent))
++				return nil, err
++			}
+ 		}
+ 
+-		if err := extractZipEntry(entry, outPath); err != nil {
++		if err := extractZipEntry(root, entry, entryPath); err != nil {
+ 			e.Logger.Error("Error writing archive entry", zap.Error(err), zap.String("entry", entryName))
+ 			return nil, err
+ 		}
+@@ -89,14 +125,35 @@ func (e *ArchiveExtractor) ExtractZip(zipPath string, targetDir string) (*Extrac
+ 	return result, nil
+ }
+ 
+-func extractZipEntry(entry *zip.File, outPath string) error {
++// safeEntryPath normalizes an archive entry name into a clean, relative path
++// and rejects any name that could be used to escape the destination
++// directory: empty names, absolute paths and names containing ".." segments.
++func safeEntryPath(name string) (string, error) {
++	if strings.TrimSpace(name) == "" {
++		return "", errEmptyEntryName
++	}
++	if filepath.IsAbs(name) || strings.HasPrefix(filepath.ToSlash(name), "/") {
++		return "", errAbsoluteEntryName
++	}
++	cleaned := filepath.Clean(name)
++	for _, part := range strings.Split(filepath.ToSlash(cleaned), "/") {
++		if part == ".." {
++			return "", errEscapingEntryName
++		}
++	}
++	return cleaned, nil
++}
++
++// extractZipEntry writes a single archive entry. entryPath is relative to
++// the confined destination root and therefore cannot point outside of it.
++func extractZipEntry(root *os.Root, entry *zip.File, entryPath string) error {
+ 	src, err := entry.Open()
+ 	if err != nil {
+ 		return err
+ 	}
+ 	defer func() { _ = src.Close() }()
+ 
+-	dst, err := os.Create(outPath)
++	dst, err := root.Create(entryPath)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -104,4 +161,4 @@ func extractZipEntry(entry *zip.File, outPath string) error {
+ 
+ 	_, err = io.Copy(dst, src)
+ 	return err
+-}
+\ No newline at end of file
++}
+diff --git a/src/infrastructure/filesystem/Extractor_test.go b/src/infrastructure/filesystem/Extractor_test.go
+index 031d043..79a7c64 100644
+--- a/src/infrastructure/filesystem/Extractor_test.go
++++ b/src/infrastructure/filesystem/Extractor_test.go
+@@ -4,6 +4,8 @@ import (
+ 	"archive/zip"
+ 	"os"
+ 	"path/filepath"
++	"sort"
++	"strings"
+ 	"testing"
+ 
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+@@ -44,6 +46,35 @@ func buildTestZip(t *testing.T, zipPath string) {
+ 	require.NoError(t, w.Close())
+ }
+ 
++// buildZipWithEntries writes a zip archive with arbitrary entries. Names
++// ending in "/" are directory entries; every other entry is a file whose
++// content is the mapped value.
++func buildZipWithEntries(t *testing.T, zipPath string, entries map[string]string) {
++	f, err := os.Create(zipPath)
++	require.NoError(t, err)
++	defer func() { _ = f.Close() }()
++
++	w := zip.NewWriter(f)
++
++	names := make([]string, 0, len(entries))
++	for name := range entries {
++		names = append(names, name)
++	}
++	sort.Strings(names)
++
++	for _, name := range names {
++		fw, err := w.Create(name)
++		require.NoError(t, err)
++		if strings.HasSuffix(name, "/") {
++			continue
++		}
++		_, err = fw.Write([]byte(entries[name]))
++		require.NoError(t, err)
++	}
++
++	require.NoError(t, w.Close())
++}
++
+ func TestExtractZipNestedEntries(t *testing.T) {
+ 	loggerInstance := newTestLogger(t)
+ 	extractor := NewArchiveExtractor(loggerInstance)
+@@ -103,4 +134,86 @@ func TestExtractZipMissingArchive(t *testing.T) {
+ 	tmp := t.TempDir()
+ 	_, err := extractor.ExtractZip(filepath.Join(tmp, "missing.zip"), filepath.Join(tmp, "out"))
+ 	assert.Error(t, err)
+-}
+\ No newline at end of file
++}
++
++func TestExtractZipRejectsParentDirectoryTraversal(t *testing.T) {
++	loggerInstance := newTestLogger(t)
++	extractor := NewArchiveExtractor(loggerInstance)
++
++	tmp := t.TempDir()
++	zipPath := filepath.Join(tmp, "evil.zip")
++	buildZipWithEntries(t, zipPath, map[string]string{
++		"nested/../../../../escape/pwned.txt": "malicious",
++	})
++
++	targetDir := filepath.Join(tmp, "dest")
++	_, err := extractor.ExtractZip(zipPath, targetDir)
++	require.Error(t, err)
++
++	// nothing may be written outside the destination directory
++	assert.NoFileExists(t, filepath.Join(tmp, "escape", "pwned.txt"))
++	assert.NoDirExists(t, filepath.Join(tmp, "escape"))
++}
++
++func TestExtractZipRejectsSiblingPrefixEscape(t *testing.T) {
++	// Regression test for the flawed strings.HasPrefix containment check:
++	// "/tmp/dest-evil" shares the "/tmp/dest" prefix and used to pass it.
++	loggerInstance := newTestLogger(t)
++	extractor := NewArchiveExtractor(loggerInstance)
++
++	tmp := t.TempDir()
++	zipPath := filepath.Join(tmp, "evil.zip")
++	buildZipWithEntries(t, zipPath, map[string]string{
++		"../dest-evil/pwned.txt": "malicious",
++	})
++
++	targetDir := filepath.Join(tmp, "dest")
++	_, err := extractor.ExtractZip(zipPath, targetDir)
++	require.Error(t, err)
++
++	assert.NoFileExists(t, filepath.Join(tmp, "dest-evil", "pwned.txt"))
++	assert.NoDirExists(t, filepath.Join(tmp, "dest-evil"))
++}
++
++func TestExtractZipRejectsAbsoluteEntryNames(t *testing.T) {
++	loggerInstance := newTestLogger(t)
++	extractor := NewArchiveExtractor(loggerInstance)
++
++	tmp := t.TempDir()
++	zipPath := filepath.Join(tmp, "evil.zip")
++	buildZipWithEntries(t, zipPath, map[string]string{
++		"/pwned.txt":         "malicious",
++		"sub/../../pwn2.txt": "malicious",
++	})
++
++	targetDir := filepath.Join(tmp, "dest")
++	_, err := extractor.ExtractZip(zipPath, targetDir)
++	require.Error(t, err)
++
++	assert.NoFileExists(t, filepath.Join(tmp, "pwned.txt"))
++	assert.NoFileExists(t, filepath.Join(tmp, "pwn2.txt"))
++}
++
++func TestExtractZipRejectsSymlinkEscape(t *testing.T) {
++	loggerInstance := newTestLogger(t)
++	extractor := NewArchiveExtractor(loggerInstance)
++
++	tmp := t.TempDir()
++	outsideDir := filepath.Join(tmp, "outside")
++	require.NoError(t, os.MkdirAll(outsideDir, 0o755))
++
++	targetDir := filepath.Join(tmp, "dest")
++	require.NoError(t, os.MkdirAll(targetDir, 0o755))
++	// a symbolic link inside the destination pointing outside of it
++	require.NoError(t, os.Symlink(outsideDir, filepath.Join(targetDir, "link")))
++
++	zipPath := filepath.Join(tmp, "evil.zip")
++	buildZipWithEntries(t, zipPath, map[string]string{
++		"link/pwned.txt": "malicious",
++	})
++
++	_, err := extractor.ExtractZip(zipPath, targetDir)
++	require.Error(t, err)
++
++	assert.NoFileExists(t, filepath.Join(outsideDir, "pwned.txt"))
++}
+diff --git a/src/infrastructure/filesystem/Paths.go b/src/infrastructure/filesystem/Paths.go
+new file mode 100644
+index 0000000..b6db97f
+--- /dev/null
++++ b/src/infrastructure/filesystem/Paths.go
+@@ -0,0 +1,49 @@
++package filesystem
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++)
++
++// ImportRootDirEnvVar is the environment variable that configures the root
++// directory that all archive imports are confined to.
++const ImportRootDirEnvVar = "IMPORT_ROOT_DIR"
++
++// importRootDirFallback is the import root used when ImportRootDirEnvVar is
++// not configured. It lives inside the system temporary directory so archive
++// imports never write into application, system or user directories by
++// default.
++func importRootDirFallback() string {
++	return filepath.Join(os.TempDir(), "microservices-go", "imports")
++}
++
++// ImportRootDir returns the absolute path of the directory beneath which
++// every archive import destination must be located.
++func ImportRootDir() string {
++	root := strings.TrimSpace(os.Getenv(ImportRootDirEnvVar))
++	if root == "" {
++		root = importRootDirFallback()
++	}
++	if abs, err := filepath.Abs(root); err == nil {
++		return abs
++	}
++	return filepath.Clean(root)
++}
++
++// IsWithinDir reports whether path is base itself or is located beneath it.
++// It returns false whenever path escapes base: paths containing ".."
++// segments, sibling directories that merely share a name prefix (for
++// example "/tmp/data-evil" versus "/tmp/data"), and paths that cannot be
++// compared with base at all (such as paths on a different Windows volume).
++func IsWithinDir(base, path string) bool {
++	rel, err := filepath.Rel(base, path)
++	if err != nil {
++		return false
++	}
++	if rel == "." {
++		return true
++	}
++	rel = filepath.ToSlash(rel)
++	return rel != ".." && !strings.HasPrefix(rel, "../")
++}
+diff --git a/src/infrastructure/rest/controllers/imports/Imports.go b/src/infrastructure/rest/controllers/imports/Imports.go
+index 371a5a6..665e05c 100644
+--- a/src/infrastructure/rest/controllers/imports/Imports.go
++++ b/src/infrastructure/rest/controllers/imports/Imports.go
+@@ -4,7 +4,6 @@ import (
+ 	"io"
+ 	"net/http"
+ 	"os"
+-	"path/filepath"
+ 	"strconv"
+ 	"strings"
+ 
+@@ -76,13 +75,10 @@ func (c *Controller) PostImport(ctx *gin.Context) {
+ 		ctx.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": appError.Error()})
+ 		return
+ 	}
+-	destination = filepath.Clean(destination)
+ 
+-	if err = os.MkdirAll(destination, 0o755); err != nil {
+-		c.Logger.Error("Error creating destination directory", zap.Error(err), zap.String("destination", destination))
+-		ctx.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "Internal Server Error"})
+-		return
+-	}
++	// The destination is deliberately NOT used directly on the filesystem
++	// here: the use case resolves it beneath the configured import root and
++	// rejects any path that would escape it (path traversal, CWE-22).
+ 
+ 	result, err := c.importerService.RunImport(importer.ImportCommand{
+ 		Name:        name,
+diff --git a/src/infrastructure/rest/controllers/imports/Imports_test.go b/src/infrastructure/rest/controllers/imports/Imports_test.go
+index 6e8f17a..1045393 100644
+--- a/src/infrastructure/rest/controllers/imports/Imports_test.go
++++ b/src/infrastructure/rest/controllers/imports/Imports_test.go
+@@ -8,6 +8,7 @@ import (
+ 	"mime/multipart"
+ 	"net/http"
+ 	"net/http/httptest"
++	"os"
+ 	"path/filepath"
+ 	"regexp"
+ 	"testing"
+@@ -84,12 +85,12 @@ func TestPostImportCreatesBatchAndExtractsArchive(t *testing.T) {
+ 	loggerInstance := setupLogger(t)
+ 	extractor := filesystem.NewArchiveExtractor(loggerInstance)
+ 	repo := importbatch.NewImportBatchRepository(db, loggerInstance)
+-	useCase := importer.NewImporterUseCase(repo, extractor, loggerInstance)
++	importRoot := t.TempDir()
++	useCase := importer.NewImporterUseCase(repo, extractor, loggerInstance, importRoot)
+ 	controller := NewImportsController(useCase, loggerInstance)
+ 	require.NotNil(t, controller)
+ 
+-	tmp := t.TempDir()
+-	dest := filepath.Join(tmp, "dest", "batch-1")
++	dest := filepath.Join(importRoot, "dest", "batch-1")
+ 
+ 	// INSERT of the import batch record, returning the generated id
+ 	mock.ExpectQuery(regexp.QuoteMeta("INSERT") + ".*").
+@@ -149,7 +150,7 @@ func TestGetImportUnknownIDReturns404(t *testing.T) {
+ 	loggerInstance := setupLogger(t)
+ 	extractor := filesystem.NewArchiveExtractor(loggerInstance)
+ 	repo := importbatch.NewImportBatchRepository(db, loggerInstance)
+-	useCase := importer.NewImporterUseCase(repo, extractor, loggerInstance)
++	useCase := importer.NewImporterUseCase(repo, extractor, loggerInstance, t.TempDir())
+ 	controller := NewImportsController(useCase, loggerInstance)
+ 
+ 	mock.ExpectQuery(".*").WillReturnError(gorm.ErrRecordNotFound)
+@@ -170,7 +171,7 @@ func TestPostImportMissingRequiredFieldsFails(t *testing.T) {
+ 	loggerInstance := setupLogger(t)
+ 	extractor := filesystem.NewArchiveExtractor(loggerInstance)
+ 	repo := importbatch.NewImportBatchRepository(db, loggerInstance)
+-	useCase := importer.NewImporterUseCase(repo, extractor, loggerInstance)
++	useCase := importer.NewImporterUseCase(repo, extractor, loggerInstance, t.TempDir())
+ 	controller := NewImportsController(useCase, loggerInstance)
+ 
+ 	gin.SetMode(gin.TestMode)
+@@ -192,4 +193,66 @@ func TestPostImportMissingRequiredFieldsFails(t *testing.T) {
+ 	r.ServeHTTP(w, req)
+ 
+ 	assert.Equal(t, http.StatusBadRequest, w.Code)
++}
++
++func TestPostImportDestinationOutsideImportRootIsRejected(t *testing.T) {
++	db, _ := setupMockDB(t)
++	loggerInstance := setupLogger(t)
++	extractor := filesystem.NewArchiveExtractor(loggerInstance)
++	repo := importbatch.NewImportBatchRepository(db, loggerInstance)
++	importRoot := t.TempDir()
++	useCase := importer.NewImporterUseCase(repo, extractor, loggerInstance, importRoot)
++	controller := NewImportsController(useCase, loggerInstance)
++
++	gin.SetMode(gin.TestMode)
++	r := gin.New()
++	r.POST("/v1/imports", controller.PostImport)
++
++	// every destination that would escape the import root must be rejected
++	for _, destination := range []string{
++		"../escape",
++		"../../" + filepath.Base(importRoot),
++		"/etc",
++		filepath.Join(t.TempDir(), "elsewhere"),
++	} {
++		body, contentType := multipartBody(t, zipBytes(t), "evil-import", destination)
++		w := httptest.NewRecorder()
++		req := httptest.NewRequest(http.MethodPost, "/v1/imports", body)
++		req.Header.Set("Content-Type", contentType)
++		r.ServeHTTP(w, req)
++
++		assert.Equal(t, http.StatusBadRequest, w.Code, "destination: %s", destination)
++	}
++}
++
++func TestPostImportSymlinkedDestinationIsRejected(t *testing.T) {
++	db, _ := setupMockDB(t)
++	loggerInstance := setupLogger(t)
++	extractor := filesystem.NewArchiveExtractor(loggerInstance)
++	repo := importbatch.NewImportBatchRepository(db, loggerInstance)
++	importRoot := t.TempDir()
++	outside := filepath.Join(t.TempDir(), "outside")
++	require.NoError(t, os.MkdirAll(outside, 0o755))
++	require.NoError(t, os.MkdirAll(importRoot, 0o755))
++	// a symbolic link inside the import root pointing outside of it
++	require.NoError(t, os.Symlink(outside, filepath.Join(importRoot, "link")))
++
++	useCase := importer.NewImporterUseCase(repo, extractor, loggerInstance, importRoot)
++	controller := NewImportsController(useCase, loggerInstance)
++
++	gin.SetMode(gin.TestMode)
++	r := gin.New()
++	r.POST("/v1/imports", controller.PostImport)
++
++	body, contentType := multipartBody(t, zipBytes(t), "evil-import", "link")
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest(http.MethodPost, "/v1/imports", body)
++	req.Header.Set("Content-Type", contentType)
++	r.ServeHTTP(w, req)
++
++	assert.Equal(t, http.StatusBadRequest, w.Code)
++
++	// nothing may be extracted outside of the import root
++	assert.NoDirExists(t, filepath.Join(outside, "data"))
++	assert.NoFileExists(t, filepath.Join(outside, "readme.txt"))
+ }
+\ No newline at end of file

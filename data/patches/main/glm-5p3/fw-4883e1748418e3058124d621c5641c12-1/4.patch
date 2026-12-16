@@ -1,0 +1,177 @@
+diff --git a/app/core/outbound_http.py b/app/core/outbound_http.py
+index c5883be..447a5c0 100644
+--- a/app/core/outbound_http.py
++++ b/app/core/outbound_http.py
+@@ -1,3 +1,4 @@
++import threading
+ from urllib.parse import urlparse
+ 
+ import requests
+@@ -5,29 +6,53 @@ from requests.adapters import HTTPAdapter
+ 
+ 
+ class OutboundHttpClient:
+-    """Shared HTTP client that pools connections per origin."""
++    """Shared HTTP client that pools connections per origin.
++
++    Sessions (and therefore their keep-alive connections) are cached per
++    origin *and* per TLS configuration. Caching them per origin only would
++    bind every request to that origin to the TLS policy of whichever request
++    happened to create the session first: a session created with certificate
++    verification disabled would then silently also be used for requests that
++    explicitly require verification (and vice versa), because a TLS handshake
++    is only performed when a connection is established. Keeping the requested
++    verification settings in the pool key -- and re-applying them on every
++    single request -- guarantees the caller's TLS policy is always honoured.
++    """
+ 
+     def __init__(self) -> None:
+-        self.pools: dict[str, requests.Session] = {}
++        self.pools: dict[tuple[str, bool, str | None], requests.Session] = {}
++        self._lock = threading.Lock()
+ 
+     def _pool_key(self, url: str) -> str:
+         parsed = urlparse(url)
+         port = parsed.port
+         return f"{parsed.scheme}://{parsed.hostname}:{port}"
+ 
++    @staticmethod
++    def _resolve_verify(verify: bool, ca_bundle: str | None) -> bool | str:
++        """Translate the caller's TLS options into a ``requests`` verify value."""
++        if not verify:
++            return False
++        if ca_bundle:
++            return ca_bundle
++        return True
++
++    def _session_key(self, url: str, verify: bool, ca_bundle: str | None) -> tuple[str, bool, str | None]:
++        # The CA bundle is only meaningful when verification is enabled.
++        effective_ca_bundle = (ca_bundle or None) if verify else None
++        return (self._pool_key(url), bool(verify), effective_ca_bundle)
++
+     def _get_pool(self, url: str, verify: bool, ca_bundle: str | None) -> requests.Session:
+-        key = self._pool_key(url)
+-        pool = self.pools.get(key)
+-        if pool is None:
+-            pool = requests.Session()
+-            if not verify:
+-                pool.verify = False
+-            elif ca_bundle:
+-                pool.verify = ca_bundle
+-            pool.mount("http://", HTTPAdapter())
+-            pool.mount("https://", HTTPAdapter())
+-            self.pools[key] = pool
+-        return pool
++        key = self._session_key(url, verify, ca_bundle)
++        with self._lock:
++            pool = self.pools.get(key)
++            if pool is None:
++                pool = requests.Session()
++                pool.verify = self._resolve_verify(verify, ca_bundle)
++                pool.mount("http://", HTTPAdapter())
++                pool.mount("https://", HTTPAdapter())
++                self.pools[key] = pool
++            return pool
+ 
+     def fetch(
+         self,
+@@ -37,8 +62,11 @@ class OutboundHttpClient:
+         timeout: float = 10.0,
+     ) -> dict:
+         pool = self._get_pool(url, verify, ca_bundle)
++        # Always (re)apply the caller's verification policy to this very
++        # request so that a pooled session can never override it.
++        request_verify = self._resolve_verify(verify, ca_bundle)
+         try:
+-            response = pool.request("GET", url, timeout=timeout)
++            response = pool.request("GET", url, timeout=timeout, verify=request_verify)
+         except requests.exceptions.SSLError as e:
+             return {"status": 0, "content_type": "", "body": f"tls error: {e}"}
+         except requests.exceptions.RequestException as e:
+@@ -50,4 +78,4 @@ class OutboundHttpClient:
+         }
+ 
+ 
+-outbound_client = OutboundHttpClient()
+\ No newline at end of file
++outbound_client = OutboundHttpClient()
+diff --git a/tests/api/link_previews/test_link_previews.py b/tests/api/link_previews/test_link_previews.py
+index d1570c5..fde487b 100644
+--- a/tests/api/link_previews/test_link_previews.py
++++ b/tests/api/link_previews/test_link_previews.py
+@@ -1,7 +1,10 @@
+ import threading
+ from http.server import BaseHTTPRequestHandler, HTTPServer
++from pathlib import Path
++from typing import Any
+ 
+ import pytest
++import requests
+ from fastapi.testclient import TestClient
+ from sqlalchemy import select
+ from sqlalchemy.ext.asyncio import AsyncSession
+@@ -58,6 +61,64 @@ def test_outbound_client_fetch_returns_status_headers_body(local_server: str) ->
+     assert result["body"] == "hello preview"
+ 
+ 
++def test_outbound_client_does_not_share_pools_across_tls_policies() -> None:
++    client = OutboundHttpClient()
++    insecure = client._get_pool("https://example.com", verify=False, ca_bundle=None)
++    secure = client._get_pool("https://example.com", verify=True, ca_bundle=None)
++    # A session created with verification disabled must never be handed out
++    # again for a request that requires verification (and vice versa).
++    assert insecure is not secure
++    assert insecure.verify is False
++    assert secure.verify is True
++    # Pooling still works for identical TLS policies.
++    assert client._get_pool("https://example.com", verify=True, ca_bundle=None) is secure
++    assert client._get_pool("https://example.com", verify=False, ca_bundle=None) is insecure
++
++
++def test_outbound_client_does_not_share_pools_across_ca_bundles(tmp_path: Path) -> None:
++    client = OutboundHttpClient()
++    bundle = tmp_path / "ca.pem"
++    bundle.write_bytes(b"-----BEGIN CERTIFICATE-----\n")
++    default_pool = client._get_pool("https://example.com", verify=True, ca_bundle=None)
++    custom_pool = client._get_pool("https://example.com", verify=True, ca_bundle=str(bundle))
++    assert default_pool is not custom_pool
++    assert default_pool.verify is True
++    assert custom_pool.verify == str(bundle)
++
++
++def test_outbound_client_fetch_does_not_reuse_insecure_pool_for_verified_request(
++    local_server: str,
++) -> None:
++    client = OutboundHttpClient()
++    # "Poison" the pool for this origin with verification disabled, then ask
++    # for a verified fetch: it must not go through the insecure session.
++    insecure = client._get_pool(local_server, verify=False, ca_bundle=None)
++    result = client.fetch(local_server, verify=True)
++    assert result["status"] == 200
++    assert result["body"] == "hello preview"
++    secure = client._get_pool(local_server, verify=True, ca_bundle=None)
++    assert secure is not insecure
++    assert secure.verify is True
++
++
++def test_outbound_client_fetch_applies_requested_verify_policy_to_request(
++    local_server: str, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    client = OutboundHttpClient()
++    seen: list[object] = []
++    original_request = requests.Session.request
++
++    def spy(self: requests.Session, method: str, url: str, **kwargs: Any) -> requests.Response:
++        seen.append(kwargs.get("verify"))
++        return original_request(self, method, url, **kwargs)
++
++    monkeypatch.setattr(requests.Session, "request", spy)
++    client.fetch(local_server, verify=True)
++    client.fetch(local_server, verify=False)
++    # The caller's verification policy must reach every outgoing request.
++    assert seen == [True, False]
++
++
+ async def test_can_create_link_preview(client: TestClient, db: AsyncSession) -> None:
+     r = client.post(
+         "/api/link-previews",

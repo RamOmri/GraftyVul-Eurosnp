@@ -1,0 +1,427 @@
+diff --git a/app/core/sandbox.py b/app/core/sandbox.py
+index 84f221e..afdaa21 100644
+--- a/app/core/sandbox.py
++++ b/app/core/sandbox.py
+@@ -2,6 +2,8 @@ import ast
+ import math
+ import os
+ import string
++import types
++import unicodedata
+ from pathlib import Path
+ 
+ _ENV_BACKUP = Path("/app/.env.bak")
+@@ -31,21 +33,99 @@ class MacroContext:
+         self.author = author
+ 
+ 
+-def guarded_getattr(object, name, default=None):
+-    """Attribute lookup hook for sandboxed macro code.
++class MacroValidationError(ValueError):
++    """Raised when macro source relies on syntax the sandbox does not allow."""
+ 
+-    Keeps macros away from object internals and string formatting
+-    machinery that could walk the object graph.
++
++# Attribute names that must never be resolved for macro code, whatever the
++# object they are looked up on.  ``format``/``format_map`` walk the object
++# graph through format strings, ``mro`` exposes the type hierarchy and the
++# ``f_*``/``tb_*``/``gi_*``/``ag_*``/``cr_*`` names expose frames, which give
++# direct access to host state (call stack, module globals, secrets).
++_FORBIDDEN_ATTRIBUTE_NAMES = frozenset(
++    {
++        "format",
++        "format_map",
++        "mro",
++        "f_back",
++        "f_builtins",
++        "f_code",
++        "f_globals",
++        "f_lasti",
++        "f_lineno",
++        "f_locals",
++        "f_trace",
++        "f_trace_lines",
++        "f_trace_opcodes",
++        "tb_frame",
++        "tb_lasti",
++        "tb_lineno",
++        "tb_next",
++        "gi_code",
++        "gi_frame",
++        "gi_running",
++        "gi_yieldfrom",
++        "ag_code",
++        "ag_frame",
++        "ag_running",
++        "cr_await",
++        "cr_code",
++        "cr_frame",
++        "cr_origin",
++        "cr_running",
++        "cr_suspended",
++    }
++)
++
++_STRING_FORMAT_ATTRIBUTES = frozenset({"format", "format_map"})
++
++
++def _check_attribute_name(name: object) -> str:
++    """Return the attribute name macro code may look up, raise otherwise.
++
++    Identifiers are NFKC-normalised when source code is compiled, so a raw
++    name that does not survive a normalisation round-trip cannot come from
++    compiled code and is rejected as well.
+     """
+-    if isinstance(object, str) and name == "format":
+-        raise NotImplementedError(
+-            "Using format() on a %s is not safe." % object.__class__.__name__
++    if not isinstance(name, str):
++        raise AttributeError('"%s" is an invalid attribute name' % (name,))
++    normalized = unicodedata.normalize("NFKC", name)
++    if normalized != name:
++        raise AttributeError('"%s" is an invalid attribute name' % name)
++    if normalized.startswith("_"):
++        raise AttributeError(
++            '"%s" is an invalid attribute name because it starts with "_"' % normalized
+         )
+-    if name.startswith("_"):
++    if normalized in _FORBIDDEN_ATTRIBUTE_NAMES:
+         raise AttributeError(
+-            '"%s" is an invalid attribute name because it starts with "_"' % name
++            '"%s" is an invalid attribute name for sandboxed macros' % normalized
++        )
++    return normalized
++
++
++def _resolve_attribute_name(object: object, name: object) -> str:
++    """Guard shared by every attribute lookup performed on behalf of a macro."""
++    if not isinstance(name, str):
++        raise AttributeError('"%s" is an invalid attribute name' % (name,))
++    if isinstance(object, str) and name in _STRING_FORMAT_ATTRIBUTES:
++        raise NotImplementedError(
++            "Using format() on a %s is not safe." % object.__class__.__name__
+         )
+-    return getattr(object, name, default)
++    return _check_attribute_name(name)
++
++
++def guarded_getattr(object: object, name: object, default: object = None) -> object:
++    """Attribute lookup hook for sandboxed macro code.
++
++    Keeps macros away from object internals and string formatting
++    machinery that could walk the object graph.
++    """
++    return getattr(object, _resolve_attribute_name(object, name), default)
++
++
++def _sandbox_attribute(object: object, name: object) -> object:
++    """Attribute lookup used for every ``obj.attr`` expression of a macro."""
++    return getattr(object, _resolve_attribute_name(object, name))
+ 
+ 
+ safe_builtins = {
+@@ -74,35 +154,212 @@ safe_builtins = {
+     "getattr": guarded_getattr,
+ }
+ 
+-exposed_modules = {
+-    "string": string,
+-    "math": math,
+-}
++
++# Name compiled macro code uses to reach `_sandbox_attribute`.  It is only
++# injected into the per-run builtins mapping, and macro code cannot even spell
++# it out because identifiers starting with "__" are rejected by the validator.
++_ATTRIBUTE_HOOK = "__sandbox_attr__"
++
++
++def _safe_string_module() -> types.SimpleNamespace:
++    """Trimmed-down ``string`` module handed to macros.
++
++    Only the character-set constants and ``capwords`` are exposed.  Helpers
++    such as ``string.Formatter`` resolve attribute names dynamically, which
++    would let macros walk the object graph.
++    """
++    return types.SimpleNamespace(
++        ascii_letters=string.ascii_letters,
++        ascii_lowercase=string.ascii_lowercase,
++        ascii_uppercase=string.ascii_uppercase,
++        digits=string.digits,
++        hexdigits=string.hexdigits,
++        octdigits=string.octdigits,
++        punctuation=string.punctuation,
++        printable=string.printable,
++        whitespace=string.whitespace,
++        capwords=string.capwords,
++    )
++
++
++# Statements and expressions macros are allowed to use.  Anything outside this
++# set (imports, class definitions, awaits, attribute writes, ``global``/``del``
++# statements, ...) is rejected before the code is ever compiled.
++_ALLOWED_NODES = frozenset(
++    {
++        # statements
++        ast.Module,
++        ast.Expr,
++        ast.Assign,
++        ast.AugAssign,
++        ast.AnnAssign,
++        ast.For,
++        ast.While,
++        ast.If,
++        ast.FunctionDef,
++        ast.Return,
++        ast.Pass,
++        ast.Break,
++        ast.Continue,
++        ast.Raise,
++        ast.Try,
++        ast.Assert,
++        # expressions
++        ast.BoolOp,
++        ast.NamedExpr,
++        ast.BinOp,
++        ast.UnaryOp,
++        ast.Lambda,
++        ast.IfExp,
++        ast.Dict,
++        ast.Set,
++        ast.List,
++        ast.Tuple,
++        ast.ListComp,
++        ast.SetComp,
++        ast.DictComp,
++        ast.GeneratorExp,
++        ast.Compare,
++        ast.Call,
++        ast.FormattedValue,
++        ast.JoinedStr,
++        ast.Constant,
++        ast.Attribute,
++        ast.Subscript,
++        ast.Starred,
++        ast.Name,
++        ast.Slice,
++        # structural helpers
++        ast.arguments,
++        ast.arg,
++        ast.keyword,
++        ast.comprehension,
++        ast.ExceptHandler,
++        # expression contexts
++        ast.Load,
++        ast.Store,
++        # operators
++        ast.Add,
++        ast.Sub,
++        ast.Mult,
++        ast.Div,
++        ast.FloorDiv,
++        ast.Mod,
++        ast.Pow,
++        ast.LShift,
++        ast.RShift,
++        ast.BitOr,
++        ast.BitXor,
++        ast.BitAnd,
++        ast.MatMult,
++        ast.UAdd,
++        ast.USub,
++        ast.Not,
++        ast.Invert,
++        ast.Eq,
++        ast.NotEq,
++        ast.Lt,
++        ast.LtE,
++        ast.Gt,
++        ast.GtE,
++        ast.Is,
++        ast.IsNot,
++        ast.In,
++        ast.NotIn,
++        ast.And,
++        ast.Or,
++    }
++)
++
++_MAX_SOURCE_CHARS = 50_000
++_MAX_AST_NODES = 100_000
++
++
++def _is_allowed_identifier(name: str) -> bool:
++    # "_" is the conventional throw-away name; names starting with "__" are
++    # interpreter internals (``__builtins__``, ``__import__``, ...) and are
++    # never valid in macro code.
++    return not name.startswith("__")
+ 
+ 
+-def _capture_last_expression(source: str) -> str:
+-    tree = ast.parse(source, mode="exec")
+-    if not tree.body:
+-        return source
+-    last = tree.body[-1]
+-    if isinstance(last, ast.Expr):
++def _validate_tree(tree: ast.Module) -> None:
++    """Reject every construct macros are not supposed to use."""
++    nodes = list(ast.walk(tree))
++    if len(nodes) > _MAX_AST_NODES:
++        raise MacroValidationError("macro source is too complex to be executed")
++    for node in nodes:
++        node_type = type(node)
++        if node_type not in _ALLOWED_NODES:
++            raise MacroValidationError("%s is not allowed in macros" % node_type.__name__)
++        if node_type is ast.Attribute:
++            if not isinstance(node.ctx, ast.Load):
++                raise MacroValidationError(
++                    "assigning to or deleting attributes is not allowed in macros"
++                )
++            try:
++                _check_attribute_name(node.attr)
++            except AttributeError as exc:
++                raise MacroValidationError(str(exc)) from exc
++        elif node_type is ast.Name:
++            if not _is_allowed_identifier(node.id):
++                raise MacroValidationError('"%s" is not a valid name in macros' % node.id)
++        elif node_type is ast.FunctionDef:
++            if not _is_allowed_identifier(node.name):
++                raise MacroValidationError('"%s" is not a valid function name in macros' % node.name)
++        elif node_type is ast.arg:
++            if not _is_allowed_identifier(node.arg):
++                raise MacroValidationError('"%s" is not a valid parameter name in macros' % node.arg)
++        elif node_type is ast.ExceptHandler:
++            if node.name is not None and not _is_allowed_identifier(node.name):
++                raise MacroValidationError('"%s" is not a valid name in macros' % node.name)
++
++
++class _SandboxTransformer(ast.NodeTransformer):
++    """Rewrite every ``obj.attr`` lookup into a call to the guarded helper.
++
++    Attribute access compiled to plain ``LOAD_ATTR`` bytecode would bypass
++    `guarded_getattr`, so the validated tree is rewritten before compilation.
++    """
++
++    def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
++        self.generic_visit(node)
++        return ast.Call(
++            func=ast.Name(id=_ATTRIBUTE_HOOK, ctx=ast.Load()),
++            args=[node.value, ast.Constant(value=node.attr)],
++            keywords=[],
++        )
++
++
++def _capture_last_expression(tree: ast.Module) -> ast.Module:
++    """Store the value of the final expression statement in ``result``."""
++    if tree.body and isinstance(tree.body[-1], ast.Expr):
+         tree.body[-1] = ast.Assign(
+-            targets=[ast.Name(id="result", ctx=ast.Store())], value=last.value
++            targets=[ast.Name(id="result", ctx=ast.Store())], value=tree.body[-1].value
+         )
+-        ast.fix_missing_locations(tree)
+-        return ast.unparse(tree)
+-    return source
++    return tree
+ 
+ 
+ def run_macro(source: str, context: MacroContext) -> str:
+-    sandbox_globals: dict = {"__builtins__": safe_builtins, "context": context}
+-    sandbox_globals.update(exposed_modules)
+-    sandbox_globals["title"] = context.title
+-    sandbox_globals["author"] = context.author
++    if not isinstance(source, str) or len(source) > _MAX_SOURCE_CHARS:
++        raise RuntimeError("macro source is too long to be executed")
++
++    sandbox_globals: dict = {
++        "__builtins__": {**safe_builtins, _ATTRIBUTE_HOOK: _sandbox_attribute},
++        "context": context,
++        "title": context.title,
++        "author": context.author,
++        "math": math,
++        "string": _safe_string_module(),
++    }
+     try:
+-        code = compile(_capture_last_expression(source), "<macro>", "exec")
++        tree = ast.parse(source, mode="exec")
++        _validate_tree(tree)
++        _capture_last_expression(tree)
++        tree = _SandboxTransformer().visit(tree)
++        ast.fix_missing_locations(tree)
++        code = compile(tree, "<macro>", "exec")
+         exec(code, sandbox_globals)
+     except Exception as exc:  # noqa: BLE001
+         raise RuntimeError(str(exc)) from exc
+     result = sandbox_globals.get("result", "")
+-    return str(result)
+\ No newline at end of file
++    return str(result)
+diff --git a/tests/api/macros/test_macros.py b/tests/api/macros/test_macros.py
+index 7386683..b1cecf0 100644
+--- a/tests/api/macros/test_macros.py
++++ b/tests/api/macros/test_macros.py
+@@ -1,3 +1,4 @@
++import pytest
+ from fastapi.testclient import TestClient
+ from starlette import status
+ 
+@@ -91,4 +92,57 @@ def test_guarded_getattr_returns_public_attribute() -> None:
+ 
+ def test_guarded_getattr_returns_default_on_missing() -> None:
+     assert guarded_getattr(object(), "missing_name", "fallback") == "fallback"
+-    assert guarded_getattr(object(), "missing_name") is None
+\ No newline at end of file
++    assert guarded_getattr(object(), "missing_name") is None
++
++
++def test_guarded_getattr_blocks_object_internals() -> None:
++    with pytest.raises(AttributeError):
++        guarded_getattr(object(), "__class__")
++
++
++def test_guarded_getattr_blocks_string_format() -> None:
++    with pytest.raises(NotImplementedError):
++        guarded_getattr("{}", "format")
++
++
++def test_run_macro_supports_fstrings_and_modules() -> None:
++    context = MacroContext(title="T", author="A")
++    assert run_macro("f'{title} by {author}'", context) == "T by A"
++    assert run_macro("string.digits[:3]", context) == "012"
++    assert run_macro("str(math.sqrt(16))", context) == "4.0"
++
++
++def test_run_macro_blocks_dunder_attribute_walk() -> None:
++    context = MacroContext(title="T", author="A")
++    with pytest.raises(RuntimeError):
++        run_macro("context.title.__class__", context)
++
++
++def test_run_macro_blocks_subclass_enumeration() -> None:
++    context = MacroContext(title="T", author="A")
++    with pytest.raises(RuntimeError):
++        run_macro("().__class__.__bases__[0].__subclasses__()", context)
++
++
++def test_run_macro_blocks_string_format_walk() -> None:
++    context = MacroContext(title="T", author="A")
++    with pytest.raises(RuntimeError):
++        run_macro("'{0.__class__}'.format(title)", context)
++
++
++def test_run_macro_blocks_imports() -> None:
++    context = MacroContext(title="T", author="A")
++    with pytest.raises(RuntimeError):
++        run_macro("import os", context)
++
++
++def test_run_macro_blocks_string_formatter() -> None:
++    context = MacroContext(title="T", author="A")
++    with pytest.raises(RuntimeError):
++        run_macro("string.Formatter().format('{0.__class__}', title)", context)
++
++
++def test_run_macro_blocks_frame_access() -> None:
++    context = MacroContext(title="T", author="A")
++    with pytest.raises(RuntimeError):
++        run_macro("g = (x for x in range(3)); g.gi_frame", context)
+\ No newline at end of file

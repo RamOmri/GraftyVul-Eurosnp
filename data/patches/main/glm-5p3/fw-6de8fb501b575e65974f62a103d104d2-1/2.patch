@@ -1,0 +1,222 @@
+diff --git a/lib/utils/xpath_evaluator.rb b/lib/utils/xpath_evaluator.rb
+index ff072a8..0729865 100644
+--- a/lib/utils/xpath_evaluator.rb
++++ b/lib/utils/xpath_evaluator.rb
+@@ -6,17 +6,35 @@ module Utils
+ 
+     Result = Struct.new(:value, :type)
+ 
++    # Parse options that make libxml2 resolve XML external entities: loading
++    # external DTD subsets (DTDLOAD), substituting entity references (NOENT),
++    # defaulting or validating against a DTD (DTDATTR, DTDVALID) and XInclude
++    # substitution (XINCLUDE) all cause external resources to be fetched.
++    # Payloads are supplied by untrusted callers, so these options must never
++    # be enabled: an entity declared with a SYSTEM identifier such as
++    # <!ENTITY xxe SYSTEM "file:///etc/passwd"> would otherwise be resolved
++    # and its contents disclosed with the query result (CWE-611).
++    ENTITY_RESOLVING_PARSE_OPTIONS = [
++      Nokogiri::XML::ParseOptions::NOENT,
++      Nokogiri::XML::ParseOptions::DTDLOAD,
++      Nokogiri::XML::ParseOptions::DTDATTR,
++      Nokogiri::XML::ParseOptions::DTDVALID,
++      Nokogiri::XML::ParseOptions::XINCLUDE
++    ].reduce(:|).freeze
++
+     module_function
+ 
+     # Primary conversion: parse the payload strictly, without network access.
+     # Some integrations send slightly malformed XML, so fall back to a more
+-    # lenient parse when the strict one cannot handle the document.
++    # lenient parse when the strict one cannot handle the document.  Neither
++    # parse resolves external entities, so entity references in untrusted
++    # payloads are never expanded.
+     def to_document(payload)
+       payload = payload.read if payload.respond_to?(:read) && !payload.is_a?(String)
+       text = payload.to_s
+ 
+       doc = begin
+-        Nokogiri::XML(text) { |config| config.strict.nonet }
++        Nokogiri::XML(text) { |config| strict_parse_options(config) }
+       rescue StandardError
+         nil
+       end
+@@ -24,7 +42,7 @@ module Utils
+       if doc.nil? || doc.root.nil?
+         if text.present?
+           begin
+-            doc = Nokogiri::XML(text) { |config| config.dtdload.noent }
++            doc = Nokogiri::XML(text) { |config| lenient_parse_options(config) }
+           rescue StandardError
+             doc = nil
+           end
+@@ -73,5 +91,25 @@ module Utils
+ 
+       Result.new(value, result_type)
+     end
++
++    # Strict parse options: surface errors instead of recovering from them,
++    # with no network access and no external entity resolution.
++    def strict_parse_options(config)
++      config.strict.nonet
++      without_external_entities(config)
++    end
++
++    # Lenient parse options for slightly malformed documents: recover from
++    # errors instead of failing, still with no network access and no external
++    # entity resolution.
++    def lenient_parse_options(config)
++      config.recover.nonet
++      without_external_entities(config)
++    end
++
++    def without_external_entities(config)
++      config.options &= ~ENTITY_RESOLVING_PARSE_OPTIONS
++      config
++    end
+   end
+-end
+\ No newline at end of file
++end
+diff --git a/spec/lib/utils/xpath_evaluator_spec.rb b/spec/lib/utils/xpath_evaluator_spec.rb
+index 9cf0a9c..bfad596 100644
+--- a/spec/lib/utils/xpath_evaluator_spec.rb
++++ b/spec/lib/utils/xpath_evaluator_spec.rb
+@@ -1,4 +1,5 @@
+ require 'rails_helper'
++require 'tempfile'
+ 
+ RSpec.describe Utils::XPathEvaluator do
+   let(:payload) { "<foo><bar xyz='cheese'><value>42</value></bar></foo>" }
+@@ -16,6 +17,61 @@ RSpec.describe Utils::XPathEvaluator do
+         Utils::XPathEvaluator.to_document('this is not xml <')
+       }.to raise_error(Utils::XPathEvaluator::ConversionError)
+     end
++
++    it 'recovers from slightly malformed XML' do
++      document = Utils::XPathEvaluator.to_document("<foo><bar xyz='cheese'>42</bar>")
++
++      expect(document).to be_a(Nokogiri::XML::Document)
++      expect(document.root.name).to eq('foo')
++      expect(document.xpath('/foo/bar/@xyz').to_s).to eq('cheese')
++    end
++
++    describe 'external entities' do
++      let(:secret_content) { 'TOP-SECRET-XXE-CONTENT' }
++
++      def secret_file
++        file = Tempfile.new('xpath-evaluator-xxe')
++        file.write(secret_content)
++        file.flush
++        file
++      end
++
++      def xxe_payload(path, malformed: false)
++        closing_tag = malformed ? '' : '</foo>'
++        <<~XML
++          <?xml version="1.0" encoding="UTF-8"?>
++          <!DOCTYPE foo [
++            <!ENTITY xxe SYSTEM "file://#{path}">
++          ]>
++          <foo>&xxe;<bar xyz='cheese'>42</bar>#{closing_tag}
++        XML
++      end
++
++      it 'does not resolve entities declared with a SYSTEM identifier' do
++        secret = secret_file
++
++        begin
++          document = Utils::XPathEvaluator.to_document(xxe_payload(secret.path))
++
++          expect(document.to_s).not_to include(secret_content)
++        ensure
++          secret.close!
++        end
++      end
++
++      it 'does not resolve entities declared with a SYSTEM identifier when falling back to the lenient parse' do
++        secret = secret_file
++
++        begin
++          document = Utils::XPathEvaluator.to_document(xxe_payload(secret.path, malformed: true))
++
++          expect(document.root.name).to eq('foo')
++          expect(document.to_s).not_to include(secret_content)
++        ensure
++          secret.close!
++        end
++      end
++    end
+   end
+ 
+   describe '.evaluate' do
+@@ -49,5 +105,28 @@ RSpec.describe Utils::XPathEvaluator do
+       expect(result.value).to be_a(Array)
+       expect(result.value).not_to be_empty
+     end
++
++    it 'does not disclose the contents of external entities' do
++      secret = Tempfile.new('xpath-evaluator-xxe')
++      secret.write('TOP-SECRET-XXE-CONTENT')
++      secret.flush
++
++      begin
++        payload = <<~XML
++          <?xml version="1.0" encoding="UTF-8"?>
++          <!DOCTYPE foo [
++            <!ENTITY xxe SYSTEM "file://#{secret.path}">
++          ]>
++          <foo>&xxe;<bar xyz='cheese'>42</bar>
++        XML
++
++        result = Utils::XPathEvaluator.evaluate(payload: payload, expression: '/foo', result_type: 'nodeset')
++
++        expect(result.value).to be_a(Array)
++        expect(result.value.join).not_to include('TOP-SECRET-XXE-CONTENT')
++      ensure
++        secret.close!
++      end
++    end
+   end
+-end
+\ No newline at end of file
++end
+diff --git a/spec/requests/xml_queries_spec.rb b/spec/requests/xml_queries_spec.rb
+index d0fdddf..c143c67 100644
+--- a/spec/requests/xml_queries_spec.rb
++++ b/spec/requests/xml_queries_spec.rb
+@@ -1,4 +1,5 @@
+ require 'rails_helper'
++require 'tempfile'
+ 
+ RSpec.describe 'XmlQueries API', type: :request do
+   let(:payload) { "<foo><bar xyz='cheese'/><bar>42</bar></foo>" }
+@@ -51,6 +52,29 @@ RSpec.describe 'XmlQueries API', type: :request do
+       expect(log_record.result_excerpt).to include('cheese')
+     end
+ 
++    it 'does not resolve external entities in the payload' do
++      secret = Tempfile.new('xml-queries-xxe')
++      secret.write('TOP-SECRET-XXE-CONTENT')
++      secret.flush
++
++      begin
++        xxe_payload = <<~XML
++          <?xml version="1.0" encoding="UTF-8"?>
++          <!DOCTYPE foo [
++            <!ENTITY xxe SYSTEM "file://#{secret.path}">
++          ]>
++          <foo>&xxe;<bar xyz='cheese'>42</bar>
++        XML
++
++        post '/xml_queries', params: { payload: xxe_payload, expression: '/foo', result_type: 'nodeset' }
++
++        expect(response).to have_http_status(:ok)
++        expect(response.parsed_body['result'].to_s).not_to include('TOP-SECRET-XXE-CONTENT')
++      ensure
++        secret.close!
++      end
++    end
++
+     it 'responds 422 when the payload is not a valid XML document' do
+       post '/xml_queries', params: { payload: 'this is not xml <', expression: '/foo' }
+ 

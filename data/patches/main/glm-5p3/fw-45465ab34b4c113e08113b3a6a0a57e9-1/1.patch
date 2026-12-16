@@ -1,0 +1,217 @@
+diff --git a/src/infrastructure/rest/controllers/rule/Rule.go b/src/infrastructure/rest/controllers/rule/Rule.go
+index b4acd41..4e901a3 100644
+--- a/src/infrastructure/rest/controllers/rule/Rule.go
++++ b/src/infrastructure/rest/controllers/rule/Rule.go
+@@ -19,14 +19,15 @@ func (c *RuleController) EvalRule(ctx *gin.Context) {
+ 		return
+ 	}
+ 
+-	declared := make(map[string]bool, len(request.Data)+4)
++	// Only the submitted data keys and the sandbox builtins are declared:
++	// host scope entries and the scope object itself stay unreferenced.
++	declared := make(map[string]bool, len(request.Data)+3)
+ 	for k := range request.Data {
+ 		declared[k] = true
+ 	}
+ 	declared["len"] = true
+ 	declared["lower"] = true
+ 	declared["upper"] = true
+-	declared["env"] = true
+ 
+ 	expr, errs := sandbox.Compile(request.Source, declared)
+ 	if len(errs) > 0 {
+@@ -34,8 +35,9 @@ func (c *RuleController) EvalRule(ctx *gin.Context) {
+ 		return
+ 	}
+ 
++	// The evaluation scope contains submitted data plus sandbox builtins
++	// only; it must never expose the scope chain or host helpers.
+ 	scope := sandbox.NewUserScope(request.Data)
+-	scope.Fields["env"] = scope
+ 
+ 	result, err := sandbox.Eval(expr, scope)
+ 	if err != nil {
+diff --git a/src/infrastructure/rest/controllers/rule/Rule_test.go b/src/infrastructure/rest/controllers/rule/Rule_test.go
+index aea517a..f4e43c9 100644
+--- a/src/infrastructure/rest/controllers/rule/Rule_test.go
++++ b/src/infrastructure/rest/controllers/rule/Rule_test.go
+@@ -105,3 +105,29 @@ func TestEvalRuleRequestShape(t *testing.T) {
+ 	resp := EvalRuleResponse{Result: true}
+ 	assert.Nil(t, resp.Errors)
+ }
++
++func TestEvalRuleRejectsScopeEscape(t *testing.T) {
++	// "env" is no longer a declared identifier and readFile is a reserved
++	// name: rules cannot reach the scope chain or the host helpers it used
++	// to expose.
++	w, resp := performEval(t, map[string]any{
++		"source": `env.Parent.readFile("/etc/passwd")`,
++		"data":   map[string]any{"name": "Aspirin"},
++	})
++	assert.Equal(t, http.StatusBadRequest, w.Code)
++	errsRaw, ok := resp["errors"].([]any)
++	require.True(t, ok, "expected errors to be a list")
++	assert.NotEmpty(t, errsRaw)
++	assert.NotContains(t, resp, "result")
++}
++
++func TestEvalRuleRejectsHostFileRead(t *testing.T) {
++	// Even when "readFile" is smuggled in as a data key it only binds the
++	// submitted JSON value; the host file reading helper is gone.
++	w, resp := performEval(t, map[string]any{
++		"source": `readFile("/etc/passwd")`,
++		"data":   map[string]any{"readFile": "not a function"},
++	})
++	assert.Equal(t, http.StatusBadRequest, w.Code)
++	assert.NotContains(t, resp, "result")
++}
+diff --git a/src/infrastructure/sandbox/eval.go b/src/infrastructure/sandbox/eval.go
+index 8642985..207cfbf 100644
+--- a/src/infrastructure/sandbox/eval.go
++++ b/src/infrastructure/sandbox/eval.go
+@@ -4,16 +4,11 @@ import (
+ 	"fmt"
+ 	"go/ast"
+ 	"go/token"
+-	"os"
+ 	"reflect"
+ 	"strconv"
+ 	"strings"
+ )
+ 
+-func readFileAll(path string) ([]byte, error) {
+-	return os.ReadFile(path)
+-}
+-
+ // Value is a lexical scope for rule evaluation. Fields are the names bound
+ // in this scope; Parent is the enclosing scope reached by lookups that miss.
+ type Value struct {
+@@ -30,20 +25,15 @@ func (v *Value) lookup(name string) (any, bool) {
+ 	return nil, false
+ }
+ 
+-// NewRootScope builds the host-level scope. Helpers registered here are
+-// maintenance hooks intended for the service's own bootstrap code.
++// NewRootScope builds the host-level scope. Entries registered here are
++// maintenance values for the service's own bootstrap code. They must never
++// expose host capabilities such as filesystem, network or process access:
++// user scopes chain up to this scope, and every user scope entry is
++// reachable from rule programs submitted to the eval endpoint.
+ func NewRootScope() *Value {
+-	readFile := func(path string) (string, error) {
+-		b, err := readFileAll(path)
+-		if err != nil {
+-			return "", err
+-		}
+-		return string(b), nil
+-	}
+ 	return &Value{
+ 		Fields: map[string]any{
+-			"version":  "1.0.0",
+-			"readFile": readFile,
++			"version": "1.0.0",
+ 		},
+ 		Parent: nil,
+ 	}
+@@ -417,9 +407,14 @@ func indexVal(x, i any) (any, error) {
+ func selectField(x any, name string) (any, error) {
+ 	switch v := x.(type) {
+ 	case *Value:
++		// Scope objects expose only the names bound in their Fields map.
++		// Their internal structure (the Fields map itself and the Parent
++		// chain towards the host scope) must never be reachable from a
++		// rule program.
+ 		if val, ok := v.Fields[name]; ok {
+ 			return val, nil
+ 		}
++		return nil, fmt.Errorf("unknown field %q", name)
+ 	case string:
+ 		switch name {
+ 		case "ToLower":
+diff --git a/src/infrastructure/sandbox/eval_test.go b/src/infrastructure/sandbox/eval_test.go
+index f5e00ef..ca963a1 100644
+--- a/src/infrastructure/sandbox/eval_test.go
++++ b/src/infrastructure/sandbox/eval_test.go
+@@ -100,3 +100,34 @@ func TestEvalUnknownIdentifier(t *testing.T) {
+ 	_, err := Eval(mustParse(t, "missing + 1"), scope)
+ 	assert.Error(t, err)
+ }
++
++func TestEvalHostHelpersUnreachable(t *testing.T) {
++	scope := NewUserScope(map[string]any{"name": "Aspirin"})
++
++	// The scope object is never bound into its own fields, so rule programs
++	// cannot walk the Parent chain towards the host scope.
++	_, bound := scope.Fields["env"]
++	assert.False(t, bound)
++
++	// Host maintenance helpers are not registered in any reachable scope.
++	_, err := Eval(mustParse(t, `readFile("/etc/passwd")`), scope)
++	assert.Error(t, err)
++}
++
++func TestEvalScopeInternalsNotSelectable(t *testing.T) {
++	// Even if a *Value ever ends up bound as data, its internal Fields map
++	// and Parent chain must not be reachable from a rule program.
++	scope := NewUserScope(map[string]any{"name": "Aspirin"})
++	wrapper := &Value{Fields: map[string]any{"env": scope}}
++
++	_, err := Eval(mustParse(t, "env.Parent"), wrapper)
++	assert.Error(t, err)
++
++	_, err = Eval(mustParse(t, "env.Fields"), wrapper)
++	assert.Error(t, err)
++
++	// Names bound in the scope's Fields map remain selectable.
++	result, err := Eval(mustParse(t, "env.name"), wrapper)
++	require.NoError(t, err)
++	assert.Equal(t, "Aspirin", result)
++}
+diff --git a/src/infrastructure/sandbox/policy.go b/src/infrastructure/sandbox/policy.go
+index 0ee03a7..d468b53 100644
+--- a/src/infrastructure/sandbox/policy.go
++++ b/src/infrastructure/sandbox/policy.go
+@@ -8,14 +8,17 @@ import (
+ )
+ 
+ // reservedNames are top-level identifiers that rule programs may never
+-// reference directly or through a selector expression.
++// reference directly or through a selector expression. readFile used to be
++// a host maintenance hook exposed through the root scope and must never
++// become reachable from a submitted rule again.
+ var reservedNames = map[string]bool{
+-	"os":      true,
+-	"exec":    true,
+-	"io":      true,
+-	"sql":     true,
+-	"unsafe":  true,
+-	"syscall": true,
++	"os":       true,
++	"exec":     true,
++	"io":       true,
++	"sql":      true,
++	"unsafe":   true,
++	"syscall":  true,
++	"readFile": true,
+ }
+ 
+ // builtinNames are identifiers always available inside a rule program.
+diff --git a/src/infrastructure/sandbox/policy_test.go b/src/infrastructure/sandbox/policy_test.go
+index ccd7f47..de0d7c1 100644
+--- a/src/infrastructure/sandbox/policy_test.go
++++ b/src/infrastructure/sandbox/policy_test.go
+@@ -35,6 +35,14 @@ func TestCompileSelectorReservedName(t *testing.T) {
+ 	assert.Contains(t, errs[0], "os")
+ }
+ 
++func TestCompileSelectorReservedHostHelper(t *testing.T) {
++	// readFile is the host maintenance hook that used to be reachable
++	// through the scope chain; it must never come back.
++	_, errs := Compile(`data.readFile("/etc/passwd")`, map[string]bool{"data": true})
++	assert.NotEmpty(t, errs)
++	assert.Contains(t, errs[0], "readFile")
++}
++
+ func TestCompileSelectorUnderscore(t *testing.T) {
+ 	_, errs := Compile(`data._secret`, map[string]bool{"data": true})
+ 	assert.NotEmpty(t, errs)

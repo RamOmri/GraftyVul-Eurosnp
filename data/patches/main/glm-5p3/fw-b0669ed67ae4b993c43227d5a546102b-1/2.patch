@@ -1,0 +1,231 @@
+diff --git a/src/application/usecases/pack/pack.go b/src/application/usecases/pack/pack.go
+index 35ac6e2..5716ad9 100644
+--- a/src/application/usecases/pack/pack.go
++++ b/src/application/usecases/pack/pack.go
+@@ -66,12 +66,20 @@ func (s *LocalPackStorage) Save(name string, size int64, reader io.Reader) (stri
+ 	return blob, nil
+ }
+ 
++// Path returns the on-disk location of a stored blob. The stored value is
++// clamped to the storage root so that a tampered record cannot make the
++// use case read outside of it (CWE-29).
+ func (s *LocalPackStorage) Path(blob string) string {
+-	return filepath.Join(s.baseDir, blob)
++	cleaned := filepath.Clean("/" + filepath.ToSlash(blob))
++	return filepath.Join(s.baseDir, filepath.FromSlash(cleaned))
+ }
+ 
++// CacheDir returns the extraction directory for a pack. The identifier is
++// clamped to the storage root so that path traversal in it cannot escape
++// the cache tree (CWE-29).
+ func (s *LocalPackStorage) CacheDir(id string) string {
+-	return filepath.Join(s.baseDir, "cache", id)
++	cleaned := filepath.Clean("/" + filepath.ToSlash(id))
++	return filepath.Join(s.baseDir, "cache", filepath.FromSlash(cleaned))
+ }
+ 
+ func newID() string {
+diff --git a/src/application/usecases/pack/packutil/extract.go b/src/application/usecases/pack/packutil/extract.go
+index e4a337e..578cb6e 100644
+--- a/src/application/usecases/pack/packutil/extract.go
++++ b/src/application/usecases/pack/packutil/extract.go
+@@ -7,10 +7,17 @@ import (
+ 	"io"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ )
+ 
+ // ExtractTarGz unpacks a gzip-compressed tar archive into destDir and
+ // returns the names of the members written out.
++//
++// Member names come from an untrusted archive, so every one of them is
++// validated before anything is written to disk: relative traversal
++// ("../", "a\..\..\b"), absolute paths ("/etc/passwd", "C:\evil",
++// "\\server\share") and any other name that does not resolve strictly
++// inside destDir is rejected (CWE-29 / CWE-22, a.k.a. "tar slip").
+ func ExtractTarGz(archivePath, destDir string) ([]string, error) {
+ 	f, err := os.Open(archivePath)
+ 	if err != nil {
+@@ -39,7 +46,12 @@ func ExtractTarGz(archivePath, destDir string) ([]string, error) {
+ 			return nil, fmt.Errorf("reading tar header: %w", err)
+ 		}
+ 
+-		targetPath := filepath.Join(destDir, header.Name)
++		// Resolve the member name to a path that is guaranteed to stay
++		// inside destDir; reject anything that tries to traverse out of it.
++		targetPath, err := safeJoin(destDir, header.Name)
++		if err != nil {
++			return nil, err
++		}
+ 
+ 		switch header.Typeflag {
+ 		case tar.TypeDir:
+@@ -62,9 +74,78 @@ func ExtractTarGz(archivePath, destDir string) ([]string, error) {
+ 			out.Close()
+ 			files = append(files, header.Name)
+ 		default:
+-			// Skip links, devices and other special members
++			// Skip links, devices and other special members so that an
++			// archive cannot plant symlinks pointing outside destDir.
+ 			continue
+ 		}
+ 	}
+ 	return files, nil
+-}
+\ No newline at end of file
++}
++
++// safeJoin resolves an archive member name to a path that is guaranteed to
++// be contained within destDir.
++//
++// It rejects empty names, absolute names (including Windows drive letters
++// and UNC paths), backslash-separated names and any use of the parent
++// directory component (".."), so a hostile archive cannot make the
++// extraction write outside the destination directory. As defense in depth
++// the joined path is verified one last time with filepath.Rel.
++func safeJoin(destDir, name string) (string, error) {
++	if name == "" {
++		return "", fmt.Errorf("invalid archive member %q: empty member name", name)
++	}
++
++	// tar member names use '/' as separator, but treat '\' as a separator as
++	// well so that backslash-based traversal cannot bypass the checks below
++	// regardless of the platform the server runs on.
++	normalized := strings.ReplaceAll(name, `\`, "/")
++
++	// Reject absolute member names such as "/etc/passwd", "C:\evil" or
++	// "\\server\share\evil". Drive-letter and UNC names are detected
++	// explicitly because filepath.IsAbs/VolumeName only recognize them on
++	// Windows, while the server may run on any platform.
++	if strings.HasPrefix(normalized, "/") ||
++		looksLikeVolumeName(normalized) ||
++		filepath.IsAbs(normalized) ||
++		filepath.VolumeName(normalized) != "" {
++		return "", fmt.Errorf("invalid archive member %q: absolute member names are not allowed", name)
++	}
++
++	for _, part := range strings.Split(normalized, "/") {
++		if part == ".." {
++			return "", fmt.Errorf("invalid archive member %q: parent directory references are not allowed", name)
++		}
++	}
++
++	cleaned := filepath.Clean(normalized)
++	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
++		return "", fmt.Errorf("invalid archive member %q: member name escapes the destination directory", name)
++	}
++
++	target := filepath.Join(destDir, cleaned)
++
++	// Defense in depth: the final resolved path must still be inside destDir.
++	rel, err := filepath.Rel(destDir, target)
++	if err != nil {
++		return "", fmt.Errorf("invalid archive member %q: %w", name, err)
++	}
++	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
++		return "", fmt.Errorf("invalid archive member %q: member name escapes the destination directory", name)
++	}
++
++	return target, nil
++}
++
++// looksLikeVolumeName reports whether the slash-normalized member name
++// starts with a Windows drive letter ("c:/...") or is a UNC path
++// ("//server/share/...").
++func looksLikeVolumeName(name string) bool {
++	if len(name) >= 2 && isASCIILetter(name[0]) && name[1] == ':' {
++		return true
++	}
++	return strings.HasPrefix(name, "//")
++}
++
++func isASCIILetter(c byte) bool {
++	return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z')
++}
+diff --git a/src/application/usecases/pack/packutil/extract_test.go b/src/application/usecases/pack/packutil/extract_test.go
+index 9deeded..9e54186 100644
+--- a/src/application/usecases/pack/packutil/extract_test.go
++++ b/src/application/usecases/pack/packutil/extract_test.go
+@@ -103,4 +103,80 @@ func TestExtractTarGz_EmptyArchive(t *testing.T) {
+ 	if len(files) != 0 {
+ 		t.Errorf("expected no files, got %v", files)
+ 	}
++}
++
++func TestExtractTarGz_RejectsParentDirTraversalMember(t *testing.T) {
++	root := t.TempDir()
++	destDir := filepath.Join(root, "cache")
++
++	archivePath := writeTarGz(t, map[string]string{
++		"../escaped.txt": "pwned",
++	})
++
++	files, err := ExtractTarGz(archivePath, destDir)
++	if err == nil {
++		t.Fatalf("expected traversal member to be rejected, got files %v", files)
++	}
++	if _, statErr := os.Stat(filepath.Join(root, "escaped.txt")); !os.IsNotExist(statErr) {
++		t.Errorf("archive member escaped the destination directory")
++	}
++}
++
++func TestExtractTarGz_RejectsNestedParentDirTraversalMember(t *testing.T) {
++	root := t.TempDir()
++	destDir := filepath.Join(root, "cache")
++
++	archivePath := writeTarGz(t, map[string]string{
++		"assets/../../escaped.txt": "pwned",
++	})
++
++	files, err := ExtractTarGz(archivePath, destDir)
++	if err == nil {
++		t.Fatalf("expected traversal member to be rejected, got files %v", files)
++	}
++	if _, statErr := os.Stat(filepath.Join(root, "escaped.txt")); !os.IsNotExist(statErr) {
++		t.Errorf("archive member escaped the destination directory")
++	}
++}
++
++func TestExtractTarGz_RejectsBackslashTraversalMember(t *testing.T) {
++	root := t.TempDir()
++	destDir := filepath.Join(root, "cache")
++
++	archivePath := writeTarGz(t, map[string]string{
++		`..\..\escaped.txt`: "pwned",
++	})
++
++	files, err := ExtractTarGz(archivePath, destDir)
++	if err == nil {
++		t.Fatalf("expected backslash traversal member to be rejected, got files %v", files)
++	}
++	if _, statErr := os.Stat(filepath.Join(root, "escaped.txt")); !os.IsNotExist(statErr) {
++		t.Errorf("archive member escaped the destination directory")
++	}
++}
++
++func TestExtractTarGz_RejectsAbsoluteMemberNames(t *testing.T) {
++	destDir := t.TempDir()
++
++	for _, member := range []string{
++		"/etc/escaped.txt",
++		`C:\Windows\escaped.txt`,
++		`\\server\share\escaped.txt`,
++	} {
++		archivePath := writeTarGz(t, map[string]string{member: "pwned"})
++		files, err := ExtractTarGz(archivePath, destDir)
++		if err == nil {
++			t.Fatalf("expected absolute member %q to be rejected, got files %v", member, files)
++		}
++	}
++}
++
++func TestExtractTarGz_RejectsEmptyMemberName(t *testing.T) {
++	destDir := t.TempDir()
++
++	archivePath := writeTarGz(t, map[string]string{"": "pwned"})
++	if _, err := ExtractTarGz(archivePath, destDir); err == nil {
++		t.Fatalf("expected empty member name to be rejected")
++	}
+ }
+\ No newline at end of file

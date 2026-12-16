@@ -1,0 +1,223 @@
+diff --git a/CHANGES.md b/CHANGES.md
+index 43448ce..1212224 100644
+--- a/CHANGES.md
++++ b/CHANGES.md
+@@ -3,6 +3,7 @@
+ | DateOfChange   | Changes                                                                                                      |
+ |----------------|--------------------------------------------------------------------------------------------------------------|
+ | Oct 26, 2026   | Require the eMudhra CA distrust update in Docker images and prefer the OS CA store for gRPC connections. |
++| Oct 26, 2026   | Run the diagnostics ping command without an intervening shell and accept only `localhost`, IP literals and syntactically valid DNS names as the `host` parameter, preventing OS command injection in the unauthenticated diagnostics endpoint. |
+ | Oct 26, 2026   | Use Active Record validation for service-name sort directions. [#3759](https://github.com/huginn/huginn/pull/3759) |
+ | Oct 26, 2026   | Add responsive scenario and service filters to the Agents page, including agents without a scenario. [#3776](https://github.com/huginn/huginn/pull/3776) |
+ | Oct 26, 2026   | Pass through events when DeDuplicationAgent's configured property renders to an empty string, without remembering them as duplicates. [#3793](https://github.com/huginn/huginn/pull/3793) |
+diff --git a/app/controllers/diagnostics_controller.rb b/app/controllers/diagnostics_controller.rb
+index d9ba863..1e30316 100644
+--- a/app/controllers/diagnostics_controller.rb
++++ b/app/controllers/diagnostics_controller.rb
+@@ -1,8 +1,16 @@
++require 'resolv'
++
+ class DiagnosticsController < ApplicationController
+   skip_before_action :authenticate_user!
+ 
+   before_action :normalize_ping_params, only: [:ping, :ping_text]
+ 
++  # An RFC 1123 DNS name: one or more labels of letters, digits and hyphens,
++  # where each label begins and ends with an alphanumeric character and is at
++  # most 63 characters long.  The pattern is fully anchored, so nothing but
++  # such a name can ever match it.
++  HOSTNAME_PATTERN = /\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\z/i
++
+   def ping
+     result = ping_result
+     return if result.nil?
+@@ -34,15 +42,20 @@ class DiagnosticsController < ApplicationController
+     render json: { error: 'invalid host' }, status: :unprocessable_entity unless valid_host?(@host)
+   end
+ 
++  # The value is handed to an external command, so only accept values that
++  # are unambiguously a host: "localhost", an IP literal, or a plain DNS
++  # name.  Anything else -- in particular anything containing shell
++  # metacharacters, whitespace or leading dashes -- is rejected outright
++  # instead of being sanitized.
+   def valid_host?(host)
+     return false if host.length > 255
+     return false if host.strip.empty?
+ 
+-    # Must look like an IP address, a resolvable name, or a URI host.
+     return true if host == 'localhost'
+-    return true if URI::DEFAULT_PARSER.regexp[:HOSTNAME] === host
++    return true if Resolv::IPv4::Regex === host
++    return true if Resolv::IPv6::Regex === host
+ 
+-    host !~ /\s/
++    HOSTNAME_PATTERN === host
+   end
+ 
+   def run_ping
+diff --git a/lib/utils/command_runner.rb b/lib/utils/command_runner.rb
+index 958c2f2..6c7e897 100644
+--- a/lib/utils/command_runner.rb
++++ b/lib/utils/command_runner.rb
+@@ -1,16 +1,18 @@
+-require 'shellwords'
+ require 'open3'
+ require 'timeout'
+ 
+ module Utils
+   # Small helper for running an external command and collecting its output.
++  #
++  # The command is always executed directly, without an intervening shell:
++  # the executable name and its arguments are handed to the operating system
++  # as an explicit argv array.  Argument values can therefore never be
++  # re-interpreted as shell syntax (OS command injection, CWE-78).
+   class CommandRunner
+     class CommandError < StandardError; end
+ 
+     Result = Struct.new(:stdout, :stderr, :exit_status, :timed_out, keyword_init: true)
+ 
+-    TRIGGER_CHARS = /[\s*?]/
+-
+     def initialize(executable, args: [], timeout: nil, working_dir: nil)
+       raise CommandError, 'an executable name is required' if executable.nil? || executable.to_s.empty?
+       raise CommandError, 'executable must be a String' unless executable.is_a?(String)
+@@ -27,16 +29,13 @@ module Utils
+     end
+ 
+     def run
+-      command_string = [@executable, *@args].map { |token| quote_token(token) }.join(' ')
+-
+       stdout = +''
+       stderr = +''
+       timed_out = false
+       status = nil
+-      started_at = Time.now
+ 
+       begin
+-        popen(command_string) do |out_thread, err_thread, wait_thr|
++        popen(command_argv) do |out_thread, err_thread, wait_thr|
+           Timeout.timeout(@timeout) { status = wait_thr.value }
+         rescue Timeout::Error
+           timed_out = true
+@@ -61,12 +60,22 @@ module Utils
+ 
+     private
+ 
+-    def popen(command_string)
++    # `[cmdname, argv0], arg1, ...` is the shell-less spawn form: the first
++    # element of the array names the program to run, the second becomes
++    # argv[0], and every further argument is passed verbatim as a single
++    # argv entry.  This form is used even when there are no arguments, so
++    # that neither the executable name nor any argument can ever be
++    # interpreted as a shell command line.
++    def command_argv
++      [[@executable, @executable], *@args]
++    end
++
++    def popen(argv)
+       stdin, out, err, wait_thr =
+         if @working_dir
+-          Open3.popen3(command_string, chdir: @working_dir)
++          Open3.popen3(*argv, chdir: @working_dir.to_s)
+         else
+-          Open3.popen3(command_string)
++          Open3.popen3(*argv)
+         end
+       stdin.close
+       out_thread = Thread.new { out.read }
+@@ -75,13 +84,5 @@ module Utils
+     ensure
+       [out, err].each { |io| io.close rescue nil }
+     end
+-
+-    def quote_token(token)
+-      needs_quoting?(token) ? Shellwords.escape(token) : token
+-    end
+-
+-    def needs_quoting?(token)
+-      token.match?(TRIGGER_CHARS)
+-    end
+   end
+-end
+\ No newline at end of file
++end
+diff --git a/spec/lib/utils/command_runner_spec.rb b/spec/lib/utils/command_runner_spec.rb
+index 0ce0016..ee2f070 100644
+--- a/spec/lib/utils/command_runner_spec.rb
++++ b/spec/lib/utils/command_runner_spec.rb
+@@ -18,6 +18,27 @@ describe Utils::CommandRunner do
+       expect(result.stdout).to eq("[#{arg}]")
+     end
+ 
++    it "passes arguments containing shell metacharacters as literal values" do
++      # None of these may be interpreted by a shell: each one has to arrive
++      # at the command as a single, unchanged argument, whatever it contains.
++      # Note that several of them contain no whitespace, "*" or "?".
++      [
++        '127.0.0.1;false',
++        '127.0.0.1&&false',
++        '127.0.0.1||false',
++        '127.0.0.1|false',
++        '127.0.0.1>/dev/null',
++        '$(id)',
++        '`id`',
++        '${IFS}',
++        'host;rm -rf /',
++      ].each do |arg|
++        result = described_class.new("printf", args: ["[%s]", arg]).run
++        expect(result.exit_status).to eq(0), "expected #{arg.inspect} to be passed literally, got #{result.stdout.inspect}"
++        expect(result.stdout).to eq("[#{arg}]")
++      end
++    end
++
+     it "reports a non-zero exit status" do
+       result = described_class.new("sh", args: ["-c", "exit 3"]).run
+       expect(result.exit_status).to eq(3)
+diff --git a/spec/requests/diagnostics_spec.rb b/spec/requests/diagnostics_spec.rb
+index 87a9800..135d534 100644
+--- a/spec/requests/diagnostics_spec.rb
++++ b/spec/requests/diagnostics_spec.rb
+@@ -38,6 +38,43 @@ describe "Diagnostics ping endpoint", type: :request do
+       get "/diagnostics/ping", params: { host: "not a host at all!" }
+       expect(response).to have_http_status(:unprocessable_entity)
+     end
++
++    it "rejects hosts containing shell metacharacters" do
++      [
++        "127.0.0.1;id",
++        "127.0.0.1&&id",
++        "127.0.0.1|id",
++        "127.0.0.1>id",
++        "127.0.0.1$(id)",
++        "127.0.0.1`id`",
++        "127.0.0.1;touch /tmp/huginn-diagnostics-pwned",
++        "-c",
++        "http://127.0.0.1/",
++      ].each do |bad_host|
++        get "/diagnostics/ping", params: { host: bad_host }
++        expect(response).to have_http_status(:unprocessable_entity),
++                          "expected #{bad_host.inspect} to be rejected, got #{response.body}"
++        expect(response.body).not_to include("huginn-diagnostics-pwned")
++      end
++    end
++
++    it "accepts a syntactically valid DNS name and reports the failed lookup" do
++      # The .invalid TLD is reserved by RFC 2606 and is guaranteed not to
++      # resolve, so no external host is ever contacted.
++      get "/diagnostics/ping", params: { host: "does-not-exist.invalid", timeout: "1" }
++      expect(response).to have_http_status(:success)
++      body = JSON.parse(response.body)
++      expect(body["host"]).to eq("does-not-exist.invalid")
++      expect(body["ok"]).to be(false)
++    end
++
++    it "accepts an IPv6 literal" do
++      get "/diagnostics/ping", params: { host: "::1", timeout: "1" }
++      expect(response).to have_http_status(:success)
++      body = JSON.parse(response.body)
++      expect(body["host"]).to eq("::1")
++      expect([true, false]).to include(body["ok"])
++    end
+   end
+ 
+   describe "GET /diagnostics/ping.txt" do

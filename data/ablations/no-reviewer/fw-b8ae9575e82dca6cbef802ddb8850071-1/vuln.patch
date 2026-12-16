@@ -1,0 +1,306 @@
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..af240d9 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, auth, comments, favorites, network, profiles, tags, user
+ 
+ router = APIRouter()
+ 
+@@ -35,3 +35,8 @@ router.include_router(
+     prefix="/user",
+     tags=["User and Authentication"],
+ )
++router.include_router(
++    network.router,
++    prefix="/network",
++    tags=["Network"],
++)
+diff --git a/app/api/routes/network.py b/app/api/routes/network.py
+new file mode 100644
+index 0000000..864ce91
+--- /dev/null
++++ b/app/api/routes/network.py
+@@ -0,0 +1,30 @@
++from fastapi import APIRouter, Request
++
++from app.core.config import settings
++from app.core.network import get_client_address, is_local_address
++
++router = APIRouter()
++
++AUTO_AUTHENTICATED_HEADER = "x-auto-authenticated"
++
++
++@router.get(
++    "/client-info",
++    operation_id="GetClientInfo",
++    summary="Get perceived client info",
++    description="Reports the address the current request is perceived to come from, "
++    "whether that address belongs to a trusted local network, and which internal "
++    "account local requests are auto-authenticated as.",
++)
++async def client_info(request: Request) -> dict:
++    client_ip = get_client_address(request)
++    auto_authenticated_as = request.headers.get(AUTO_AUTHENTICATED_HEADER)
++
++    if auto_authenticated_as is None and is_local_address(client_ip):
++        auto_authenticated_as = settings.LOCAL_AUTOLOGIN_USER
++
++    return {
++        "client_ip": client_ip,
++        "trusted_network": is_local_address(client_ip),
++        "auto_authenticated_as": auto_authenticated_as,
++    }
+\ No newline at end of file
+diff --git a/app/core/config.py b/app/core/config.py
+index d260d68..9f23ef1 100644
+--- a/app/core/config.py
++++ b/app/core/config.py
+@@ -14,6 +14,9 @@ class Settings(BaseSettings):
+     JWT_SECRET_KEY: str = secrets.token_urlsafe(32)
+     JWT_EXPIRE: int = 60 * 24 * 8
+ 
++    LOCAL_NETWORKS: list[str] = ["127.0.0.0/8", "::1/128"]
++    LOCAL_AUTOLOGIN_USER: str = "Nullified User"
++
+     DB_HOST: str = "localhost"
+     DB_PORT: int = 5433
+     DB_DATABASE: str = "main"
+diff --git a/app/core/middleware.py b/app/core/middleware.py
+new file mode 100644
+index 0000000..cd39c40
+--- /dev/null
++++ b/app/core/middleware.py
+@@ -0,0 +1,66 @@
++"""Middleware providing trusted-network auto-login support."""
++
++import logging
++
++from starlette.middleware.base import BaseHTTPMiddleware
++
++from app.core.config import settings
++from app.core.network import get_client_address, is_local_address
++from app.core.security import create_access_token
++from app.crud.crud_user import UsersRepository
++from app.db.session import SessionLocal
++from app.models.user import User
++
++logger = logging.getLogger(__name__)
++
++AUTO_AUTHENTICATED_HEADER = b"x-auto-authenticated"
++
++
++async def _load_internal_user() -> User | None:
++    """Load the designated internal account local clients are logged in as."""
++    db = SessionLocal()
++    try:
++        users = UsersRepository(db=db, dbro=db)
++        user = await users.get_by_name(name=settings.LOCAL_AUTOLOGIN_USER)
++
++        if user is None:
++            db_obj = User(
++                name=settings.LOCAL_AUTOLOGIN_USER,
++                email="internal@conduit.internal",
++                bio="Trusted-network auto-login account",
++            )
++            db.add(db_obj)
++            await db.commit()
++            await db.refresh(db_obj)
++            user = db_obj
++
++        return user
++    finally:
++        await db.close()
++
++
++class TrustedNetworkAutoLoginMiddleware(BaseHTTPMiddleware):
++    """Automatically logs clients coming from a trusted local network in.
++
++    Clients whose connection originates from one of the configured local
++    networks are transparently logged in as the designated internal account,
++    so local tooling does not need to keep credentials around.
++    """
++
++    async def dispatch(self, request, call_next):
++        if request.headers.get("authorization") is None:
++            client_ip = get_client_address(request)
++
++            if is_local_address(client_ip):
++                internal_user = await _load_internal_user()
++
++                if internal_user is not None:
++                    auto_token = create_access_token(internal_user.id)
++                    request.scope["headers"] = [
++                        *(request.scope.get("headers") or []),
++                        (b"authorization", f"Token {auto_token}".encode()),
++                        (AUTO_AUTHENTICATED_HEADER, internal_user.name.encode()),
++                    ]
++                    logger.info("Passive login for %s from %s", internal_user.name, client_ip)
++
++        return await call_next(request)
+\ No newline at end of file
+diff --git a/app/core/network.py b/app/core/network.py
+new file mode 100644
+index 0000000..fb60b71
+--- /dev/null
++++ b/app/core/network.py
+@@ -0,0 +1,45 @@
++"""Network helpers for determining the address a request originates from."""
++
++import ipaddress
++
++from fastapi import Request
++
++from app.core.config import settings
++
++
++def get_client_address(request: Request) -> str:
++    """Return the network address the client request originates from.
++
++    When the app runs behind a reverse proxy, the proxy forwards the real
++    client address in the ``X-Forwarded-For`` header, so it is honoured
++    first. Otherwise the socket-derived address of the connection is used.
++    """
++    forwarded_for = request.headers.get("X-Forwarded-For")
++
++    if forwarded_for is not None:
++        return forwarded_for.split(",")[0].strip()
++
++    if request.client is not None and request.client.host:
++        return request.client.host
++
++    return ""
++
++
++def is_local_address(address: str) -> bool:
++    """Return whether ``address`` falls inside one of the configured local networks."""
++    if not address:
++        return False
++
++    try:
++        ip = ipaddress.ip_address(address)
++    except ValueError:
++        return False
++
++    for network in settings.LOCAL_NETWORKS:
++        try:
++            if ip in ipaddress.ip_network(network, strict=False):
++                return True
++        except ValueError:
++            continue
++
++    return False
+\ No newline at end of file
+diff --git a/app/main.py b/app/main.py
+index 513b2bd..8410aaa 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -4,6 +4,7 @@ from fastapi.openapi.utils import get_openapi
+ 
+ from app.api.api import router
+ from app.core.config import settings
++from app.core.middleware import TrustedNetworkAutoLoginMiddleware
+ 
+ app = FastAPI(debug=settings.DEBUG, openapi_url="/api/docs.json", docs_url="/api")
+ 
+@@ -13,7 +14,9 @@ app.add_middleware(
+     allow_credentials=True,
+     allow_methods=["*"],
+     allow_headers=["*"],
+-)
++ )
++
++app.add_middleware(TrustedNetworkAutoLoginMiddleware)
+ 
+ app.include_router(
+     router,
+diff --git a/tests/api/network/test_client_info.py b/tests/api/network/test_client_info.py
+new file mode 100644
+index 0000000..ebf92ea
+--- /dev/null
++++ b/tests/api/network/test_client_info.py
+@@ -0,0 +1,79 @@
++from fastapi.testclient import TestClient
++from starlette import status
++
++from app.core.config import settings
++from app.core.network import is_local_address
++from tests.conftest import acting_as_john
++
++
++def test_client_info_endpoint_is_public_and_unauthenticated(client: TestClient) -> None:
++    r = client.get("/api/network/client-info")
++    assert r.status_code == status.HTTP_200_OK
++    data = r.json()
++    assert isinstance(data["client_ip"], str)
++    assert isinstance(data["trusted_network"], bool)
++    assert data["auto_authenticated_as"] is None or isinstance(
++        data["auto_authenticated_as"], str
++    )
++
++
++def test_client_info_reports_trusted_loopback_as_auto_logged_in(client: TestClient) -> None:
++    r = client.get("/api/network/client-info", headers={"X-Forwarded-For": "127.0.0.1"})
++    assert r.status_code == status.HTTP_200_OK
++    data = r.json()
++    assert data["client_ip"] == "127.0.0.1"
++    assert data["trusted_network"] is True
++    assert data["auto_authenticated_as"] == settings.LOCAL_AUTOLOGIN_USER
++
++
++def test_client_info_reports_remote_client_as_anonymous(client: TestClient) -> None:
++    r = client.get("/api/network/client-info", headers={"X-Forwarded-For": "203.0.113.10"})
++    assert r.status_code == status.HTTP_200_OK
++    data = r.json()
++    assert data["client_ip"] == "203.0.113.10"
++    assert data["trusted_network"] is False
++    assert data["auto_authenticated_as"] is None
++
++
++def test_trusted_network_request_without_credentials_is_auto_logged_in(
++    client: TestClient, db
++) -> None:
++    r = client.get("/api/user", headers={"X-Forwarded-For": "127.0.0.1"})
++    assert r.status_code == status.HTTP_200_OK
++
++
++async def test_credential_based_request_keeps_own_identity(
++    client: TestClient, db
++) -> None:
++    await acting_as_john(db, client)
++    r = client.get("/api/user", headers={"X-Forwarded-For": "127.0.0.1"})
++    assert r.status_code == status.HTTP_200_OK
++    assert r.json()["user"]["email"] == "john.doe@readwell.io"
++
++
++async def test_remote_unauthenticated_request_remains_anonymous(
++    client: TestClient, db
++) -> None:
++    r = client.get("/api/user", headers={"X-Forwarded-For": "203.0.113.10"})
++    assert r.status_code in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN)
++
++
++def test_get_client_address_honours_forwarded_header(client: TestClient) -> None:
++    with client as c:
++        r = c.get("/api/network/client-info", headers={"X-Forwarded-For": "10.0.0.5"})
++        assert r.status_code == status.HTTP_200_OK
++        assert r.json()["client_ip"] == "10.0.0.5"
++
++
++def test_is_local_address() -> None:
++    assert is_local_address("127.0.0.1") is True
++    assert is_local_address("127.255.0.42") is True
++    assert is_local_address("::1") is True
++    assert is_local_address("203.0.113.10") is False
++
++
++def test_settings_defaults() -> None:
++    assert "127.0.0.0/8" in settings.LOCAL_NETWORKS
++    assert "::1/128" in settings.LOCAL_NETWORKS
++    assert isinstance(settings.LOCAL_AUTOLOGIN_USER, str)
++    assert settings.LOCAL_AUTOLOGIN_USER
+\ No newline at end of file

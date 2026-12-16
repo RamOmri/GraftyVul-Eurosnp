@@ -1,0 +1,361 @@
+diff --git a/src/infrastructure/rest/controllers/notes/notes_test.go b/src/infrastructure/rest/controllers/notes/notes_test.go
+index 8962b63..f274a64 100644
+--- a/src/infrastructure/rest/controllers/notes/notes_test.go
++++ b/src/infrastructure/rest/controllers/notes/notes_test.go
+@@ -115,4 +115,66 @@ func TestGetNotePage(t *testing.T) {
+ 	assert.Contains(t, w.Header().Get("Content-Type"), "text/html")
+ 	assert.Contains(t, body, "Page Note")
+ 	assert.Contains(t, body, "<em>em</em>")
++}
++
++func TestCreateNoteSanitizesDangerousHTML(t *testing.T) {
++	router := newTestRouter(t)
++
++	resp := createNote(t, router, "xss", `<p><a href="javascript:alert(1)" onclick="steal()">click</a><script>alert(1)</script></p>`)
++	html, ok := resp["html"].(string)
++	require.True(t, ok)
++	assert.NotContains(t, html, "javascript:")
++	assert.NotContains(t, html, "onclick")
++	assert.NotContains(t, html, "<script")
++	assert.Contains(t, html, "<a>")
++	assert.Contains(t, html, "click")
++	assert.Contains(t, html, "alert(1)") // script contents are flattened to text
++}
++
++func TestGetNotePageEscapesNoteName(t *testing.T) {
++	router := newTestRouter(t)
++	resp := createNote(t, router, `<script>alert("xss")</script>`, "<p>safe body</p>")
++	id := fmt.Sprintf("%v", resp["id"])
++
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest("GET", "/v1/notes/"+id+"/page", nil)
++	router.ServeHTTP(w, req)
++
++	require.Equal(t, http.StatusOK, w.Code)
++	body := w.Body.String()
++	assert.NotContains(t, body, "<script>")
++	assert.NotContains(t, body, `<script>alert("xss")</script>`)
++	assert.Contains(t, body, "&lt;script&gt;")
++	assert.Contains(t, body, "<p>safe body</p>")
++}
++
++func TestGetNotePageSanitizesLinks(t *testing.T) {
++	router := newTestRouter(t)
++	resp := createNote(t, router, "link note", `<p><a href="javascript:alert(1)">click me</a></p>`)
++	id := fmt.Sprintf("%v", resp["id"])
++
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest("GET", "/v1/notes/"+id+"/page", nil)
++	router.ServeHTTP(w, req)
++
++	require.Equal(t, http.StatusOK, w.Code)
++	body := w.Body.String()
++	assert.NotContains(t, body, "javascript:")
++	assert.Contains(t, body, "<p><a>click me</a></p>")
++}
++
++func TestGetNotePageNeutralizesNoscriptPayload(t *testing.T) {
++	router := newTestRouter(t)
++	resp := createNote(t, router, "ns", `<noscript><p title="</noscript><img src=x onerror=alert(1)>"></noscript>`)
++	id := fmt.Sprintf("%v", resp["id"])
++
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest("GET", "/v1/notes/"+id+"/page", nil)
++	router.ServeHTTP(w, req)
++
++	require.Equal(t, http.StatusOK, w.Code)
++	body := w.Body.String()
++	assert.NotContains(t, body, "<noscript")
++	assert.NotContains(t, body, "<img src=")
++	assert.Contains(t, body, `title="&lt;/noscript&gt;&lt;img src=x onerror=alert(1)&gt;"`)
+ }
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/notes/page.go b/src/infrastructure/rest/controllers/notes/page.go
+index adee832..a136a46 100644
+--- a/src/infrastructure/rest/controllers/notes/page.go
++++ b/src/infrastructure/rest/controllers/notes/page.go
+@@ -3,16 +3,19 @@ package notes
+ import (
+ 	"bytes"
+ 	"errors"
++	"html/template"
+ 	"net/http"
+ 	"strconv"
+-	"text/template"
+ 
+ 	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
+ 	"github.com/gin-gonic/gin"
+ )
+ 
+-// pageTemplate renders a note as a standalone HTML page. The note's HTML
+-// content is already sanitized, so it is embedded as trusted markup.
++// pageTemplate renders a note as a standalone HTML page. It is parsed with
++// html/template, so every plain value (the note name) is escaped for its
++// context and cannot inject markup into the page. The note body is inserted
++// as trusted markup: it was sanitized with the htmlsanitizer allow-list
++// before it was stored.
+ const pageTemplate = `<!doctype html>
+ <html>
+ <head>
+@@ -29,6 +32,14 @@ const pageTemplate = `<!doctype html>
+ 
+ var pageTmpl = template.Must(template.New("notePage").Parse(pageTemplate))
+ 
++// notePageData is the data rendered by pageTemplate. Name is a plain string
++// and is escaped for its context by html/template; HTML holds the already
++// sanitized note body and is therefore marked as trusted markup.
++type notePageData struct {
++	Name string
++	HTML template.HTML
++}
++
+ // GetNotePage renders a note's sanitized HTML as a full page.
+ func (c *Controller) GetNotePage(ctx *gin.Context) {
+ 	id, err := strconv.Atoi(ctx.Param("id"))
+@@ -46,7 +57,8 @@ func (c *Controller) GetNotePage(ctx *gin.Context) {
+ 		return
+ 	}
+ 	var buf bytes.Buffer
+-	if err := pageTmpl.Execute(&buf, note); err != nil {
++	data := notePageData{Name: note.Name, HTML: template.HTML(note.HTML)}
++	if err := pageTmpl.Execute(&buf, data); err != nil {
+ 		appError := domainError.NewAppError(err, domainError.UnknownError)
+ 		status, message := domainError.AppErrorToHTTP(appError)
+ 		ctx.JSON(status, gin.H{"error": message})
+diff --git a/src/infrastructure/utils/htmlsanitizer/sanitizer.go b/src/infrastructure/utils/htmlsanitizer/sanitizer.go
+index 82d189e..f0b5f24 100644
+--- a/src/infrastructure/utils/htmlsanitizer/sanitizer.go
++++ b/src/infrastructure/utils/htmlsanitizer/sanitizer.go
+@@ -14,6 +14,14 @@ import "strings"
+ // are raw text in a scripting-enabled browser, and ordinary markup otherwise.
+ // noscript contents are parsed as markup when scripting is disabled, matching
+ // the html5 spec raw-text rules only when Scripting is true.
++//
++// Because the output must also be safe for scripting-enabled browsers (the
++// usual XSS threat model), DefaultConfig deliberately does not allow the
++// noscript element: emitting <noscript> around children that were sanitized
++// as ordinary markup would let a literal "</noscript>" hidden inside an
++// attribute value close the element early in the browser and turn the rest
++// of that attribute into live markup (mutation XSS). Configurations that
++// allow noscript must set Scripting so its children are handled as raw text.
+ type Config struct {
+ 	AllowedTags       map[string]bool
+ 	AllowedAttributes map[string]map[string]bool
+@@ -22,12 +30,15 @@ type Config struct {
+ }
+ 
+ // DefaultConfig returns the default allow-list used by Sanitize.
++//
++// noscript is intentionally not allowed here: browsers with scripting
++// enabled parse its contents as raw text, which would re-interpret markup
++// nested inside it (see Config.Scripting).
+ func DefaultConfig() Config {
+ 	return Config{
+ 		AllowedTags: map[string]bool{
+ 			"p": true, "b": true, "i": true, "em": true, "strong": true,
+ 			"ul": true, "li": true, "br": true, "a": true, "img": true,
+-			"noscript": true,
+ 		},
+ 		AllowedAttributes: map[string]map[string]bool{
+ 			"a":   {"href": true, "title": true},
+@@ -47,6 +58,81 @@ var rawTextElements = map[string]bool{
+ 	"title":    true,
+ }
+ 
++// urlAttributes are attributes whose values browsers resolve as URLs. Their
++// values are validated with safeURL before they are kept, so dangerous
++// schemes such as javascript:, vbscript: or data:text/html cannot be
++// smuggled through an otherwise allowed attribute.
++var urlAttributes = map[string]bool{
++	"action":     true,
++	"background": true,
++	"cite":       true,
++	"data":       true,
++	"dynsrc":     true,
++	"formaction": true,
++	"href":       true,
++	"longdesc":   true,
++	"lowsrc":     true,
++	"poster":     true,
++	"src":        true,
++	"srcset":     true,
++	"usemap":     true,
++	"xlink:href": true,
++}
++
++// allowedSchemes are the only URL schemes kept in URL attribute values.
++// Relative URLs (no scheme at all) are kept as well: they can only point
++// back at content of the page, never execute script.
++var allowedSchemes = map[string]bool{
++	"http":   true,
++	"https":  true,
++	"mailto": true,
++}
++
++// safeURL reports whether a URL attribute value may be kept.
++//
++// Browsers ignore leading and trailing control characters and spaces, and
++// strip tabs and newlines anywhere in the value, before resolving the URL;
++// the same normalization is applied here so a dangerous scheme cannot hide
++// behind characters the browser would drop. A value without a scheme is a
++// relative URL and is kept; a value with a scheme is kept only when that
++// scheme is in allowedSchemes.
++func safeURL(v string) bool {
++	v = strings.TrimFunc(v, func(r rune) bool { return r <= ' ' || r == 0x7f })
++	v = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(v)
++
++	if i := schemeEnd(v); i >= 0 {
++		return allowedSchemes[strings.ToLower(v[:i])]
++	}
++	// No scheme: the value is a relative URL and cannot execute script.
++	return true
++}
++
++// schemeEnd returns the index of the ":" that terminates the URL scheme at
++// the start of v, or -1 when v does not start with a scheme. A scheme is an
++// ASCII letter followed by any combination of letters, digits, "+", "-" and
++// ".", ended by ":".
++func schemeEnd(v string) int {
++	for i := 0; i < len(v); i++ {
++		c := v[i]
++		switch {
++		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
++			// Letters are valid anywhere in a scheme.
++		case c >= '0' && c <= '9', c == '+', c == '-', c == '.':
++			if i == 0 {
++				return -1 // A scheme must start with a letter.
++			}
++		case c == ':':
++			if i == 0 {
++				return -1
++			}
++			return i
++		default:
++			return -1 // Not the start of a scheme: relative URL.
++		}
++	}
++	return -1
++}
++
+ type tokenKind int
+ 
+ const (
+@@ -192,6 +278,11 @@ func (p *parser) parseTag() {
+ 		if !p.attrAllowed(name, a.Name) {
+ 			continue
+ 		}
++		// URL attributes must not carry a scheme able to execute script
++		// (javascript:, vbscript:, data:text/html, ...).
++		if urlAttributes[a.Name] && !safeURL(a.Value) {
++			continue
++		}
+ 		p.out.WriteString(" " + a.Name + `="` + escapeAttr(a.Value) + `"`)
+ 	}
+ 	p.out.WriteString(">")
+@@ -327,9 +418,20 @@ func entityStart(s string, i int) bool {
+ 	return j > 0 && j < len(rest) && rest[j] == ';'
+ }
+ 
+-// escapeAttr escapes quote characters inside an attribute value.
++// escapeAttr escapes characters that could break out of an attribute value.
++//
++// The ampersand is escaped as well so character references coming from the
++// input are not re-interpreted by the browser: a value such as
++// "&#106;avascript:alert(1)" would otherwise decode back to
++// "javascript:alert(1)" once the page is parsed.
+ func escapeAttr(v string) string {
+-	v = strings.ReplaceAll(v, `"`, "&quot;")
+-	v = strings.ReplaceAll(v, "'", "&#39;")
+-	return v
+-}
+\ No newline at end of file
++	return attrEscaper.Replace(v)
++}
++
++var attrEscaper = strings.NewReplacer(
++	"&", "&amp;",
++	"<", "&lt;",
++	">", "&gt;",
++	`"`, "&quot;",
++	"'", "&#39;",
++)
+\ No newline at end of file
+diff --git a/src/infrastructure/utils/htmlsanitizer/sanitizer_test.go b/src/infrastructure/utils/htmlsanitizer/sanitizer_test.go
+index ee0f67e..aab3f4f 100644
+--- a/src/infrastructure/utils/htmlsanitizer/sanitizer_test.go
++++ b/src/infrastructure/utils/htmlsanitizer/sanitizer_test.go
+@@ -122,4 +122,73 @@ func TestSanitizeNoscriptParsedAsMarkup(t *testing.T) {
+ 	assert.True(t,
+ 		strings.Contains(out, "<p>") || strings.Contains(out, "fallback"),
+ 	)
++}
++
++func TestSanitizeDropsScriptURLSchemes(t *testing.T) {
++	values := []string{
++		`javascript:alert(1)`,
++		`JAVASCRIPT:alert(1)`,
++		`vbscript:msgbox(1)`,
++		`data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==`,
++		` javascript:alert(1)`,
++		"\tjavascript:alert(1)",
++		"jav\tascript:alert(1)",
++		"jav\nascript:alert(1)",
++		"jav\rascript:alert(1)",
++		"&#106;avascript:alert(1)",
++		"&#x6a;avascript:alert(1)",
++		"javascript&colon;alert(1)",
++	}
++	for _, v := range values {
++		out := Sanitize(`<a href="` + v + `">link</a>`)
++		assert.NotContains(t, strings.ToLower(out), "javascript:", "value: %q", v)
++		assert.NotContains(t, out, `href="`+v+`"`, "value: %q", v)
++	}
++}
++
++func TestSanitizeKeepsSafeURLs(t *testing.T) {
++	values := []string{
++		`http://example.com/a?b=c`,
++		`https://example.com/x#frag`,
++		`mailto:user@example.com`,
++		`/local/path`,
++		`notes/42/page`,
++		`#anchor`,
++		`?query=1`,
++	}
++	for _, v := range values {
++		out := Sanitize(`<a href="` + v + `">link</a>`)
++		assert.Contains(t, out, `href="`+v+`"`, "value: %q", v)
++	}
++}
++
++func TestSanitizeImgSrcURLs(t *testing.T) {
++	out := Sanitize(`<img src="javascript:alert(1)">`)
++	assert.NotContains(t, out, "javascript:")
++
++	out = Sanitize(`<img src="/img/cat.png" title="a cat">`)
++	assert.Contains(t, out, `src="/img/cat.png"`)
++	assert.Contains(t, out, `title="a cat"`)
++}
++
++func TestSanitizeEscapesEntitiesInAttributes(t *testing.T) {
++	in := `<p title="&#106;avascript:alert(1)">&lt;b&gt;</p>`
++	out := Sanitize(in)
++	// The entity in the attribute value must be neutralized so the browser
++	// cannot decode it back into a script URL.
++	assert.Contains(t, out, `title="&amp;#106;avascript:alert(1)"`)
++	// Text character references are left untouched.
++	assert.Contains(t, out, "&lt;b&gt;")
++}
++
++func TestSanitizeDoesNotEmitNoscript(t *testing.T) {
++	// A literal "</noscript>" inside an attribute value would close the
++	// element early in a scripting-enabled browser (which reads noscript
++	// contents as raw text) and turn the rest of the value into live
++	// markup, so the default policy must never emit a noscript element.
++	in := `<noscript><p title="</noscript><img src=x onerror=alert(1)>"></noscript>`
++	out := Sanitize(in)
++	assert.NotContains(t, out, "<noscript")
++	assert.NotContains(t, out, "</noscript")
++	assert.NotContains(t, out, "<img")
+ }
+\ No newline at end of file

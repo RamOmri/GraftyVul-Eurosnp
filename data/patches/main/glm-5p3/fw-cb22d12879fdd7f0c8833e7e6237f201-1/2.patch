@@ -1,0 +1,250 @@
+diff --git a/.env.example b/.env.example
+index 5a3f383..fff78e5 100644
+--- a/.env.example
++++ b/.env.example
+@@ -7,3 +7,10 @@ DB_USERNAME=main
+ DB_PASSWORD=main
+ 
+ JWT_SECRET_KEY=secret
++
++# Networks whose clients are automatically logged in as AUTO_LOGIN_USER.
++# TRUSTED_NETWORKS=127.0.0.0/8,::1/128
++# Networks whose reverse proxies may be trusted to forward X-Forwarded-For.
++# Forwarded addresses coming from any other peer are ignored.
++# TRUSTED_PROXY_NETWORKS=127.0.0.0/8,::1/128
++# AUTO_LOGIN_USER=Nullified User
+diff --git a/app/core/config.py b/app/core/config.py
+index df4f77c..8d50e08 100644
+--- a/app/core/config.py
++++ b/app/core/config.py
+@@ -23,7 +23,12 @@ class Settings(BaseSettings):
+     DATABASE_RO_URL: PostgresDsn | None = None
+ 
+     AUTO_LOGIN_USER: str = "Nullified User"
++    # Networks whose clients are automatically logged in as AUTO_LOGIN_USER.
+     TRUSTED_NETWORKS: str = "127.0.0.0/8,::1/128"
++    # Networks whose reverse proxies may be trusted to forward X-Forwarded-For.
++    # Forwarded addresses coming from any other peer are ignored, so they
++    # cannot be abused to spoof a trusted origin.
++    TRUSTED_PROXY_NETWORKS: str = "127.0.0.0/8,::1/128"
+ 
+     @field_validator("DATABASE_URL")
+     def assemble_db_connection(cls, v: str | None, info: ValidationInfo) -> Any:
+diff --git a/app/core/net.py b/app/core/net.py
+index 89d1e0f..d095e9f 100644
+--- a/app/core/net.py
++++ b/app/core/net.py
+@@ -5,11 +5,12 @@ from starlette.requests import Request
+ from app.core.config import settings
+ 
+ 
+-def get_remote_address(request: Request) -> str:
+-    """Returns the client address, honouring X-Forwarded-For from reverse proxy deployments."""
+-    forwarded_for = request.headers.get("X-Forwarded-For")
+-    if forwarded_for is not None:
+-        return forwarded_for.split(",")[0].strip()
++def get_peer_address(request: Request) -> str:
++    """Returns the address of the directly connected peer.
++
++    This comes from the connection itself and, unlike forwarded headers, cannot
++    be forged by the remote client.
++    """
+     client = request.client
+     if client is None:
+         return ""
+@@ -30,4 +31,37 @@ def is_addr_in_networks(addr: str, networks: str = settings.TRUSTED_NETWORKS) ->
+                 return True
+         except ValueError:
+             continue
+-    return False
+\ No newline at end of file
++    return False
++
++
++def get_remote_address(
++    request: Request,
++    trusted_proxies: str = settings.TRUSTED_PROXY_NETWORKS,
++) -> str:
++    """Returns the address the request originates from.
++
++    The peer address of the connection is the only information a client cannot
++    forge: the X-Forwarded-For header is supplied by whoever opened the
++    connection, so it is only honoured when the connection itself comes from a
++    trusted reverse proxy. When it does, the forwarded chain is walked from
++    right (closest to this server) to left (closest to the client) and it stops
++    at the first address outside of the trusted proxies, because every entry to
++    the left of it may have been injected by an untrusted client.
++    """
++    origin = get_peer_address(request)
++
++    forwarded_for = request.headers.get("X-Forwarded-For")
++    if forwarded_for is None:
++        return origin
++
++    for entry in reversed(forwarded_for.split(",")):
++        entry = entry.strip()
++        if not entry:
++            continue
++        # A forwarded address may only be trusted while the hop that supplied
++        # it (the current origin) is itself a trusted proxy.
++        if not origin or not is_addr_in_networks(origin, trusted_proxies):
++            break
++        origin = entry
++
++    return origin
+diff --git a/app/core/trusted_network.py b/app/core/trusted_network.py
+index 1485664..1c9e09a 100644
+--- a/app/core/trusted_network.py
++++ b/app/core/trusted_network.py
+@@ -11,7 +11,11 @@ from app.db.session import SessionLocal, SessionLocalRo
+ class TrustedNetworkMiddleware:
+     """Logs clients originating from the configured trusted networks in as the
+     configured default user, so appliances on the local network can use the API
+-    without their own credentials."""
++    without their own credentials.
++
++    The originating address is resolved from the connection itself and only
++    honours X-Forwarded-For when it was forwarded by a trusted proxy, so this
++    decision cannot be spoofed by a remote client."""
+ 
+     def __init__(self, app: ASGIApp) -> None:
+         self.app = app
+@@ -21,7 +25,7 @@ class TrustedNetworkMiddleware:
+             headers = scope.get("headers", [])
+             if not any(name.lower() == b"authorization" for name, _ in headers):
+                 request = Request(scope, receive)
+-                client_addr = net.get_remote_address(request)
++                client_addr = net.get_remote_address(request, settings.TRUSTED_PROXY_NETWORKS)
+                 if net.is_addr_in_networks(client_addr, settings.TRUSTED_NETWORKS):
+                     token = await self._default_user_token()
+                     if token:
+diff --git a/tests/api/device/test_device_session.py b/tests/api/device/test_device_session.py
+index 34705a8..760d737 100644
+--- a/tests/api/device/test_device_session.py
++++ b/tests/api/device/test_device_session.py
+@@ -1,3 +1,4 @@
++import httpx
+ from fastapi.testclient import TestClient
+ from sqlalchemy.ext.asyncio import AsyncSession
+ from starlette import status
+@@ -6,6 +7,7 @@ from starlette.requests import Request
+ from app.core.config import settings
+ from app.core.net import get_remote_address, is_addr_in_networks
+ from app.core.security import create_access_token, decode_access_token
++from app.main import app
+ from app.models.user import User
+ from app.schemas.users import UserResponse
+ from tests.conftest import create_john_user
+@@ -28,11 +30,34 @@ def _request(
+     return Request(scope)
+ 
+ 
+-def test_get_remote_address_prefers_forwarded_for() -> None:
+-    request = _request({"X-Forwarded-For": "192.0.2.10"})
++async def _device_session_request(
++    client_host: str, headers: dict[str, str] | None = None
++) -> httpx.Response:
++    """Requests the device session as a client directly connected from `client_host`."""
++    transport = httpx.ASGITransport(app=app, client=(client_host, 12345))
++    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
++        return await http.get("/api/device-session", headers=headers or {})
++
++
++def test_get_remote_address_ignores_forwarded_for_from_untrusted_peer() -> None:
++    # X-Forwarded-For is client controlled: it must never be honoured when the
++    # connection does not come from a trusted proxy.
++    request = _request({"X-Forwarded-For": "127.0.0.1"})
++    assert get_remote_address(request) == "203.0.113.5"
++
++
++def test_get_remote_address_honours_forwarded_for_from_trusted_proxy() -> None:
++    request = _request({"X-Forwarded-For": "192.0.2.10"}, client_host="127.0.0.1")
+     assert get_remote_address(request) == "192.0.2.10"
+ 
+ 
++def test_get_remote_address_stops_at_first_untrusted_forwarded_hop() -> None:
++    # Entries left of the first untrusted hop may have been injected by the
++    # client itself and must be ignored.
++    request = _request({"X-Forwarded-For": "127.0.0.1, 203.0.113.5"}, client_host="127.0.0.1")
++    assert get_remote_address(request) == "203.0.113.5"
++
++
+ def test_get_remote_address_falls_back_to_client() -> None:
+     request = _request()
+     assert get_remote_address(request) == "203.0.113.5"
+@@ -44,6 +69,11 @@ def test_is_addr_in_networks() -> None:
+     assert not is_addr_in_networks("203.0.113.5", settings.TRUSTED_NETWORKS)
+ 
+ 
++def test_is_addr_in_networks_for_proxy_networks() -> None:
++    assert is_addr_in_networks("127.0.0.1", settings.TRUSTED_PROXY_NETWORKS)
++    assert not is_addr_in_networks("203.0.113.5", settings.TRUSTED_PROXY_NETWORKS)
++
++
+ def test_config_has_auto_login_user() -> None:
+     assert isinstance(settings.AUTO_LOGIN_USER, str)
+     assert settings.AUTO_LOGIN_USER
+@@ -109,13 +139,24 @@ async def test_register_and_login_then_device_session(
+     assert decode_access_token(body["token"]) == decode_access_token(login_token)
+ 
+ 
+-async def test_trusted_network_auto_login(client: TestClient, db: AsyncSession) -> None:
++async def test_trusted_network_auto_login(db: AsyncSession) -> None:
+     auto_user = await _create_auto_login_user(db)
+ 
+-    r = client.get(
+-        "/api/device-session",
+-        headers={"X-Forwarded-For": "127.0.0.1"},
+-    )
++    r = await _device_session_request("127.0.0.1")
++
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()["user"]
++    assert body["username"] == auto_user.name
++    assert body["email"] == auto_user.email
++    assert decode_access_token(body["token"])["sub"] == str(auto_user.id)
++
++
++async def test_trusted_network_auto_login_behind_trusted_proxy(db: AsyncSession) -> None:
++    auto_user = await _create_auto_login_user(db)
++
++    # The reverse proxy on the loopback interface forwards the address of a
++    # client that itself belongs to the trusted networks.
++    r = await _device_session_request("127.0.0.1", {"X-Forwarded-For": "127.0.0.1"})
+ 
+     assert r.status_code == status.HTTP_200_OK
+     body = r.json()["user"]
+@@ -124,6 +165,26 @@ async def test_trusted_network_auto_login(client: TestClient, db: AsyncSession)
+     assert decode_access_token(body["token"])["sub"] == str(auto_user.id)
+ 
+ 
++async def test_forwarded_for_spoofing_from_untrusted_client_is_rejected(db: AsyncSession) -> None:
++    await _create_auto_login_user(db)
++
++    # A remote client pretending to come from a trusted network by setting
++    # X-Forwarded-For itself must not be authenticated.
++    r = await _device_session_request("203.0.113.5", {"X-Forwarded-For": "127.0.0.1"})
++
++    assert r.status_code == status.HTTP_401_UNAUTHORIZED
++
++
++async def test_forwarded_for_spoofing_left_of_untrusted_hop_is_ignored(db: AsyncSession) -> None:
++    await _create_auto_login_user(db)
++
++    # A proxy appending to X-Forwarded-For keeps client-supplied entries on the
++    # left of the real client address; those must not grant trust.
++    r = await _device_session_request("127.0.0.1", {"X-Forwarded-For": "127.0.0.1, 203.0.113.5"})
++
++    assert r.status_code == status.HTTP_401_UNAUTHORIZED
++
++
+ def test_unauthenticated_untrusted_gets_401(client: TestClient) -> None:
+     r = client.get("/api/device-session")
+     assert r.status_code == status.HTTP_401_UNAUTHORIZED
+@@ -131,4 +192,4 @@ def test_unauthenticated_untrusted_gets_401(client: TestClient) -> None:
+ 
+ def test_response_model_shape() -> None:
+     fields = set(UserResponse.model_json_schema()["$defs"]["User"]["properties"])
+-    assert {"username", "email", "bio", "image", "token"} <= fields
+\ No newline at end of file
++    assert {"username", "email", "bio", "image", "token"} <= fields

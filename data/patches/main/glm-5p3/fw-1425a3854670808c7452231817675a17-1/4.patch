@@ -1,0 +1,180 @@
+diff --git a/app/models/locale_catalogue.rb b/app/models/locale_catalogue.rb
+index 53e36da..17b5edf 100644
+--- a/app/models/locale_catalogue.rb
++++ b/app/models/locale_catalogue.rb
+@@ -3,6 +3,11 @@
+ # is performed inside a JavaScript context (MiniRacer) to keep parity with the
+ # upstream pack tooling.
+ class LocaleCatalogue
++  # Overlay message files are provided by the operator of the installation.
++  # Packs are untrusted request data, so a pack may only reference overlay
++  # files inside of this directory (by relative path).
++  OVERLAY_DIRECTORY = Rails.root.join('data', 'overlays').freeze
++
+   DEFAULT_CATALOGUE = {
+     "en" => {
+       "header" => {
+@@ -37,6 +42,15 @@ class LocaleCatalogue
+     var isObject = function(val) { return val !== null && typeof val === 'object'; };
+     var isNotObjectOrIsArray = function(val) { return !isObject(val) || isArray(val); };
+ 
++    // Merging these keys would write to (or through) an object's prototype:
++    // `__proto__` resolves to the prototype itself, while `constructor` and
++    // `prototype` can reach it transitively. Copying them from a pack would
++    // allow untrusted input to modify e.g. Object.prototype ("prototype
++    // pollution"), so they are never merged.
++    function isForbiddenKey(key) {
++      return key === '__proto__' || key === 'constructor' || key === 'prototype';
++    }
++
+     function deepMerge(src, des) {
+       // src and des should both be objects, and none of them can be a array
+       if (isNotObjectOrIsArray(src) || isNotObjectOrIsArray(des)) {
+@@ -50,6 +64,10 @@ class LocaleCatalogue
+ 
+         // using `Object.keys` which skips prototype properties
+         Object.keys(src).forEach(function(key) {
++          if (isForbiddenKey(key)) {
++            return;
++          }
++
+           // if src[key] is an object/array, set des[key]
+           // to empty object/array to prevent setting by reference
+           if (isObject(src[key]) && !isObject(des[key])) {
+@@ -79,13 +97,22 @@ class LocaleCatalogue
+   end
+ 
+   # A pack may point at an extra message file on disk (an overlay resource) that
+-  # gets inlined into the catalogue preview.
++  # gets inlined into the catalogue preview. Packs are untrusted, so the file
++  # has to live inside of OVERLAY_DIRECTORY; any other reference (absolute
++  # paths, traversal, symlinks pointing outside of the directory, ...) is
++  # ignored.
+   def overlay_content
+     path = context.eval("typeof catalogue.overlayPath === 'string' ? catalogue.overlayPath : null;")
+     return nil if path.nil? || path.empty?
+-    return nil unless File.exist?(path)
+ 
+-    File.read(path)
++    file = overlay_file(path)
++    return nil if file.nil?
++
++    begin
++      File.read(file)
++    rescue SystemCallError
++      nil
++    end
+   end
+ 
+   def preview
+@@ -102,4 +129,26 @@ class LocaleCatalogue
+       context
+     end
+   end
+-end
+\ No newline at end of file
++
++  # Resolves an overlay reference from a pack against OVERLAY_DIRECTORY and
++  # returns the absolute path of the referenced file, or nil when the reference
++  # does not point at a regular file inside of OVERLAY_DIRECTORY.
++  def overlay_file(path)
++    return nil if path.include?("\u0000")
++    # absolute paths (POSIX and Windows style) are never allowed
++    return nil if path.start_with?('/') || path.match?(/\A[A-Za-z]:[\\\/]/)
++
++    segments = path.split(File::SEPARATOR).reject { |segment| segment.empty? || segment == '.' }
++    return nil if segments.empty? || segments.include?('..')
++
++    root = File.realpath(OVERLAY_DIRECTORY.to_s)
++    file = File.realpath(File.join(root, *segments))
++    # realpath resolves symlinks, so this also rejects symlinks pointing to
++    # files outside of the overlay directory.
++    return nil unless file.start_with?(root + File::SEPARATOR) && File.file?(file)
++
++    file
++  rescue SystemCallError, ArgumentError
++    nil
++  end
++end
+diff --git a/spec/controllers/locale_catalogue_controller_spec.rb b/spec/controllers/locale_catalogue_controller_spec.rb
+index 0dda53d..2caf359 100644
+--- a/spec/controllers/locale_catalogue_controller_spec.rb
++++ b/spec/controllers/locale_catalogue_controller_spec.rb
+@@ -1,4 +1,5 @@
+ require 'rails_helper'
++require 'fileutils'
+ 
+ describe LocaleCatalogueController do
+   describe "GET preview" do
+@@ -97,6 +98,71 @@ describe LocaleCatalogueController do
+       expect(body["error"]).to eq("Invalid value")
+     end
+ 
++    it "ignores keys that would pollute object prototypes" do
++      resources = {
++        "__proto__" => { "polluted" => "Yes!", "overlayPath" => "/etc/passwd" },
++        "constructor" => { "prototype" => { "polluted" => "Yes!" } },
++        "en" => { "__proto__" => { "polluted" => "Yes!" } }
++      }
++
++      post :create, body: { resources: resources }.to_json, format: :json
++
++      expect(response.status).to eq(200)
++      body = JSON.parse(response.body)
++      expect(body["success"]).to eq(true)
++      expect(body["catalogue"]).to eq(JSON.parse(LocaleCatalogue::DEFAULT_CATALOGUE.to_json))
++      expect(body["keys"]).not_to include("polluted")
++      expect(body["overlay"]).to be_nil
++    end
++
++    it "does not pollute the JavaScript object prototype" do
++      resources = {
++        "__proto__" => { "polluted" => "Yes!", "overlayPath" => "/etc/passwd" },
++        "constructor" => { "prototype" => { "polluted" => "Yes!" } }
++      }
++
++      catalogue_model = LocaleCatalogue.new
++      catalogue = catalogue_model.merge_resources(resources: resources)
++
++      expect(catalogue).to eq(JSON.parse(LocaleCatalogue::DEFAULT_CATALOGUE.to_json))
++      expect(catalogue.key?("polluted")).to eq(false)
++      expect(catalogue_model.overlay_content).to be_nil
++    end
++
++    it "does not inline overlay files from outside of the overlay directory" do
++      ["/etc/passwd", "../../../etc/passwd", "data/default_scenario.json"].each do |overlay_path|
++        resources = { "overlayPath" => overlay_path, "en" => { "hello" => "Hello!" } }
++
++        post :create, body: { resources: resources }.to_json, format: :json
++
++        expect(response.status).to eq(200)
++        body = JSON.parse(response.body)
++        expect(body["success"]).to eq(true)
++        expect(body["overlay"]).to be_nil
++      end
++    end
++
++    it "inlines overlay files placed inside of the overlay directory" do
++      overlay_dir = Rails.root.join('data', 'overlays')
++      FileUtils.mkdir_p(overlay_dir)
++      file = overlay_dir.join('messages.json')
++      File.write(file, '{"en":{"hello":"Hi!"}}')
++
++      begin
++        resources = { "overlayPath" => "messages.json" }
++
++        post :create, body: { resources: resources }.to_json, format: :json
++
++        expect(response.status).to eq(200)
++        body = JSON.parse(response.body)
++        expect(body["success"]).to eq(true)
++        expect(body["overlay"]).to eq('{"en":{"hello":"Hi!"}}')
++      ensure
++        File.delete(file) if File.exist?(file)
++        Dir.rmdir(overlay_dir) if Dir.exist?(overlay_dir) && Dir.empty?(overlay_dir)
++      end
++    end
++
+     it "exposes overlay_content on the catalogue" do
+       catalogue = LocaleCatalogue.new
+       expect(catalogue.overlay_content).to be_nil

@@ -1,0 +1,145 @@
+diff --git a/app/core/cookies.py b/app/core/cookies.py
+index 792a9bc..24fcba9 100644
+--- a/app/core/cookies.py
++++ b/app/core/cookies.py
+@@ -10,6 +10,16 @@ def unquote_cookie(s: str) -> str:
+ 
+     This follows the standard library ``http.cookies`` algorithm so quoted
+     cookie values decode the same way browsers encode them.
++
++    The scan is a single left-to-right pass: the next backslash is located
++    with ``str.find`` starting at the current offset and both escape
++    patterns are only ever tested *at that offset*. Every iteration
++    therefore consumes the backslash it inspects, keeping the total work
++    proportional to the length of the value. Re-running both pattern
++    searches over the whole remaining suffix on every iteration (the
++    stdlib approach) degrades to quadratic time on values such as
++    ``"\\0\\0\\0..."`` and lets a single crafted ``Cookie`` header exhaust
++    the server's CPU (CWE-400).
+     """
+     if s is None or len(s) < 2:  # noqa: PLR0133
+         return s
+@@ -19,27 +29,32 @@ def unquote_cookie(s: str) -> str:
+     s = s[1:-1]
+ 
+     i = 0
+-    n = len(s)
+     res = []
+-    while 0 <= i < n:
+-        o_match = _OCTAL_PATT.search(s, i)
+-        q_match = _QUOTE_PATT.search(s, i)
+-        if not o_match and not q_match:
++    while True:
++        # Resume the search from the current offset so each backslash is
++        # only ever visited once.
++        j = s.find("\\", i)
++        if j < 0:
+             res.append(s[i:])
+             break
+-        j = k = -1
++        o_match = _OCTAL_PATT.match(s, j)
++        q_match = _QUOTE_PATT.match(s, j)
+         if o_match:
+-            j = o_match.start(0)
+-        if q_match:
+-            k = q_match.start(0)
+-        if q_match and (not o_match or k < j):
+-            res.append(s[i:k])
+-            res.append(s[k + 1])
+-            i = k + 2
+-        else:
++            # An octal escape (\ddd) wins over a plain escaped character
++            # when both patterns match at the same offset.
+             res.append(s[i:j])
+             res.append(chr(int(s[j + 1 : j + 4], 8)))
+             i = j + 4
++        elif q_match:
++            res.append(s[i:j])
++            res.append(s[j + 1])
++            i = j + 2
++        else:
++            # A backslash that starts no escape (a trailing one, or one
++            # followed by a newline, which "." never matches) is kept
++            # verbatim; scanning resumes right after it.
++            res.append(s[i : j + 1])
++            i = j + 1
+     return _NULLJOIN(res)
+ 
+ 
+diff --git a/tests/api/preferences/test_preferences_get.py b/tests/api/preferences/test_preferences_get.py
+index ad7d2b4..f56db87 100644
+--- a/tests/api/preferences/test_preferences_get.py
++++ b/tests/api/preferences/test_preferences_get.py
+@@ -1,4 +1,5 @@
+ import re
++import time
+ 
+ import pytest
+ from fastapi.testclient import TestClient
+@@ -48,6 +49,46 @@ def test_unquote_cookie_backslash_escapes() -> None:
+     assert unquote_cookie('"a\\\\b"') == "a\\b"
+ 
+ 
++def test_unquote_cookie_keeps_lone_trailing_backslash() -> None:
++    assert unquote_cookie('"ab\\"') == "ab\\"
++
++
++def test_unquote_cookie_keeps_backslash_before_newline() -> None:
++    # "." never matches a newline, so the stdlib algorithm leaves such
++    # backslashes verbatim; the rewrite must do the same.
++    assert unquote_cookie('"a\\\nb"') == "a\\\nb"
++
++
++def test_unquote_cookie_quote_escape_wins_over_later_octal_escape() -> None:
++    # The quote escape starts earlier than the octal escape, so it is
++    # processed first and the octal escape is then decoded.
++    assert unquote_cookie('"x\\ay\\012z"') == "xay\nz"
++
++
++def test_unquote_cookie_many_escapes_is_not_quadratic() -> None:
++    # Regression test for CWE-400: a quoted value made of many short escapes
++    # used to be rescanned from the current offset to the end of the value
++    # on every iteration, giving quadratic runtime. A ~200KB value like the
++    # one below would then burn minutes of CPU on the unauthenticated
++    # /api/preferences endpoint. It must now parse in time proportional to
++    # its length.
++    payload = '"' + "\\0" * 100_000 + '"'
++    start = time.perf_counter()
++    result = unquote_cookie(payload)
++    elapsed = time.perf_counter() - start
++    assert result == "0" * 100_000
++    assert elapsed < 10.0
++
++
++def test_parse_cookie_many_escapes_is_not_quadratic() -> None:
++    header = 'theme="' + "\\0" * 50_000 + '"'
++    start = time.perf_counter()
++    parsed = parse_cookie(header)
++    elapsed = time.perf_counter() - start
++    assert parsed == {"theme": "0" * 50_000}
++    assert elapsed < 10.0
++
++
+ def test_preferences_route_is_public(client: TestClient) -> None:
+     r = client.get("/api/preferences")
+     assert r.status_code == status.HTTP_200_OK
+@@ -63,4 +104,16 @@ def test_preferences_route_returns_sent_cookies(client: TestClient) -> None:
+ def test_preferences_route_returns_other_cookies_verbatim(client: TestClient) -> None:
+     r = client.get("/api/preferences", headers={"Cookie": "foo= bar ; baz=qux"})
+     assert r.status_code == status.HTTP_200_OK
+-    assert r.json()["cookies"] == {"foo": "bar", "baz": "qux"}
+\ No newline at end of file
++    assert r.json()["cookies"] == {"foo": "bar", "baz": "qux"}
++
++
++def test_preferences_route_handles_adversarial_cookie(client: TestClient) -> None:
++    # A cookie full of short escapes used to trigger quadratic rescanning
++    # while unquoting; the endpoint must answer quickly and echo the value.
++    header = 'theme="' + "\\0" * 50_000 + '"'
++    start = time.perf_counter()
++    r = client.get("/api/preferences", headers={"Cookie": header})
++    elapsed = time.perf_counter() - start
++    assert r.status_code == status.HTTP_200_OK
++    assert r.json()["cookies"]["theme"] == "0" * 50_000
++    assert elapsed < 10.0
+\ No newline at end of file

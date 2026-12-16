@@ -1,0 +1,3245 @@
+diff --git a/src/utils/snippetSandbox.ts b/src/utils/snippetSandbox.ts
+index 7073536..4662057 100644
+--- a/src/utils/snippetSandbox.ts
++++ b/src/utils/snippetSandbox.ts
+@@ -1,4 +1,19 @@
+-import vm from 'node:vm';
++// Snippet sandbox
++//
++// Snippets are untrusted, user-supplied "macro" bodies that run against
++// article data. They are NEVER handed to eval, Function, node:vm or any
++// other host code-execution facility: node:vm runs code in the same
++// process as this server and is escapable through the constructor chains
++// of the host values that are passed into its sandbox, which would give
++// snippet authors full access to the process, the database and the file
++// system (CWE-913: improper control of dynamically-managed code
++// resources).
++//
++// Instead the source is parsed into an AST and evaluated by the small
++// interpreter below. Snippets can only see the `article` data, the
++// titleCase/slugify helpers and a hand-written subset of the ECMAScript
++// builtins, so there is no path from a snippet to the host environment.
++// The token denylist (scanSource) is kept as an additional layer.
+ 
+ // Reserved identifiers that untrusted snippet source may not reference.
+ const FORBIDDEN_TOKENS: string[] = [
+@@ -69,25 +84,3204 @@ const slugify = (value: string): string => {
+     .replace(/^-+|-+$/g, '');
+ };
+ 
++// ---------------------------------------------------------------------------
++// Sandbox value model
++// ---------------------------------------------------------------------------
++
++// Values a snippet may see: primitives, plain arrays and null-prototype
++// objects holding those primitives/arrays/functions, plus SandboxFunction
++// wrappers. No host object or host function ever becomes a sandbox value.
++type Primitive = string | number | boolean | null | undefined;
++type SandboxObject = Record<string, unknown>;
++type SandboxValue = Primitive | SandboxValue[] | SandboxObject | SandboxFunction;
++
++// Every callable value inside the sandbox is one of these wrappers. Only
++// the interpreter may invoke `call`, and snippets can never reach the
++// underlying host closure (property access on a function exposes nothing
++// except the whitelisted statics attached to builtins).
++class SandboxFunction {
++  constructor(
++    public readonly name: string,
++    public readonly call: (args: SandboxValue[]) => SandboxValue,
++    public readonly statics: SandboxObject | null = null,
++  ) {}
++}
++
++// Non-local control flow used by the interpreter. These are private classes
++// so snippet code can never forge them (throw is not part of the language).
++class ReturnSignal {
++  constructor(public readonly value: SandboxValue) {}
++}
++class BreakSignal {}
++class ContinueSignal {}
++
++const newObject = (): SandboxObject => Object.create(null);
++
++const defineProperty = (
++  target: object,
++  key: string,
++  value: SandboxValue,
++): void => {
++  Object.defineProperty(target, key, {
++    value,
++    writable: true,
++    enumerable: true,
++    configurable: true,
++  });
++};
++
++const isPlainObject = (value: SandboxValue): value is SandboxObject =>
++  typeof value === 'object' &&
++  value !== null &&
++  !Array.isArray(value) &&
++  !(value instanceof SandboxFunction);
++
++const hasOwn = (target: object, key: string): boolean =>
++  Object.prototype.hasOwnProperty.call(target, key);
++
++// ---------------------------------------------------------------------------
++// Tokenizer
++// ---------------------------------------------------------------------------
++
++const KEYWORDS = new Set([
++  'var', 'let', 'const', 'return', 'if', 'else', 'for', 'while', 'do',
++  'break', 'continue', 'function', 'typeof', 'new', 'this', 'in', 'of',
++  'true', 'false', 'null', 'undefined', 'void', 'delete',
++  'case', 'switch', 'try', 'catch', 'finally', 'throw', 'class',
++  'extends', 'super', 'instanceof', 'default', 'yield', 'await', 'async',
++  'static', 'enum', 'import', 'export', 'debugger', 'with',
++]);
++
++// Words that may not be used as binding names.
++const RESERVED_BINDINGS: string[] = [...KEYWORDS, 'arguments', 'eval'];
++
++const NUMBER_RE =
++  /^(?:0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)/;
++
++const PUNCTUATORS = [
++  '=>', '===', '!==', '...', '**=', '&&=', '||=', '??=',
++  '==', '!=', '<=', '>=', '&&', '||', '??', '?.', '++', '--',
++  '+=', '-=', '*=', '/=', '%=', '**',
++  '(', ')', '[', ']', '{', '}', '.', ',', ';', ':', '?',
++  '!', '+', '-', '*', '/', '%', '<', '>', '=', '&', '|', '^', '~',
++];
++
++type TemplatePart =
++  | { kind: 'text'; value: string }
++  | { kind: 'expr'; source: string };
++
++type Token =
++  | { type: 'number'; value: number; pos: number }
++  | { type: 'string'; value: string; pos: number }
++  | { type: 'template'; parts: TemplatePart[]; pos: number }
++  | { type: 'name'; value: string; pos: number }
++  | { type: 'punct'; value: string; pos: number }
++  | { type: 'eof'; pos: number };
++
++const syntaxError = (message: string): SyntaxError =>
++  new SyntaxError(`snippet syntax error: ${message}`);
++
++const tokenize = (source: string): Token[] => {
++  const tokens: Token[] = [];
++  let pos = 0;
++
++  const isDigit = (char: string): boolean => char >= '0' && char <= '9';
++  const isIdentStart = (char: string): boolean => /[A-Za-z_$]/.test(char);
++  const isIdentPart = (char: string): boolean => /[A-Za-z0-9_$]/.test(char);
++
++  const readEscape = (): string => {
++    // pos is just after the backslash.
++    if (pos >= source.length) {
++      throw syntaxError('unterminated escape sequence');
++    }
++    const char = source[pos];
++    pos += 1;
++    switch (char) {
++      case 'n': return '\n';
++      case 't': return '\t';
++      case 'r': return '\r';
++      case 'b': return '\b';
++      case 'f': return '\f';
++      case 'v': return '\v';
++      case '0': return '\0';
++      case 'x': {
++        if (pos + 1 >= source.length) {
++          throw syntaxError('unterminated \\x escape');
++        }
++        const hex = source.slice(pos, pos + 2);
++        pos += 2;
++        const code = Number.parseInt(hex, 16);
++        if (Number.isNaN(code)) {
++          throw syntaxError(`invalid \\x escape '\\x${hex}'`);
++        }
++        return String.fromCharCode(code);
++      }
++      case 'u': {
++        if (source[pos] === '{') {
++          const end = source.indexOf('}', pos);
++          if (end === -1) {
++            throw syntaxError('unterminated \\u{ escape');
++          }
++          const code = Number.parseInt(source.slice(pos + 1, end), 16);
++          if (Number.isNaN(code)) {
++            throw syntaxError('invalid \\u{ escape');
++          }
++          pos = end + 1;
++          try {
++            return String.fromCodePoint(code);
++          } catch {
++            throw syntaxError('invalid code point in \\u{ escape');
++          }
++        }
++        if (pos + 3 >= source.length) {
++          throw syntaxError('unterminated \\u escape');
++        }
++        const hex = source.slice(pos, pos + 4);
++        if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
++          throw syntaxError(`invalid unicode escape '\\u${hex}'`);
++        }
++        pos += 4;
++        return String.fromCharCode(Number.parseInt(hex, 16));
++      }
++      default: return char;
++    }
++  };
++
++  const readString = (): string => {
++    const quote = source[pos];
++    pos += 1;
++    let out = '';
++    while (true) {
++      if (pos >= source.length) {
++        throw syntaxError('unterminated string literal');
++      }
++      const char = source[pos];
++      if (char === quote) {
++        pos += 1;
++        return out;
++      }
++      if (char === '\n') {
++        throw syntaxError('unterminated string literal');
++      }
++      if (char === '\\') {
++        pos += 1;
++        out += readEscape();
++        continue;
++      }
++      out += char;
++      pos += 1;
++    }
++  };
++
++  const readTemplate = (): TemplatePart[] => {
++    pos += 1; // opening backtick
++    const parts: TemplatePart[] = [];
++    let text = '';
++    while (true) {
++      if (pos >= source.length) {
++        throw syntaxError('unterminated template literal');
++      }
++      const char = source[pos];
++      if (char === '`') {
++        pos += 1;
++        break;
++      }
++      if (char === '\\') {
++        pos += 1;
++        text += readEscape();
++        continue;
++      }
++      if (char === '$' && source[pos + 1] === '{') {
++        if (text) {
++          parts.push({ kind: 'text', value: text });
++          text = '';
++        }
++        pos += 2;
++        const start = pos;
++        let depth = 1;
++        let quote: string | null = null;
++        while (pos < source.length) {
++          const inner = source[pos];
++          if (quote) {
++            if (inner === '\\') {
++              pos += 1;
++            } else if (inner === quote) {
++              quote = null;
++            }
++          } else if (inner === '\'' || inner === '"') {
++            quote = inner;
++          } else if (inner === '{') {
++            depth += 1;
++          } else if (inner === '}') {
++            depth -= 1;
++            if (depth === 0) {
++              break;
++            }
++          }
++          pos += 1;
++        }
++        if (depth !== 0) {
++          throw syntaxError('unterminated template expression');
++        }
++        parts.push({ kind: 'expr', source: source.slice(start, pos) });
++        pos += 1; // closing brace
++        continue;
++      }
++      text += char;
++      pos += 1;
++    }
++    if (text) {
++      parts.push({ kind: 'text', value: text });
++    }
++    return parts;
++  };
++
++  while (pos < source.length) {
++    const char = source[pos];
++    if (char === ' ' || char === '\t' || char === '\n' || char === '\r') {
++      pos += 1;
++      continue;
++    }
++    if (char === '/' && source[pos + 1] === '/') {
++      while (pos < source.length && source[pos] !== '\n') {
++        pos += 1;
++      }
++      continue;
++    }
++    if (char === '/' && source[pos + 1] === '*') {
++      const end = source.indexOf('*/', pos + 2);
++      if (end === -1) {
++        throw syntaxError('unterminated block comment');
++      }
++      pos = end + 2;
++      continue;
++    }
++    if (isDigit(char) || (char === '.' && isDigit(source[pos + 1] ?? ''))) {
++      const match = NUMBER_RE.exec(source.slice(pos));
++      if (!match) {
++        throw syntaxError(`unexpected character '${char}'`);
++      }
++      const text = match[0];
++      const value = Number(text);
++      if (Number.isNaN(value)) {
++        throw syntaxError(`invalid numeric literal '${text}'`);
++      }
++      tokens.push({ type: 'number', value, pos });
++      pos += text.length;
++      continue;
++    }
++    if (char === '"' || char === "'") {
++      tokens.push({ type: 'string', value: readString(), pos });
++      continue;
++    }
++    if (char === '`') {
++      tokens.push({ type: 'template', parts: readTemplate(), pos });
++      continue;
++    }
++    if (isIdentStart(char)) {
++      let end = pos + 1;
++      while (end < source.length && isIdentPart(source[end])) {
++        end += 1;
++      }
++      tokens.push({ type: 'name', value: source.slice(pos, end), pos });
++      pos = end;
++      continue;
++    }
++    // `?.` is only an optional chain when not followed by a digit,
++    // otherwise it is a ternary with a decimal (`a?.5:1`).
++    let matched = false;
++    for (const punct of PUNCTUATORS) {
++      if (punct === '?.' && isDigit(source[pos + 2] ?? '')) {
++        continue;
++      }
++      if (source.startsWith(punct, pos)) {
++        tokens.push({ type: 'punct', value: punct, pos });
++        pos += punct.length;
++        matched = true;
++        break;
++      }
++    }
++    if (matched) {
++      continue;
++    }
++    throw syntaxError(`unexpected character '${char}'`);
++  }
++  tokens.push({ type: 'eof', pos });
++  return tokens;
++};
++
++// ---------------------------------------------------------------------------
++// Parser
++// ---------------------------------------------------------------------------
++
++type Param = { name: string; init: Expr | null };
++
++type BinaryOperator =
++  | '+' | '-' | '*' | '/' | '%' | '**'
++  | '<' | '<=' | '>' | '>='
++  | '==' | '!=' | '===' | '!=='
++  | '&' | '|' | '^';
++
++type LogicalOperator = '&&' | '||' | '??';
++
++type AssignOperator =
++  | '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '**='
++  | '&&=' | '||=' | '??=';
++
++type Expr =
++  | { type: 'Literal'; value: Primitive }
++  | {
++      type: 'Template';
++      parts: Array<
++        { kind: 'text'; value: string } | { kind: 'expr'; expr: Expr }
++      >;
++    }
++  | { type: 'Identifier'; name: string }
++  | { type: 'This' }
++  | { type: 'Array'; elements: Expr[] }
++  | {
++      type: 'Object';
++      properties: Array<{ key: Expr; computed: boolean; value: Expr }>;
++    }
++  | {
++      type: 'Unary';
++      op: '!' | '-' | '+' | '~' | 'typeof' | 'void';
++      argument: Expr;
++    }
++  | { type: 'Update'; op: '++' | '--'; prefix: boolean; target: Expr }
++  | { type: 'Binary'; op: BinaryOperator; left: Expr; right: Expr }
++  | { type: 'Logical'; op: LogicalOperator; left: Expr; right: Expr }
++  | { type: 'Conditional'; test: Expr; consequent: Expr; alternate: Expr }
++  | {
++      type: 'Member';
++      object: Expr;
++      property: Expr;
++      computed: boolean;
++      optional: boolean;
++    }
++  | { type: 'Call'; callee: Expr; args: Expr[]; optional: boolean }
++  | { type: 'Assign'; op: AssignOperator; target: Expr; value: Expr }
++  | {
++      type: 'Function';
++      name: string | null;
++      params: Param[];
++      body: Expr | Stmt[];
++    };
++
++type Stmt =
++  | { type: 'EmptyStatement' }
++  | { type: 'ExpressionStatement'; expression: Expr }
++  | {
++      type: 'VariableDeclaration';
++      kind: 'var' | 'let' | 'const';
++      declarations: Array<{ name: string; init: Expr | null }>;
++    }
++  | { type: 'ReturnStatement'; argument: Expr | null }
++  | {
++      type: 'IfStatement';
++      test: Expr;
++      consequent: Stmt;
++      alternate: Stmt | null;
++    }
++  | { type: 'BlockStatement'; body: Stmt[] }
++  | {
++      type: 'ForStatement';
++      init: Stmt | null;
++      test: Expr | null;
++      update: Expr | null;
++      body: Stmt;
++    }
++  | {
++      type: 'ForOfStatement';
++      kind: 'var' | 'let' | 'const';
++      name: string;
++      right: Expr;
++      body: Stmt;
++    }
++  | {
++      type: 'ForInStatement';
++      kind: 'var' | 'let' | 'const';
++      name: string;
++      right: Expr;
++      body: Stmt;
++    }
++  | { type: 'WhileStatement'; test: Expr; body: Stmt }
++  | { type: 'DoWhileStatement'; test: Expr; body: Stmt }
++  | { type: 'BreakStatement' }
++  | { type: 'ContinueStatement' }
++  | {
++      type: 'FunctionDeclaration';
++      name: string;
++      params: Param[];
++      body: Stmt[];
++    };
++
++const BINARY_PRECEDENCE: Record<string, number> = {
++  '||': 1,
++  '??': 1,
++  '&&': 2,
++  '==': 3,
++  '!=': 3,
++  '===': 3,
++  '!==': 3,
++  '<': 4,
++  '<=': 4,
++  '>': 4,
++  '>=': 4,
++  '+': 5,
++  '-': 5,
++  '*': 6,
++  '/': 6,
++  '%': 6,
++  '**': 7,
++  '&': 8,
++  '|': 8,
++  '^': 8,
++};
++
++const ASSIGN_OPERATORS = new Set<string>([
++  '=', '+=', '-=', '*=', '/=', '%=', '**=', '&&=', '||=', '??=',
++]);
++
++const MAX_CALL_ARGUMENTS = 1024;
++const MAX_OBJECT_PROPERTIES = 4096;
++
++const describeToken = (token: Token): string => {
++  switch (token.type) {
++    case 'eof': return 'end of input';
++    case 'number': return `number ${token.value}`;
++    case 'string': return 'string literal';
++    case 'template': return 'template literal';
++    default: return `'${token.value}'`;
++  }
++};
++
++class Parser {
++  private index = 0;
++  private loopDepth = 0;
++
++  constructor(private readonly tokens: Token[]) {}
++
++  private peek(): Token {
++    return this.tokens[this.index];
++  }
++
++  private peekAt(offset: number): Token {
++    return this.tokens[Math.min(this.index + offset, this.tokens.length - 1)];
++  }
++
++  private advance(): Token {
++    const token = this.tokens[this.index];
++    if (token.type !== 'eof') {
++      this.index += 1;
++    }
++    return token;
++  }
++
++  private atEnd(): boolean {
++    return this.peek().type === 'eof';
++  }
++
++  private isPunct(value: string): boolean {
++    const token = this.peek();
++    return token.type === 'punct' && token.value === value;
++  }
++
++  private isName(value: string): boolean {
++    const token = this.peek();
++    return token.type === 'name' && token.value === value;
++  }
++
++  private eatPunct(value: string): boolean {
++    if (this.isPunct(value)) {
++      this.advance();
++      return true;
++    }
++    return false;
++  }
++
++  private eatName(value: string): boolean {
++    if (this.isName(value)) {
++      this.advance();
++      return true;
++    }
++    return false;
++  }
++
++  private expectPunct(value: string): void {
++    if (!this.eatPunct(value)) {
++      throw syntaxError(
++        `expected '${value}' but found ${describeToken(this.peek())}`,
++      );
++    }
++  }
++
++  private expectBindingName(context: string): string {
++    const token = this.peek();
++    if (token.type !== 'name') {
++      throw syntaxError(
++        `expected a binding name for ${context} but found ${describeToken(token)}`,
++      );
++    }
++    if (RESERVED_BINDINGS.includes(token.value)) {
++      throw syntaxError(
++        `'${token.value}' may not be used as a binding name`,
++      );
++    }
++    this.advance();
++    return token.value;
++  }
++
++  private consumeTerminator(): void {
++    if (!this.atEnd()) {
++      this.eatPunct(';');
++    }
++  }
++
++  parseProgram(): Stmt[] {
++    const statements: Stmt[] = [];
++    while (!this.atEnd()) {
++      statements.push(this.parseStatement());
++    }
++    return statements;
++  }
++
++  private parseStatement(): Stmt {
++    if (this.eatPunct(';')) {
++      return { type: 'EmptyStatement' };
++    }
++    if (this.isPunct('{')) {
++      return this.parseBlockStatement();
++    }
++    const token = this.peek();
++    if (token.type === 'name') {
++      switch (token.value) {
++        case 'var':
++        case 'let':
++        case 'const':
++          return this.parseVariableStatement();
++        case 'return':
++          return this.parseReturnStatement();
++        case 'if':
++          return this.parseIfStatement();
++        case 'while':
++          return this.parseWhileStatement();
++        case 'do':
++          return this.parseDoWhileStatement();
++        case 'for':
++          return this.parseForStatement();
++        case 'break':
++        case 'continue': {
++          if (this.loopDepth === 0) {
++            throw syntaxError(
++              `'${token.value}' is not allowed outside of a loop`,
++            );
++          }
++          this.advance();
++          this.consumeTerminator();
++          return token.value === 'break'
++            ? { type: 'BreakStatement' }
++            : { type: 'ContinueStatement' };
++        }
++        case 'function': {
++          this.advance();
++          const name = this.expectBindingName('function declaration');
++          const { params, body } = this.parseFunctionRest();
++          return { type: 'FunctionDeclaration', name, params, body };
++        }
++        default:
++          break;
++      }
++    }
++    const expression = this.parseExpression();
++    this.consumeTerminator();
++    return { type: 'ExpressionStatement', expression };
++  }
++
++  private parseBlockStatement(): Stmt {
++    this.expectPunct('{');
++    const body: Stmt[] = [];
++    while (!this.eatPunct('}')) {
++      if (this.atEnd()) {
++        throw syntaxError("expected '}' before end of input");
++      }
++      body.push(this.parseStatement());
++    }
++    return { type: 'BlockStatement', body };
++  }
++
++  private parseVariableStatement(): Stmt {
++    const declaration = this.parseVariableDeclaration();
++    this.consumeTerminator();
++    return declaration;
++  }
++
++  // Parses `kind name (= init)? (, name (= init)?)*` without a terminator.
++  private parseVariableDeclaration(): Stmt {
++    const token = this.advance();
++    if (
++      token.type !== 'name' ||
++      (token.value !== 'var' && token.value !== 'let' && token.value !== 'const')
++    ) {
++      throw syntaxError('expected a variable declaration');
++    }
++    const kind = token.value;
++    const declarations: Array<{ name: string; init: Expr | null }> = [];
++    do {
++      const name = this.expectBindingName('a variable declaration');
++      let init: Expr | null = null;
++      if (this.eatPunct('=')) {
++        init = this.parseAssignment();
++      } else if (kind === 'const') {
++        throw syntaxError('missing initializer in const declaration');
++      }
++      declarations.push({ name, init });
++    } while (this.eatPunct(','));
++    return { type: 'VariableDeclaration', kind, declarations };
++  }
++
++  private parseReturnStatement(): Stmt {
++    this.advance(); // return
++    const canHaveArgument =
++      !this.isPunct(';') && !this.isPunct('}') && !this.atEnd();
++    const argument = canHaveArgument ? this.parseExpression() : null;
++    this.consumeTerminator();
++    return { type: 'ReturnStatement', argument };
++  }
++
++  private parseIfStatement(): Stmt {
++    this.advance(); // if
++    this.expectPunct('(');
++    const test = this.parseExpression();
++    this.expectPunct(')');
++    const consequent = this.parseStatement();
++    let alternate: Stmt | null = null;
++    if (this.eatName('else')) {
++      alternate = this.parseStatement();
++    }
++    return { type: 'IfStatement', test, consequent, alternate };
++  }
++
++  private parseWhileStatement(): Stmt {
++    this.advance(); // while
++    this.expectPunct('(');
++    const test = this.parseExpression();
++    this.expectPunct(')');
++    this.loopDepth += 1;
++    const body = this.parseStatement();
++    this.loopDepth -= 1;
++    return { type: 'WhileStatement', test, body };
++  }
++
++  private parseDoWhileStatement(): Stmt {
++    this.advance(); // do
++    this.loopDepth += 1;
++    const body = this.parseStatement();
++    this.loopDepth -= 1;
++    if (!this.eatName('while')) {
++      throw syntaxError("expected 'while' after do-while body");
++    }
++    this.expectPunct('(');
++    const test = this.parseExpression();
++    this.expectPunct(')');
++    this.consumeTerminator();
++    return { type: 'DoWhileStatement', test, body };
++  }
++
++  private parseForStatement(): Stmt {
++    this.advance(); // for
++    this.expectPunct('(');
++    let init: Stmt | null = null;
++    let headIsDeclaration = false;
++    if (this.isName('var') || this.isName('let') || this.isName('const')) {
++      headIsDeclaration = true;
++      init = this.parseVariableDeclaration();
++    } else if (!this.isPunct(';')) {
++      const expression = this.parseExpression();
++      init = { type: 'ExpressionStatement', expression };
++    }
++    // for..of / for..in
++    if (headIsDeclaration) {
++      const declaration = init as Stmt;
++      if (declaration.type !== 'VariableDeclaration') {
++        throw syntaxError('invalid for-loop head');
++      }
++      if (this.isName('of') || this.isName('in')) {
++        const isOf = this.isName('of');
++        this.advance();
++        if (declaration.declarations.length !== 1) {
++          throw syntaxError(
++            `for-${isOf ? 'of' : 'in'} requires exactly one binding`,
++          );
++        }
++        const binding = declaration.declarations[0];
++        if (binding.init !== null && (isOf || declaration.kind !== 'var')) {
++          throw syntaxError(
++            `for-${isOf ? 'of' : 'in'} bindings may not have an initializer`,
++          );
++        }
++        const right = this.parseExpression();
++        this.expectPunct(')');
++        this.loopDepth += 1;
++        const body = this.parseStatement();
++        this.loopDepth -= 1;
++        return isOf
++          ? {
++              type: 'ForOfStatement',
++              kind: declaration.kind,
++              name: binding.name,
++              right,
++              body,
++            }
++          : {
++              type: 'ForInStatement',
++              kind: declaration.kind,
++              name: binding.name,
++              right,
++              body,
++            };
++      }
++    }
++    this.expectPunct(';');
++    const test = this.isPunct(';') ? null : this.parseExpression();
++    this.expectPunct(';');
++    const update = this.isPunct(')') ? null : this.parseExpression();
++    this.expectPunct(')');
++    this.loopDepth += 1;
++    const body = this.parseStatement();
++    this.loopDepth -= 1;
++    return { type: 'ForStatement', init, test, update, body };
++  }
++
++  // `function name? (params) { body }`
++  private parseFunctionRest(): { params: Param[]; body: Stmt[] } {
++    this.expectPunct('(');
++    const params = this.parseParameterList();
++    this.expectPunct(')');
++    const bodyToken = this.peek();
++    if (!this.isPunct('{')) {
++      throw syntaxError(
++        `expected '{' but found ${describeToken(bodyToken)}`,
++      );
++    }
++    const block = this.parseBlockStatement();
++    return { params, body: (block as { body: Stmt[] }).body };
++  }
++
++  // Parses `name (= init)? (, name (= init)?)*`, stopping at ')'.
++  private parseParameterList(): Param[] {
++    const params: Param[] = [];
++    if (this.isPunct(')')) {
++      return params;
++    }
++    while (true) {
++      const name = this.expectBindingName('a parameter');
++      let init: Expr | null = null;
++      if (this.eatPunct('=')) {
++        init = this.parseAssignment();
++      }
++      params.push({ name, init });
++      if (!this.eatPunct(',')) {
++        return params;
++      }
++      if (this.isPunct(')')) {
++        return params;
++      }
++    }
++  }
++
++  // --- expressions ---------------------------------------------------------
++
++  parseExpression(): Expr {
++    return this.parseAssignment();
++  }
++
++  private parseAssignment(): Expr {
++    const left = this.parseConditional();
++    const token = this.peek();
++    if (
++      token.type === 'punct' &&
++      ASSIGN_OPERATORS.has(token.value)
++    ) {
++      if (
++        left.type !== 'Identifier' &&
++        left.type !== 'Member'
++      ) {
++        throw syntaxError('invalid assignment target');
++      }
++      this.advance();
++      const value = this.parseAssignment();
++      const op = token.value as AssignOperator;
++      return { type: 'Assign', op, target: left, value };
++    }
++    return left;
++  }
++
++  private parseConditional(): Expr {
++    const test = this.parseBinary(0);
++    if (this.eatPunct('?')) {
++      const consequent = this.parseAssignment();
++      this.expectPunct(':');
++      const alternate = this.parseAssignment();
++      return { type: 'Conditional', test, consequent, alternate };
++    }
++    return test;
++  }
++
++  private parseBinary(minPrecedence: number): Expr {
++    let left = this.parseUnary();
++    while (true) {
++      const token = this.peek();
++      if (token.type !== 'punct') {
++        return left;
++      }
++      const precedence = BINARY_PRECEDENCE[token.value];
++      if (precedence === undefined || precedence < minPrecedence) {
++        return left;
++      }
++      this.advance();
++      // `**` is right-associative.
++      const right =
++        token.value === '**'
++          ? this.parseBinary(precedence)
++          : this.parseBinary(precedence + 1);
++      const op = token.value;
++      if (op === '&&' || op === '||' || op === '??') {
++        left = { type: 'Logical', op, left, right };
++      } else {
++        left = {
++          type: 'Binary',
++          op: op as BinaryOperator,
++          left,
++          right,
++        };
++      }
++    }
++  }
++
++  private parseUnary(): Expr {
++    const token = this.peek();
++    if (
++      (token.type === 'punct' &&
++        (token.value === '!' ||
++          token.value === '-' ||
++          token.value === '+' ||
++          token.value === '~')) ||
++      (token.type === 'name' &&
++        (token.value === 'typeof' || token.value === 'void'))
++    ) {
++      this.advance();
++      const op = token.value;
++      return {
++        type: 'Unary',
++        op: op as '!' | '-' | '+' | '~' | 'typeof' | 'void',
++        argument: this.parseUnary(),
++      };
++    }
++    if (token.type === 'punct' && (token.value === '++' || token.value === '--')) {
++      this.advance();
++      const target = this.parseUnary();
++      if (target.type !== 'Identifier' && target.type !== 'Member') {
++        throw syntaxError('invalid update target');
++      }
++      return {
++        type: 'Update',
++        op: token.value as '++' | '--',
++        prefix: true,
++        target,
++      };
++    }
++    return this.parsePostfix();
++  }
++
++  private parsePostfix(): Expr {
++    let expression = this.parseCallChain();
++    const token = this.peek();
++    if (token.type === 'punct' && (token.value === '++' || token.value === '--')) {
++      if (
++        expression.type !== 'Identifier' &&
++        expression.type !== 'Member'
++      ) {
++        throw syntaxError('invalid update target');
++      }
++      this.advance();
++      expression = {
++        type: 'Update',
++        op: token.value as '++' | '--',
++        prefix: false,
++        target: expression,
++      };
++    }
++    return expression;
++  }
++
++  private parseCallChain(): Expr {
++    let expression = this.parsePrimary();
++    while (true) {
++      if (this.isPunct('.') || this.isPunct('?.')) {
++        const optional = this.isPunct('?.');
++        this.advance();
++        if (this.isPunct('(')) {
++          const args = this.parseArguments();
++          expression = {
++            type: 'Call',
++            callee: expression,
++            args,
++            optional,
++          };
++          continue;
++        }
++        if (this.isPunct('[')) {
++          this.advance();
++          const property = this.parseExpression();
++          this.expectPunct(']');
++          expression = {
++            type: 'Member',
++            object: expression,
++            property,
++            computed: true,
++            optional,
++          };
++          continue;
++        }
++        const property = this.expectPropertyKey();
++        expression = {
++          type: 'Member',
++          object: expression,
++          property,
++          computed: false,
++          optional,
++        };
++        continue;
++      }
++      if (this.isPunct('[')) {
++        this.advance();
++        const property = this.parseExpression();
++        this.expectPunct(']');
++        expression = {
++          type: 'Member',
++          object: expression,
++          property,
++          computed: true,
++          optional: false,
++        };
++        continue;
++      }
++      if (this.isPunct('(')) {
++        const args = this.parseArguments();
++        expression = { type: 'Call', callee: expression, args, optional: false };
++        continue;
++      }
++      return expression;
++    }
++  }
++
++  private expectPropertyKey(): Expr {
++    const token = this.advance();
++    if (token.type === 'name') {
++      return { type: 'Literal', value: token.value };
++    }
++    if (token.type === 'string') {
++      return { type: 'Literal', value: token.value };
++    }
++    if (token.type === 'number') {
++      return { type: 'Literal', value: token.value };
++    }
++    throw syntaxError(
++      `expected a property name but found ${describeToken(token)}`,
++    );
++  }
++
++  private parseArguments(): Expr[] {
++    this.expectPunct('(');
++    const args: Expr[] = [];
++    while (!this.eatPunct(')')) {
++      if (this.atEnd()) {
++        throw syntaxError("expected ')' before end of input");
++      }
++      if (this.isPunct('...')) {
++        throw syntaxError('spread arguments are not supported');
++      }
++      if (args.length >= MAX_CALL_ARGUMENTS) {
++        throw syntaxError('too many call arguments');
++      }
++      args.push(this.parseAssignment());
++      if (!this.eatPunct(',')) {
++        this.expectPunct(')');
++        break;
++      }
++    }
++    return args;
++  }
++
++  // `(a, b = 1) => ...` or a parenthesised expression: resolved by backtracking.
++  private parseParenOrArrow(): Expr {
++    const save = this.index;
++    const params = this.tryParseArrowParameters();
++    if (params !== null) {
++      const body = this.parseArrowBody();
++      return { type: 'Function', name: null, params, body };
++    }
++    this.index = save;
++    this.expectPunct('(');
++    const expression = this.parseExpression();
++    this.expectPunct(')');
++    return expression;
++  }
++
++  private tryParseArrowParameters(): Param[] | null {
++    const save = this.index;
++    if (!this.eatPunct('(')) {
++      return null;
++    }
++    const params: Param[] = [];
++    if (this.eatPunct(')')) {
++      if (!this.isPunct('=>')) {
++        this.index = save;
++        return null;
++      }
++      return params;
++    }
++    while (true) {
++      const token = this.peek();
++      if (
++        token.type !== 'name' ||
++        RESERVED_BINDINGS.includes(token.value)
++      ) {
++        this.index = save;
++        return null;
++      }
++      this.advance();
++      let init: Expr | null = null;
++      if (this.eatPunct('=')) {
++        const parsed = this.tryParse(() => this.parseAssignment());
++        if (parsed === null) {
++          this.index = save;
++          return null;
++        }
++        init = parsed;
++      }
++      params.push({ name: token.value, init });
++      if (this.eatPunct(',')) {
++        if (this.eatPunct(')')) {
++          if (!this.isPunct('=>')) {
++            this.index = save;
++            return null;
++          }
++          return params;
++        }
++        continue;
++      }
++      if (this.eatPunct(')')) {
++        if (!this.isPunct('=>')) {
++          this.index = save;
++          return null;
++        }
++        return params;
++      }
++      this.index = save;
++      return null;
++    }
++  }
++
++  private tryParse<T>(parse: () => T): T | null {
++    const save = this.index;
++    try {
++      return parse();
++    } catch {
++      this.index = save;
++      return null;
++    }
++  }
++
++  private parseArrowBody(): Expr | Stmt[] {
++    this.expectPunct('=>');
++    if (this.isPunct('{')) {
++      const block = this.parseBlockStatement();
++      return (block as { body: Stmt[] }).body;
++    }
++    return this.parseAssignment();
++  }
++
++  private parsePrimary(): Expr {
++    const token = this.peek();
++    switch (token.type) {
++      case 'number':
++        this.advance();
++        return { type: 'Literal', value: token.value };
++      case 'string':
++        this.advance();
++        return { type: 'Literal', value: token.value };
++      case 'template': {
++        this.advance();
++        const parts: Array<
++          { kind: 'text'; value: string } | { kind: 'expr'; expr: Expr }
++        > = [];
++        for (const part of token.parts) {
++          if (part.kind === 'text') {
++            parts.push({ kind: 'text', value: part.value });
++          } else {
++            const expr = new Parser(tokenize(part.source)).parseProgramExpression();
++            parts.push({ kind: 'expr', expr });
++          }
++        }
++        return { type: 'Template', parts };
++      }
++      case 'name':
++        switch (token.value) {
++          case 'true':
++            this.advance();
++            return { type: 'Literal', value: true };
++          case 'false':
++            this.advance();
++            return { type: 'Literal', value: false };
++          case 'null':
++            this.advance();
++            return { type: 'Literal', value: null };
++          case 'this':
++            this.advance();
++            return { type: 'This' };
++          case 'function': {
++            this.advance();
++            let name: string | null = null;
++            if (this.peek().type === 'name') {
++              name = this.expectBindingName('function expression');
++            }
++            const { params, body } = this.parseFunctionRest();
++            return { type: 'Function', name, params, body };
++          }
++          case 'new':
++            throw syntaxError(
++              "'new' expressions are not supported in snippets",
++            );
++          default: {
++            this.advance();
++            // `x => ...` single-parameter arrow function.
++            if (this.isPunct('=>')) {
++              const body = this.parseArrowBody();
++              return {
++                type: 'Function',
++                name: null,
++                params: [{ name: token.value, init: null }],
++                body,
++              };
++            }
++            return { type: 'Identifier', name: token.value };
++          }
++        }
++      case 'punct':
++        if (token.value === '(') {
++          return this.parseParenOrArrow();
++        }
++        if (token.value === '[') {
++          this.advance();
++          return this.parseArrayLiteral();
++        }
++        if (token.value === '{') {
++          this.advance();
++          return this.parseObjectLiteral();
++        }
++        throw syntaxError(
++          `unexpected token ${describeToken(token)}`,
++        );
++      case 'eof':
++        throw syntaxError('unexpected end of input');
++    }
++  }
++
++  private parseArrayLiteral(): Expr {
++    const elements: Expr[] = [];
++    while (!this.eatPunct(']')) {
++      if (this.atEnd()) {
++        throw syntaxError("expected ']' before end of input");
++      }
++      if (elements.length > 0) {
++        this.expectPunct(',');
++        if (this.isPunct(']')) {
++          continue;
++        }
++      }
++      if (this.isPunct(',')) {
++        throw syntaxError('array holes are not supported');
++      }
++      if (this.isPunct('...')) {
++        throw syntaxError('spread elements are not supported');
++      }
++      elements.push(this.parseAssignment());
++    }
++    return { type: 'Array', elements };
++  }
++
++  private parseObjectLiteral(): Expr {
++    const properties: Array<{
++      key: Expr;
++      computed: boolean;
++      value: Expr;
++    }> = [];
++    while (!this.eatPunct('}')) {
++      if (this.atEnd()) {
++        throw syntaxError("expected '}' before end of input");
++      }
++      if (properties.length > 0) {
++        this.expectPunct(',');
++        if (this.isPunct('}')) {
++          continue;
++        }
++      }
++      if (this.isPunct('[')) {
++        this.advance();
++        const key = this.parseAssignment();
++        this.expectPunct(']');
++        this.expectPunct(':');
++        const value = this.parseAssignment();
++        properties.push({ key, computed: true, value });
++        continue;
++      }
++      const key = this.expectPropertyKey();
++      if (key.type !== 'Literal') {
++        throw syntaxError('invalid object literal key');
++      }
++      if (this.eatPunct(':')) {
++        const value = this.parseAssignment();
++        properties.push({ key, computed: false, value });
++      } else {
++        // `{ article }` shorthand.
++        const name = key.value;
++        if (typeof name !== 'string') {
++          throw syntaxError('invalid shorthand property');
++        }
++        properties.push({
++          key,
++          computed: false,
++          value: { type: 'Identifier', name },
++        });
++      }
++      if (properties.length > MAX_OBJECT_PROPERTIES) {
++        throw syntaxError('too many object properties');
++      }
++    }
++    return { type: 'Object', properties };
++  }
++
++  // Parses a single complete expression (used for template `${}` parts).
++  parseProgramExpression(): Expr {
++    const expression = this.parseExpression();
++    if (!this.atEnd()) {
++      throw syntaxError(
++        `unexpected trailing input after template expression (${describeToken(this.peek())})`,
++      );
++    }
++    return expression;
++  }
++}
++
++// ---------------------------------------------------------------------------
++// Interpreter
++// ---------------------------------------------------------------------------
++
++// Resource limits for untrusted snippet execution.
++const SNIPPET_TIMEOUT_MS = 1000;
++const MAX_STEPS = 2_000_000;
++const MAX_CALL_DEPTH = 200;
++const MAX_SOURCE_LENGTH = 64 * 1024;
++const MAX_ARRAY_LENGTH = 1_000_000;
++const MAX_STRING_LENGTH = 1 << 20; // 1 MiB of characters
++const MAX_JSON_DEPTH = 512;
++
++const isObjectLike = (value: SandboxValue): boolean =>
++  typeof value === 'object' && value !== null;
++
++const jsTypeOf = (value: SandboxValue): string => {
++  if (value === null) return 'object';
++  if (value instanceof SandboxFunction) return 'function';
++  return typeof value;
++};
++
++const truthy = (value: SandboxValue): boolean => {
++  if (value === null || value === undefined) return false;
++  if (typeof value === 'boolean') return value;
++  if (typeof value === 'number') return value !== 0 && !Number.isNaN(value);
++  if (typeof value === 'string') return value.length > 0;
++  return true;
++};
++
++const canonicalIndex = (name: string): number | null => {
++  if (!/^(?:0|[1-9]\d*)$/.test(name)) return null;
++  const index = Number(name);
++  return Number.isSafeInteger(index) ? index : null;
++};
++
++class Scope {
++  private readonly values = new Map<string, SandboxValue>();
++  private readonly constants = new Set<string>();
++
++  constructor(private readonly parent: Scope | null) {}
++
++  declare(name: string, value: SandboxValue, constant = false): void {
++    this.values.set(name, value);
++    if (constant) {
++      this.constants.add(name);
++    }
++  }
++
++  has(name: string): boolean {
++    return this.findOwner(name) !== null;
++  }
++
++  get(name: string): { found: boolean; value: SandboxValue } {
++    const owner = this.findOwner(name);
++    if (owner === null) {
++      return { found: false, value: undefined };
++    }
++    return { found: true, value: owner.values.get(name) as SandboxValue };
++  }
++
++  assign(name: string, value: SandboxValue): boolean {
++    const owner = this.findOwner(name);
++    if (owner === null) {
++      return false;
++    }
++    if (owner.constants.has(name)) {
++      throw new TypeError(`Assignment to constant variable '${name}'`);
++    }
++    owner.values.set(name, value);
++    return true;
++  }
++
++  private findOwner(name: string): Scope | null {
++    if (this.values.has(name)) {
++      return this;
++    }
++    return this.parent === null ? null : this.parent.findOwner(name);
++  }
++}
++
++class Interpreter {
++  private steps = 0;
++  private callDepth = 0;
++  private readonly deadline = Date.now() + SNIPPET_TIMEOUT_MS;
++
++  private readonly stringMethods: Record<
++    string,
++    (receiver: string, args: SandboxValue[]) => SandboxValue
++  > = this.buildStringMethods();
++
++  private readonly numberMethods: Record<
++    string,
++    (receiver: number, args: SandboxValue[]) => SandboxValue
++  > = this.buildNumberMethods();
++
++  private readonly booleanMethods: Record<
++    string,
++    (receiver: boolean, args: SandboxValue[]) => SandboxValue
++  > = this.buildBooleanMethods();
++
++  private readonly arrayMethods: Record<
++    string,
++    (receiver: SandboxValue[], args: SandboxValue[]) => SandboxValue
++  > = this.buildArrayMethods();
++
++  constructor(private readonly article: { title: string; description: string }) {}
++
++  // --- resource limits -----------------------------------------------------
++
++  private tick(): void {
++    this.steps += 1;
++    if (this.steps > MAX_STEPS) {
++      throw new Error(
++        `Snippet execution exceeded the maximum number of operations (${MAX_STEPS})`,
++      );
++    }
++    if ((this.steps & 1023) === 0 && Date.now() > this.deadline) {
++      throw new Error(
++        `Snippet execution timed out after ${SNIPPET_TIMEOUT_MS}ms`,
++      );
++    }
++  }
++
++  // --- conversions ---------------------------------------------------------
++
++  private toPrimitive(
++    value: SandboxValue,
++    hint: 'string' | 'number' | 'default',
++  ): SandboxValue {
++    if (
++      value === null ||
++      value === undefined ||
++      typeof value === 'string' ||
++      typeof value === 'number' ||
++      typeof value === 'boolean'
++    ) {
++      return value;
++    }
++    const names =
++      hint === 'string' ? ['toString', 'valueOf'] : ['valueOf', 'toString'];
++    for (const name of names) {
++      const method = this.getProperty(value, name, false);
++      if (method instanceof SandboxFunction) {
++        const result = this.callFunction(method, []);
++        if (
++          result === null ||
++          result === undefined ||
++          typeof result === 'string' ||
++          typeof result === 'number' ||
++          typeof result === 'boolean'
++        ) {
++          return result;
++        }
++      }
++    }
++    throw new TypeError('Cannot convert object to primitive value');
++  }
++
++  private primitiveArg(value: SandboxValue | undefined): Primitive {
++    if (value === undefined) {
++      return undefined;
++    }
++    return isObjectLike(value) ? this.toPrimitive(value, 'default') : value;
++  }
++
++  private valueToString(value: SandboxValue): string {
++    if (value instanceof SandboxFunction) {
++      return `function ${value.name || 'anonymous'}() { [sandbox code] }`;
++    }
++    if (Array.isArray(value)) {
++      return value
++        .map((element) =>
++          element === null || element === undefined
++            ? ''
++            : this.valueToString(element),
++        )
++        .join(',');
++    }
++    if (isPlainObject(value)) {
++      try {
++        const primitive = this.toPrimitive(value, 'default');
++        return this.valueToString(primitive);
++      } catch {
++        // Objects without a prototype have no toString; keep the host shape.
++        return '[object Object]';
++      }
++    }
++    return String(value as Primitive);
++  }
++
++  private valueToNumber(value: SandboxValue): number {
++    if (typeof value === 'number') return value;
++    if (typeof value === 'string') return Number(value);
++    if (typeof value === 'boolean') return value ? 1 : 0;
++    if (value === null) return 0;
++    if (value === undefined) return NaN;
++    let primitive: SandboxValue;
++    try {
++      primitive = this.toPrimitive(value, 'number');
++    } catch {
++      return NaN;
++    }
++    if (primitive === null || primitive === undefined) return NaN;
++    return this.valueToNumber(primitive);
++  }
++
++  private looseEquals(a: SandboxValue, b: SandboxValue): boolean {
++    if (a === null || a === undefined || b === null || b === undefined) {
++      return (a === null || a === undefined) && (b === null || b === undefined);
++    }
++    const aObject = isObjectLike(a);
++    const bObject = isObjectLike(b);
++    if (aObject !== bObject) {
++      const primitive = this.toPrimitive(aObject ? a : b, 'default');
++      return aObject
++        ? this.looseEquals(primitive, b)
++        : this.looseEquals(a, primitive);
++    }
++    if (aObject) {
++      return a === b;
++    }
++    if (typeof a === typeof b) {
++      return a === b;
++    }
++    return this.valueToNumber(a) === this.valueToNumber(b);
++  }
++
++    // --- properties ----------------------------------------------------------
++
++  private propertyKey(key: SandboxValue): string {
++    const primitive = this.primitiveArg(key);
++    return primitive === undefined || primitive === null
++      ? String(primitive)
++      : this.valueToString(primitive);
++  }
++
++  private getProperty(
++    target: SandboxValue,
++    key: SandboxValue,
++    optional: boolean,
++  ): SandboxValue {
++    const name = this.propertyKey(key);
++    if (target === null || target === undefined) {
++      if (optional) {
++        return undefined;
++      }
++      const description = target === null ? 'null' : 'undefined';
++      throw new TypeError(
++        `Cannot read properties of ${description} (reading '${name}')`,
++      );
++    }
++    if (typeof target === 'string') {
++      if (name === 'length') return target.length;
++      const index = canonicalIndex(name);
++      if (index !== null && index < target.length) return target[index];
++      const method = this.stringMethods[name];
++      if (method) {
++        return new SandboxFunction(name, (args) => method(target, args));
++      }
++      return undefined;
++    }
++    if (typeof target === 'number') {
++      const method = this.numberMethods[name];
++      if (method) {
++        return new SandboxFunction(name, (args) => method(target, args));
++      }
++      return undefined;
++    }
++    if (typeof target === 'boolean') {
++      const method = this.booleanMethods[name];
++      if (method) {
++        return new SandboxFunction(name, (args) => method(target, args));
++      }
++      return undefined;
++    }
++    if (target instanceof SandboxFunction) {
++      if (target.statics !== null && hasOwn(target.statics, name)) {
++        return (target.statics as Record<string, SandboxValue>)[name];
++      }
++      if (name === 'call') {
++        return new SandboxFunction('call', (args) =>
++          this.callFunction(target, args.slice(1)),
++        );
++      }
++      if (name === 'apply') {
++        return new SandboxFunction('apply', (args) => {
++          const argList = args[1];
++          if (!Array.isArray(argList)) {
++            throw new TypeError(
++              'Function.prototype.apply requires an array of arguments',
++            );
++          }
++          return this.callFunction(target, argList);
++        });
++      }
++      return undefined;
++    }
++    if (Array.isArray(target)) {
++      if (name === 'length') return target.length;
++      const index = canonicalIndex(name);
++      if (index !== null) {
++        return index < target.length ? target[index] : undefined;
++      }
++      const method = this.arrayMethods[name];
++      if (method) {
++        return new SandboxFunction(name, (args) => method(target, args));
++      }
++      return undefined;
++    }
++    // Plain object: own properties only, never the prototype chain.
++    if (hasOwn(target, name)) {
++      return (target as Record<string, SandboxValue>)[name];
++    }
++    return undefined;
++  }
++
++  private setProperty(
++    target: SandboxValue,
++    key: SandboxValue,
++    value: SandboxValue,
++  ): void {
++    const name = this.propertyKey(key);
++    if (target === null || target === undefined) {
++      const description = target === null ? 'null' : 'undefined';
++      throw new TypeError(
++        `Cannot set properties of ${description} (setting '${name}')`,
++      );
++    }
++    if (target instanceof SandboxFunction) {
++      throw new TypeError(
++        `Cannot set properties of a function (setting '${name}')`,
++      );
++    }
++    if (
++      typeof target === 'string' ||
++      typeof target === 'number' ||
++      typeof target === 'boolean'
++    ) {
++      throw new TypeError(
++        `Cannot create property '${name}' on a ${typeof target} primitive`,
++      );
++    }
++    if (Array.isArray(target)) {
++      if (name === 'length') {
++        const length = this.valueToNumber(value);
++        if (
++          !Number.isInteger(length) ||
++          length < 0 ||
++          length > MAX_ARRAY_LENGTH
++        ) {
++          throw new RangeError('Invalid array length');
++        }
++        target.length = length;
++        return;
++      }
++      const index = canonicalIndex(name);
++      if (index !== null) {
++        if (index >= MAX_ARRAY_LENGTH) {
++          throw new Error(
++            `Array index ${index} exceeds the sandbox array limit (${MAX_ARRAY_LENGTH})`,
++          );
++        }
++        target[index] = value;
++        return;
++      }
++    }
++    defineProperty(target as SandboxObject, name, value);
++  }
++
++  private ownKeys(target: SandboxValue): string[] {
++    if (
++      target === null ||
++      target === undefined ||
++      typeof target === 'string' ||
++      typeof target === 'number' ||
++      typeof target === 'boolean'
++    ) {
++      return [];
++    }
++    if (target instanceof SandboxFunction) {
++      return target.statics === null ? [] : Object.keys(target.statics);
++    }
++    return Object.keys(target as SandboxObject);
++  }
++
++  // --- calls ---------------------------------------------------------------
++
++  private callFunction(
++    fn: SandboxFunction,
++    args: SandboxValue[],
++  ): SandboxValue {
++    if (this.callDepth >= MAX_CALL_DEPTH) {
++      throw new Error(
++        `Snippet execution exceeded the maximum call depth (${MAX_CALL_DEPTH})`,
++      );
++    }
++    this.tick();
++    this.callDepth += 1;
++    try {
++      return fn.call(args);
++    } finally {
++      this.callDepth -= 1;
++    }
++  }
++
++  private createUserFunction(
++    name: string | null,
++    params: Param[],
++    body: Expr | Stmt[],
++    closure: Scope,
++  ): SandboxFunction {
++    return new SandboxFunction(
++      name ?? 'anonymous',
++      (args: SandboxValue[]) => {
++        const scope = new Scope(closure);
++        for (let index = 0; index < params.length; index++) {
++          const param = params[index];
++          const value = index < args.length ? args[index] : undefined;
++          scope.declare(
++            param.name,
++            param.init !== null && value === undefined
++              ? this.evalExpr(param.init, scope)
++              : value,
++          );
++        }
++        if (!Array.isArray(body)) {
++          return this.evalExpr(body, scope);
++        }
++        const functionScope = new Scope(scope);
++        try {
++          this.executeBlockBody(body, functionScope);
++        } catch (error) {
++          if (error instanceof ReturnSignal) {
++            return error.value;
++          }
++          throw error;
++        }
++        return undefined;
++      },
++    );
++  }
++
++    // --- statements ----------------------------------------------------------
++
++  private executeBlockBody(body: Stmt[], scope: Scope): void {
++    for (const stmt of body) {
++      if (stmt.type === 'FunctionDeclaration') {
++        scope.declare(
++          stmt.name,
++          this.createUserFunction(stmt.name, stmt.params, stmt.body, scope),
++          false,
++        );
++      }
++    }
++    for (const stmt of body) {
++      if (stmt.type !== 'FunctionDeclaration') {
++        this.executeStatement(stmt, scope);
++      }
++    }
++  }
++
++  private executeStatement(stmt: Stmt, scope: Scope): void {
++    this.tick();
++    switch (stmt.type) {
++      case 'EmptyStatement':
++        return;
++      case 'ExpressionStatement':
++        this.evalExpr(stmt.expression, scope);
++        return;
++      case 'VariableDeclaration':
++        for (const declaration of stmt.declarations) {
++          const value =
++            declaration.init === null
++              ? undefined
++              : this.evalExpr(declaration.init, scope);
++          scope.declare(declaration.name, value, stmt.kind === 'const');
++        }
++        return;
++      case 'ReturnStatement':
++        throw new ReturnSignal(
++          stmt.argument === null
++            ? undefined
++            : this.evalExpr(stmt.argument, scope),
++        );
++      case 'IfStatement':
++        if (truthy(this.evalExpr(stmt.test, scope))) {
++          this.executeStatement(stmt.consequent, scope);
++        } else if (stmt.alternate !== null) {
++          this.executeStatement(stmt.alternate, scope);
++        }
++        return;
++      case 'BlockStatement': {
++        const blockScope = new Scope(scope);
++        this.executeBlockBody(stmt.body, blockScope);
++        return;
++      }
++      case 'WhileStatement':
++        while (true) {
++          this.tick();
++          if (!truthy(this.evalExpr(stmt.test, scope))) break;
++          try {
++            this.executeStatement(stmt.body, scope);
++          } catch (error) {
++            if (error instanceof BreakSignal) break;
++            if (!(error instanceof ContinueSignal)) throw error;
++          }
++        }
++        return;
++      case 'DoWhileStatement':
++        do {
++          this.tick();
++          try {
++            this.executeStatement(stmt.body, scope);
++          } catch (error) {
++            if (error instanceof BreakSignal) break;
++            if (!(error instanceof ContinueSignal)) throw error;
++          }
++        } while (truthy(this.evalExpr(stmt.test, scope)));
++        return;
++      case 'ForStatement': {
++        const loopScope = new Scope(scope);
++        if (stmt.init !== null) {
++          this.executeStatement(stmt.init, loopScope);
++        }
++        while (true) {
++          this.tick();
++          if (
++            stmt.test !== null &&
++            !truthy(this.evalExpr(stmt.test, loopScope))
++          ) {
++            break;
++          }
++          try {
++            this.executeStatement(stmt.body, loopScope);
++          } catch (error) {
++            if (error instanceof BreakSignal) break;
++            if (!(error instanceof ContinueSignal)) throw error;
++          }
++          if (stmt.update !== null) {
++            this.evalExpr(stmt.update, loopScope);
++          }
++        }
++        return;
++      }
++      case 'ForOfStatement': {
++        const right = this.evalExpr(stmt.right, scope);
++        const iterable = this.toIterable(right);
++        for (let index = 0; index < iterable.length; index++) {
++          this.tick();
++          const loopScope = new Scope(scope);
++          loopScope.declare(
++            stmt.name,
++            iterable[index],
++            stmt.kind === 'const',
++          );
++          try {
++            this.executeStatement(stmt.body, loopScope);
++          } catch (error) {
++            if (error instanceof BreakSignal) break;
++            if (!(error instanceof ContinueSignal)) throw error;
++          }
++        }
++        return;
++      }
++      case 'ForInStatement': {
++        const right = this.evalExpr(stmt.right, scope);
++        const keys = this.ownKeys(right);
++        for (const key of keys) {
++          this.tick();
++          const loopScope = new Scope(scope);
++          loopScope.declare(stmt.name, key, stmt.kind === 'const');
++          try {
++            this.executeStatement(stmt.body, loopScope);
++          } catch (error) {
++            if (error instanceof BreakSignal) break;
++            if (!(error instanceof ContinueSignal)) throw error;
++          }
++        }
++        return;
++      }
++      case 'BreakStatement':
++        throw new BreakSignal();
++      case 'ContinueStatement':
++        throw new ContinueSignal();
++      case 'FunctionDeclaration':
++        scope.declare(
++          stmt.name,
++          this.createUserFunction(stmt.name, stmt.params, stmt.body, scope),
++          false,
++        );
++        return;
++    }
++  }
++
++  private toIterable(value: SandboxValue): SandboxValue[] | string {
++    if (typeof value === 'string' || Array.isArray(value)) {
++      return value;
++    }
++    throw new TypeError(`${this.describe(value)} is not iterable`);
++  }
++
++  private describe(value: SandboxValue): string {
++    if (value === null) return 'null';
++    if (value === undefined) return 'undefined';
++    const text = this.valueToString(value);
++    return text.length > 40 ? text.slice(0, 40) : text;
++  }
++
++    // --- expressions ---------------------------------------------------------
++
++  private evalExpr(expr: Expr, scope: Scope): SandboxValue {
++    this.tick();
++    switch (expr.type) {
++      case 'Literal':
++        return expr.value;
++      case 'Template': {
++        let out = '';
++        for (const part of expr.parts) {
++          out +=
++            part.kind === 'text'
++              ? part.value
++              : this.valueToString(this.evalExpr(part.expr, scope));
++        }
++        if (out.length > MAX_STRING_LENGTH) {
++          throw new Error(
++            `Template literal exceeds the sandbox string limit (${MAX_STRING_LENGTH})`,
++          );
++        }
++        return out;
++      }
++      case 'Identifier': {
++        const found = scope.get(expr.name);
++        if (!found.found) {
++          throw new ReferenceError(`${expr.name} is not defined`);
++        }
++        return found.value;
++      }
++      case 'This':
++        return undefined;
++      case 'Array': {
++        const out: SandboxValue[] = [];
++        for (const element of expr.elements) {
++          this.tick();
++          out.push(this.evalExpr(element, scope));
++        }
++        return out;
++      }
++      case 'Object': {
++        const out = newObject();
++        for (const property of expr.properties) {
++          this.tick();
++          const key = property.computed
++            ? this.propertyKey(this.evalExpr(property.key, scope))
++            : this.valueToString(
++                (property.key as { type: 'Literal'; value: Primitive }).value,
++              );
++          defineProperty(out, key, this.evalExpr(property.value, scope));
++        }
++        return out;
++      }
++      case 'Unary': {
++        if (expr.op === 'typeof') {
++          if (
++            expr.argument.type === 'Identifier' &&
++            !scope.has(expr.argument.name)
++          ) {
++            return 'undefined';
++          }
++          return jsTypeOf(this.evalExpr(expr.argument, scope));
++        }
++        const value = this.evalExpr(expr.argument, scope);
++        switch (expr.op) {
++          case '!':
++            return !truthy(value);
++          case '-':
++            return -this.valueToNumber(value);
++          case '+':
++            return this.valueToNumber(value);
++          case '~':
++            return ~this.valueToNumber(value);
++          default:
++            return undefined; // 'void'
++        }
++      }
++      case 'Update': {
++        const current = this.valueToNumber(this.evalExpr(expr.target, scope));
++        const next = expr.op === '++' ? current + 1 : current - 1;
++        this.assignTo(expr.target, next, scope);
++        return expr.prefix ? next : current;
++      }
++      case 'Binary':
++        return this.applyBinaryOperator(
++          expr.op,
++          this.evalExpr(expr.left, scope),
++          this.evalExpr(expr.right, scope),
++        );
++      case 'Logical': {
++        const left = this.evalExpr(expr.left, scope);
++        if (expr.op === '&&') {
++          return truthy(left) ? this.evalExpr(expr.right, scope) : left;
++        }
++        if (expr.op === '||') {
++          return truthy(left) ? left : this.evalExpr(expr.right, scope);
++        }
++        return left === null || left === undefined
++          ? this.evalExpr(expr.right, scope)
++          : left;
++      }
++      case 'Conditional':
++        return truthy(this.evalExpr(expr.test, scope))
++          ? this.evalExpr(expr.consequent, scope)
++          : this.evalExpr(expr.alternate, scope);
++      case 'Member': {
++        const object = this.evalExpr(expr.object, scope);
++        if (expr.optional && (object === null || object === undefined)) {
++          return undefined;
++        }
++        const key = expr.computed
++          ? this.evalExpr(expr.property, scope)
++          : (expr.property as { type: 'Literal'; value: Primitive }).value;
++        return this.getProperty(object, key, expr.optional);
++      }
++      case 'Call': {
++        const callee = this.evalExpr(expr.callee, scope);
++        if (expr.optional && (callee === null || callee === undefined)) {
++          return undefined;
++        }
++        if (!(callee instanceof SandboxFunction)) {
++          throw new TypeError(`${this.describe(callee)} is not a function`);
++        }
++        const args: SandboxValue[] = [];
++        for (const arg of expr.args) {
++          this.tick();
++          args.push(this.evalExpr(arg, scope));
++        }
++        return this.callFunction(callee, args);
++      }
++      case 'Assign':
++        return this.evalAssign(expr, scope);
++      case 'Function':
++        return this.createUserFunction(
++          expr.name,
++          expr.params,
++          expr.body,
++          scope,
++        );
++    }
++  }
++
++  private evalAssign(
++    expr: {
++      type: 'Assign';
++      op: AssignOperator;
++      target: Expr;
++      value: Expr;
++    },
++    scope: Scope,
++  ): SandboxValue {
++    const op = expr.op;
++    if (op === '=') {
++      const value = this.evalExpr(expr.value, scope);
++      this.assignTo(expr.target, value, scope);
++      return value;
++    }
++    if (op === '&&=' || op === '||=' || op === '??=') {
++      const left = this.evalExpr(expr.target, scope);
++      const proceed =
++        op === '&&='
++          ? truthy(left)
++          : op === '||='
++            ? !truthy(left)
++            : left === null || left === undefined;
++      if (!proceed) {
++        return left;
++      }
++      const value = this.evalExpr(expr.value, scope);
++      this.assignTo(expr.target, value, scope);
++      return value;
++    }
++    const left = this.evalExpr(expr.target, scope);
++    const right = this.evalExpr(expr.value, scope);
++    const result = this.applyBinaryOperator(
++      op.slice(0, -1) as BinaryOperator,
++      left,
++      right,
++    );
++    this.assignTo(expr.target, result, scope);
++    return result;
++  }
++
++  private assignTo(
++    target: Expr,
++    value: SandboxValue,
++    scope: Scope,
++  ): void {
++    if (target.type === 'Identifier') {
++      if (!scope.assign(target.name, value)) {
++        // Sloppy-mode behaviour: implicit global on first assignment.
++        scope.declare(target.name, value);
++      }
++      return;
++    }
++    if (target.type === 'Member') {
++      const object = this.evalExpr(target.object, scope);
++      const key = target.computed
++        ? this.evalExpr(target.property, scope)
++        : (target.property as { type: 'Literal'; value: Primitive }).value;
++      this.setProperty(object, key, value);
++      return;
++    }
++    throw new SyntaxError('snippet syntax error: invalid assignment target');
++  }
++
++  private applyBinaryOperator(
++    op: BinaryOperator,
++    left: SandboxValue,
++    right: SandboxValue,
++  ): SandboxValue {
++    switch (op) {
++      case '+': {
++        const l = this.toPrimitive(left, 'default');
++        const r = this.toPrimitive(right, 'default');
++        if (typeof l === 'string' || typeof r === 'string') {
++          return this.valueToString(l) + this.valueToString(r);
++        }
++        return this.valueToNumber(l) + this.valueToNumber(r);
++      }
++      case '-':
++        return this.valueToNumber(left) - this.valueToNumber(right);
++      case '*':
++        return this.valueToNumber(left) * this.valueToNumber(right);
++      case '/':
++        return this.valueToNumber(left) / this.valueToNumber(right);
++      case '%':
++        return this.valueToNumber(left) % this.valueToNumber(right);
++      case '**':
++        return this.valueToNumber(left) ** this.valueToNumber(right);
++      case '&':
++        return this.valueToNumber(left) & this.valueToNumber(right);
++      case '|':
++        return this.valueToNumber(left) | this.valueToNumber(right);
++      case '^':
++        return this.valueToNumber(left) ^ this.valueToNumber(right);
++      case '<':
++      case '<=':
++      case '>':
++      case '>=': {
++        const l = this.toPrimitive(left, 'number');
++        const r = this.toPrimitive(right, 'number');
++        if (typeof l === 'string' && typeof r === 'string') {
++          return op === '<'
++            ? l < r
++            : op === '<='
++              ? l <= r
++              : op === '>'
++                ? l > r
++                : l >= r;
++        }
++        const ln = this.valueToNumber(l);
++        const rn = this.valueToNumber(r);
++        if (Number.isNaN(ln) || Number.isNaN(rn)) {
++          return false;
++        }
++        return op === '<'
++          ? ln < rn
++          : op === '<='
++            ? ln <= rn
++            : op === '>'
++              ? ln > rn
++              : ln >= rn;
++      }
++      case '==':
++        return this.looseEquals(left, right);
++      case '!=':
++        return !this.looseEquals(left, right);
++      case '===':
++        return left === right;
++      case '!==':
++        return left !== right;
++    }
++  }
++
++  // --- entry point ---------------------------------------------------------
++
++  runMain(statements: Stmt[]): SandboxValue {
++    const rootScope = this.createRootScope();
++    const scope = new Scope(rootScope);
++    try {
++      this.executeBlockBody(statements, scope);
++    } catch (error) {
++      if (error instanceof ReturnSignal) {
++        return error.value;
++      }
++      throw error;
++    }
++    return undefined;
++  }
++
++    // --- builtin globals -----------------------------------------------------
++
++  private stringArg(value: SandboxValue | undefined): string {
++    return this.valueToString(this.primitiveArg(value));
++  }
++
++  private numberArg(value: SandboxValue | undefined): number {
++    return this.valueToNumber(value);
++  }
++
++  private integerArg(value: SandboxValue | undefined): number {
++    const number = this.valueToNumber(value);
++    return Number.isNaN(number) ? 0 : Math.trunc(number);
++  }
++
++  private createRootScope(): Scope {
++    const scope = new Scope(null);
++
++    const articleObject = newObject();
++    defineProperty(articleObject, 'title', this.article.title);
++    defineProperty(articleObject, 'description', this.article.description);
++    scope.declare('article', articleObject, true);
++
++    scope.declare(
++      'titleCase',
++      new SandboxFunction('titleCase', (args) => {
++        const value = this.primitiveArg(args[0]);
++        if (typeof value !== 'string') {
++          throw new TypeError('titleCase expects a string');
++        }
++        return titleCase(value);
++      }),
++      true,
++    );
++
++    scope.declare(
++      'slugify',
++      new SandboxFunction('slugify', (args) => {
++        const value = this.primitiveArg(args[0]);
++        if (typeof value !== 'string') {
++          throw new TypeError('slugify expects a string');
++        }
++        return slugify(value);
++      }),
++      true,
++    );
++
++    scope.declare('undefined', undefined, true);
++    scope.declare('NaN', NaN, true);
++    scope.declare('Infinity', Infinity, true);
++
++    scope.declare(
++      'parseInt',
++      new SandboxFunction('parseInt', (args) =>
++        Number.parseInt(
++          this.stringArg(args[0]),
++          args[1] === undefined ? undefined : this.integerArg(args[1]),
++        ),
++      ),
++      true,
++    );
++    scope.declare(
++      'parseFloat',
++      new SandboxFunction('parseFloat', (args) =>
++        Number.parseFloat(this.stringArg(args[0])),
++      ),
++      true,
++    );
++    scope.declare(
++      'isNaN',
++      new SandboxFunction('isNaN', (args) =>
++        Number.isNaN(this.numberArg(args[0])),
++      ),
++      true,
++    );
++    scope.declare(
++      'isFinite',
++      new SandboxFunction('isFinite', (args) =>
++        Number.isFinite(this.numberArg(args[0])),
++      ),
++      true,
++    );
++
++    scope.declare('Number', this.createNumberConstructor(), true);
++    scope.declare('String', this.createStringConstructor(), true);
++    scope.declare(
++      'Boolean',
++      new SandboxFunction(
++        'Boolean',
++        (args) => (args.length === 0 ? false : truthy(args[0])),
++      ),
++      true,
++    );
++    scope.declare('Array', this.createArrayConstructor(), true);
++    scope.declare('Object', this.createObjectConstructor(), true);
++    scope.declare('Math', this.createMathObject(), true);
++    scope.declare('JSON', this.createJsonObject(), true);
++
++    return scope;
++  }
++
++  private createNumberConstructor(): SandboxFunction {
++    const statics = newObject();
++    defineProperty(statics, 'MAX_SAFE_INTEGER', Number.MAX_SAFE_INTEGER);
++    defineProperty(statics, 'MIN_SAFE_INTEGER', Number.MIN_SAFE_INTEGER);
++    defineProperty(statics, 'EPSILON', Number.EPSILON);
++    defineProperty(statics, 'POSITIVE_INFINITY', Number.POSITIVE_INFINITY);
++    defineProperty(statics, 'NEGATIVE_INFINITY', Number.NEGATIVE_INFINITY);
++    defineProperty(statics, 'MAX_VALUE', Number.MAX_VALUE);
++    defineProperty(statics, 'MIN_VALUE', Number.MIN_VALUE);
++    defineProperty(statics, 'NaN', NaN);
++    defineProperty(
++      statics,
++      'parseInt',
++      new SandboxFunction('parseInt', (args) =>
++        Number.parseInt(
++          this.stringArg(args[0]),
++          args[1] === undefined ? undefined : this.integerArg(args[1]),
++        ),
++      ),
++    );
++    defineProperty(
++      statics,
++      'parseFloat',
++      new SandboxFunction('parseFloat', (args) =>
++        Number.parseFloat(this.stringArg(args[0])),
++      ),
++    );
++    defineProperty(
++      statics,
++      'isNaN',
++      new SandboxFunction('isNaN', (args) =>
++        Number.isNaN(this.numberArg(args[0])),
++      ),
++    );
++    defineProperty(
++      statics,
++      'isFinite',
++      new SandboxFunction('isFinite', (args) =>
++        Number.isFinite(this.numberArg(args[0])),
++      ),
++    );
++    defineProperty(
++      statics,
++      'isInteger',
++      new SandboxFunction('isInteger', (args) =>
++        Number.isInteger(this.numberArg(args[0])),
++      ),
++    );
++    defineProperty(
++      statics,
++      'isSafeInteger',
++      new SandboxFunction('isSafeInteger', (args) =>
++        Number.isSafeInteger(this.numberArg(args[0])),
++      ),
++    );
++    return new SandboxFunction(
++      'Number',
++      (args) => this.valueToNumber(args[0]),
++      statics,
++    );
++  }
++
++  private createStringConstructor(): SandboxFunction {
++    const statics = newObject();
++    defineProperty(
++      statics,
++      'fromCharCode',
++      new SandboxFunction('fromCharCode', (args) => {
++        if (args.length > MAX_CALL_ARGUMENTS) {
++          throw new Error(
++            `String.fromCharCode exceeds the sandbox argument limit (${MAX_CALL_ARGUMENTS})`,
++          );
++        }
++        return String.fromCharCode(
++          ...args.map((arg) => this.numberArg(arg)),
++        );
++      }),
++    );
++    defineProperty(
++      statics,
++      'fromCodePoint',
++      new SandboxFunction('fromCodePoint', (args) => {
++        if (args.length > MAX_CALL_ARGUMENTS) {
++          throw new Error(
++            `String.fromCodePoint exceeds the sandbox argument limit (${MAX_CALL_ARGUMENTS})`,
++          );
++        }
++        return String.fromCodePoint(
++          ...args.map((arg) => this.numberArg(arg)),
++        );
++      }),
++    );
++    return new SandboxFunction(
++      'String',
++      (args) => (args.length === 0 ? '' : this.valueToString(args[0])),
++      statics,
++    );
++  }
++
++    private createArrayConstructor(): SandboxFunction {
++    const statics = newObject();
++    defineProperty(
++      statics,
++      'isArray',
++      new SandboxFunction('isArray', (args) => Array.isArray(args[0])),
++    );
++    defineProperty(
++      statics,
++      'of',
++      new SandboxFunction('of', (args) => {
++        if (args.length > MAX_ARRAY_LENGTH) {
++          throw new Error(
++            `Array.of exceeds the sandbox array limit (${MAX_ARRAY_LENGTH})`,
++          );
++        }
++        return [...args];
++      }),
++    );
++    defineProperty(
++      statics,
++      'from',
++      new SandboxFunction('from', (args) =>
++        this.arrayFrom(args[0], args[1]),
++      ),
++    );
++    return new SandboxFunction(
++      'Array',
++      (args) => {
++        if (args.length === 1 && typeof args[0] === 'number') {
++          const length = args[0];
++          if (
++            !Number.isInteger(length) ||
++            length < 0 ||
++            length > MAX_ARRAY_LENGTH
++          ) {
++            throw new RangeError('Invalid array length');
++          }
++          return new Array(length);
++        }
++        if (args.length > MAX_ARRAY_LENGTH) {
++          throw new Error(
++            `Array constructor exceeds the sandbox array limit (${MAX_ARRAY_LENGTH})`,
++          );
++        }
++        return [...args];
++      },
++      statics,
++    );
++  }
++
++  private requireObjectArg(value: SandboxValue, what: string): SandboxValue {
++    if (value === null || value === undefined) {
++      throw new TypeError(`Cannot convert undefined or null to object (${what})`);
++    }
++    return value;
++  }
++
++  private createObjectConstructor(): SandboxFunction {
++    const statics = newObject();
++    defineProperty(
++      statics,
++      'keys',
++      new SandboxFunction('keys', (args) =>
++        this.ownKeys(this.requireObjectArg(args[0], 'Object.keys')),
++      ),
++    );
++    defineProperty(
++      statics,
++      'values',
++      new SandboxFunction('values', (args) =>
++        this.ownValues(this.requireObjectArg(args[0], 'Object.values')),
++      ),
++    );
++    defineProperty(
++      statics,
++      'entries',
++      new SandboxFunction('entries', (args) => {
++        const target = this.requireObjectArg(args[0], 'Object.entries');
++        const keys = this.ownKeys(target);
++        const entries: SandboxValue[] = [];
++        for (const key of keys) {
++          this.tick();
++          entries.push([key, this.getProperty(target, key, false)]);
++        }
++        return entries;
++      }),
++    );
++    defineProperty(
++      statics,
++      'getOwnPropertyNames',
++      new SandboxFunction('getOwnPropertyNames', (args) =>
++        this.ownKeys(
++          this.requireObjectArg(args[0], 'Object.getOwnPropertyNames'),
++        ),
++      ),
++    );
++    defineProperty(
++      statics,
++      'freeze',
++      new SandboxFunction('freeze', (args) => {
++        const target = this.requireObjectArg(args[0], 'Object.freeze');
++        if (isPlainObject(target) || Array.isArray(target)) {
++          Object.freeze(target);
++        }
++        return target;
++      }),
++    );
++    defineProperty(
++      statics,
++      'isFrozen',
++      new SandboxFunction('isFrozen', (args) => {
++        const target = this.requireObjectArg(args[0], 'Object.isFrozen');
++        return isPlainObject(target) || Array.isArray(target)
++          ? Object.isFrozen(target)
++          : true;
++      }),
++    );
++    return new SandboxFunction(
++      'Object',
++      (args) => {
++        const value = args[0];
++        if (value === null || value === undefined) {
++          return newObject();
++        }
++        return isPlainObject(value) || Array.isArray(value) ? value : newObject();
++      },
++      statics,
++    );
++  }
++
++  private createMathObject(): SandboxObject {
++    const math = newObject();
++    const define = (name: string, fn: (...args: number[]) => number): void => {
++      defineProperty(
++        math,
++        name,
++        new SandboxFunction(name, (args) => {
++          if (args.length > MAX_CALL_ARGUMENTS) {
++            throw new Error(
++              `Math.${name} exceeds the sandbox argument limit (${MAX_CALL_ARGUMENTS})`,
++            );
++          }
++          return fn(...args.map((arg) => this.numberArg(arg)));
++        }),
++      );
++    };
++    for (const name of [
++      'abs', 'acos', 'acosh', 'asin', 'asinh', 'atan', 'atanh', 'atan2',
++      'cbrt', 'ceil', 'clz32', 'cos', 'cosh', 'exp', 'expm1', 'floor',
++      'fround', 'hypot', 'imul', 'log', 'log10', 'log1p', 'log2', 'max',
++      'min', 'pow', 'round', 'sign', 'sin', 'sinh', 'sqrt', 'tan', 'tanh',
++      'trunc',
++    ] as (keyof Math)[]) {
++      const fn = Math[name] as (...args: number[]) => number;
++      define(name, fn);
++    }
++    defineProperty(
++      math,
++      'random',
++      new SandboxFunction('random', () => Math.random()),
++    );
++    defineProperty(math, 'PI', Math.PI);
++    defineProperty(math, 'E', Math.E);
++    defineProperty(math, 'LN2', Math.LN2);
++    defineProperty(math, 'LN10', Math.LN10);
++    defineProperty(math, 'LOG2E', Math.LOG2E);
++    defineProperty(math, 'LOG10E', Math.LOG10E);
++    defineProperty(math, 'SQRT2', Math.SQRT2);
++    defineProperty(math, 'SQRT1_2', Math.SQRT1_2);
++    return math;
++  }
++
++  private createJsonObject(): SandboxObject {
++    const json = newObject();
++    defineProperty(
++      json,
++      'stringify',
++      new SandboxFunction('stringify', (args) => {
++        const seen = new Set<object>();
++        return this.stringifyValue(args[0], seen, 0);
++      }),
++    );
++    defineProperty(
++      json,
++      'parse',
++      new SandboxFunction('parse', (args) => {
++        const text = this.primitiveArg(args[0]);
++        if (typeof text !== 'string') {
++          throw new TypeError('JSON.parse requires a string');
++        }
++        return this.wrapHostData(JSON.parse(text));
++      }),
++    );
++    return json;
++  }
++
++  private stringifyValue(
++    value: SandboxValue,
++    seen: Set<object>,
++    depth: number,
++  ): string | undefined {
++    if (value === null) return 'null';
++    if (typeof value === 'string') return JSON.stringify(value);
++    if (typeof value === 'number') return JSON.stringify(value);
++    if (typeof value === 'boolean') return value ? 'true' : 'false';
++    if (value === undefined || value instanceof SandboxFunction) {
++      return undefined;
++    }
++    if (depth > MAX_JSON_DEPTH) {
++      throw new RangeError(
++        `JSON.stringify nesting exceeds the sandbox limit (${MAX_JSON_DEPTH})`,
++      );
++    }
++    if (Array.isArray(value)) {
++      if (seen.has(value)) {
++        throw new TypeError('Converting circular structure to JSON');
++      }
++      seen.add(value);
++      const parts = value.map((element) => {
++        const part = this.stringifyValue(element, seen, depth + 1);
++        return part === undefined ? 'null' : part;
++      });
++      seen.delete(value);
++      return '[' + parts.join(',') + ']';
++    }
++    const target = value as SandboxObject;
++    if (seen.has(target)) {
++      throw new TypeError('Converting circular structure to JSON');
++    }
++    seen.add(target);
++    const parts: string[] = [];
++    for (const key of Object.keys(target)) {
++      const part = this.stringifyValue(
++        target[key] as SandboxValue,
++        seen,
++        depth + 1,
++      );
++      if (part === undefined) continue;
++      parts.push(JSON.stringify(key) + ':' + part);
++    }
++    seen.delete(target);
++    return '{' + parts.join(',') + '}';
++  }
++
++  private wrapHostData(data: unknown): SandboxValue {
++    if (data === null || data === undefined) {
++      return data as null | undefined;
++    }
++    if (Array.isArray(data)) {
++      return data.map((element) => this.wrapHostData(element));
++    }
++    if (typeof data === 'object') {
++      const out = newObject();
++      for (const key of Object.keys(data)) {
++        defineProperty(
++          out,
++          key,
++          this.wrapHostData((data as Record<string, unknown>)[key]),
++        );
++      }
++      return out;
++    }
++    return data as Primitive;
++  }
++
++  private arrayFrom(
++    value: SandboxValue,
++    mapper: SandboxValue | undefined,
++  ): SandboxValue[] {
++    let items: SandboxValue[];
++    if (Array.isArray(value)) {
++      items = [...value];
++    } else if (typeof value === 'string') {
++      items = Array.from(value);
++    } else if (isPlainObject(value)) {
++      const length = this.getProperty(value, 'length', false);
++      if (typeof length !== 'number') {
++        throw new TypeError(
++          'Array.from requires an array, a string or an array-like object',
++        );
++      }
++      if (
++        !Number.isInteger(length) ||
++        length < 0 ||
++        length > MAX_ARRAY_LENGTH
++      ) {
++        throw new RangeError('Invalid array length');
++      }
++      items = [];
++      for (let index = 0; index < length; index++) {
++        this.tick();
++        items.push(this.getProperty(value, index, false));
++      }
++    } else {
++      throw new TypeError(
++        'Array.from requires an array, a string or an array-like object',
++      );
++    }
++    if (mapper === undefined || mapper === null) {
++      return items;
++    }
++    if (!(mapper instanceof SandboxFunction)) {
++      throw new TypeError(
++        'Array.from requires a mapping function as its second argument',
++      );
++    }
++    const out: SandboxValue[] = [];
++    for (let index = 0; index < items.length; index++) {
++      this.tick();
++      out.push(this.callFunction(mapper, [items[index], index]));
++    }
++    return out;
++  }
++
++    private buildStringMethods(): Record<
++    string,
++    (receiver: string, args: SandboxValue[]) => SandboxValue
++  > {
++    const checkLength = (length: number, what: string): void => {
++      if (length > MAX_STRING_LENGTH) {
++        throw new Error(
++          `${what} exceeds the sandbox string limit (${MAX_STRING_LENGTH})`,
++        );
++      }
++    };
++    return {
++      charAt: (receiver, args) => receiver.charAt(this.integerArg(args[0])),
++      charCodeAt: (receiver, args) =>
++        receiver.charCodeAt(this.integerArg(args[0])),
++      codePointAt: (receiver, args) =>
++        receiver.codePointAt(this.integerArg(args[0])),
++      at: (receiver, args) => receiver.at(this.integerArg(args[0])),
++      concat: (receiver, args) => {
++        const parts = args.map((arg) => this.stringArg(arg));
++        const total = parts.reduce(
++          (sum, part) => sum + part.length,
++          receiver.length,
++        );
++        checkLength(total, 'String.prototype.concat result');
++        return receiver.concat(...parts);
++      },
++      endsWith: (receiver, args) =>
++        receiver.endsWith(
++          this.stringArg(args[0]),
++          args[1] === undefined ? undefined : this.integerArg(args[1]),
++        ),
++      startsWith: (receiver, args) =>
++        receiver.startsWith(
++          this.stringArg(args[0]),
++          args[1] === undefined ? undefined : this.integerArg(args[1]),
++        ),
++      includes: (receiver, args) =>
++        receiver.includes(
++          this.stringArg(args[0]),
++          args[1] === undefined ? undefined : this.integerArg(args[1]),
++        ),
++      indexOf: (receiver, args) =>
++        receiver.indexOf(
++          this.stringArg(args[0]),
++          args[1] === undefined ? undefined : this.integerArg(args[1]),
++        ),
++      lastIndexOf: (receiver, args) =>
++        receiver.lastIndexOf(
++          this.stringArg(args[0]),
++          args[1] === undefined ? undefined : this.integerArg(args[1]),
++        ),
++      padStart: (receiver, args) => {
++        const target = this.integerArg(args[0]);
++        checkLength(Math.max(target, receiver.length), 'String.prototype.padStart result');
++        return receiver.padStart(
++          target,
++          args[1] === undefined ? undefined : this.stringArg(args[1]),
++        );
++      },
++      padEnd: (receiver, args) => {
++        const target = this.integerArg(args[0]);
++        checkLength(Math.max(target, receiver.length), 'String.prototype.padEnd result');
++        return receiver.padEnd(
++          target,
++          args[1] === undefined ? undefined : this.stringArg(args[1]),
++        );
++      },
++      repeat: (receiver, args) => {
++        const count = this.integerArg(args[0]);
++        if (count < 0) {
++          throw new RangeError('Invalid count value');
++        }
++        checkLength(
++          receiver.length * count,
++          'String.prototype.repeat result',
++        );
++        return receiver.repeat(count);
++      },
++      replace: (receiver, args) =>
++        this.stringReplace(receiver, args[0], args[1], false),
++      replaceAll: (receiver, args) =>
++        this.stringReplace(receiver, args[0], args[1], true),
++      slice: (receiver, args) =>
++        receiver.slice(
++          args[0] === undefined ? undefined : this.integerArg(args[0]),
++          args[1] === undefined ? undefined : this.integerArg(args[1]),
++        ),
++      substring: (receiver, args) =>
++        receiver.substring(
++          this.integerArg(args[0]),
++          args[1] === undefined ? undefined : this.integerArg(args[1]),
++        ),
++      substr: (receiver, args) =>
++        receiver.substr(
++          this.integerArg(args[0]),
++          args[1] === undefined ? undefined : this.integerArg(args[1]),
++        ),
++      split: (receiver, args) => {
++        const separator =
++          args[0] === undefined ? undefined : this.stringArg(args[0]);
++        const limit =
++          args[1] === undefined ? undefined : this.integerArg(args[1]);
++        return receiver.split(separator, limit);
++      },
++      toLowerCase: (receiver) => receiver.toLowerCase(),
++      toUpperCase: (receiver) => receiver.toUpperCase(),
++      trim: (receiver) => receiver.trim(),
++      trimStart: (receiver) => receiver.trimStart(),
++      trimEnd: (receiver) => receiver.trimEnd(),
++      toString: (receiver) => receiver,
++      valueOf: (receiver) => receiver,
++    };
++  }
++
++  private stringReplace(
++    receiver: string,
++    patternValue: SandboxValue | undefined,
++    replacement: SandboxValue | undefined,
++    all: boolean,
++  ): string {
++    const pattern = this.stringArg(patternValue);
++    const replace = all
++      ? (pattern: string, replacement: string | ((...args: unknown[]) => string)): string => receiver.replaceAll(pattern, replacement as never)
++      : (pattern: string, replacement: string | ((...args: unknown[]) => string)): string => receiver.replace(pattern, replacement as never);
++    if (replacement === undefined) {
++      return replace(pattern, 'undefined');
++    }
++    if (replacement instanceof SandboxFunction) {
++      const hostReplacer = (...callArgs: unknown[]): string => {
++        const sandboxArgs = callArgs.map((arg) => arg as SandboxValue);
++        const result = this.callFunction(replacement, sandboxArgs);
++        return this.stringArg(result);
++      };
++      return replace(pattern, hostReplacer);
++    }
++    return replace(pattern, this.stringArg(replacement));
++  }
++
++  private buildNumberMethods(): Record<
++    string,
++    (receiver: number, args: SandboxValue[]) => SandboxValue
++  > {
++    return {
++      toFixed: (receiver, args) => {
++        const digits = this.integerArg(args[0]);
++        if (digits < 0 || digits > 100) {
++          throw new RangeError(
++            'toFixed() digits argument must be between 0 and 100',
++          );
++        }
++        return receiver.toFixed(digits);
++      },
++      toPrecision: (receiver, args) => {
++        if (args[0] === undefined) {
++          return receiver.toPrecision();
++        }
++        const digits = this.integerArg(args[0]);
++        if (digits < 1 || digits > 100) {
++          throw new RangeError(
++            'toPrecision() argument must be between 1 and 100',
++          );
++        }
++        return receiver.toPrecision(digits);
++      },
++      toString: (receiver, args) =>
++        args[0] === undefined
++          ? receiver.toString()
++          : receiver.toString(this.integerArg(args[0])),
++      valueOf: (receiver) => receiver,
++    };
++  }
++
++  private buildBooleanMethods(): Record<
++    string,
++    (receiver: boolean, args: SandboxValue[]) => SandboxValue
++  > {
++    return {
++      toString: (receiver) => receiver.toString(),
++      valueOf: (receiver) => receiver,
++    };
++  }
++
++    private buildArrayMethods(): Record<
++    string,
++    (receiver: SandboxValue[], args: SandboxValue[]) => SandboxValue
++  > {
++    const checkLength = (length: number, what: string): void => {
++      if (length > MAX_ARRAY_LENGTH) {
++        throw new Error(
++          `${what} exceeds the sandbox array limit (${MAX_ARRAY_LENGTH})`,
++        );
++      }
++    };
++    return {
++      join: (receiver, args) => {
++        const separator =
++          args.length === 0 || args[0] === undefined
++            ? ','
++            : this.stringArg(args[0]);
++        return receiver
++          .map((element) =>
++            element === null || element === undefined
++              ? ''
++              : this.valueToString(element),
++          )
++          .join(separator);
++      },
++      push: (receiver, args) => {
++        checkLength(
++          receiver.length + args.length,
++          'Array.prototype.push result',
++        );
++        return receiver.push(...args);
++      },
++      pop: (receiver) => receiver.pop(),
++      shift: (receiver) => receiver.shift(),
++      unshift: (receiver, args) => {
++        checkLength(
++          receiver.length + args.length,
++          'Array.prototype.unshift result',
++        );
++        return receiver.unshift(...args);
++      },
++      slice: (receiver, args) =>
++        receiver.slice(
++          args[0] === undefined ? undefined : this.integerArg(args[0]),
++          args[1] === undefined ? undefined : this.integerArg(args[1]),
++        ),
++      splice: (receiver, args) => {
++        const start =
++          args[0] === undefined ? undefined : this.integerArg(args[0]);
++        const deleteCount =
++          args[1] === undefined ? undefined : this.integerArg(args[1]);
++        const items = args.slice(2);
++        checkLength(
++          receiver.length + items.length,
++          'Array.prototype.splice result',
++        );
++        return receiver.splice(start, deleteCount, ...items);
++      },
++      concat: (receiver, args) => {
++        const total =
++          receiver.length +
++          args.reduce(
++            (sum, arg) => sum + (Array.isArray(arg) ? arg.length : 1),
++            0,
++          );
++        checkLength(total, 'Array.prototype.concat result');
++        return receiver.concat(...args);
++      },
++      indexOf: (receiver, args) =>
++        receiver.indexOf(
++          args[0],
++          args[1] === undefined ? undefined : this.integerArg(args[1]),
++        ),
++      lastIndexOf: (receiver, args) =>
++        receiver.lastIndexOf(
++          args[0],
++          args[1] === undefined ? undefined : this.integerArg(args[1]),
++        ),
++      includes: (receiver, args) =>
++        receiver.includes(
++          args[0],
++          args[1] === undefined ? undefined : this.integerArg(args[1]),
++        ),
++      reverse: (receiver) => receiver.reverse(),
++      find: (receiver, args) => {
++        const callback = this.requireCallback(args[0], 'find');
++        for (let index = 0; index < receiver.length; index++) {
++          this.tick();
++          const element = receiver[index];
++          if (
++            element !== undefined &&
++            truthy(this.callFunction(callback, [element, index, receiver]))
++          ) {
++            return element;
++          }
++        }
++        return undefined;
++      },
++      findIndex: (receiver, args) => {
++        const callback = this.requireCallback(args[0], 'findIndex');
++        for (let index = 0; index < receiver.length; index++) {
++          this.tick();
++          const element = receiver[index];
++          if (
++            element !== undefined &&
++            truthy(this.callFunction(callback, [element, index, receiver]))
++          ) {
++            return index;
++          }
++        }
++        return -1;
++      },
++      forEach: (receiver, args) => {
++        const callback = this.requireCallback(args[0], 'forEach');
++        for (let index = 0; index < receiver.length; index++) {
++          this.tick();
++          const element = receiver[index];
++          if (element !== undefined) {
++            this.callFunction(callback, [element, index, receiver]);
++          }
++        }
++        return undefined;
++      },
++      map: (receiver, args) => {
++        const callback = this.requireCallback(args[0], 'map');
++        const out: SandboxValue[] = [];
++        for (let index = 0; index < receiver.length; index++) {
++          this.tick();
++          const element = receiver[index];
++          out.push(
++            element === undefined
++              ? undefined
++              : this.callFunction(callback, [element, index, receiver]),
++          );
++        }
++        checkLength(out.length, 'Array.prototype.map result');
++        return out;
++      },
++      filter: (receiver, args) => {
++        const callback = this.requireCallback(args[0], 'filter');
++        const out: SandboxValue[] = [];
++        for (let index = 0; index < receiver.length; index++) {
++          this.tick();
++          const element = receiver[index];
++          if (
++            element !== undefined &&
++            truthy(this.callFunction(callback, [element, index, receiver]))
++          ) {
++            out.push(element);
++          }
++        }
++        return out;
++      },
++      some: (receiver, args) => {
++        const callback = this.requireCallback(args[0], 'some');
++        for (let index = 0; index < receiver.length; index++) {
++          this.tick();
++          const element = receiver[index];
++          if (
++            element !== undefined &&
++            truthy(this.callFunction(callback, [element, index, receiver]))
++          ) {
++            return true;
++          }
++        }
++        return false;
++      },
++      every: (receiver, args) => {
++        const callback = this.requireCallback(args[0], 'every');
++        for (let index = 0; index < receiver.length; index++) {
++          this.tick();
++          const element = receiver[index];
++          if (
++            element !== undefined &&
++            !truthy(this.callFunction(callback, [element, index, receiver]))
++          ) {
++            return false;
++          }
++        }
++        return true;
++      },
++      reduce: (receiver, args) => {
++        const callback = this.requireCallback(args[0], 'reduce');
++        let accumulator: SandboxValue;
++        let index = 0;
++        if (args.length > 1) {
++          accumulator = args[1];
++        } else {
++          if (receiver.length === 0) {
++            throw new TypeError(
++              'Reduce of empty array with no initial value',
++            );
++          }
++          accumulator = receiver[0];
++          index = 1;
++        }
++        for (; index < receiver.length; index++) {
++          this.tick();
++          accumulator = this.callFunction(callback, [
++            accumulator,
++            receiver[index],
++            index,
++            receiver,
++          ]);
++        }
++        return accumulator;
++      },
++      reduceRight: (receiver, args) => {
++        const callback = this.requireCallback(args[0], 'reduceRight');
++        let accumulator: SandboxValue;
++        let index = receiver.length - 1;
++        if (args.length > 1) {
++          accumulator = args[1];
++        } else {
++          if (receiver.length === 0) {
++            throw new TypeError(
++              'Reduce of empty array with no initial value',
++            );
++          }
++          accumulator = receiver[receiver.length - 1];
++          index = receiver.length - 2;
++        }
++        for (; index >= 0; index--) {
++          this.tick();
++          accumulator = this.callFunction(callback, [
++            accumulator,
++            receiver[index],
++            index,
++            receiver,
++          ]);
++        }
++        return accumulator;
++      },
++      sort: (receiver, args) => {
++        const defined = receiver.filter((element) => element !== undefined);
++        const comparator = args[0];
++        if (comparator === undefined) {
++          defined.sort((a, b) => {
++            this.tick();
++            const left = this.valueToString(a);
++            const right = this.valueToString(b);
++            return left < right ? -1 : left > right ? 1 : 0;
++          });
++        } else {
++          if (!(comparator instanceof SandboxFunction)) {
++            throw new TypeError(
++              'Array.prototype.sort requires a comparator function',
++            );
++          }
++          defined.sort((a, b) => {
++            this.tick();
++            return this.valueToNumber(
++              this.callFunction(comparator, [a, b]),
++            );
++          });
++        }
++        for (let index = 0; index < defined.length; index++) {
++          receiver[index] = defined[index];
++        }
++        for (let index = defined.length; index < receiver.length; index++) {
++          receiver[index] = undefined;
++        }
++        return receiver;
++      },
++    };
++  }
++
++  private requireCallback(
++    value: SandboxValue | undefined,
++    name: string,
++  ): SandboxFunction {
++    if (!(value instanceof SandboxFunction)) {
++      throw new TypeError(
++        `${this.describe(value)} is not a function (Array.prototype.${name})`,
++      );
++    }
++    return value;
++  }
++
++  // Stringifies the snippet result the same way `String(...)` would.
++  stringifyResult(value: SandboxValue): string {
++    return this.valueToString(value);
++  }
++}
++
++// ---------------------------------------------------------------------------
++// Snippet runner
++// ---------------------------------------------------------------------------
++
+ const runSnippet = (
+   source: string,
+   article: { title: string; description: string },
+ ): string => {
+-  const sandbox = {
+-    article,
+-    titleCase,
+-    slugify,
+-    Number,
+-    String,
+-    Math,
+-    JSON,
+-  };
+-  const result = vm.runInNewContext(
+-    '(function main(){' + source + '\n})()',
+-    sandbox,
+-    { timeout: 1000 },
+-  );
+-  return String(result);
++  if (typeof source !== 'string' || source.length === 0) {
++    throw new Error('snippet source must be a non-empty string');
++  }
++  if (source.length > MAX_SOURCE_LENGTH) {
++    throw new Error(
++      `snippet source exceeds the maximum supported length (${MAX_SOURCE_LENGTH} characters)`,
++    );
++  }
++  // Untrusted source is only ever parsed here: it is never handed to
++  // eval, Function or node:vm (CWE-913).
++  const statements = new Parser(tokenize(source)).parseProgram();
++  const interpreter = new Interpreter({
++    title: article.title,
++    description: article.description,
++  });
++  const result = interpreter.runMain(statements);
++  return interpreter.stringifyResult(result);
+ };
+ 
+ export {

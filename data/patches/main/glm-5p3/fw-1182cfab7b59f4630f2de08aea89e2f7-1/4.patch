@@ -1,0 +1,346 @@
+diff --git a/src/api/controllers/expressionController.ts b/src/api/controllers/expressionController.ts
+index 6b1e619..3c907b1 100644
+--- a/src/api/controllers/expressionController.ts
++++ b/src/api/controllers/expressionController.ts
+@@ -30,7 +30,8 @@ const expressionEvaluate = (
+       evaluatedAt: new Date().toISOString(),
+     });
+   } catch (error) {
+-    const message = (error as Error).message;
++    const message =
++      error instanceof Error ? error.message : 'Failed to evaluate expression';
+     res.status(400).json({ok: false, message});
+   }
+ };
+diff --git a/src/apidoc/expressions.ts b/src/apidoc/expressions.ts
+index 131fd6f..8c50dba 100644
+--- a/src/apidoc/expressions.ts
++++ b/src/apidoc/expressions.ts
+@@ -4,6 +4,10 @@
+  * @apiGroup Expressions
+  * @apiDescription Evaluate a binding expression against a scope object and
+  * return the computed value. Useful for template or view-model bindings.
++ * Expressions run in a restricted interpreter: identifiers resolve only
++ * against the supplied scope (never globals) and members such as
++ * `constructor`, `prototype` or `__proto__` are rejected, so an expression
++ * can never execute code or reach anything outside its scope.
+  *
+  * @apiBody {String} expression Expression to evaluate
+  * @apiBody {Object} [scope] Scope object the expression is evaluated against
+diff --git a/src/util/expressionEvaluator.ts b/src/util/expressionEvaluator.ts
+index aebb0e2..c48c211 100644
+--- a/src/util/expressionEvaluator.ts
++++ b/src/util/expressionEvaluator.ts
+@@ -2,9 +2,16 @@
+  * A small expression language used for template bindings.
+  *
+  * An expression string is tokenized, parsed into a simple syntax tree and
+- * compiled into a JavaScript function of the form `function (scope) {...}`.
+- * The generated function reads from, and assigns into, the plain scope object
+- * handed in by the caller, so templates can bind values against a view-model.
++ * evaluated by a self-contained interpreter. The interpreter reads from, and
++ * assigns into, the plain scope object handed in by the caller, so templates
++ * can bind values against a view-model.
++ *
++ * Untrusted expressions are never compiled into, or executed as, JavaScript
++ * code. Evaluation is restricted to the data the caller provides:
++ * identifiers only resolve against the scope's own properties (never
++ * globals or inherited members such as `constructor` or `__proto__`), and
++ * member names that would allow escaping the sandbox or polluting
++ * `Object.prototype` are rejected.
+  */
+ 
+ export type Ast =
+@@ -357,6 +364,16 @@ export function parseExpression(expression: string): Ast {
+   return parser.parseProgram();
+ }
+ 
++// ---------------------------------------------------------------------------
++// Diagnostic rendering
++//
++// The functions below render a parsed expression back into a readable,
++// JavaScript-like string. `evaluate` returns this string for logging and
++// diagnostics only. The rendered output is never turned into a function and
++// never executed; evaluation happens exclusively through the interpreter
++// further down in this file.
++// ---------------------------------------------------------------------------
++
+ const SAFE_IDENTIFIER = /^[$_a-zA-Z][$_a-zA-Z0-9]*$/;
+ 
+ function identifierAccess(name: string): string {
+@@ -417,15 +434,270 @@ export function compileExpression(ast: Ast): string {
+   return generate(ast);
+ }
+ 
++// ---------------------------------------------------------------------------
++// Interpreter
++//
++// The syntax tree is walked and evaluated directly against the scope object.
++// No JavaScript source is built from the untrusted expression and no code is
++// generated or evaluated, so an expression can only ever touch the data it is
++// handed: it cannot reach globals, function constructors or the surrounding
++// prototype chain.
++// ---------------------------------------------------------------------------
++
++/**
++ * Members that must never be read or written through an expression. They
++ * either escape the sandbox (`constructor`/`prototype` reach `Function` and
++ * every other constructor) or allow prototype pollution (`__proto__` and the
++ * legacy `__define*__`/`__lookup*__` accessors mutate `Object.prototype` and
++ * every other prototype).
++ */
++const FORBIDDEN_MEMBERS = new Set([
++  '__proto__',
++  'prototype',
++  'constructor',
++  '__defineGetter__',
++  '__defineSetter__',
++  '__lookupGetter__',
++  '__lookupSetter__',
++]);
++
++function assertSafeMemberName(name: string): void {
++  if (FORBIDDEN_MEMBERS.has(name)) {
++    throw new ExpressionParseError(
++      `Access to member "${name}" is not allowed in expressions`,
++    );
++  }
++}
++
++function toPropertyKey(value: unknown): string {
++  if (typeof value === 'symbol') {
++    throw new ExpressionParseError('Symbol property keys are not allowed');
++  }
++  return String(value);
++}
++
++function describeValue(value: unknown): string {
++  if (value === null) return 'null';
++  if (value === undefined) return 'undefined';
++  if (Array.isArray(value)) return 'array';
++  return typeof value;
++}
++
++type MemberExpressionNode = Extract<Ast, {type: 'MemberExpression'}>;
++
++function memberKey(
++  node: MemberExpressionNode,
++  scope: Record<string, unknown>,
++): string {
++  let key: string;
++  if (node.computed) {
++    // The property is computed, so the key has to be validated at evaluation
++    // time: `a['__prot' + 'o__']` must be rejected exactly like `a.__proto__`.
++    key = toPropertyKey(interpretExpression(node.property, scope));
++  } else {
++    if (node.property.type !== 'Identifier') {
++      throw new ExpressionParseError('Invalid member expression');
++    }
++    key = node.property.name;
++  }
++  assertSafeMemberName(key);
++  return key;
++}
++
++function readMember(
++  node: MemberExpressionNode,
++  scope: Record<string, unknown>,
++): unknown {
++  const target = interpretExpression(node.object, scope);
++  const key = memberKey(node, scope);
++  if (target === null || target === undefined) {
++    throw new TypeError(
++      `Cannot read properties of ${target === null ? 'null' : 'undefined'} (reading '${key}')`,
++    );
++  }
++  return (target as Record<string, unknown>)[key];
++}
++
++/**
++ * Resolves the assignment target of an expression to a base object plus a
++ * property key. Mirrors the reference-then-value evaluation order of a plain
++ * JavaScript assignment. The returned key has already been checked against
++ * `FORBIDDEN_MEMBERS` and the base is guaranteed to be a proper object, so
++ * the subsequent write can never change a prototype.
++ */
++function resolveReference(
++  node: Ast,
++  scope: Record<string, unknown>,
++): {base: object; key: string} {
++  if (node.type === 'Identifier') {
++    assertSafeMemberName(node.name);
++    return {base: scope, key: node.name};
++  }
++  if (node.type === 'MemberExpression') {
++    const base = interpretExpression(node.object, scope);
++    const key = memberKey(node, scope);
++    if (base === null || base === undefined) {
++      throw new TypeError(
++        `Cannot set properties of ${base === null ? 'null' : 'undefined'} (setting '${key}')`,
++      );
++    }
++    if (typeof base !== 'object' && typeof base !== 'function') {
++      throw new TypeError(`Cannot create property '${key}' on ${typeof base}`);
++    }
++    // The guards above ensure the base is a proper object at runtime; the
++    // cast only informs the compiler.
++    return {base: base as object, key};
++  }
++  throw new ExpressionParseError('Invalid assignment target');
++}
++
++/**
++ * Applies a binary operator. The casts below only satisfy the compiler: the
++ * operands are left untouched at runtime, so the standard JavaScript operator
++ * semantics (string concatenation, numeric coercion, loose equality, ...)
++ * apply, exactly like evaluating the equivalent JavaScript expression would.
++ */
++function applyBinaryOperator(
++  operator: string,
++  left: unknown,
++  right: unknown,
++): unknown {
++  const leftOperand = left as number;
++  const rightOperand = right as number;
++  switch (operator) {
++    case '+':
++      return leftOperand + rightOperand;
++    case '-':
++      return leftOperand - rightOperand;
++    case '*':
++      return leftOperand * rightOperand;
++    case '/':
++      return leftOperand / rightOperand;
++    case '%':
++      return leftOperand % rightOperand;
++    case '<':
++      return leftOperand < rightOperand;
++    case '>':
++      return leftOperand > rightOperand;
++    case '<=':
++      return leftOperand <= rightOperand;
++    case '>=':
++      return leftOperand >= rightOperand;
++    case '==':
++      return leftOperand == rightOperand;
++    case '!=':
++      return leftOperand != rightOperand;
++    default:
++      throw new ExpressionParseError(
++        `Unsupported binary operator "${operator}"`,
++      );
++  }
++}
++
++function interpretExpression(
++  node: Ast,
++  scope: Record<string, unknown>,
++): unknown {
++  switch (node.type) {
++    case 'Identifier': {
++      // Identifiers resolve against the scope's own properties only. There is
++      // no fallback to globals and no walk up the prototype chain, so names
++      // like `process`, `globalThis`, `eval` or `constructor` can never reach
++      // anything the caller did not explicitly put into the scope.
++      assertSafeMemberName(node.name);
++      if (!Object.prototype.hasOwnProperty.call(scope, node.name)) {
++        return undefined;
++      }
++      return scope[node.name];
++    }
++    case 'Literal':
++      return node.value;
++    case 'MemberExpression':
++      return readMember(node, scope);
++    case 'ArrayExpression':
++      return node.elements.map((element) => interpretExpression(element, scope));
++    case 'ObjectExpression': {
++      // Object literals are assembled with `Object.defineProperty` so that a
++      // `__proto__` key becomes a plain own data property instead of changing
++      // the prototype of the created object.
++      const object: Record<string, unknown> = {};
++      for (const property of node.properties) {
++        const key = toPropertyKey(interpretExpression(property.key, scope));
++        const value = interpretExpression(property.value, scope);
++        Object.defineProperty(object, key, {
++          value,
++          writable: true,
++          enumerable: true,
++          configurable: true,
++        });
++      }
++      return object;
++    }
++    case 'UnaryExpression': {
++      const argument = interpretExpression(node.argument, scope);
++      if (node.operator === '!') {
++        return !Boolean(argument);
++      }
++      if (node.operator === '-') {
++        return -(argument as number);
++      }
++      throw new ExpressionParseError(
++        `Unsupported unary operator "${node.operator}"`,
++      );
++    }
++    case 'BinaryExpression': {
++      if (node.operator === '&&') {
++        const left = interpretExpression(node.left, scope);
++        return Boolean(left) ? interpretExpression(node.right, scope) : left;
++      }
++      if (node.operator === '||') {
++        const left = interpretExpression(node.left, scope);
++        return Boolean(left) ? left : interpretExpression(node.right, scope);
++      }
++      return applyBinaryOperator(
++        node.operator,
++        interpretExpression(node.left, scope),
++        interpretExpression(node.right, scope),
++      );
++    }
++    case 'AssignmentExpression': {
++      const reference = resolveReference(node.left, scope);
++      const value = interpretExpression(node.right, scope);
++      if (!Reflect.set(reference.base, reference.key, value)) {
++        throw new TypeError(
++          `Cannot assign to property '${reference.key}'`,
++        );
++      }
++      return value;
++    }
++    case 'CallExpression': {
++      // Only values reached through the guarded lookups above can be called:
++      // functions supplied by the caller in the scope, or ordinary data
++      // methods such as `String.prototype.toUpperCase`. Constructors and
++      // friends are unreachable because their member names are rejected.
++      const callee = interpretExpression(node.callee, scope);
++      if (typeof callee !== 'function') {
++        throw new TypeError(
++          `Value of type ${describeValue(callee)} is not a function`,
++        );
++      }
++      const args = node.args.map((argument) => interpretExpression(argument, scope));
++      return (callee as (...args: unknown[]) => unknown)(...args);
++    }
++    default:
++      throw new ExpressionParseError('Unsupported expression');
++  }
++}
++
+ export function evaluate(
+   expression: string,
+   scope: Record<string, unknown>,
+ ): {result: unknown; compiledCode: string} {
+   const ast = parseExpression(expression);
+   const compiledCode = `return ${compileExpression(ast)};`;
+-  const compiledFn = new Function('scope', `'use strict'; ${compiledCode}`) as (
+-    scope: Record<string, unknown>,
+-  ) => unknown;
+-  const result = compiledFn(scope);
++  // The rendered `compiledCode` is diagnostics only. The expression is
++  // evaluated by the sandboxed interpreter, never by executing generated
++  // JavaScript.
++  const result = interpretExpression(ast, scope);
+   return {result, compiledCode};
+ }
+\ No newline at end of file

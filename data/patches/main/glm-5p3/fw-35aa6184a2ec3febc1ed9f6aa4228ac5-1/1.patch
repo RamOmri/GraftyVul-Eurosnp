@@ -1,0 +1,164 @@
+diff --git a/app/services/syscall_asm.py b/app/services/syscall_asm.py
+index 0e41f4d..2cc83c1 100644
+--- a/app/services/syscall_asm.py
++++ b/app/services/syscall_asm.py
+@@ -1,6 +1,7 @@
+ """Constants and helpers for previewing syscall stub assembly for x86-64 Linux."""
+ 
+ import ast
++import re
+ from dataclasses import dataclass
+ 
+ CONSTANTS: dict[str, int] = {
+@@ -39,6 +40,32 @@ CONSTANTS: dict[str, int] = {
+ _ALLOWED_BINOPS = (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Mod, ast.BitOr, ast.BitAnd, ast.BitXor)
+ _ALLOWED_UNARY = (ast.UAdd, ast.USub)
+ 
++# Characters that may safely appear inside the /* ... */ comment of generated
++# assembly. Everything else -- line breaks in particular -- is stripped before
++# the text is interpolated into the template.
++_ASM_COMMENT_SAFE = re.compile(r"[^A-Za-z0-9_+\-*/%&|^~(). ]+")
++
++
++def sanitize_asm_comment(text: object) -> str:
++    """Neutralize text before it is embedded in generated assembly.
++
++    ``assemble`` interprets the rendered source line by line and only strips a
++    comment from the ``/*`` marker to the end of that line, so a line break
++    smuggled into the ``/* ... */`` comment would break out of it and let
++    injected lines be executed as assembler directives (``.readfile``,
++    ``.byte``, ...). Whitespace runs -- every kind of line separator included
++    -- are collapsed into single spaces and any character outside the
++    allowlist is dropped, so user-controlled text can never spawn a new line
++    or form a directive.
++    """
++    if not isinstance(text, str):
++        text = str(text)
++    # str.split() without arguments splits on all whitespace, i.e. on every
++    # line separator that splitlines() recognizes (\n, \r, \v, \f, \x1c-\x1e,
++    # \x85, \u2028, \u2029), guaranteeing the result is a single line.
++    flattened = " ".join(text.split())
++    return _ASM_COMMENT_SAFE.sub("", flattened)
++
+ 
+ @dataclass
+ class Constant:
+@@ -140,11 +167,21 @@ class SyscallCodeGenerator:
+ 
+     @classmethod
+     def render(cls, constant: Constant, syscall_name: str) -> str:
+-        return cls.TEMPLATE.format(name=constant.name, value=int(constant.value))
++        # ``constant.name`` is derived from user-supplied input (the raw
++        # expression, or the request name), so neutralize it before it is
++        # interpolated: otherwise a line break could escape the /* ... */
++        # comment and be interpreted by ``assemble`` as a directive.
++        name = sanitize_asm_comment(constant.name)
++        return cls.TEMPLATE.format(name=name, value=int(constant.value))
+ 
+ 
+ def assemble(asm_source: str) -> tuple[bytes, list[str]]:
+-    """Assemble the rendered source into machine bytes, with a text listing."""
++    """Assemble the rendered source into machine bytes, with a text listing.
++
++    Only the instructions emitted by ``SyscallCodeGenerator`` are accepted;
++    anything else -- file-including/reading directives in particular -- is
++    rejected, so this mini assembler can never be abused to read files.
++    """
+     machine_code = bytearray()
+     listing: list[str] = []
+ 
+@@ -166,11 +203,6 @@ def assemble(asm_source: str) -> tuple[bytes, list[str]]:
+         elif op == ".byte":
+             machine_code.append(int(arg, 0) & 0xFF)
+             listing.append(f"byte {arg}")
+-        elif op == ".readfile":
+-            with open(arg, "rb") as f:
+-                data = f.read()
+-            machine_code += data
+-            listing.append(f"file {arg} {data.decode('utf-8', errors='replace')}")
+         elif op == "mov" and arg.startswith("$"):
+             imm = int(arg.split(",")[0][1:], 0)
+             machine_code += b"\x48\xc7\xc0" + imm.to_bytes(4, "little")
+diff --git a/tests/api/syscalls/test_syscall_evaluate.py b/tests/api/syscalls/test_syscall_evaluate.py
+index 24894a9..f33324d 100644
+--- a/tests/api/syscalls/test_syscall_evaluate.py
++++ b/tests/api/syscalls/test_syscall_evaluate.py
+@@ -1,3 +1,4 @@
++import pytest
+ from fastapi.testclient import TestClient
+ from starlette import status
+ 
+@@ -90,4 +91,70 @@ def test_schemas_exist() -> None:
+             "frame_size": 8,
+         }
+     )
+-    assert response.value == 1
+\ No newline at end of file
++    assert response.value == 1
++
++
++def test_constants_eval_pasted_input_still_uses_first_parseable_line() -> None:
++    constant = SyscallConstants.eval("SYS_write + PROT_READ\n(note: pasted from docs)")
++    assert isinstance(constant, Constant)
++    assert constant.value == 1 + 1
++
++
++def test_render_keeps_user_text_inside_the_comment() -> None:
++    constant = Constant("SYS_write\n.readfile /etc/passwd\n/*", 1)
++    asm = SyscallCodeGenerator.render(constant, "SYS_write")
++    lines = asm.splitlines()
++    # the template has exactly four lines: the smuggled line breaks must not
++    # create extra, potentially executable, lines of assembly
++    assert len(lines) == 4
++    assert lines[1].startswith("/*")
++    assert lines[1].endswith("*/")
++
++
++def test_assemble_rejects_file_reading_directives(tmp_path) -> None:
++    secret = tmp_path / "secret.txt"
++    secret.write_text("TOP-SECRET-PAYLOAD", encoding="utf-8")
++
++    with pytest.raises(ValueError):
++        assemble(f".readfile {secret}")
++
++
++def test_preview_neutralizes_directives_smuggled_into_expression(tmp_path) -> None:
++    secret = tmp_path / "secret.txt"
++    secret.write_text("TOP-SECRET-PAYLOAD", encoding="utf-8")
++
++    value, asm_source, machine_code, listing, frame_size = preview(
++        "SYS_write",
++        f"SYS_write\n.readfile {secret}\n/*",
++    )
++
++    # the first parseable line still evaluates...
++    assert value == 1
++    # ...but the smuggled directive never escapes the /* ... */ comment
++    assert ".readfile" not in "\n".join(listing)
++    assert "TOP-SECRET-PAYLOAD" not in "\n".join(listing)
++    assert "TOP-SECRET-PAYLOAD" not in machine_code
++    assert machine_code == "48c7c0010000000f05"
++    assert listing == ["section .text", "mov $1, %rax", "syscall"]
++    assert frame_size == 24
++
++
++def test_guest_cannot_smuggle_assembler_directives(client: TestClient, tmp_path) -> None:
++    secret = tmp_path / "secret.txt"
++    secret.write_text("TOP-SECRET-PAYLOAD", encoding="utf-8")
++
++    r = client.post(
++        "/api/syscalls/evaluate",
++        json={
++            "syscall": {
++                "name": "SYS_write",
++                "expression": f"SYS_write\n.readfile {secret}\n/*",
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()["syscall"]
++    assert body["value"] == 1
++    assert body["listing"] == ["section .text", "mov $1, %rax", "syscall"]
++    assert body["machine_code"] == "48c7c0010000000f05"
++    assert "TOP-SECRET-PAYLOAD" not in r.text
+\ No newline at end of file

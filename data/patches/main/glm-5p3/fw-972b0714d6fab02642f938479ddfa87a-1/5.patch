@@ -1,0 +1,209 @@
+diff --git a/src/Web/Services/PreviewModels.cs b/src/Web/Services/PreviewModels.cs
+index 42617a8..8cac7a7 100644
+--- a/src/Web/Services/PreviewModels.cs
++++ b/src/Web/Services/PreviewModels.cs
+@@ -27,8 +27,9 @@ public class ProgressTracker
+ }
+ 
+ /// <summary>
+-/// A file reference carried inside an event payload. <c>Path</c> is either a
+-/// cache-relative upload name or a client-supplied location.
++/// A file reference carried inside an event payload. <c>Path</c> must be a
++/// cache-relative upload name; absolute or parent-traversing locations are
++/// rejected by <see cref="UploadCacheResolver.ResolveToCache"/>.
+ /// </summary>
+ public class FileRef
+ {
+diff --git a/src/Web/Services/UploadCacheResolver.cs b/src/Web/Services/UploadCacheResolver.cs
+index f8dd74c..ce763c6 100644
+--- a/src/Web/Services/UploadCacheResolver.cs
++++ b/src/Web/Services/UploadCacheResolver.cs
+@@ -1,4 +1,5 @@
+ using System.Collections.Concurrent;
++using System.Text;
+ 
+ namespace Microsoft.eShopWeb.Web.Services;
+ 
+@@ -9,7 +10,7 @@ namespace Microsoft.eShopWeb.Web.Services;
+ /// </summary>
+ public class UploadCacheResolver
+ {
+-    private static readonly ConcurrentDictionary<string, string> _uploadIndex = new();
++    private static readonly ConcurrentDictionary<string, UploadCacheEntry> _uploadIndex = new();
+ 
+     public string ContentRoot { get; }
+     public string CacheRoot => Path.Combine(ContentRoot, "uploads-cache");
+@@ -32,20 +33,25 @@ public class UploadCacheResolver
+     public string StoreUpload(Stream stream, string fileName)
+     {
+         Directory.CreateDirectory(CacheRoot);
+-        var safeName = Path.GetFileName(fileName);
++        var cacheRoot = Path.GetFullPath(CacheRoot);
++        var safeName = SanitizeFileName(fileName);
+         var storedName = $"preview-{Guid.NewGuid():N}-{safeName}";
+-        var target = Path.Combine(CacheRoot, storedName);
++        var target = Path.Combine(cacheRoot, storedName);
+         using (var output = File.Create(target))
+         {
+             stream.CopyTo(output);
+         }
+-        _uploadIndex[storedName] = target;
++        _uploadIndex[storedName] = new UploadCacheEntry(cacheRoot, target);
+         return storedName;
+     }
+ 
+     /// <summary>
+     /// Brings a referenced file into the served preview folder so the client can
+     /// download it, and returns the preview descriptor for the response.
++    /// Only references that resolve to a file inside an upload cache directory are
++    /// honoured: absolute locations and parent-directory traversal (e.g. "..")
++    /// supplied by a client are rejected, so no file outside the cache can ever be
++    /// read or served.
+     /// </summary>
+     public PreviewResponse ResolveToCache(string path)
+     {
+@@ -53,31 +59,132 @@ public class UploadCacheResolver
+             throw new ArgumentException("A file path is required for the preview.", nameof(path));
+ 
+         string resolvedPath;
++        string allowedRoot;
+         if (_uploadIndex.TryGetValue(path, out var indexed))
+         {
+-            resolvedPath = indexed;
++            // Entries are created exclusively by <see cref="StoreUpload"/>; the
++            // cache root they were recorded with is the one they are validated against.
++            resolvedPath = indexed.StoredPath;
++            allowedRoot = indexed.CacheRoot;
+         }
+-        else if (path.StartsWith('/') || path.Contains(".."))
++        else
+         {
+-            // client supplied a full location
+-            resolvedPath = path;
++            // A rooted path (Unix "/x", Windows "C:\x" or UNC "\\server\x") would be
++            // returned as-is by Path.Combine below, and a ".." segment could climb
++            // out of the cache, so neither may ever reach the file system.
++            if (Path.IsPathRooted(path) || ContainsTraversalSegment(path))
++            {
++                throw new ArgumentException(
++                    $"Only cache-relative upload names may be referenced, not '{path}'.", nameof(path));
++            }
++
++            allowedRoot = Path.GetFullPath(CacheRoot);
++            resolvedPath = Path.Combine(allowedRoot, path);
+         }
+-        else
++
++        // Canonicalize the reference and confirm, as the authoritative guard, that
++        // the resulting location is strictly inside the upload cache directory.
++        var fullPath = Canonicalize(resolvedPath, path);
++        if (!IsInsideCacheRoot(fullPath, allowedRoot))
+         {
+-            resolvedPath = Path.Combine(CacheRoot, path);
++            throw new ArgumentException(
++                $"The referenced file '{path}' must be located inside the upload cache.", nameof(path));
+         }
+ 
+-        var bytes = File.ReadAllBytes(resolvedPath);
+-        var servedName = $"preview-{Guid.NewGuid():N}{Path.GetExtension(resolvedPath)}";
++        var bytes = File.ReadAllBytes(fullPath);
++        var servedName = $"preview-{Guid.NewGuid():N}{Path.GetExtension(fullPath)}";
+         Directory.CreateDirectory(ServedRoot);
+-        File.Copy(resolvedPath, Path.Combine(ServedRoot, servedName), true);
++        File.Copy(fullPath, Path.Combine(ServedRoot, servedName), true);
+ 
+         return new PreviewResponse
+         {
+             Url = "/uploads-preview/" + servedName,
+-            FileName = Path.GetFileName(resolvedPath),
++            FileName = Path.GetFileName(fullPath),
+             SizeBytes = bytes.Length,
+             ContentBase64 = Convert.ToBase64String(bytes)
+         };
+     }
+-}
+\ No newline at end of file
++
++    private static string Canonicalize(string resolvedPath, string originalPath)
++    {
++        try
++        {
++            return Path.GetFullPath(resolvedPath);
++        }
++        catch (Exception ex) when (ex is ArgumentException or IOException)
++        {
++            throw new ArgumentException(
++                $"'{originalPath}' is not a valid cache-relative upload name.", nameof(originalPath), ex);
++        }
++    }
++
++    /// <summary>
++    /// Detects any parent-directory ("..") segment, using both platform separators so
++    /// that Windows-style traversal such as "..\..\secret" is caught on every OS.
++    /// </summary>
++    private static bool ContainsTraversalSegment(string relativePath)
++    {
++        var segments = relativePath.Split(
++            new[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries);
++
++        foreach (var segment in segments)
++        {
++            if (segment == "..")
++            {
++                return true;
++            }
++        }
++
++        return false;
++    }
++
++    private static bool IsInsideCacheRoot(string fullPath, string cacheRoot)
++    {
++        // The trailing separator prevents prefix matches on sibling directories
++        // such as "uploads-cache-other".
++        var normalizedRoot = cacheRoot.EndsWith(Path.DirectorySeparatorChar)
++            ? cacheRoot
++            : cacheRoot + Path.DirectorySeparatorChar;
++
++        return fullPath.StartsWith(normalizedRoot, CacheRootComparison);
++    }
++
++    private static StringComparison CacheRootComparison =>
++        OperatingSystem.IsWindows()
++            ? StringComparison.OrdinalIgnoreCase
++            : StringComparison.Ordinal;
++
++    /// <summary>
++    /// Reduces a client-supplied file name to a single, benign file-name component
++    /// (no separators, traversal fragments or platform-invalid characters), so the
++    /// stored cache name can never be interpreted as a path on any platform.
++    /// </summary>
++    private static string SanitizeFileName(string fileName)
++    {
++        var name = fileName?.Trim() ?? string.Empty;
++
++        // Keep only the final path segment, handling '/' as well as '\' so the
++        // result is safe on every supported platform.
++        var lastSeparator = name.LastIndexOfAny(new[] { '/', '\\' });
++        if (lastSeparator >= 0)
++        {
++            name = name[(lastSeparator + 1)..];
++        }
++
++        if (string.IsNullOrWhiteSpace(name))
++        {
++            name = "upload";
++        }
++
++        var invalidChars = Path.GetInvalidFileNameChars();
++        var builder = new StringBuilder(name.Length);
++        foreach (var character in name)
++        {
++            builder.Append(Array.IndexOf(invalidChars, character) >= 0 ? '_' : character);
++        }
++
++        return builder.ToString();
++    }
++
++    private sealed record UploadCacheEntry(string CacheRoot, string StoredPath);
++}

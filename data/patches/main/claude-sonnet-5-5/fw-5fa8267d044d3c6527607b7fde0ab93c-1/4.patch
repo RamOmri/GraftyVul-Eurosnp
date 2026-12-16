@@ -1,0 +1,199 @@
+diff --git a/src/main/java/com/nullify/supportportal/upload/SpooledUploadStore.java b/src/main/java/com/nullify/supportportal/upload/SpooledUploadStore.java
+index d566be7..0c48967 100644
+--- a/src/main/java/com/nullify/supportportal/upload/SpooledUploadStore.java
++++ b/src/main/java/com/nullify/supportportal/upload/SpooledUploadStore.java
+@@ -28,10 +28,27 @@ public class SpooledUploadStore {
+     private boolean rolled = false;
+     private Path tempFile;
+ 
++    private final UploadRegistryService registry;
++    private final long maxUploadBytes;
++    private long reservedBytes = 0L;
++
++    public static class UploadLimitExceededException extends IOException {
++        public UploadLimitExceededException(String message) {
++            super(message);
++        }
++    }
++
+     public SpooledUploadStore(String uploadId, Path uploadsDir, int maxMemBytes) {
++        this(uploadId, uploadsDir, maxMemBytes, new UploadRegistryService(), 52428800L);
++    }
++
++    public SpooledUploadStore(String uploadId, Path uploadsDir, int maxMemBytes,
++                              UploadRegistryService registry, long maxUploadBytes) {
+         this.uploadId = uploadId;
+         this.uploadsDir = uploadsDir;
+         this.maxMemBytes = maxMemBytes;
++        this.registry = registry;
++        this.maxUploadBytes = maxUploadBytes;
+     }
+ 
+     long spooledBytes() {
+@@ -51,6 +68,13 @@ public class SpooledUploadStore {
+     }
+ 
+     public synchronized void write(byte[] chunk) throws IOException {
++        if (sizeBytes + chunk.length > maxUploadBytes) {
++            throw new UploadLimitExceededException("upload exceeds maximum allowed size");
++        }
++        if (!registry.tryReserve(chunk.length)) {
++            throw new UploadLimitExceededException("upload storage budget exhausted");
++        }
++        reservedBytes += chunk.length;
+         if (!rolled) {
+             buffer.write(chunk);
+             sizeBytes += chunk.length;
+@@ -110,9 +134,14 @@ public class SpooledUploadStore {
+ 
+     public synchronized void close() throws IOException {
+         buffer.reset();
++        registry.release(reservedBytes);
++        reservedBytes = 0L;
+         if (tempFile != null) {
+-            onDiskBytes.addAndGet(-Files.size(tempFile));
++            if (Files.exists(tempFile)) {
++                onDiskBytes.addAndGet(-Files.size(tempFile));
++            }
+             Files.deleteIfExists(tempFile);
++            tempFile = null;
+         }
+     }
+ }
+\ No newline at end of file
+diff --git a/src/main/java/com/nullify/supportportal/upload/UploadIoExecutors.java b/src/main/java/com/nullify/supportportal/upload/UploadIoExecutors.java
+index fc8ee51..638f7a7 100644
+--- a/src/main/java/com/nullify/supportportal/upload/UploadIoExecutors.java
++++ b/src/main/java/com/nullify/supportportal/upload/UploadIoExecutors.java
+@@ -9,7 +9,7 @@ import java.util.concurrent.Executors;
+  */
+ public final class UploadIoExecutors {
+ 
+-    private static final ExecutorService IO_POOL = Executors.newCachedThreadPool(r -> {
++    private static final ExecutorService IO_POOL = Executors.newFixedThreadPool(4, r -> {
+         Thread t = new Thread(r);
+         t.setName("upload-io-" + t.getId());
+         t.setDaemon(true);
+diff --git a/src/main/java/com/nullify/supportportal/upload/UploadRegistryService.java b/src/main/java/com/nullify/supportportal/upload/UploadRegistryService.java
+index 57ebf62..6d87529 100644
+--- a/src/main/java/com/nullify/supportportal/upload/UploadRegistryService.java
++++ b/src/main/java/com/nullify/supportportal/upload/UploadRegistryService.java
+@@ -13,6 +13,37 @@ import java.util.concurrent.ConcurrentHashMap;
+ public class UploadRegistryService {
+ 
+     private final Map<String, SpooledUploadStore> stores = new ConcurrentHashMap<>();
++    private final java.util.concurrent.atomic.AtomicLong reservedBytes = new java.util.concurrent.atomic.AtomicLong();
++    private final long budgetBytes;
++
++    public UploadRegistryService() {
++        this(268435456L);
++    }
++
++    @org.springframework.beans.factory.annotation.Autowired
++    public UploadRegistryService(
++            @org.springframework.beans.factory.annotation.Value("${app.uploads.spool-budget-bytes:268435456}") long budgetBytes) {
++        this.budgetBytes = budgetBytes;
++    }
++
++    /** Atomically reserves capacity from the global upload budget. */
++    public boolean tryReserve(long bytes) {
++        while (true) {
++            long current = reservedBytes.get();
++            if (bytes < 0 || current + bytes > budgetBytes) {
++                return false;
++            }
++            if (reservedBytes.compareAndSet(current, current + bytes)) {
++                return true;
++            }
++        }
++    }
++
++    public void release(long bytes) {
++        if (bytes > 0) {
++            reservedBytes.addAndGet(-bytes);
++        }
++    }
+ 
+     public void put(String uploadId, SpooledUploadStore store) {
+         stores.put(uploadId, store);
+diff --git a/src/main/java/com/nullify/supportportal/upload/UploadStreamController.java b/src/main/java/com/nullify/supportportal/upload/UploadStreamController.java
+index a6477aa..5915aa6 100644
+--- a/src/main/java/com/nullify/supportportal/upload/UploadStreamController.java
++++ b/src/main/java/com/nullify/supportportal/upload/UploadStreamController.java
+@@ -34,11 +34,14 @@ public class UploadStreamController {
+     private final UploadRegistryService registryService;
+     private final Path uploadsDir;
+     private final int spoolMaxBytes;
++    private final long maxUploadBytes;
+ 
+     public UploadStreamController(UploadDispatcherService dispatcherService,
+                                   UploadRegistryService registryService,
+                                   @Value("${app.uploads.dir:/app/uploads}") String uploadsRoot,
+-                                  @Value("${app.uploads.spool-max-bytes:262144}") int spoolMaxBytes) {
++                                  @Value("${app.uploads.spool-max-bytes:262144}") int spoolMaxBytes,
++                                  @Value("${app.uploads.max-upload-bytes:52428800}") long maxUploadBytes) {
++        this.maxUploadBytes = maxUploadBytes;
+         this.dispatcherService = dispatcherService;
+         this.registryService = registryService;
+         this.uploadsDir = Paths.get(uploadsRoot).toAbsolutePath().normalize().resolve("spool");
+@@ -61,21 +64,41 @@ public class UploadStreamController {
+ 
+     private UploadStreamResponse streamInputStream(InputStream in) throws IOException {
+         String uploadId = UUID.randomUUID().toString();
+-        SpooledUploadStore store = new SpooledUploadStore(uploadId, uploadsDir, spoolMaxBytes);
++        SpooledUploadStore store = new SpooledUploadStore(uploadId, uploadsDir, spoolMaxBytes,
++                registryService, maxUploadBytes);
+         registryService.put(uploadId, store);
+ 
+         MessageDigest digest = sha256();
+         long total = 0L;
+-        byte[] chunk = new byte[CHUNK_SIZE];
+-        int read;
+-        while ((read = in.read(chunk)) >= 0) {
+-            if (read == 0) {
+-                continue;
++        try {
++            byte[] chunk = new byte[CHUNK_SIZE];
++            int read;
++            while ((read = in.read(chunk)) >= 0) {
++                if (read == 0) {
++                    continue;
++                }
++                byte[] slice = java.util.Arrays.copyOf(chunk, read);
++                digest.update(slice);
++                dispatcherService.enqueueWrite(store, slice).join();
++                total += read;
++            }
++        } catch (IOException | RuntimeException e) {
++            registryService.remove(uploadId);
++            try {
++                store.close();
++            } catch (IOException ignored) {
++                // best effort cleanup
++            }
++            for (Throwable t = e; t != null; t = t.getCause()) {
++                if (t instanceof SpooledUploadStore.UploadLimitExceededException) {
++                    throw new org.springframework.web.server.ResponseStatusException(
++                            org.springframework.http.HttpStatus.PAYLOAD_TOO_LARGE, "upload too large");
++                }
++                if (t.getCause() == t) {
++                    break;
++                }
+             }
+-            byte[] slice = read == chunk.length ? chunk : java.util.Arrays.copyOf(chunk, read);
+-            digest.update(slice);
+-            dispatcherService.enqueueWrite(store, slice).join();
+-            total += read;
++            throw e;
+         }
+ 
+         String checksum = HexFormat.of().formatHex(digest.digest());
+diff --git a/src/main/resources/application.yml b/src/main/resources/application.yml
+index 72e601d..daeb813 100644
+--- a/src/main/resources/application.yml
++++ b/src/main/resources/application.yml
+@@ -61,3 +61,4 @@ app:
+     dir: ${UPLOADS_DIR:/app/uploads}
+     spool-max-bytes: ${UPLOAD_SPOOL_MAX_BYTES:262144}
+     spool-budget-bytes: ${UPLOAD_SPOOL_BUDGET_BYTES:268435456}
++    max-upload-bytes: ${UPLOAD_MAX_BYTES:52428800}

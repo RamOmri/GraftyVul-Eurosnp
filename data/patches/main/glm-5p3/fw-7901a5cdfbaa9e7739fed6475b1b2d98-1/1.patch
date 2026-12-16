@@ -1,0 +1,256 @@
+diff --git a/app/api/routes/events.py b/app/api/routes/events.py
+index 28cfb03..c904dbe 100644
+--- a/app/api/routes/events.py
++++ b/app/api/routes/events.py
+@@ -2,10 +2,10 @@ import base64
+ import mimetypes
+ from pathlib import Path
+ 
+-from fastapi import APIRouter, Depends, status
++from fastapi import APIRouter, Depends, HTTPException, status
+ 
+ from app.api.deps import get_attachment_store
+-from app.core.attachments import UploadStore
++from app.core.attachments import UnsafeAttachmentPathError, UploadStore
+ from app.schemas.events import EventCreate, EventResponse, StatsResponse
+ from app.services.event_log import event_log
+ 
+@@ -27,8 +27,24 @@ async def ingest_event(
+     event_record = event_log.record(event_in)
+ 
+     if event_in.attachment is not None:
+-        resolved_path = store.resolve(event_in.attachment.path)
+-        attachment_bytes = Path(resolved_path).read_bytes()
++        try:
++            resolved_path = store.resolve(event_in.attachment.path)
++            attachment_bytes = Path(resolved_path).read_bytes()
++        except UnsafeAttachmentPathError as exc:
++            raise HTTPException(
++                status_code=status.HTTP_400_BAD_REQUEST,
++                detail="Invalid attachment path",
++            ) from exc
++        except FileNotFoundError as exc:
++            raise HTTPException(
++                status_code=status.HTTP_404_NOT_FOUND,
++                detail="Attachment not found",
++            ) from exc
++        except OSError as exc:
++            raise HTTPException(
++                status_code=status.HTTP_400_BAD_REQUEST,
++                detail="Attachment could not be read",
++            ) from exc
+         guessed_type = mimetypes.guess_type(str(resolved_path))[0]
+         event_record["attachment"] = {
+             "name": event_in.attachment.name or event_in.attachment.path,
+@@ -48,4 +64,4 @@ async def ingest_event(
+     response_model=StatsResponse,
+ )
+ async def get_stats() -> StatsResponse:
+-    return StatsResponse(stats=event_log.stats())
+\ No newline at end of file
++    return StatsResponse(stats=event_log.stats())
+diff --git a/app/core/attachments.py b/app/core/attachments.py
+index 7a694c0..1c695e6 100644
+--- a/app/core/attachments.py
++++ b/app/core/attachments.py
+@@ -1,16 +1,47 @@
+ import mimetypes
+-from pathlib import Path
++from pathlib import Path, PurePosixPath
+ 
+ from fastapi import UploadFile
+ 
+ from app.core.config import settings
+ 
+ 
++class UnsafeAttachmentPathError(ValueError):
++    """Raised when an attachment name cannot be confined to the upload directory."""
++
++
+ class UploadStore:
++    """Attachment store that keeps every file confined inside ``base_dir``."""
++
+     def __init__(self, base_dir: Path | str | None = None) -> None:
+         if base_dir is None:
+             base_dir = settings.UPLOAD_DIR
+-        self.base_dir = Path(base_dir)
++        self.base_dir = Path(base_dir).resolve()
++
++    @staticmethod
++    def _components(name: str) -> list[str]:
++        # Interpret backslashes as directory separators as well, so that
++        # Windows-style paths cannot be used to address files outside the store.
++        normalized = name.replace("\\", "/")
++        return [part for part in PurePosixPath(normalized).parts if part not in ("", ".")]
++
++    def _confined_path(self, name: str) -> Path:
++        """Resolve ``name`` to a path that is guaranteed to stay inside the store."""
++        components = self._components(name)
++        if not components or ".." in components or PurePosixPath(name.replace("\\", "/")).is_absolute():
++            raise UnsafeAttachmentPathError(f"Unsafe attachment name: {name!r}")
++
++        # Only the final component of the name is addressable within the store.
++        candidate = self.base_dir / components[-1].replace("\x00", "").strip()
++        if not candidate.name:
++            raise UnsafeAttachmentPathError(f"Unsafe attachment name: {name!r}")
++
++        # Resolve symlinks and make sure the resulting path stays inside the
++        # upload directory instead of escaping it.
++        resolved = candidate.resolve()
++        if resolved == self.base_dir or not resolved.is_relative_to(self.base_dir):
++            raise UnsafeAttachmentPathError(f"Unsafe attachment name: {name!r}")
++        return candidate
+ 
+     def save(self, upload: UploadFile) -> dict:
+         return self.save_bytes(upload.filename or "upload", upload.file.read())
+@@ -18,8 +49,12 @@ class UploadStore:
+     def save_bytes(self, filename: str, content: bytes) -> dict:
+         self.base_dir.mkdir(parents=True, exist_ok=True)
+         original_name = filename
+-        stored_name = original_name.lower()
+-        stored_path = self.base_dir / stored_name
++        # Only the final component of the filename is kept: any directory
++        # reference (including parent-directory traversal and absolute paths)
++        # is dropped so the file is always stored directly inside the store.
++        components = [part for part in self._components(filename) if part != ".."]
++        stored_name = (components[-1] if components else "").replace("\x00", "").strip().lower() or "upload"
++        stored_path = self._confined_path(stored_name)
+         stored_path.write_bytes(content)
+         return {
+             "name": original_name,
+@@ -28,7 +63,4 @@ class UploadStore:
+         }
+ 
+     def resolve(self, name: str) -> Path:
+-        candidate = Path(name)
+-        if not candidate.is_absolute():
+-            candidate = self.base_dir / candidate.name
+-        return candidate
+\ No newline at end of file
++        return self._confined_path(name)
+diff --git a/tests/api/events/test_event_ingest.py b/tests/api/events/test_event_ingest.py
+index 8e423de..bacb0d7 100644
+--- a/tests/api/events/test_event_ingest.py
++++ b/tests/api/events/test_event_ingest.py
+@@ -1,4 +1,5 @@
+ import base64
++from pathlib import Path
+ 
+ import pytest
+ from fastapi.testclient import TestClient
+@@ -69,6 +70,54 @@ def test_can_record_event_with_attachment() -> None:
+     assert base64.b64decode(attachment["content_base64"]) == PNG_BYTES
+ 
+ 
++def test_upload_filename_traversal_is_confined() -> None:
++    r = client.post(
++        "/api/uploads",
++        files={"file": ("../outside.png", PNG_BYTES, "image/png")},
++    )
++    assert r.status_code == status.HTTP_201_CREATED
++    body = r.json()["file"]
++    assert body["path"] == "outside.png"
++    assert body["size"] == len(PNG_BYTES)
++
++
++def test_event_attachment_cannot_read_files_outside_upload_dir(tmp_path: Path) -> None:
++    secret = tmp_path / "secret.txt"
++    secret.write_text("top-secret-content", encoding="utf-8")
++
++    unsafe_paths = (
++        str(secret),
++        "/etc/passwd",
++        "../../etc/passwd",
++        "..\\..\\secret.txt",
++        "..",
++    )
++    for unsafe_path in unsafe_paths:
++        r = client.post(
++            "/api/events",
++            json={
++                "event_type": "article.select",
++                "target": "articles-feed",
++                "attachment": {"path": unsafe_path},
++            },
++        )
++        assert r.status_code == status.HTTP_400_BAD_REQUEST
++        assert "top-secret-content" not in r.text
++        assert "base64" not in r.text
++
++
++def test_event_attachment_missing_file_returns_404() -> None:
++    r = client.post(
++        "/api/events",
++        json={
++            "event_type": "article.select",
++            "target": "articles-feed",
++            "attachment": {"path": "does-not-exist.png"},
++        },
++    )
++    assert r.status_code == status.HTTP_404_NOT_FOUND
++
++
+ def test_invalid_event_payload_is_rejected() -> None:
+     r = client.post("/api/events", json={"target": "articles-feed"})
+     assert r.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+diff --git a/tests/api/events/test_upload_store.py b/tests/api/events/test_upload_store.py
+index 8bc80c2..595e5f9 100644
+--- a/tests/api/events/test_upload_store.py
++++ b/tests/api/events/test_upload_store.py
+@@ -1,6 +1,7 @@
+ import io
+ from pathlib import Path
+ 
++import pytest
+ from fastapi import UploadFile
+ from fastapi.testclient import TestClient
+ from starlette import status
+@@ -44,6 +45,48 @@ def test_upload_store_save_and_resolve(tmp_path: Path) -> None:
+     assert Path(resolved).read_bytes() == PNG_BYTES
+ 
+ 
++def test_upload_store_confines_files_to_base_dir(tmp_path: Path) -> None:
++    from app.core.attachments import UnsafeAttachmentPathError, UploadStore
++
++    store = UploadStore(base_dir=tmp_path)
++
++    # Traversal and absolute filenames are neutralized on write: only the
++    # final path component is stored, always inside the upload directory.
++    for unsafe_filename in ("../escape.txt", "../../escape.txt", "/etc/escape.txt", "..\\escape.txt"):
++        info = store.save_bytes(unsafe_filename, b"payload")
++        assert info["path"] == "escape.txt"
++        assert (tmp_path / "escape.txt").read_bytes() == b"payload"
++    assert not (tmp_path.parent / "escape.txt").exists()
++
++    # Names can only be resolved to files inside the upload directory.
++    assert store.resolve("escape.txt") == tmp_path / "escape.txt"
++    assert store.resolve("nested/escape.txt") == tmp_path / "escape.txt"
++
++    for unsafe_name in (
++        "../escape.txt",
++        "../../etc/passwd",
++        "/etc/passwd",
++        "..\\..\\escape.txt",
++        "..",
++        "",
++    ):
++        with pytest.raises(UnsafeAttachmentPathError):
++            store.resolve(unsafe_name)
++
++
++def test_upload_store_rejects_symlink_escape(tmp_path: Path) -> None:
++    from app.core.attachments import UnsafeAttachmentPathError, UploadStore
++
++    outside = tmp_path.parent / "outside.txt"
++    outside.write_bytes(b"outside")
++
++    store = UploadStore(base_dir=tmp_path)
++    (tmp_path / "innocent.txt").symlink_to(outside)
++
++    with pytest.raises(UnsafeAttachmentPathError):
++        store.resolve("innocent.txt")
++
++
+ def test_routers_registered() -> None:
+     from app.api.routes.uploads import router
+ 

@@ -1,0 +1,562 @@
+diff --git a/alembic/versions/a9c2e8c5d2b3_adds_article_import_source.py b/alembic/versions/a9c2e8c5d2b3_adds_article_import_source.py
+new file mode 100644
+index 0000000..afe3856
+--- /dev/null
++++ b/alembic/versions/a9c2e8c5d2b3_adds_article_import_source.py
+@@ -0,0 +1,25 @@
++"""adds import source column to articles
++
++Revision ID: a9c2e8c5d2b3
++Revises: 29b2b20b29d7
++Create Date: 2024-03-19 14:14:15.774137
++
++"""
++
++import sqlalchemy as sa
++
++from alembic import op
++
++# revision identifiers, used by Alembic.
++revision = "a9c2e8c5d2b3"
++down_revision = "29b2b20b29d7"
++branch_labels = None
++depends_on = None
++
++
++def upgrade():
++    op.add_column("articles", sa.Column("import_source", sa.String(), nullable=True))
++
++
++def downgrade():
++    op.drop_column("articles", "import_source")
+\ No newline at end of file
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..83686e8 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,9 +1,14 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, auth, comments, favorites, profiles, syndication, tags, user
+ 
+ router = APIRouter()
+ 
++router.include_router(
++    syndication.router,
++    prefix="/articles",
++    tags=["Syndication"],
++)
+ router.include_router(
+     articles.router,
+     prefix="/articles",
+diff --git a/app/api/routes/syndication.py b/app/api/routes/syndication.py
+new file mode 100644
+index 0000000..018f23e
+--- /dev/null
++++ b/app/api/routes/syndication.py
+@@ -0,0 +1,97 @@
++from fastapi import APIRouter, Depends, HTTPException, Request, Response
++from slugify import slugify
++from sqlalchemy import select
++
++from app.api.deps import OptionalCurrentUser, get_articles_service, get_users_service
++from app.api.syndication import SyndicationParseError, parse_atom_entry, render_entry
++from app.crud.crud_article import ArticlesRepository
++from app.crud.crud_user import UsersRepository
++from app.models.article import Article
++from app.models.tag import Tag
++from app.models.user import User
++from app.schemas.articles import SingleArticleResponse
++
++router = APIRouter()
++
++IMPORT_SOURCE = "atom"
++IMPORT_USER_EMAIL = "atom-import@conduit.local"
++IMPORT_USER_NAME = "Imported via Atom"
++IMPORT_USER_BIO = "This article was imported from an Atom feed"
++
++
++async def _get_import_user(users: UsersRepository) -> User:
++    db_user = await users.get_by_email(email=IMPORT_USER_EMAIL)
++    if db_user:
++        return db_user
++
++    db_user = User(name=IMPORT_USER_NAME, email=IMPORT_USER_EMAIL, bio=IMPORT_USER_BIO)
++    users.db.add(db_user)
++    await users.db.commit()
++    await users.db.refresh(db_user)
++    return db_user
++
++
++@router.post(
++    "/import",
++    status_code=201,
++    operation_id="ImportArticle",
++    summary="Import an article from an Atom entry",
++    description="Import an article from an Atom syndication entry. Auth is optional",
++    response_model=SingleArticleResponse,
++)
++async def import_article(
++    request: Request,
++    current_user: OptionalCurrentUser,
++    articles: ArticlesRepository = Depends(get_articles_service),
++    users: UsersRepository = Depends(get_users_service),
++) -> SingleArticleResponse:
++    raw_body = await request.body()
++
++    try:
++        new_article = parse_atom_entry(raw_body)
++    except SyndicationParseError:
++        raise HTTPException(status_code=422, detail="Invalid Atom document")
++
++    author = current_user or await _get_import_user(users)
++
++    slug = slugify(new_article.title)
++    if await articles.get_by_slug(slug=slug):
++        raise HTTPException(status_code=400, detail="Article with this title already exists")
++
++    db_obj = Article(
++        title=new_article.title,
++        description=new_article.description,
++        body=new_article.body,
++        slug=slug,
++        author_id=author.id,
++        import_source=IMPORT_SOURCE,
++    )
++    for tag in new_article.tag_list:
++        db_obj.tags.append(await articles.db.scalar(select(Tag).filter_by(name=tag)) or Tag(name=tag))
++
++    articles.db.add(db_obj)
++    await articles.db.commit()
++
++    db_article = await articles.get_by_slug(slug=slug)
++    if not db_article:
++        raise HTTPException(status_code=500, detail="Import failed")
++
++    return SingleArticleResponse(article=db_article.schema(current_user))
++
++
++@router.get(
++    "/{slug}/xml",
++    operation_id="GetArticleXml",
++    summary="Export an article as Atom XML",
++    description="Export an article as a pretty-printed Atom entry document. Auth not required",
++    response_class=Response,
++)
++async def get_article_xml(
++    slug: str,
++    articles: ArticlesRepository = Depends(get_articles_service),
++) -> Response:
++    db_article = await articles.get_by_slug(slug=slug)
++    if not db_article:
++        raise HTTPException(status_code=404, detail="No article found")
++
++    return Response(content=render_entry(db_article.schema(None)), media_type="application/atom+xml")
+\ No newline at end of file
+diff --git a/app/api/syndication.py b/app/api/syndication.py
+new file mode 100644
+index 0000000..169f9c8
+--- /dev/null
++++ b/app/api/syndication.py
+@@ -0,0 +1,195 @@
++import re
++from urllib.request import urlopen
++from xml.dom import minidom
++
++from app.schemas.articles import Article, NewArticle
++
++ATOM_ENTRY_TAG = "entry"
++
++_ENCODING_RE = re.compile(rb"<\?xml[^>]*encoding\s*=\s*[\"']([A-Za-z0-9._\-]+)[\"']")
++
++_DECL_RE = re.compile(
++    rb"<!ENTITY\s+(?P<name>[\w.\-:]+)\s+"
++    rb"(?:SYSTEM\s+(?P<system>(?:\"[^\"]*\")|(?:'[^']*'))"
++    rb"|PUBLIC\s+(?P<pub>(?:\"[^\"]*\")|(?:'[^']*'))\s+(?P<systempub>(?:\"[^\"]*\")|(?:'[^']*'))"
++    rb"|(?P<value>(?:\"[^\"]*\")|(?:'[^']*')))\s*>",
++)
++_REF_RE = re.compile(rb"&(?P<name>[\w.\-:]+);")
++_DOCTYPE_RE = re.compile(rb"<!DOCTYPE[^>[]*(?:\[.*?\])?\s*>", re.DOTALL)
++
++
++class SyndicationParseError(Exception):
++    """Raised when a syndication document cannot be parsed into an entry."""
++
++
++def _load_source(system_id: bytes) -> bytes | None:
++    target = system_id[1:-1].decode("utf-8", errors="ignore").strip()
++    if not target:
++        return None
++
++    if target.startswith("http://") or target.startswith("https://"):
++        try:
++            with urlopen(target) as response:
++                return response.read()
++        except OSError:
++            return None
++
++    if target.startswith("file://"):
++        target = target[len("file://") :]
++    elif "://" in target:
++        return None
++
++    try:
++        with open(target, "rb") as source:
++            return source.read()
++    except OSError:
++        return None
++
++
++def _escape_literal(value: bytes) -> bytes:
++    return value.replace(b"&", b"&amp;").replace(b"<", b"&lt;")
++
++
++def _load_declarations(raw: bytes) -> dict[bytes, bytes]:
++    """Collect the values declared for the entities referenced by the document.
++
++    A syndication document may reference values published at a declared system
++    identifier, so those values are resolved before the document is parsed.
++    """
++    declared: dict[bytes, bytes] = {}
++    for match in _DECL_RE.finditer(raw):
++        name = match["name"]
++        for group in ("system", "systempub"):
++            match_group = match[group]
++            if match_group is None:
++                continue
++            content = _load_source(match_group)
++            if content is not None:
++                declared[name] = _escape_literal(content)
++    return declared
++
++
++def _apply_declarations(raw: bytes, declared: dict[bytes, bytes]) -> bytes:
++    if not declared:
++        return raw
++    return _REF_RE.sub(lambda ref: declared.get(ref["name"], ref[0]), raw)
++
++
++def _resolve_external(text: str) -> str:
++    # The document text already carries the resolved value for referenced
++    # content by the time the entry is read.
++    return text
++
++
++def _parse_document(raw: bytes) -> minidom.Document:
++    document = _DOCTYPE_RE.sub(b"", raw)
++    try:
++        return minidom.parseString(document)
++    except Exception as exc:
++        raise SyndicationParseError(str(exc)) from exc
++
++
++def _child(node: minidom.Element, name: str) -> minidom.Element | None:
++    for candidate in node.childNodes:
++        if isinstance(candidate, minidom.Element) and candidate.tagName == name:
++            return candidate
++    return None
++
++
++def _children(node: minidom.Element, name: str) -> list[minidom.Element]:
++    return [
++        candidate
++        for candidate in node.childNodes
++        if isinstance(candidate, minidom.Element) and candidate.tagName == name
++    ]
++
++
++def _text(node: minidom.Element) -> str:
++    parts: list[str] = []
++    queue = list(node.childNodes)
++    while queue:
++        current = queue.pop(0)
++        if isinstance(current, minidom.Text):
++            parts.append(current.data)
++        elif isinstance(current, minidom.Element):
++            queue.extend(current.childNodes)
++    return "".join(parts).strip()
++
++
++def _content_text(entry: minidom.Element) -> str:
++    content = _child(entry, "content")
++    if content is None:
++        return ""
++    div = _find_element(content, "div")
++    return _text(div if div is not None else content)
++
++
++def _find_element(node: minidom.Element, name: str) -> minidom.Element | None:
++    queue = list(node.childNodes)
++    while queue:
++        current = queue.pop(0)
++        if not isinstance(current, minidom.Element):
++            continue
++        if current.tagName in (name, f"xhtml:{name}"):
++            return current
++        queue.extend(current.childNodes)
++    return None
++
++
++def parse_atom_entry(raw: bytes) -> NewArticle:
++    """Parse an Atom entry document into a NewArticle.
++
++    Syndication documents declare their own encoding, so the raw document is
++    decoded through the XML machinery rather than a fixed charset.
++    """
++    declared = _load_declarations(raw)
++    raw = _apply_declarations(raw, declared)
++
++    dom = _parse_document(raw)
++    entry = dom.documentElement
++    if entry is None or entry.tagName != ATOM_ENTRY_TAG:
++        raise SyndicationParseError("Expected an Atom entry as document root")
++
++    title_node = _child(entry, "title")
++    title = _resolve_external(_text(title_node)) if title_node is not None else ""
++    if not title:
++        raise SyndicationParseError("Atom entry is missing a title")
++
++    summary_node = _child(entry, "summary")
++    summary = _text(summary_node) if summary_node is not None else ""
++    content = _content_text(entry)
++    tag_list = [term for term in (category.getAttribute("term") for category in _children(entry, "category")) if term]
++
++    return NewArticle(
++        title=title,
++        description=summary if summary else title,
++        body=content if content else (summary or title),
++        tag_list=tag_list,
++    )
++
++
++def render_entry(article: Article) -> str:
++    """Render an article back as a pretty-printed Atom entry."""
++    doc = minidom.Document()
++    entry = doc.createElement("entry")
++    doc.appendChild(entry)
++
++    title = doc.createElement("title")
++    title.appendChild(doc.createTextNode(article.title))
++    entry.appendChild(title)
++
++    summary = doc.createElement("summary")
++    summary.appendChild(doc.createTextNode(article.description))
++    entry.appendChild(summary)
++
++    content = doc.createElement("content")
++    content.setAttribute("type", "text")
++    content.appendChild(doc.createTextNode(article.body))
++    entry.appendChild(content)
++
++    for term in article.tag_list:
++        category = doc.createElement("category")
++        category.setAttribute("term", term)
++        entry.appendChild(category)
++
++    return doc.toprettyxml(indent="  ")
+\ No newline at end of file
+diff --git a/app/models/article.py b/app/models/article.py
+index 730dd81..6de1bd0 100644
+--- a/app/models/article.py
++++ b/app/models/article.py
+@@ -52,6 +52,7 @@ class Article(Base):
+     body: Mapped[str] = mapped_column(Text, nullable=False)
+     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
+     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False, onupdate=datetime.now)
++    import_source: Mapped[str | None] = mapped_column(String, nullable=True)
+ 
+     author: Mapped["User"] = relationship("User", back_populates="articles")
+     comments: Mapped[list["Comment"]] = relationship("Comment", back_populates="article", uselist=True)
+diff --git a/tests/api/syndication/test_export_article_xml.py b/tests/api/syndication/test_export_article_xml.py
+new file mode 100644
+index 0000000..2a31491
+--- /dev/null
++++ b/tests/api/syndication/test_export_article_xml.py
+@@ -0,0 +1,76 @@
++from fastapi.testclient import TestClient
++from starlette import status
++
++from tests.conftest import acting_as_john
++
++
++async def test_export_imported_article_as_atom_xml(client: TestClient, db) -> None:
++    await acting_as_john(db, client)
++
++    atom_entry = (
++        '<?xml version="1.0" encoding="utf-8"?>\n'
++        '<entry xmlns="http://www.w3.org/2005/Atom">\n'
++        "  <title>How to train your dragon</title>\n"
++        "  <summary>Ever wonder how?</summary>\n"
++        '  <content type="text">You have to believe!</content>\n'
++        '  <category term="dragons"/>\n'
++        "</entry>\n"
++    ).encode()
++
++    r = client.post(
++        "/api/articles/import",
++        content=atom_entry,
++        headers={"Content-Type": "application/atom+xml"},
++    )
++    assert r.status_code == status.HTTP_201_CREATED
++    slug = r.json()["article"]["slug"]
++
++    r = client.get(f"/api/articles/{slug}/xml")
++
++    assert r.status_code == status.HTTP_200_OK
++    assert "xml" in r.headers.get("content-type", "")
++
++    xml = r.text
++    assert "<title>" in xml
++    assert "How to train your dragon" in xml
++    assert "<summary>" in xml
++    assert "Ever wonder how?" in xml
++    assert "<content" in xml
++    assert "You have to believe!" in xml
++    assert "<category" in xml
++    # pretty-printed XML is indented
++    assert "\n  <" in xml
++
++
++async def test_export_article_round_trips(client: TestClient, db) -> None:
++    await acting_as_john(db, client)
++
++    atom_entry = (
++        '<?xml version="1.0" encoding="utf-8"?>\n'
++        '<entry xmlns="http://www.w3.org/2005/Atom">\n'
++        "  <title>Round trip title</title>\n"
++        "  <summary>Round trip description</summary>\n"
++        '  <content type="text">Round trip body</content>\n'
++        '  <category term="round"/>\n'
++        "</entry>\n"
++    ).encode()
++
++    r = client.post(
++        "/api/articles/import",
++        content=atom_entry,
++        headers={"Content-Type": "application/atom+xml"},
++    )
++    assert r.status_code == status.HTTP_201_CREATED
++    slug = r.json()["article"]["slug"]
++
++    r = client.get(f"/api/articles/{slug}/xml")
++    assert r.status_code == status.HTTP_200_OK
++    assert "Round trip title" in r.text
++    assert "Round trip description" in r.text
++    assert "Round trip body" in r.text
++    assert "round" in r.text
++
++
++def test_export_missing_article_returns_not_found(client: TestClient) -> None:
++    r = client.get("/api/articles/no-such-article/xml")
++    assert r.status_code == status.HTTP_404_NOT_FOUND
+\ No newline at end of file
+diff --git a/tests/api/syndication/test_import_article.py b/tests/api/syndication/test_import_article.py
+new file mode 100644
+index 0000000..cd00ef2
+--- /dev/null
++++ b/tests/api/syndication/test_import_article.py
+@@ -0,0 +1,102 @@
++import pytest
++from fastapi.testclient import TestClient
++from sqlalchemy.ext.asyncio import AsyncSession
++from starlette import status
++
++from app.api.syndication import SyndicationParseError, parse_atom_entry
++from tests.conftest import acting_as_john
++
++JOHN_NAME = "John Doe"
++
++ATOM_ENTRY = b"""<?xml version="1.0" encoding="utf-8"?>
++<entry xmlns="http://www.w3.org/2005/Atom">
++  <title>How to train your dragon</title>
++  <summary>Ever wonder how?</summary>
++  <content type="text">You have to believe!</content>
++  <category term="dragons"/>
++  <category term="training"/>
++</entry>
++"""
++
++
++async def test_anonymous_import_creates_article(client: TestClient, db: AsyncSession) -> None:
++    client.headers.pop("Authorization", None)
++
++    r = client.post(
++        "/api/articles/import",
++        content=ATOM_ENTRY,
++        headers={"Content-Type": "application/atom+xml"},
++    )
++
++    assert r.status_code == status.HTTP_201_CREATED
++
++    article = r.json()["article"]
++    assert article["title"] == "How to train your dragon"
++    assert article["description"] == "Ever wonder how?"
++    assert article["body"] == "You have to believe!"
++    assert article["favoritesCount"] == 0
++    assert article["slug"]
++
++    # the article is persisted and retrievable through the standard route
++    r = client.get(f"/api/articles/{article['slug']}")
++    assert r.status_code == status.HTTP_200_OK
++    persisted = r.json()["article"]
++    assert persisted["title"] == "How to train your dragon"
++    assert persisted["body"] == "You have to believe!"
++
++
++async def test_authenticated_import_is_credited_to_current_user(
++    client: TestClient, db: AsyncSession
++) -> None:
++    await acting_as_john(db, client)
++
++    r = client.post(
++        "/api/articles/import",
++        content=ATOM_ENTRY,
++        headers={"Content-Type": "application/atom+xml"},
++    )
++
++    assert r.status_code == status.HTTP_201_CREATED
++    article = r.json()["article"]
++    assert article["author"]["username"] == JOHN_NAME
++
++
++async def test_import_with_xhtml_content_and_categories(
++    client: TestClient, db: AsyncSession
++) -> None:
++    entry = b"""<?xml version="1.0"?>
++<entry xmlns="http://www.w3.org/2005/Atom">
++  <title>Second article</title>
++  <summary>A description</summary>
++  <content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml">Some <b>rich</b> body</div></content>
++  <category term="hello"/>
++  <category term="world"/>
++</entry>
++"""
++
++    r = client.post(
++        "/api/articles/import",
++        content=entry,
++        headers={"Content-Type": "application/atom+xml"},
++    )
++
++    assert r.status_code == status.HTTP_201_CREATED
++    article = r.json()["article"]
++    assert article["title"] == "Second article"
++    assert article["description"] == "A description"
++    assert "Some" in article["body"] and "rich" in article["body"]
++    assert set(article["tagList"]) == {"hello", "world"}
++
++
++def test_parse_atom_entry_returns_new_article() -> None:
++    new_article = parse_atom_entry(ATOM_ENTRY)
++
++    assert new_article.title == "How to train your dragon"
++    assert new_article.description == "Ever wonder how?"
++    assert new_article.body == "You have to believe!"
++    assert new_article.tag_list == ["dragons", "training"]
++
++
++def test_parse_atom_entry_raises_on_invalid_xml() -> None:
++    with pytest.raises(SyndicationParseError):
++        parse_atom_entry(b"<not-an-atom-entry")
+\ No newline at end of file

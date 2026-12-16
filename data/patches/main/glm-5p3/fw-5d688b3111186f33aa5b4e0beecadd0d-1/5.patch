@@ -1,0 +1,511 @@
+diff --git a/app/services/remote_content_service.rb b/app/services/remote_content_service.rb
+index 413e826..c8f845e 100644
+--- a/app/services/remote_content_service.rb
++++ b/app/services/remote_content_service.rb
+@@ -1,43 +1,215 @@
++require 'ipaddr'
++require 'resolv'
++
+ # RemoteContentService downloads the contents of a remote http(s) URL so that
+ # they can be stored as a Document.
++#
++# Only public, remote hosts may be fetched from.  A user can pass any URL as
++# the content of a Document, so everything that could reach the local machine
++# or a private network through it is refused, however it is named: loopback,
++# private, link-local (including the cloud metadata services), multicast, and
++# reserved IP addresses; DNS names that resolve to one of those; and redirects
++# that would lead to any of the above.
+ class RemoteContentService
+   class FetchError < StandardError; end
+ 
+-  def self.fetch(url:)
+-    uri = URI.parse(url)
+-    host = (uri.host || '').downcase
++  # IP address ranges that must never be fetched from.  Each of them addresses
++  # the local machine itself or a network that sits behind it, which is what
++  # turns a freely chosen URL into a server-side request forgery.
++  BLOCKED_IP_RANGES = [
++    IPAddr.new('0.0.0.0/8'),       # "this network"
++    IPAddr.new('10.0.0.0/8'),       # private (RFC1918)
++    IPAddr.new('100.64.0.0/10'),    # shared address space (RFC6598)
++    IPAddr.new('127.0.0.0/8'),      # loopback
++    IPAddr.new('169.254.0.0/16'),   # link-local, incl. 169.254.169.254 metadata
++    IPAddr.new('172.16.0.0/12'),    # private (RFC1918)
++    IPAddr.new('192.0.0.0/24'),     # IETF protocol assignments (RFC6890)
++    IPAddr.new('192.0.2.0/24'),     # TEST-NET-1 (RFC5737)
++    IPAddr.new('192.88.99.0/24'),   # 6to4 relay anycast (RFC7526)
++    IPAddr.new('192.168.0.0/16'),  # private (RFC1918)
++    IPAddr.new('198.18.0.0/15'),    # benchmarking (RFC2544)
++    IPAddr.new('198.51.100.0/24'),  # TEST-NET-2 (RFC5737)
++    IPAddr.new('203.0.113.0/24'),  # TEST-NET-3 (RFC5737)
++    IPAddr.new('224.0.0.0/4'),     # multicast
++    IPAddr.new('240.0.0.0/4'),      # reserved, incl. 255.255.255.255
++    IPAddr.new('::/96'),           # IPv4-compatible IPv6 (deprecated)
++    IPAddr.new('::/128'),          # unspecified
++    IPAddr.new('::ffff:0:0/96'),   # IPv4-mapped IPv6
++    IPAddr.new('::1/128'),         # loopback
++    IPAddr.new('100::/64'),         # discard-only (RFC6666)
++    IPAddr.new('2001::/32'),        # Teredo (RFC4380)
++    IPAddr.new('2001:db8::/32'),    # documentation (RFC3849)
++    IPAddr.new('2002::/16'),        # 6to4 (RFC7526)
++    IPAddr.new('fc00::/7'),         # unique local (RFC4193)
++    IPAddr.new('fe80::/10'),        # link-local (RFC4291)
++    IPAddr.new('ff00::/8')          # multicast (RFC4291)
++  ].freeze
++
++  # Redirects are followed by hand, so that every hop is validated anew before
++  # it is requested.
++  REDIRECT_LIMIT = 5
++  REDIRECT_STATUSES = [300, 301, 302, 303, 307, 308].freeze
++
++  TIMEOUT = 30
++
++  class << self
++    # Downloads the contents of the given http(s) URL and returns a Hash with
++    # +:body+ and +:content_type+.  Raises FetchError when the URL, or any URL
++    # that a redirect along the way leads to, does not point at a public,
++    # remote host, or when the download fails.
++    def fetch(url:)
++      uri = validate_url!(URI.parse(url))
++      response = request(uri)
++      redirects = 0
++
++      while REDIRECT_STATUSES.include?(response.status)
++        raise FetchError, 'Too many redirects.' if redirects >= REDIRECT_LIMIT
++
++        redirects += 1
++        uri = validate_url!(redirect_url(uri, response))
++        response = request(uri)
++      end
++
++      { body: response.body, content_type: response.headers['content-type'] }
++    rescue Faraday::Error, URI::Error => e
++      raise FetchError, e.message
++    end
++
++    private
++
++    # Returns the URI when the URL points at a public, remote host, and
++    # raises FetchError otherwise.
++    def validate_url!(uri)
++      unless uri.is_a?(URI::HTTP) || uri.is_a?(URI::HTTPS)
++        raise FetchError, 'Only http and https URLs are supported.'
++      end
++
++      # A bracketed IPv6 address is exposed by URI without its brackets, so
++      # any colon in the host means IPv6.
++      host = (uri.host || '').downcase
++      raise FetchError, 'IPv6 hosts are not supported.' if host.include?(':')
++
++      # do not support hosts that reference the local machine
++      if host.include?('localhost')
++        raise FetchError, 'Local hosts are not supported.'
++      end
++
++      # do not support non dot hosts
++      unless valid_hostname?(host)
++        raise FetchError, 'The host must be a fully qualified domain name.'
++      end
++
++      if numeric_host?(host)
++        validate_ip_address!(host)
++      else
++        validate_resolved_addresses!(host)
++      end
++
++      uri
++    end
++
++    # Whether the host is written with digits and dots.  Such a host must be a
++    # plain dotted-quad IPv4 address: any other notation (octal, hexadecimal,
++    # or a shorthand) names an address that was never validated, and one that
++    # may be read as the loopback or a private address.
++    def numeric_host?(host)
++      host.match?(/\A[0-9.]+\z/)
++    end
++
++    # Whether the host is a dotted-quad IPv4 address written in decimal,
++    # without leading zeros and with no part over 255.
++    def dotted_quad?(host)
++      return false unless host.match?(/\A\d{1,3}(?:\.\d{1,3}){3}\z/)
++
++      host.split('.').all? { |octet| octet.to_i <= 255 && (octet.length == 1 || !octet.start_with?('0')) }
++    end
++
++    def validate_ip_address!(host)
++      unless dotted_quad?(host)
++        raise FetchError, 'The host must be a valid IP address or a fully qualified domain name.'
++      end
++
++      address = IPAddr.new(host)
++
++      if address.loopback?
++        raise FetchError, 'Loopback hosts are not supported.'
++      end
++      if blocked_address?(address)
++        raise FetchError, 'Local, private, and reserved IP addresses are not supported.'
++      end
+ 
+-    unless uri.is_a?(URI::HTTP) || uri.is_a?(URI::HTTPS)
+-      raise FetchError, "Only http and https URLs are supported."
++      nil
+     end
+ 
+-    # do not support IPv6 addresses
+-    if host.match?(/\A\[.*\]\z/)
+-      raise FetchError, "IPv6 hosts are not supported."
++    # Resolves the host and refuses to fetch from it unless every address it
++    # may resolve to is a public one.
++    def validate_resolved_addresses!(host)
++      addresses = resolve(host)
++
++      if addresses.empty?
++        raise FetchError, "The host #{host} could not be resolved."
++      end
++
++      if addresses.any? { |address| address.loopback? }
++        raise FetchError, 'Loopback hosts are not supported.'
++      end
++      if addresses.any? { |address| blocked_address?(address) }
++        raise FetchError, "The host #{host} resolves to a local, private, or reserved address, which is not supported."
++      end
++
++      nil
+     end
+ 
+-    # do not support non dot hosts
+-    unless host.include?('.')
+-      raise FetchError, "The host must be a fully qualified domain name."
++    # Resolves a DNS name to its IP addresses.  Any error while resolving is
++    # taken as a refusal to fetch from the host.
++    def resolve(host)
++      Resolv.getaddresses(host).map { |address| IPAddr.new(address) }
++    rescue StandardError => e
++      raise FetchError, "The host #{host} could not be resolved: #{e.message}"
+     end
+ 
+-    # do not support hosts that reference the local machine
+-    if host.include?('localhost')
+-      raise FetchError, "Local hosts are not supported."
++    # Whether the given IP address points at the local machine or at a
++    # network that sits behind it.
++    def blocked_address?(address)
++      BLOCKED_IP_RANGES.any? do |range|
++        range.family == address.family && range.include?(address)
++      end
+     end
+ 
+-    if host.match?(/\A(?:127|0177|0x7f)\./i)
+-      raise FetchError, "Loopback hosts are not supported."
++    # Whether the host looks like a fully qualified domain name: a list of two
++    # or more dot-separated labels, each made of letters, digits, and hyphens,
++    # starting and ending with a letter or a digit.
++    def valid_hostname?(host)
++      return false if host.bytesize > 253
++
++      labels = host.split('.')
++      labels.size > 1 && labels.all? do |label|
++        label.bytesize <= 63 && label.match?(/\A[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\z/)
++      end
+     end
+ 
+-    connection = Faraday.new(url: uri.to_s) do |faraday|
+-      faraday.options.timeout = 30
+-      faraday.options.open_timeout = 30
++    # The URL that a redirect response points at.
++    def redirect_url(uri, response)
++      location = response.headers['location']
++      raise FetchError, 'The URL redirects to an unsupported location.' if location.nil? || location.empty?
++
++      target = URI.join(uri, location)
++
++      unless target.is_a?(URI::HTTP) || target.is_a?(URI::HTTPS)
++        raise FetchError, 'The URL redirects to a non-http location, which is not supported.'
++      end
++
++      target
++    rescue URI::Error => e
++      raise FetchError, "The URL redirects to an unsupported location: #{e.message}"
+     end
+-    response = connection.get
+ 
+-    { body: response.body, content_type: response.headers['content-type'] }
+-  rescue Faraday::Error => e
+-    raise FetchError, e.message
++    def request(uri)
++      connection = Faraday.new(url: uri.to_s) do |faraday|
++        faraday.options.timeout = TIMEOUT
++        faraday.options.open_timeout = TIMEOUT
++      end
++      connection.get
++    end
+   end
+ end
+\ No newline at end of file
+diff --git a/spec/controllers/documents_controller_spec.rb b/spec/controllers/documents_controller_spec.rb
+index e3ddd7c..3ce356c 100644
+--- a/spec/controllers/documents_controller_spec.rb
++++ b/spec/controllers/documents_controller_spec.rb
+@@ -82,6 +82,38 @@ describe DocumentsController do
+       expect(document.content_type).to eq("text/html; charset=utf-8")
+       expect(document.size).to eq(fetched[:body].length)
+     end
++
++    it "downloads a URL that points at a public host" do
++      allow(Resolv).to receive(:getaddresses).and_return(["93.184.216.34"])
++      stub_request(:get, "https://example.com/page")
++        .to_return(body: "remote body", headers: { "Content-Type" => "text/plain" })
++
++      expect {
++        post :create, params: { document: { title: "Snapshot", content: "https://example.com/page" } }
++      }.to change { Document.count }.by(1)
++
++      document = Document.where(user_id: bob.id).order(:id).last
++      expect(document.content).to eq("remote body")
++      expect(document.content_type).to eq("text/plain")
++    end
++
++    it "does not download a URL that points at the local machine or a private network" do
++      expect {
++        post :create, params: { document: { title: "Snapshot", content: "http://169.254.169.254/latest/meta-data/" } }
++      }.not_to change { Document.count }
++
++      expect(response).to have_http_status(:unprocessable_entity)
++    end
++
++    it "does not download a URL whose host resolves to a private network" do
++      allow(Resolv).to receive(:getaddresses).and_return(["10.0.0.1"])
++
++      expect {
++        post :create, params: { document: { title: "Snapshot", content: "http://metadata.internal.example/" } }
++      }.not_to change { Document.count }
++
++      expect(response).to have_http_status(:unprocessable_entity)
++    end
+   end
+ 
+   describe "GET show" do
+diff --git a/spec/services/remote_content_service_spec.rb b/spec/services/remote_content_service_spec.rb
+new file mode 100644
+index 0000000..8080c77
+--- /dev/null
++++ b/spec/services/remote_content_service_spec.rb
+@@ -0,0 +1,217 @@
++require 'rails_helper'
++
++describe RemoteContentService do
++  describe '.fetch' do
++    # Do not resolve a real DNS name and do not reach the network from these
++    # tests; resolve to nothing by default and stub the requests themselves.
++    before do
++      allow(Resolv).to receive(:getaddresses).and_return([])
++    end
++
++    it 'downloads a public http(s) URL' do
++      allow(Resolv).to receive(:getaddresses).with('example.com').and_return(['93.184.216.34'])
++      stub_request(:get, 'https://example.com/page.html')
++        .to_return(body: 'the page', headers: { 'Content-Type' => 'text/html; charset=utf-8' })
++
++      expect(RemoteContentService.fetch(url: 'https://example.com/page.html')).to eq(
++        body: 'the page',
++        content_type: 'text/html; charset=utf-8'
++      )
++    end
++
++    it 'downloads a public IP address' do
++      stub_request(:get, 'http://93.184.216.34/').to_return(body: 'direct')
++
++      expect(RemoteContentService.fetch(url: 'http://93.184.216.34/')[:body]).to eq('direct')
++    end
++
++    it 'downloads a name that resolves to a public address' do
++      allow(Resolv).to receive(:getaddresses).with('www.example.com').and_return(['93.184.216.34'])
++      stub_request(:get, 'http://www.example.com/').to_return(body: 'named')
++
++      expect(RemoteContentService.fetch(url: 'http://www.example.com/')[:body]).to eq('named')
++    end
++
++    it 'refuses non-http URLs' do
++      expect {
++        RemoteContentService.fetch(url: 'ftp://example.com/file')
++      }.to raise_error(RemoteContentService::FetchError, /http and https/)
++    end
++
++    it 'refuses URLs without a host' do
++      expect {
++        RemoteContentService.fetch(url: 'http:///nohost')
++      }.to raise_error(RemoteContentService::FetchError, /fully qualified/)
++    end
++
++    it 'refuses URLs that cannot be parsed' do
++      expect {
++        RemoteContentService.fetch(url: 'http://exa mple.com/')
++      }.to raise_error(RemoteContentService::FetchError)
++    end
++
++    describe 'loopback, private, and reserved addresses' do
++      [
++        '127.0.0.1',            # loopback
++        '127.1.2.3',
++        '127.1',                # shorthand loopback
++        '010.0.0.1',            # octal notation
++        '0177.0.0.1',           # octal loopback
++        '10.0.0.1',              # private (RFC1918)
++        '10.255.255.255',
++        '172.16.0.9',           # private (RFC1918)
++        '172.31.255.255',
++        '192.168.1.1',          # private (RFC1918)
++        '169.254.169.254',      # link-local, cloud metadata
++        '169.254.0.1',
++        '100.64.0.1',           # shared address space
++        '192.0.0.1',            # IETF protocol assignments
++        '192.0.2.1',            # TEST-NET-1
++        '198.18.1.1',            # benchmarking
++        '198.51.100.1',         # TEST-NET-2
++        '203.0.113.1',          # TEST-NET-3
++        '224.0.0.5',            # multicast
++        '240.0.0.1',            # reserved
++        '255.255.255.255',      # broadcast
++        '0.0.0.0',              # unspecified
++        'localhost',
++        'foo.localhost',
++        'localhost.localdomain'
++      ].each do |host|
++        it "refuses #{host}" do
++          expect {
++            RemoteContentService.fetch(url: "http://#{host}/path")
++          }.to raise_error(RemoteContentService::FetchError)
++        end
++      end
++
++      it 'makes no request for a refused host' do
++        stub_request(:get, 'http://169.254.169.254/latest/meta-data/').to_return(body: 'secret')
++
++        expect {
++          RemoteContentService.fetch(url: 'http://169.254.169.254/latest/meta-data/')
++        }.to raise_error(RemoteContentService::FetchError)
++
++        expect(a_request(:get, 'http://169.254.169.254/latest/meta-data/')).not_to have_been_made
++      end
++    end
++
++    describe 'IPv6' do
++      it 'refuses IPv6 literals' do
++        [
++          'http://[::1]/',
++          'http://[0:0:0:0:0:0:0:1]/',
++          'http://[fe80::1]/'
++        ].each do |url|
++          expect {
++            RemoteContentService.fetch(url: url)
++          }.to raise_error(RemoteContentService::FetchError)
++        end
++      end
++
++      it 'refuses names that resolve to the IPv6 loopback' do
++        allow(Resolv).to receive(:getaddresses).with('v6.example.net').and_return(['::1'])
++
++        expect {
++          RemoteContentService.fetch(url: 'http://v6.example.net/')
++        }.to raise_error(RemoteContentService::FetchError)
++      end
++    end
++
++    describe 'names that do not resolve to a public address' do
++      it 'refuses names that resolve to a private address' do
++        allow(Resolv).to receive(:getaddresses).with('internal.example.net').and_return(['10.0.0.1'])
++        stub_request(:get, 'http://internal.example.net/').to_return(body: 'secret')
++
++        expect {
++          RemoteContentService.fetch(url: 'http://internal.example.net/')
++        }.to raise_error(RemoteContentService::FetchError)
++
++        expect(a_request(:get, 'http://internal.example.net/')).not_to have_been_made
++      end
++
++      it 'refuses names with a private address among those they resolve to' do
++        allow(Resolv).to receive(:getaddresses).with('dual-stack.example.net')
++          .and_return(['93.184.216.34', '10.0.0.1'])
++
++        expect {
++          RemoteContentService.fetch(url: 'http://dual-stack.example.net/')
++        }.to raise_error(RemoteContentService::FetchError)
++      end
++
++      it 'refuses names that do not resolve at all' do
++        expect {
++          RemoteContentService.fetch(url: 'http://does-not-resolve.example/')
++        }.to raise_error(RemoteContentService::FetchError, /could not be resolved/)
++      end
++    end
++
++    describe 'redirects' do
++      it 'follows redirects to public hosts' do
++        allow(Resolv).to receive(:getaddresses).with('example.com').and_return(['93.184.216.34'])
++        allow(Resolv).to receive(:getaddresses).with('www.example.com').and_return(['93.184.216.35'])
++
++        stub_request(:get, 'http://example.com/redirect')
++          .to_return(status: 302, headers: { 'Location' => 'http://www.example.com/final' })
++        stub_request(:get, 'http://www.example.com/final')
++          .to_return(body: 'final page', headers: { 'Content-Type' => 'text/plain' })
++
++        expect(RemoteContentService.fetch(url: 'http://example.com/redirect')).to eq(
++          body: 'final page',
++          content_type: 'text/plain'
++        )
++      end
++
++      it 'does not follow a redirect to a private address' do
++        allow(Resolv).to receive(:getaddresses).with('example.com').and_return(['93.184.216.34'])
++
++        stub_request(:get, 'http://example.com/redirect')
++          .to_return(status: 302, headers: { 'Location' => 'http://10.0.0.1/latest/meta-data/' })
++        stub_request(:get, 'http://10.0.0.1/latest/meta-data/').to_return(body: 'secret')
++
++        expect {
++          RemoteContentService.fetch(url: 'http://example.com/redirect')
++        }.to raise_error(RemoteContentService::FetchError)
++
++        expect(a_request(:get, 'http://10.0.0.1/latest/meta-data/')).not_to have_been_made
++      end
++
++      it 'does not follow a redirect to a name that resolves privately' do
++        allow(Resolv).to receive(:getaddresses).with('example.com').and_return(['93.184.216.34'])
++        allow(Resolv).to receive(:getaddresses).with('internal.example.net').and_return(['10.0.0.1'])
++
++        stub_request(:get, 'http://example.com/redirect')
++          .to_return(status: 301, headers: { 'Location' => 'http://internal.example.net/' })
++        stub_request(:get, 'http://internal.example.net/').to_return(body: 'secret')
++
++        expect {
++          RemoteContentService.fetch(url: 'http://example.com/redirect')
++        }.to raise_error(RemoteContentService::FetchError)
++
++        expect(a_request(:get, 'http://internal.example.net/')).not_to have_been_made
++      end
++
++      it 'does not follow a redirect to a non-http location' do
++        allow(Resolv).to receive(:getaddresses).with('example.com').and_return(['93.184.216.34'])
++
++        stub_request(:get, 'http://example.com/redirect')
++          .to_return(status: 302, headers: { 'Location' => 'ftp://example.com/file' })
++
++        expect {
++          RemoteContentService.fetch(url: 'http://example.com/redirect')
++        }.to raise_error(RemoteContentService::FetchError)
++      end
++
++      it 'gives up on redirect loops' do
++        allow(Resolv).to receive(:getaddresses).with('example.com').and_return(['93.184.216.34'])
++
++        stub_request(:get, 'http://example.com/loop')
++          .to_return(status: 302, headers: { 'Location' => 'http://example.com/loop' })
++
++        expect {
++          RemoteContentService.fetch(url: 'http://example.com/loop')
++        }.to raise_error(RemoteContentService::FetchError, /redirect/)
++      end
++    end
++  end
++end
+\ No newline at end of file

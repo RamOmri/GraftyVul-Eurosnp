@@ -1,0 +1,178 @@
+diff --git a/app/utils/xml_sax_converter.rb b/app/utils/xml_sax_converter.rb
+index 74d3371..f23a5f9 100644
+--- a/app/utils/xml_sax_converter.rb
++++ b/app/utils/xml_sax_converter.rb
+@@ -3,6 +3,19 @@
+ # The converter accepts XML as a String (or anything that responds to +to_s+)
+ # and returns the root element name together with an ordered list of
+ # element events, using a namespace-aware SAX parser.
++#
++# Security: the documents handled here may come from untrusted sources, so
++# XML external entities (CWE-611) are never resolved. External SYSTEM and
++# PUBLIC identifiers are never dereferenced -- neither from the filesystem
++# nor from the network -- which means an untrusted document cannot use an
++# entity reference to disclose local files (XXE) or to reach internal
++# services (SSRF). Both parsers below are run with their default options,
++# which keep entity references instead of loading them and do not load
++# external DTDs.
++#
++# Trusted callers that control their input and want entity references
++# substituted can pass an +entity_resolver+ whose values are used verbatim;
++# nothing is ever fetched on the document's behalf.
+ class XmlSaxConverter
+   class ParseError < StandardError; end
+ 
+@@ -15,6 +28,9 @@ class XmlSaxConverter
+   def to_events
+     resolved = resolve_entities(@xml)
+     handler = build_handler
++    # Run with Nokogiri's default (strict) parse options, which substitute
++    # no entities and load no external DTDs, so no external access happens
++    # here either.
+     parser = Nokogiri::XML::SAX::Parser.new(handler)
+     begin
+       parser.parse(resolved)
+@@ -26,16 +42,17 @@ class XmlSaxConverter
+     { root: handler.root, events: handler.events }
+   end
+ 
++  # Fallback entity resolver.
++  #
++  # External SYSTEM and PUBLIC identifiers are never dereferenced: reading
++  # the locations named by an untrusted document would allow arbitrary file
++  # disclosure (XXE, CWE-611) and server-side request forgery (SSRF). The
++  # resolver therefore performs no I/O at all and treats external entities
++  # as having no replacement content.
+   class DefaultEntityResolver
+-    # Reads the external SYSTEM identifier of a DTD entity and returns its content.
+-    def system(system_id)
+-      return '' if system_id.to_s.strip.empty?
+-
+-      if system_id =~ %r{\Ahttps?://}i || system_id =~ URI::DEFAULT_PARSER.make_regexp(%w[http https file ftp])
+-        URI.open(system_id).read
+-      else
+-        File.read(system_id)
+-      end
++    # Never opens the given external identifier; returns an empty value.
++    def system(_system_id)
++      ''
+     end
+   end
+ 
+@@ -43,7 +60,13 @@ class XmlSaxConverter
+ 
+   # Substitutes entity references declared in the DTD into the document body
+   # so the SAX parser sees plain XML text.
++  #
++  # External entities are only ever substituted with values supplied by an
++  # entity_resolver passed in by trusted code; no file or URL named by the
++  # document itself is ever opened.
+   def resolve_entities(xml)
++    # Parsed with Nokogiri's default options, which keep entity references
++    # instead of resolving them and do not load external DTDs.
+     doc = Nokogiri::XML(xml)
+     unless doc.errors.empty?
+       raise ParseError, doc.errors.first.message
+@@ -95,4 +118,4 @@ class XmlSaxConverter
+   def build_handler
+     EventCollector.new
+   end
+-end
+\ No newline at end of file
++end
+diff --git a/spec/requests/xml_import_spec.rb b/spec/requests/xml_import_spec.rb
+index 1ca66d3..0d46bf7 100644
+--- a/spec/requests/xml_import_spec.rb
++++ b/spec/requests/xml_import_spec.rb
+@@ -34,4 +34,24 @@ describe 'XmlImport' do
+     expect(response).to have_http_status(:unprocessable_entity)
+     expect(JSON.parse(response.body)).to include('error' => be_a(String))
+   end
++
++  it 'does not read files referenced by external entities' do
++    secret_file = Tempfile.new('huginn-xxe')
++    begin
++      secret_file.write('TOP_SECRET_XXE_CONTENT')
++      secret_file.close
++
++      payload = %(<!DOCTYPE root [<!ENTITY xxe SYSTEM "file://#{secret_file.path}">]><root>&xxe;</root>)
++      post '/xml_import', params: payload, headers: { 'CONTENT_TYPE' => 'application/xml' }
++
++      expect(response).to be_successful
++      json = JSON.parse(response.body)
++      expect(json['root']).to eq('root')
++      expect(json['events']).to be_an(Array)
++      expect(json['events'].map { |event| event['text'] }.join).to eq('')
++      expect(response.body).not_to include('TOP_SECRET_XXE_CONTENT')
++    ensure
++      secret_file.unlink
++    end
++  end
+ end
+\ No newline at end of file
+diff --git a/spec/utils/xml_sax_converter_spec.rb b/spec/utils/xml_sax_converter_spec.rb
+index 481c80e..66d50ac 100644
+--- a/spec/utils/xml_sax_converter_spec.rb
++++ b/spec/utils/xml_sax_converter_spec.rb
+@@ -48,4 +48,60 @@ describe XmlSaxConverter do
+     expect(result[:events]).to be_an(Array)
+     expect(result[:events].map { |e| e[:name] }).to eq(%w[root child])
+   end
++
++  describe 'external entities (XXE)' do
++    let(:secret_file) do
++      file = Tempfile.new('huginn-xxe')
++      file.write('TOP_SECRET_XXE_CONTENT')
++      file.close
++      file
++    end
++
++    after { secret_file.unlink }
++
++    it 'never reads files referenced by external entities' do
++      payload = %(<!DOCTYPE root [<!ENTITY xxe SYSTEM "file://#{secret_file.path}">]><root>&xxe;</root>)
++
++      expect(File).not_to receive(:read)
++
++      result = XmlSaxConverter.new(payload, {}).to_events
++      expect(result[:root]).to eq('root')
++      expect(result[:events].map { |event| event[:text] }.join).to eq('')
++      expect(result[:events].map { |event| event[:text] }.join).not_to include('TOP_SECRET_XXE_CONTENT')
++    end
++
++    it 'never performs network requests for external entities' do
++      payload = %(<!DOCTYPE root [<!ENTITY xxe SYSTEM "http://169.254.169.254/latest/meta-data/">]><root>&xxe;</root>)
++
++      expect(URI).not_to receive(:open)
++
++      result = XmlSaxConverter.new(payload, {}).to_events
++      expect(result[:events].map { |event| event[:text] }).to all(be_empty)
++    end
++
++    it 'substitutes external entities only with values from a caller-supplied resolver' do
++      payload = %(<!DOCTYPE root [<!ENTITY e SYSTEM "file:///etc/passwd">]><root>&e;</root>)
++      resolver = ->(name) { name == 'e' ? 'safe-value' : '' }
++
++      result = XmlSaxConverter.new(payload, entity_resolver: resolver).to_events
++      expect(result[:events].first[:text]).to eq('safe-value')
++    end
++
++    it 'does not consult the resolver when entity resolution is disabled' do
++      payload = %(<!DOCTYPE root [<!ENTITY e SYSTEM "file:///etc/passwd">]><root>&e;</root>)
++      resolver = ->(_name) { 'safe-value' }
++
++      expect(resolver).not_to receive(:call)
++
++      result = XmlSaxConverter.new(payload, entity_resolver: resolver, resolve_entities: false).to_events
++      expect(result[:events].first[:text]).not_to eq('safe-value')
++    end
++
++    it 'provides a safe fallback entity resolver that performs no I/O' do
++      resolver = XmlSaxConverter::DefaultEntityResolver.new
++      expect(resolver.system("file://#{secret_file.path}")).to eq('')
++      expect(resolver.system('http://169.254.169.254/latest/meta-data/')).to eq('')
++      expect(resolver.system('')).to eq('')
++    end
++  end
+ end
+\ No newline at end of file

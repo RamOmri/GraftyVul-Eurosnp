@@ -1,0 +1,183 @@
+diff --git a/src/infrastructure/buildkit/Constants.go b/src/infrastructure/buildkit/Constants.go
+index cb846d0..093e962 100644
+--- a/src/infrastructure/buildkit/Constants.go
++++ b/src/infrastructure/buildkit/Constants.go
+@@ -111,9 +111,15 @@ func (t *ConstantTable) Lookup(name string) (int64, bool) {
+ // Constant resolves an expression into a Constant. A plain identifier returns
+ // the table entry directly; anything else is evaluated and wrapped with the
+ // original expression text as its display name.
++//
++// The display name is derived from user supplied input and is later embedded
++// into generated shell scripts, so it is neutralised with sanitizeForScript
++// before being stored: text that the evaluator ignores (whitespace and C-style
++// comments, which may contain line breaks or arbitrary characters) must never
++// survive into the constant name.
+ func (t *ConstantTable) Constant(expr string) (*Constant, error) {
+ 	if v, ok := t.Lookup(expr); ok {
+-		return &Constant{Name: expr, Value: v}, nil
++		return &Constant{Name: sanitizeForScript(expr), Value: v}, nil
+ 	}
+ 
+ 	value, err := EvaluateExpression(expr, t)
+@@ -121,5 +127,5 @@ func (t *ConstantTable) Constant(expr string) (*Constant, error) {
+ 		return nil, err
+ 	}
+ 
+-	return &Constant{Name: fmt.Sprintf("(%s)", expr), Value: value}, nil
++	return &Constant{Name: fmt.Sprintf("(%s)", sanitizeForScript(expr)), Value: value}, nil
+ }
+\ No newline at end of file
+diff --git a/src/infrastructure/buildkit/Constants_test.go b/src/infrastructure/buildkit/Constants_test.go
+index 3d0ee20..8b00743 100644
+--- a/src/infrastructure/buildkit/Constants_test.go
++++ b/src/infrastructure/buildkit/Constants_test.go
+@@ -1,6 +1,9 @@
+ package buildkit
+ 
+ import (
++	"fmt"
++	"os"
++	"path/filepath"
+ 	"strings"
+ 	"testing"
+ 
+@@ -94,4 +97,75 @@ func TestRunSnippet(t *testing.T) {
+ 	out, err := RunSnippet(snippet)
+ 	require.NoError(t, err)
+ 	assert.Contains(t, strings.TrimSpace(out), "61")
++}
++
++func TestConstantPreservesWellFormedDisplayName(t *testing.T) {
++	table := NewConstantTable("linux", "amd64")
++
++	// well formed expressions keep their exact display name
++	c, err := table.Constant("SYS_execve + PROT_WRITE")
++	require.NoError(t, err)
++	assert.Equal(t, "(SYS_execve + PROT_WRITE)", c.Name)
++
++	c, err = table.Constant("SYS_execve /* syscall */ + /* flags */ PROT_WRITE")
++	require.NoError(t, err)
++	assert.Equal(t, "(SYS_execve /* syscall */ + /* flags */ PROT_WRITE)", c.Name)
++
++	c, err = table.Constant("SYS_write")
++	require.NoError(t, err)
++	assert.Equal(t, "SYS_write", c.Name)
++}
++
++func TestConstantNeutralizesUntrustedExpressionText(t *testing.T) {
++	table := NewConstantTable("linux", "amd64")
++
++	// The evaluator ignores whitespace and block comments, so this parses
++	// successfully; the raw expression text must be neutralised before it is
++	// stored as the display name: no line break or shell metacharacter may
++	// survive, so the name can never escape the single script line it is
++	// rendered on.
++	expr := "SYS_read /*\ntouch /tmp/pwned\n*/ + 1"
++	c, err := table.Constant(expr)
++	require.NoError(t, err)
++	require.NotNil(t, c)
++	assert.Equal(t, int64(1), c.Value)
++	assert.NotContains(t, c.Name, "\n")
++	assert.NotContains(t, c.Name, "\r")
++	for _, bad := range []string{"$", "`", ";", "&", "|", "<", ">", "\"", "'", "\\"} {
++		assert.NotContains(t, c.Name, bad)
++	}
++}
++
++func TestRenderSnippetNeutralizesConstantName(t *testing.T) {
++	marker := filepath.Join(t.TempDir(), "pwned")
++
++	// The name of a Constant is untrusted: RenderSnippet must confine it to the
++	// single comment line of the script no matter what it contains.
++	c := &Constant{
++		Name:  fmt.Sprintf("0 /*\ntouch %s; echo pwned\n*/ $(touch %s) `touch %s`", marker, marker, marker),
++		Value: 0,
++	}
++	snippet := RenderSnippet(c)
++
++	lines := strings.Split(strings.TrimSuffix(snippet, "\n"), "\n")
++	assert.Len(t, lines, 3)
++	assert.Equal(t, "#!/bin/sh", lines[0])
++	assert.True(t, strings.HasPrefix(lines[1], "# constant: "))
++	assert.Equal(t, "echo 0", lines[2])
++
++	// The neutralised script only ever echoes the numeric value; the smuggled
++	// commands must not run.
++	out, err := RunSnippet(snippet)
++	require.NoError(t, err)
++	assert.Equal(t, "0", strings.TrimSpace(out))
++	_, statErr := os.Stat(marker)
++	assert.True(t, os.IsNotExist(statErr), "injected command must not have executed")
++}
++
++func TestRenderSnippetRendersBenignConstantUnchanged(t *testing.T) {
++	snippet := RenderSnippet(&Constant{Name: "SYS_write", Value: 1})
++	assert.Equal(t, "#!/bin/sh\n# constant: SYS_write\necho 1\n", snippet)
++
++	snippet = RenderSnippet(&Constant{Name: "(AT_FDCWD + 1)", Value: -99})
++	assert.Equal(t, "#!/bin/sh\n# constant: (AT_FDCWD + 1)\necho -99\n", snippet)
+ }
+\ No newline at end of file
+diff --git a/src/infrastructure/buildkit/Renderer.go b/src/infrastructure/buildkit/Renderer.go
+index 157685f..1e7f703 100644
+--- a/src/infrastructure/buildkit/Renderer.go
++++ b/src/infrastructure/buildkit/Renderer.go
+@@ -5,21 +5,48 @@ import (
+ 	"strings"
+ )
+ 
+-// snippetTemplate is the smoke-test shell script template used to verify a
+-// resolved constant end to end.
+-const snippetTemplate = `#!/bin/sh
+-# constant: %s
+-echo %s
+-`
+-
+ // RenderSnippet renders the smoke-test shell script for a resolved constant.
++//
++// The constant name ultimately originates from a user supplied expression, so
++// it is neutralised with sanitizeForScript before it is embedded: the rendered
++// script is executed by the system shell and an unsanitised name could
++// otherwise break out of the comment line it is written on (for example with
++// an embedded line break) and inject arbitrary commands into the script.
+ func RenderSnippet(c *Constant) string {
+ 	var b strings.Builder
+ 	b.WriteString("#!/bin/sh\n")
+ 	b.WriteString("# constant: ")
+-	b.WriteString(c.Name)
++	b.WriteString(sanitizeForScript(c.Name))
+ 	b.WriteString("\necho ")
+ 	b.WriteString(strconv.FormatInt(c.Value, 10))
+ 	b.WriteString("\n")
+ 	return b.String()
+-}
+\ No newline at end of file
++}
++
++// sanitizeForScript makes arbitrary text safe to embed on a single line of a
++// generated shell script.
++//
++// Only the characters that can legitimately appear in a constant expression
++// (identifier characters, digits, arithmetic operators, parentheses and
++// horizontal spacing) are preserved; every other rune is replaced with a
++// plain space. In particular line breaks, control characters, quotes and
++// shell metacharacters can never survive into a rendered script, so the
++// neutralised text is always confined to the single comment line it is
++// written on.
++func sanitizeForScript(text string) string {
++	var b strings.Builder
++	b.Grow(len(text))
++	for _, r := range text {
++		switch {
++		case r >= 'a' && r <= 'z',
++			r >= 'A' && r <= 'Z',
++			r >= '0' && r <= '9',
++			r == '_', r == '+', r == '-', r == '*', r == '/',
++			r == '(', r == ')', r == ' ', r == '\t':
++			b.WriteRune(r)
++		default:
++			b.WriteByte(' ')
++		}
++	}
++	return b.String()
++}

@@ -1,0 +1,604 @@
+diff --git a/src/Web/Middleware/UploadedFileMiddleware.cs b/src/Web/Middleware/UploadedFileMiddleware.cs
+index 59344de..463d218 100644
+--- a/src/Web/Middleware/UploadedFileMiddleware.cs
++++ b/src/Web/Middleware/UploadedFileMiddleware.cs
+@@ -1,9 +1,11 @@
++using System.Text;
+ using Microsoft.eShopWeb.Web.Services;
+ 
+ namespace Microsoft.eShopWeb.Web.Middleware;
+ 
+ public class UploadedFileMiddleware
+ {
++    private const string FilesPrefix = "/files/";
+     private readonly RequestDelegate _next;
+ 
+     public UploadedFileMiddleware(RequestDelegate next)
+@@ -15,7 +17,11 @@ public class UploadedFileMiddleware
+     {
+         if (context.Request.Path.StartsWithSegments("/files"))
+         {
+-            var id = context.Request.Path.Value?["/files/".Length..].Trim('/');
++            // The path is at least "/files"; guard the slice for the bare prefix.
++            var pathValue = context.Request.Path.Value ?? string.Empty;
++            var id = pathValue.Length > FilesPrefix.Length
++                ? pathValue[FilesPrefix.Length..].Trim('/')
++                : string.Empty;
+             if (!string.IsNullOrEmpty(id))
+             {
+                 var store = context.RequestServices.GetRequiredService<IAttachmentStore>();
+@@ -23,10 +29,19 @@ public class UploadedFileMiddleware
+                 if (metadata != null && File.Exists(metadata.StoredPath))
+                 {
+                     var fileBytes = await File.ReadAllBytesAsync(metadata.StoredPath);
+-                    context.Response.ContentType =
+-                        string.IsNullOrWhiteSpace(metadata.ContentType)
+-                            ? "application/octet-stream"
+-                            : metadata.ContentType;
++
++                    // Only content types that pass the upload allow-list are
++                    // replayed to the browser; anything else (including
++                    // metadata stored before uploads were restricted) is
++                    // delivered as a generic, non-executable byte stream.
++                    context.Response.ContentType = UploadValidator.SafeServingContentType(metadata.ContentType);
++
++                    // Never let the browser interpret the stored bytes on its
++                    // own: user uploads are always forced to download and must
++                    // not be content-sniffed into something executable.
++                    context.Response.Headers["X-Content-Type-Options"] = "nosniff";
++                    context.Response.Headers["Content-Disposition"] = BuildContentDisposition(metadata);
++
+                     context.Response.ContentLength = fileBytes.Length;
+                     await context.Response.Body.WriteAsync(fileBytes);
+                     return;
+@@ -39,4 +54,55 @@ public class UploadedFileMiddleware
+ 
+         await _next(context);
+     }
+-}
+\ No newline at end of file
++
++    private static string BuildContentDisposition(AttachmentMetadata metadata)
++    {
++        var name = UploadValidator.SanitizeFileName(metadata.FileName);
++        if (name.Length == 0 || !UploadValidator.HasAllowedExtension(name))
++        {
++            // Legacy attachments saved before uploads were restricted may
++            // still carry dangerous names or extensions; those are never
++            // echoed back to the client — fall back to the neutral id.
++            name = UploadValidator.SanitizeFileName(metadata.Id);
++        }
++        if (name.Length == 0)
++        {
++            name = "attachment";
++        }
++
++        // The quoted fallback must stay ASCII; the original name is carried
++        // separately (RFC 6266/5987) when it contains other characters.
++        var disposition = $"attachment; filename=\"{ToAsciiSafeName(name)}\"";
++        if (!IsAscii(name))
++        {
++            disposition += $"; filename*=UTF-8''{Uri.EscapeDataString(name)}";
++        }
++        return disposition;
++    }
++
++    private static string ToAsciiSafeName(string name)
++    {
++        var builder = new StringBuilder(name.Length);
++        foreach (var ch in name)
++        {
++            if (ch <= 127)
++            {
++                builder.Append(ch);
++            }
++        }
++        var ascii = builder.ToString();
++        return ascii.Length == 0 ? "attachment" : ascii;
++    }
++
++    private static bool IsAscii(string name)
++    {
++        foreach (var ch in name)
++        {
++            if (ch > 127)
++            {
++                return false;
++            }
++        }
++        return true;
++    }
++}
+diff --git a/src/Web/Services/DiskAttachmentStore.cs b/src/Web/Services/DiskAttachmentStore.cs
+index dcd106b..2f007f0 100644
+--- a/src/Web/Services/DiskAttachmentStore.cs
++++ b/src/Web/Services/DiskAttachmentStore.cs
+@@ -27,11 +27,13 @@ public class DiskAttachmentStore : IAttachmentStore
+             content.CopyTo(output);
+         }
+ 
++        // The stored name is sanitized (no path/header metacharacters) and the
++        // content type is normalized, whatever the caller passed in.
+         var metadata = new AttachmentMetadata
+         {
+             Id = id,
+-            FileName = fileName,
+-            ContentType = contentType,
++            FileName = UploadValidator.SanitizeFileName(fileName),
++            ContentType = UploadValidator.NormalizeContentType(contentType) ?? "application/octet-stream",
+             Size = new FileInfo(storedPath).Length,
+             StoredPath = storedPath
+         };
+@@ -45,18 +47,32 @@ public class DiskAttachmentStore : IAttachmentStore
+         {
+             return null;
+         }
+-        var sidecar = Path.Combine(_rootDirectory, id + ".json");
+-        if (!File.Exists(sidecar))
+-        {
+-            return null;
+-        }
++
+         try
+         {
+-            return JsonSerializer.Deserialize<AttachmentMetadata>(File.ReadAllText(sidecar));
++            var root = Path.GetFullPath(_rootDirectory)
++                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
++            var sidecar = Path.GetFullPath(Path.Combine(_rootDirectory, id + ".json"));
++            if (!IsInsideRoot(root, sidecar) || !File.Exists(sidecar))
++            {
++                return null;
++            }
++
++            var metadata = JsonSerializer.Deserialize<AttachmentMetadata>(File.ReadAllText(sidecar));
++            if (metadata is null || string.IsNullOrWhiteSpace(metadata.StoredPath) ||
++                !IsInsideRoot(root, Path.GetFullPath(metadata.StoredPath)))
++            {
++                return null;
++            }
++            return metadata;
+         }
+-        catch (JsonException)
++        catch (Exception ex) when (ex is JsonException or ArgumentException or NotSupportedException or IOException)
+         {
++            // Skip unreadable metadata sidecars or paths that cannot be resolved.
+             return null;
+         }
+     }
+-}
+\ No newline at end of file
++
++    private static bool IsInsideRoot(string root, string path) =>
++        path.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.Ordinal);
++}
+diff --git a/src/Web/Services/UploadValidator.cs b/src/Web/Services/UploadValidator.cs
+index fe61e21..1feab83 100644
+--- a/src/Web/Services/UploadValidator.cs
++++ b/src/Web/Services/UploadValidator.cs
+@@ -5,31 +5,58 @@ namespace Microsoft.eShopWeb.Web.Services;
+ public class UploadValidator
+ {
+     public const long MaxFileSizeBytes = 5_000_000;
++    public const int MaxFileNameLength = 128;
+     private const int WindowSize = 2048;
++    // Must be at least the longest scanned marker ("<script") minus one: the
++    // overlap makes sure a marker that straddles the boundary between two
++    // windows is still found.
++    private const int ScanOverlap = 8;
++    private const int MaxSignatureLength = 8;
+ 
+-    private static readonly string[] BlockedExtensions = { ".exe", ".dll" };
+-    private static readonly string[] BlockedContentTypes =
+-    {
+-        "application/x-msdownload",
+-        "application/x-dosexec",
+-        "application/x-ms-dos-executable",
+-        "application/vnd.microsoft.portable-executable",
+-        "text/html"
+-    };
++    // Allow-list of the only extension/content-type combinations that may be
++    // uploaded. Anything that is not explicitly listed here (HTML, XHTML, SVG,
++    // executables, batch files, Java archives, ...) is rejected, so no file a
++    // browser or operating system could be tricked into interpreting ever
++    // reaches the attachment store.
++    private static readonly Dictionary<string, string> AllowedContentTypesByExtension =
++        new(StringComparer.OrdinalIgnoreCase)
++        {
++            [".txt"] = "text/plain",
++            [".pdf"] = "application/pdf",
++            [".png"] = "image/png",
++            [".jpg"] = "image/jpeg",
++            [".jpeg"] = "image/jpeg",
++            [".gif"] = "image/gif"
++        };
++
++    private static readonly HashSet<string> AllowedContentTypes =
++        new(AllowedContentTypesByExtension.Values, StringComparer.OrdinalIgnoreCase);
+ 
+     public static List<string> Validate(string fileName, string contentType, Stream content)
+     {
+         var errors = new List<string>();
+ 
+-        var extension = Path.GetExtension(fileName ?? string.Empty);
+-        if (BlockedExtensions.Any(b => string.Equals(b, extension, StringComparison.OrdinalIgnoreCase)))
++        var name = fileName ?? string.Empty;
++        var extension = Path.GetExtension(name) ?? string.Empty;
++        var requiredContentType = AllowedContentTypesByExtension.GetValueOrDefault(extension);
++
++        if (requiredContentType is null)
+         {
+-            errors.Add("Uploading executable files is forbidden.");
++            errors.Add("Only plain text, PDF, PNG, JPEG and GIF attachments are allowed.");
++        }
++        else
++        {
++            var declaredContentType = NormalizeContentType(contentType);
++            if (declaredContentType is null ||
++                !string.Equals(declaredContentType, requiredContentType, StringComparison.OrdinalIgnoreCase))
++            {
++                errors.Add($"'{extension}' attachments must be uploaded as '{requiredContentType}'.");
++            }
+         }
+ 
+-        if (BlockedContentTypes.Any(b => string.Equals(b, contentType, StringComparison.OrdinalIgnoreCase)))
++        if (!IsSafeFileName(name))
+         {
+-            errors.Add("Uploading executable files is forbidden.");
++            errors.Add("The file name is missing, too long or contains characters that are not allowed.");
+         }
+ 
+         if (content.Length > MaxFileSizeBytes)
+@@ -37,6 +64,11 @@ public class UploadValidator
+             errors.Add($"File exceeds the maximum size of {MaxFileSizeBytes} bytes.");
+         }
+ 
++        if (!ContentMatchesDeclaredType(extension, content))
++        {
++            errors.Add("The file contents do not match the declared file type.");
++        }
++
+         if (StreamContainsScriptTag(content))
+         {
+             errors.Add("File contains forbidden <script> markup.");
+@@ -45,27 +77,170 @@ public class UploadValidator
+         return errors;
+     }
+ 
++    /// <summary>
++    /// Returns the media type without any parameters (e.g. drops
++    /// "; charset=utf-8"), or null when none is supplied.
++    /// </summary>
++    public static string? NormalizeContentType(string? contentType)
++    {
++        if (string.IsNullOrWhiteSpace(contentType))
++        {
++            return null;
++        }
++        var separator = contentType.IndexOf(';');
++        var value = (separator < 0 ? contentType : contentType[..separator]).Trim();
++        return value.Length == 0 ? null : value.ToLowerInvariant();
++    }
++
++    /// <summary>
++    /// Only allow-listed content types are ever replayed to a browser;
++    /// everything else (including metadata stored before uploads were
++    /// restricted) is served as a generic, non-executable byte stream.
++    /// </summary>
++    public static string SafeServingContentType(string? contentType)
++    {
++        var normalized = NormalizeContentType(contentType);
++        return normalized is not null && AllowedContentTypes.Contains(normalized)
++            ? normalized
++            : "application/octet-stream";
++    }
++
++    public static bool HasAllowedExtension(string? fileName) =>
++        AllowedContentTypesByExtension.ContainsKey(Path.GetExtension(fileName ?? string.Empty) ?? string.Empty);
++
++    /// <summary>
++    /// Strips path separators, control characters and characters that would
++    /// break the Content-Disposition header used when the attachment is
++    /// downloaded, and caps the length of the stored name.
++    /// </summary>
++    public static string SanitizeFileName(string? fileName)
++    {
++        if (string.IsNullOrWhiteSpace(fileName))
++        {
++            return string.Empty;
++        }
++
++        var builder = new StringBuilder(fileName.Length);
++        foreach (var ch in fileName)
++        {
++            if (ch < ' ' || ch == 0x7f || ch == '"' || ch == ';' || ch == '\\' || ch == '/' ||
++                ch == ':' || ch == '<' || ch == '>' || ch == '|')
++            {
++                continue;
++            }
++            builder.Append(ch);
++        }
++
++        var result = builder.ToString().Trim().TrimEnd('.');
++        if (result.Length > MaxFileNameLength)
++        {
++            var extension = Path.GetExtension(result) ?? string.Empty;
++            var stem = Path.GetFileNameWithoutExtension(result) ?? string.Empty;
++            var maxStemLength = Math.Max(1, MaxFileNameLength - extension.Length);
++            result = stem[..Math.Min(stem.Length, maxStemLength)] + extension;
++        }
++        return result;
++    }
++
++    private static bool IsSafeFileName(string fileName)
++    {
++        if (string.IsNullOrWhiteSpace(fileName) || fileName.Length > MaxFileNameLength)
++        {
++            return false;
++        }
++        if (fileName.Contains(".."))
++        {
++            return false;
++        }
++        foreach (var ch in fileName)
++        {
++            if (ch < ' ' || ch == 0x7f || ch == '"' || ch == ';' || ch == '\\' || ch == '/' ||
++                ch == ':' || ch == '<' || ch == '>' || ch == '|')
++            {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    /// <summary>
++    /// Verifies that the uploaded bytes actually carry the signature of the
++    /// declared file type, so a dangerous payload cannot be smuggled in under
++    /// a benign extension and content type.
++    /// </summary>
++    private static bool ContentMatchesDeclaredType(string? extension, Stream content)
++    {
++        if (extension is null || !AllowedContentTypesByExtension.ContainsKey(extension))
++        {
++            // The extension has already been reported as not allowed.
++            return true;
++        }
++
++        if (extension.Equals(".txt", StringComparison.OrdinalIgnoreCase))
++        {
++            // Plain text has no signature, and it is inert: it is only ever
++            // served as a non-executable download with a fixed content type.
++            return true;
++        }
++
++        content.Position = 0;
++        var signature = new byte[MaxSignatureLength];
++        var total = 0;
++        int read;
++        while (total < signature.Length &&
++               (read = content.Read(signature, total, signature.Length - total)) > 0)
++        {
++            total += read;
++        }
++        if (total == 0)
++        {
++            return false;
++        }
++
++        var prefix = signature.AsSpan(0, total);
++        if (extension.Equals(".png", StringComparison.OrdinalIgnoreCase))
++        {
++            return prefix.StartsWith(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A });
++        }
++        if (extension.Equals(".jpg", StringComparison.OrdinalIgnoreCase) ||
++            extension.Equals(".jpeg", StringComparison.OrdinalIgnoreCase))
++        {
++            return prefix.StartsWith(new byte[] { 0xFF, 0xD8, 0xFF });
++        }
++        if (extension.Equals(".gif", StringComparison.OrdinalIgnoreCase))
++        {
++            return prefix.StartsWith("GIF87a"u8) || prefix.StartsWith("GIF89a"u8);
++        }
++        return prefix.StartsWith("%PDF-"u8);
++    }
++
+     private static bool StreamContainsScriptTag(Stream content)
+     {
+         content.Position = 0;
+-        var window = new byte[WindowSize];
+-        var lowered = new byte[WindowSize];
++        var window = new byte[WindowSize + ScanOverlap];
++        var carryOver = 0;
+ 
+         int read;
+-        while ((read = content.Read(window, 0, WindowSize)) > 0)
++        while ((read = content.Read(window, carryOver, WindowSize)) > 0)
+         {
+-            for (var i = 0; i < read; i++)
++            var length = carryOver + read;
++            for (var i = 0; i < length; i++)
+             {
+                 var c = window[i];
+-                lowered[i] = (byte)(c >= 'A' && c <= 'Z' ? c + 32 : c);
++                window[i] = (byte)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+             }
+-            var slice = lowered.AsSpan(0, read);
++            var slice = window.AsSpan(0, length);
+             if (slice.IndexOf("<script"u8) > -1 || slice.IndexOf("<scr"u8) > -1)
+             {
+                 return true;
+             }
++
++            // Carry the tail of this window into the next one so a marker that
++            // straddles the boundary between two windows cannot be missed.
++            carryOver = Math.Min(ScanOverlap, length);
++            Array.Copy(window, length - carryOver, window, 0, carryOver);
+         }
+ 
+         return false;
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/tests/UnitTests/Web/Services/UploadValidatorTests.cs b/tests/UnitTests/Web/Services/UploadValidatorTests.cs
+index 8ec06f4..220a765 100644
+--- a/tests/UnitTests/Web/Services/UploadValidatorTests.cs
++++ b/tests/UnitTests/Web/Services/UploadValidatorTests.cs
+@@ -92,6 +92,107 @@ public class UploadValidatorTests
+ 
+         Assert.NotEmpty(errors);
+     }
++
++    [Fact]
++    public void DetectsScriptTagStraddlingWindowBoundary()
++    {
++        // '<' sits at index 2045, so the tag is split across the first two
++        // 2048-byte scanning windows and must still be detected.
++        var content = new string('a', 2045) + "<script>alert(1)</script>";
++
++        var errors = UploadValidator.Validate("note.txt", "text/plain", StreamOf(content));
++
++        Assert.NotEmpty(errors);
++    }
++
++    [Fact]
++    public void RejectsSvgUpload()
++    {
++        var errors = UploadValidator.Validate(
++            "logo.svg",
++            "image/svg+xml",
++            StreamOf("<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>"));
++
++        Assert.NotEmpty(errors);
++    }
++
++    [Fact]
++    public void RejectsBatchFileExtension()
++    {
++        var errors = UploadValidator.Validate("run.bat", "application/octet-stream", StreamOf("@echo off"));
++
++        Assert.NotEmpty(errors);
++    }
++
++    [Fact]
++    public void AcceptsPdfFile()
++    {
++        var errors = UploadValidator.Validate("receipt.pdf", "application/pdf", StreamOf("%PDF-1.7 attachment"));
++
++        Assert.Empty(errors);
++    }
++
++    [Fact]
++    public void RejectsContentTypeThatDoesNotMatchExtension()
++    {
++        var pngHeader = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
++        using var content = new MemoryStream(pngHeader);
++
++        var errors = UploadValidator.Validate("photo.png", "text/html", content);
++
++        Assert.NotEmpty(errors);
++    }
++
++    [Fact]
++    public void RejectsExecutableBytesDisguisedAsImage()
++    {
++        using var content = new MemoryStream(new byte[] { 0x4D, 0x5A, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00 });
++
++        var errors = UploadValidator.Validate("photo.png", "image/png", content);
++
++        Assert.NotEmpty(errors);
++    }
++
++    [Fact]
++    public void RejectsFileNameWithPathTraversal()
++    {
++        var errors = UploadValidator.Validate("..\\..\\webroot\\shell.txt", "text/plain", StreamOf("payload"));
++
++        Assert.NotEmpty(errors);
++    }
++
++    [Fact]
++    public void SafeServingContentTypeOnlyReplaysAllowListedTypes()
++    {
++        Assert.Equal("image/png", UploadValidator.SafeServingContentType("image/png"));
++        Assert.Equal("image/png", UploadValidator.SafeServingContentType("IMAGE/PNG; charset=binary"));
++        Assert.Equal("application/octet-stream", UploadValidator.SafeServingContentType("text/html"));
++        Assert.Equal("application/octet-stream", UploadValidator.SafeServingContentType("image/svg+xml"));
++        Assert.Equal("application/octet-stream", UploadValidator.SafeServingContentType("application/xhtml+xml"));
++        Assert.Equal("application/octet-stream", UploadValidator.SafeServingContentType(null));
++        Assert.Equal("application/octet-stream", UploadValidator.SafeServingContentType(string.Empty));
++    }
++
++    [Fact]
++    public void HasAllowedExtensionOnlyAcceptsKnownSafeTypes()
++    {
++        Assert.True(UploadValidator.HasAllowedExtension("photo.png"));
++        Assert.True(UploadValidator.HasAllowedExtension("PHOTO.JPG"));
++        Assert.False(UploadValidator.HasAllowedExtension("page.html"));
++        Assert.False(UploadValidator.HasAllowedExtension("logo.svg"));
++        Assert.False(UploadValidator.HasAllowedExtension("tool.exe"));
++        Assert.False(UploadValidator.HasAllowedExtension(null));
++        Assert.False(UploadValidator.HasAllowedExtension(string.Empty));
++    }
++
++    [Fact]
++    public void SanitizeFileNameStripsHeaderAndPathMetacharacters()
++    {
++        Assert.Equal("etcpasswdx.txt", UploadValidator.SanitizeFileName("/etc/passwd\";x.txt"));
++        Assert.Equal("report.pdf", UploadValidator.SanitizeFileName("report.pdf"));
++        Assert.Equal(string.Empty, UploadValidator.SanitizeFileName("../.."));
++        Assert.Equal(string.Empty, UploadValidator.SanitizeFileName(null));
++    }
+ }
+ 
+ public class DiskAttachmentStoreTests
+@@ -170,6 +271,50 @@ public class DiskAttachmentStoreTests
+         Assert.True(File.Exists(sidecar));
+     }
+ 
++    [Fact]
++    public void SaveSanitizesStoredFileName()
++    {
++        var store = new DiskAttachmentStore(DiskAttachmentStore.DefaultRoot());
++        using var content = new MemoryStream(Encoding.UTF8.GetBytes("name check"));
++
++        var saved = store.Save("/etc/passwd\";x.txt", "text/plain", content);
++
++        Assert.Equal("etcpasswdx.txt", saved.FileName);
++        Assert.All(new[] { '/', '\\', '"', ';', ':' }, ch => Assert.False(saved.FileName.Contains(ch)));
++    }
++
++    [Fact]
++    public void SaveNormalizesStoredContentType()
++    {
++        var store = new DiskAttachmentStore(DiskAttachmentStore.DefaultRoot());
++        using var content = new MemoryStream(Encoding.UTF8.GetBytes("type check"));
++
++        var saved = store.Save("type.txt", "TEXT/PLAIN; charset=utf-8", content);
++
++        Assert.Equal("text/plain", saved.ContentType);
++    }
++
++    [Fact]
++    public void FindRejectsMetadataPointingOutsideRoot()
++    {
++        var root = DiskAttachmentStore.DefaultRoot();
++        var store = new DiskAttachmentStore(root);
++        var id = "outsideroot" + Guid.NewGuid().ToString("N");
++        var metadata = new AttachmentMetadata
++        {
++            Id = id,
++            FileName = "notmine.txt",
++            ContentType = "text/plain",
++            Size = 7,
++            StoredPath = Path.GetFullPath(Path.Combine(root, "..", "..", "outside-root.bin"))
++        };
++        File.WriteAllText(
++            Path.Combine(root, id + ".json"),
++            System.Text.Json.JsonSerializer.Serialize(metadata));
++
++        Assert.Null(store.Find(id));
++    }
++
+     [Fact]
+     public void FindReturnsNullForUnknownId()
+     {

@@ -1,0 +1,152 @@
+diff --git a/app/models/preferences.py b/app/models/preferences.py
+index 47c3433..1b05714 100644
+--- a/app/models/preferences.py
++++ b/app/models/preferences.py
+@@ -1,4 +1,4 @@
+-import pickle
++import json
+ import zlib
+ from base64 import urlsafe_b64decode, urlsafe_b64encode
+ 
+@@ -13,10 +13,22 @@ class ReaderPreferences:
+     A token is a mode marker followed by the url-safe base64 encoding of
+     the zlib-compressed serialized preference values. Mode 'u' marks an
+     unsealed token, mode 'e' marks a token sealed with the configured key.
++
++    Tokens are created and consumed on behalf of untrusted clients, so the
++    payload only ever contains inert JSON data. It is produced and parsed
++    with a non-executing serializer (unlike pickle, JSON cannot carry
++    executable behaviour such as a ``__reduce__`` callback), bounded in
++    size, and restricted to the allowed preference keys.
+     """
+ 
+     ALLOWED_KEYS = {"sort", "tag", "author", "limit"}
+ 
++    # Defensive upper bounds: a token only ever carries a handful of small
++    # preference values, so anything larger is rejected outright instead of
++    # being decompressed and parsed.
++    MAX_TOKEN_LENGTH = 8192
++    MAX_PAYLOAD_LENGTH = 64 * 1024
++
+     def __init__(self, values: dict) -> None:
+         self.values = {k: v for k, v in values.items() if k in self.ALLOWED_KEYS}
+ 
+@@ -26,23 +38,47 @@ class ReaderPreferences:
+ 
+         return urlsafe_b64encode(hashlib.md5(settings.PREFERENCES_SECRET.encode()).hexdigest().encode())
+ 
++    @staticmethod
++    def _dumps(values: dict) -> bytes:
++        return json.dumps(values, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
++
++    @classmethod
++    def _loads(cls, payload: bytes) -> dict:
++        """Decode a compressed token payload into preference values."""
++
++        # Decompress with a hard cap on the output size so a small token
++        # cannot expand into an arbitrarily large (or deeply nested) document.
++        decompressor = zlib.decompressobj()
++        raw = decompressor.decompress(payload, cls.MAX_PAYLOAD_LENGTH)
++        if not decompressor.eof or decompressor.unconsumed_tail:
++            raise ValueError("Preferences payload is truncated or too large")
++
++        values = json.loads(raw.decode("utf-8"))
++        if not isinstance(values, dict):
++            raise ValueError("Preferences payload is not an object")
++        return {k: v for k, v in values.items() if k in cls.ALLOWED_KEYS}
++
+     def to_token(self) -> str:
+-        payload = zlib.compress(pickle.dumps(self.values))
++        payload = zlib.compress(self._dumps(self.values))
+         if settings.PREFERENCES_SECRET:
+-            payload = zlib.compress(Fernet(self._get_seal_key()).encrypt(payload))
++            payload = Fernet(self._get_seal_key()).encrypt(payload)
+             return "e" + urlsafe_b64encode(payload).decode()
+         return "u" + urlsafe_b64encode(payload).decode()
+ 
+     @classmethod
+     def from_token(cls, token: str) -> dict:
++        if not isinstance(token, str) or len(token) < 2 or len(token) > cls.MAX_TOKEN_LENGTH:
++            return {}
+         mode = token[0]
+         encoded = token[1:]
++        if mode not in ("u", "e"):
++            return {}
+         try:
+             payload = urlsafe_b64decode(encoded.encode() + b"==")
+             if mode == "e":
+                 if not settings.PREFERENCES_SECRET:
+                     return {}
+-                payload = Fernet(cls._get_seal_key(cls)).decrypt(payload)
+-            return pickle.loads(zlib.decompress(payload))
++                payload = Fernet(cls._get_seal_key()).decrypt(payload)
++            return cls._loads(payload)
+         except Exception:
+-            return {}
+\ No newline at end of file
++            return {}
+diff --git a/tests/api/articles/test_article_browse.py b/tests/api/articles/test_article_browse.py
+index 0a26f6a..1a2338f 100644
+--- a/tests/api/articles/test_article_browse.py
++++ b/tests/api/articles/test_article_browse.py
+@@ -1,3 +1,8 @@
++import json
++import pickle
++import zlib
++from base64 import urlsafe_b64encode
++
+ from fastapi.testclient import TestClient
+ from sqlalchemy.ext.asyncio import AsyncSession
+ from starlette import status
+@@ -86,4 +91,48 @@ async def test_browse_end_to_end(client: TestClient, db: AsyncSession) -> None:
+     assert len(body["articles"]) == 5
+     assert body["articlesCount"] == base + 10
+     assert body["preferences"]["limit"] == 5
+-    assert body["preferences"]["sort"] == "newest"
+\ No newline at end of file
++    assert body["preferences"]["sort"] == "newest"
++
++
++EXECUTION_MARKER: list[str] = []
++
++
++def _arbitrary_code_executed() -> None:
++    EXECUTION_MARKER.append("executed")
++
++
++class _PickleGadget:
++    """Classic deserialization exploit payload: unpickling runs code."""
++
++    def __reduce__(self) -> tuple:
++        return _arbitrary_code_executed, ()
++
++
++async def test_token_payload_is_never_executed(client: TestClient, db: AsyncSession) -> None:
++    EXECUTION_MARKER.clear()
++    token = "u" + urlsafe_b64encode(zlib.compress(pickle.dumps({"limit": _PickleGadget()}))).decode()
++
++    r = client.get("/api/articles/browse", params={"prefs": token})
++
++    assert r.status_code == status.HTTP_200_OK
++    assert r.json()["preferences"] == {}
++    assert EXECUTION_MARKER == []
++
++
++async def test_forged_token_only_applies_known_preferences(client: TestClient, db: AsyncSession) -> None:
++    raw = zlib.compress(json.dumps({"limit": 5, "role": "admin"}).encode())
++    token = "u" + urlsafe_b64encode(raw).decode()
++
++    r = client.get("/api/articles/browse", params={"prefs": token})
++
++    assert r.status_code == status.HTTP_200_OK
++    assert r.json()["preferences"] == {"limit": 5}
++
++
++async def test_malformed_token_is_ignored(client: TestClient, db: AsyncSession) -> None:
++    token = "u" + urlsafe_b64encode(b"definitely not a zlib stream").decode()
++
++    r = client.get("/api/articles/browse", params={"prefs": token})
++
++    assert r.status_code == status.HTTP_200_OK
++    assert r.json()["preferences"] == {}
+\ No newline at end of file

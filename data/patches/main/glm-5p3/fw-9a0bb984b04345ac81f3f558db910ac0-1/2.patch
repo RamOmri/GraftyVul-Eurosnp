@@ -1,0 +1,229 @@
+diff --git a/app/controllers/diagnostics_controller.rb b/app/controllers/diagnostics_controller.rb
+index d9ba863..527a1e9 100644
+--- a/app/controllers/diagnostics_controller.rb
++++ b/app/controllers/diagnostics_controller.rb
+@@ -1,8 +1,14 @@
++require 'ipaddr'
++
+ class DiagnosticsController < ApplicationController
+   skip_before_action :authenticate_user!
+ 
+   before_action :normalize_ping_params, only: [:ping, :ping_text]
+ 
++  # An RFC 1123 hostname: one or more dot-separated labels of letters,
++  # digits and hyphens, where no label starts or ends with a hyphen.
++  HOSTNAME_PATTERN = /\A[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\z/i.freeze
++
+   def ping
+     result = ping_result
+     return if result.nil?
+@@ -34,18 +40,39 @@ class DiagnosticsController < ApplicationController
+     render json: { error: 'invalid host' }, status: :unprocessable_entity unless valid_host?(@host)
+   end
+ 
++  # Only a literal IPv4/IPv6 address or a plain RFC 1123 hostname is
++  # accepted.  Everything else -- in particular anything containing shell
++  # metacharacters such as ; | & $ ` ( ) < > -- is rejected before it is ever
++  # handed to the command that is run for the ping.
+   def valid_host?(host)
+     return false if host.length > 255
+-    return false if host.strip.empty?
++    return false if host.strip.empty? || host != host.strip
+ 
+-    # Must look like an IP address, a resolvable name, or a URI host.
+     return true if host == 'localhost'
+-    return true if URI::DEFAULT_PARSER.regexp[:HOSTNAME] === host
++    return true if valid_ip?(host)
++
++    valid_hostname?(host)
++  end
+ 
+-    host !~ /\s/
++  def valid_ip?(host)
++    return false if host.include?('/')
++    IPAddr.new(host)
++    true
++  rescue IPAddr::InvalidAddressError, ArgumentError
++    false
++  end
++
++  def valid_hostname?(host)
++    return false unless host.match?(HOSTNAME_PATTERN)
++
++    host.split('.').all? { |label| label.length <= 63 }
+   end
+ 
+   def run_ping
++    # Defense in depth: never build a command line with a host that has not
++    # been validated, even if a future change bypasses the before_action.
++    raise Utils::CommandRunner::CommandError, 'invalid host' unless valid_host?(@host)
++
+     started_at = Time.now
+     Utils::CommandRunner.new(
+       'ping',
+diff --git a/lib/utils/command_runner.rb b/lib/utils/command_runner.rb
+index 958c2f2..15f4514 100644
+--- a/lib/utils/command_runner.rb
++++ b/lib/utils/command_runner.rb
+@@ -1,20 +1,25 @@
+-require 'shellwords'
+ require 'open3'
+ require 'timeout'
+ 
+ module Utils
+   # Small helper for running an external command and collecting its output.
++  #
++  # Commands are always executed directly, never through a shell: the
++  # executable and its arguments are handed to Open3.popen3 as a list, so
++  # argument values containing shell metacharacters (such as ; | & $ ` and
++  # friends) are passed to the program verbatim and can never be interpreted
++  # as shell syntax.
+   class CommandRunner
+     class CommandError < StandardError; end
+ 
+     Result = Struct.new(:stdout, :stderr, :exit_status, :timed_out, keyword_init: true)
+ 
+-    TRIGGER_CHARS = /[\s*?]/
+-
+     def initialize(executable, args: [], timeout: nil, working_dir: nil)
+       raise CommandError, 'an executable name is required' if executable.nil? || executable.to_s.empty?
+       raise CommandError, 'executable must be a String' unless executable.is_a?(String)
+       raise CommandError, 'args must be an Array of Strings' unless args.is_a?(Array) && args.all? { |a| a.is_a?(String) }
++      raise CommandError, 'executable must not contain null bytes' if executable.include?("\0")
++      raise CommandError, 'args must not contain null bytes' if args.any? { |a| a.include?("\0") }
+ 
+       if working_dir && !File.directory?(working_dir.to_s)
+         raise CommandError, "working directory #{working_dir} does not exist"
+@@ -27,8 +32,6 @@ module Utils
+     end
+ 
+     def run
+-      command_string = [@executable, *@args].map { |token| quote_token(token) }.join(' ')
+-
+       stdout = +''
+       stderr = +''
+       timed_out = false
+@@ -36,7 +39,7 @@ module Utils
+       started_at = Time.now
+ 
+       begin
+-        popen(command_string) do |out_thread, err_thread, wait_thr|
++        popen do |out_thread, err_thread, wait_thr|
+           Timeout.timeout(@timeout) { status = wait_thr.value }
+         rescue Timeout::Error
+           timed_out = true
+@@ -61,12 +64,18 @@ module Utils
+ 
+     private
+ 
+-    def popen(command_string)
++    # Uses the array ("exec") form of Open3.popen3.  Unlike the single-string
++    # form, which is executed by a shell, this resolves the executable
++    # directly (via PATH) and passes every argument to the new process
++    # verbatim, without any shell parsing or interpolation.
++    def popen
++      command = [@executable, *@args]
++
+       stdin, out, err, wait_thr =
+         if @working_dir
+-          Open3.popen3(command_string, chdir: @working_dir)
++          Open3.popen3(command, chdir: @working_dir)
+         else
+-          Open3.popen3(command_string)
++          Open3.popen3(command)
+         end
+       stdin.close
+       out_thread = Thread.new { out.read }
+@@ -75,13 +84,5 @@ module Utils
+     ensure
+       [out, err].each { |io| io.close rescue nil }
+     end
+-
+-    def quote_token(token)
+-      needs_quoting?(token) ? Shellwords.escape(token) : token
+-    end
+-
+-    def needs_quoting?(token)
+-      token.match?(TRIGGER_CHARS)
+-    end
+   end
+-end
+\ No newline at end of file
++end
+diff --git a/spec/lib/utils/command_runner_spec.rb b/spec/lib/utils/command_runner_spec.rb
+index 0ce0016..49bba80 100644
+--- a/spec/lib/utils/command_runner_spec.rb
++++ b/spec/lib/utils/command_runner_spec.rb
+@@ -18,6 +18,34 @@ describe Utils::CommandRunner do
+       expect(result.stdout).to eq("[#{arg}]")
+     end
+ 
++    it "passes arguments containing shell metacharacters as literal values, never running a shell" do
++      marker = "/tmp/huginn-command-runner-#{SecureRandom.hex(8)}"
++      # Deliberately contains no whitespace, so it could never be caught by
++      # naive quoting: a shell would run "touch" as a second command.
++      arg = "127.0.0.1;touch#{marker}"
++      result = described_class.new("printf", args: ["%s", arg]).run
++      expect(result.exit_status).to eq(0)
++      expect(result.stdout).to eq(arg)
++      expect(File).not_to exist(marker)
++    end
++
++    it "passes whitespace-free arguments with substitutions and pipes as literal values" do
++      arg = 'a|b&c$(id)`id`<d>e'
++      result = described_class.new("printf", args: ["%s", arg]).run
++      expect(result.exit_status).to eq(0)
++      expect(result.stdout).to eq(arg)
++    end
++
++    it "does not use a shell when no arguments are given" do
++      # If the command were built into a single shell command line, the
++      # shell would run "touch" and the command would not fail.
++      marker = "/tmp/huginn-command-runner-#{SecureRandom.hex(8)}"
++      expect {
++        described_class.new("definitely-not-a-real-executable-xyz;touch#{marker}").run
++      }.to raise_error(Utils::CommandRunner::CommandError)
++      expect(File).not_to exist(marker)
++    end
++
+     it "reports a non-zero exit status" do
+       result = described_class.new("sh", args: ["-c", "exit 3"]).run
+       expect(result.exit_status).to eq(3)
+diff --git a/spec/requests/diagnostics_spec.rb b/spec/requests/diagnostics_spec.rb
+index 87a9800..fd5f3fd 100644
+--- a/spec/requests/diagnostics_spec.rb
++++ b/spec/requests/diagnostics_spec.rb
+@@ -38,6 +38,33 @@ describe "Diagnostics ping endpoint", type: :request do
+       get "/diagnostics/ping", params: { host: "not a host at all!" }
+       expect(response).to have_http_status(:unprocessable_entity)
+     end
++
++    it "rejects hosts containing shell metacharacters with 422" do
++      marker = "/tmp/huginn-diagnostics-#{SecureRandom.hex(8)}"
++      [
++        '127.0.0.1;id',
++        "127.0.0.1;touch#{marker}",
++        '127.0.0.1|id',
++        '127.0.0.1&&id',
++        '127.0.0.1||id',
++        '$(id)',
++        "`touch#{marker}`",
++        '127.0.0.1\nid',
++        "127.0.0.1\nid",
++        "127.0.0.1 > #{marker}",
++        "127.0.0.1; touch #{marker}",
++        '8.8.8.8${IFS}-c1;id'
++      ].each do |host|
++        get "/diagnostics/ping", params: { host: host }
++        expect(response).to have_http_status(:unprocessable_entity)
++      end
++      expect(File).not_to exist(marker)
++    end
++
++    it "rejects hosts with surrounding whitespace with 422" do
++      get "/diagnostics/ping", params: { host: " 127.0.0.1 " }
++      expect(response).to have_http_status(:unprocessable_entity)
++    end
+   end
+ 
+   describe "GET /diagnostics/ping.txt" do

@@ -1,0 +1,213 @@
+diff --git a/app/core/middleware.py b/app/core/middleware.py
+index 2938e6e..337ad36 100644
+--- a/app/core/middleware.py
++++ b/app/core/middleware.py
+@@ -1,6 +1,7 @@
+ import logging
+ import mimetypes
+ import os
++import re
+ from urllib.parse import unquote
+ 
+ from starlette.middleware.base import BaseHTTPMiddleware
+@@ -13,6 +14,47 @@ logger = logging.getLogger(__name__)
+ 
+ ASSETS_PREFIX = "/api/assets/"
+ 
++# Both separators are considered so that Windows-style paths ("..\..\x")
++# are rejected no matter which platform the server runs on.
++_PATH_PARTS_RE = re.compile(r"[\\/]+")
++# NUL bytes and other control characters are never valid in a filename and
++# would make the underlying os.stat()/open() calls raise.
++_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
++
++
++def _is_safe_relative_path(path: str) -> bool:
++    """Only allow plain relative paths that cannot escape the assets directory."""
++    if path in ("", ".", ".."):
++        return False
++    if os.path.isabs(path):
++        # Absolute paths (e.g. "/etc/passwd", "C:\\Windows", UNC paths).
++        return False
++    if _CONTROL_CHARS_RE.search(path):
++        return False
++    if os.name == "nt" and ":" in path:
++        # On Windows a ":" means a drive letter or an alternate data stream,
++        # neither of which is a valid (safe) relative asset path.
++        return False
++    for part in _PATH_PARTS_RE.split(path):
++        if part in ("", ".", ".."):
++            return False
++        if os.path.splitdrive(part)[0]:
++            # Reject drive-prefixed components such as "C:".
++            return False
++    return True
++
++
++def _is_inside_assets_dir(file_path: str) -> bool:
++    """Check that the (symlink-resolved) file path stays under the assets dir."""
++    assets_root = os.path.realpath(settings.FRONTEND_ASSETS_DIR)
++    resolved_path = os.path.realpath(file_path)
++    try:
++        return os.path.commonpath([assets_root, resolved_path]) == assets_root
++    except ValueError:
++        # Raised for mixed absolute/relative paths or paths on different
++        # Windows drives; both mean the file is outside the assets directory.
++        return False
++
+ 
+ class FrontendAssetsMiddleware(BaseHTTPMiddleware):
+     """Serve the compiled frontend bundle assets in development mode."""
+@@ -36,9 +78,17 @@ class FrontendAssetsMiddleware(BaseHTTPMiddleware):
+     async def _serve_asset(self, asset_path: str) -> Response:
+         asset_path = unquote(asset_path)
+         asset_path = os.path.normpath(asset_path.lstrip("/"))
++
++        if not _is_safe_relative_path(asset_path):
++            logger.warning(
++                "Refused to serve frontend asset outside the assets directory: %r",
++                asset_path,
++            )
++            return JSONResponse({"detail": "Asset not found"}, status_code=404)
++
+         file_path = os.path.join(settings.FRONTEND_ASSETS_DIR, asset_path)
+ 
+-        if not os.path.isfile(file_path):
++        if not _is_inside_assets_dir(file_path) or not os.path.isfile(file_path):
+             return JSONResponse({"detail": "Asset not found"}, status_code=404)
+ 
+         media_type = mimetypes.guess_type(file_path)[0] or "application/octet-stream"
+@@ -49,4 +99,4 @@ class FrontendAssetsMiddleware(BaseHTTPMiddleware):
+             headers={
+                 "Cache-Control": f"public, max-age={settings.ASSET_CACHE_MAX_AGE}"
+             },
+-        )
+\ No newline at end of file
++        )
+diff --git a/tests/api/test_assets_middleware.py b/tests/api/test_assets_middleware.py
+index c52fb8e..e11e9f6 100644
+--- a/tests/api/test_assets_middleware.py
++++ b/tests/api/test_assets_middleware.py
+@@ -1,12 +1,14 @@
++import os
+ from pathlib import Path
++from urllib.parse import unquote
+ 
++import pytest
+ from fastapi.testclient import TestClient
+ from starlette import status
+ 
+ from app.core.config import settings
+ from app.core.middleware import FrontendAssetsMiddleware
+ from app.main import app
+-from urllib.parse import unquote
+ 
+ 
+ ASSET_CONTENT = "console.log('conduit frontend bundle');\n"
+@@ -62,4 +64,103 @@ def test_non_asset_routes_pass_through_unchanged(
+         r = test_client.get("/api/tags")
+ 
+     assert r.status_code == status.HTTP_200_OK
+-    assert "tags" in r.json()
+\ No newline at end of file
++    assert "tags" in r.json()
++
++
++def test_assets_middleware_serves_nested_asset(
++    client: TestClient, monkeypatch, tmp_path: Path
++) -> None:
++    assets_dir = tmp_path / "frontend_dist"
++    nested_dir = assets_dir / "nested" / "dir"
++    nested_dir.mkdir(parents=True)
++    (nested_dir / "app.js").write_text(ASSET_CONTENT)
++    monkeypatch.setattr(settings, "FRONTEND_ASSETS_DIR", str(assets_dir))
++    monkeypatch.setattr(settings, "DEBUG", True)
++
++    wrapped = FrontendAssetsMiddleware(app)
++    with TestClient(wrapped) as test_client:
++        r = test_client.get("/api/assets/nested/dir/app.js")
++
++    assert r.status_code == status.HTTP_200_OK
++    assert "javascript" in r.headers["content-type"]
++    assert r.text == ASSET_CONTENT
++
++
++def test_assets_middleware_serves_asset_referenced_through_parent_dir(
++    client: TestClient, monkeypatch, tmp_path: Path
++) -> None:
++    """A path whose dot segments resolve back inside the assets dir stays allowed."""
++    assets_dir = tmp_path / "frontend_dist"
++    (assets_dir / "nested").mkdir(parents=True)
++    (assets_dir / "app.js").write_text(ASSET_CONTENT)
++    monkeypatch.setattr(settings, "FRONTEND_ASSETS_DIR", str(assets_dir))
++    monkeypatch.setattr(settings, "DEBUG", True)
++
++    wrapped = FrontendAssetsMiddleware(app)
++    with TestClient(wrapped) as test_client:
++        r = test_client.get("/api/assets/nested/..%2Fapp.js")
++
++    assert r.status_code == status.HTTP_200_OK
++    assert r.text == ASSET_CONTENT
++
++
++@pytest.mark.parametrize(
++    "sub_path",
++    [
++        # Encoded traversal ("../secret.txt")
++        "..%2Fsecret.txt",
++        # Double-encoded traversal (bypasses a single decode step)
++        "..%252Fsecret.txt",
++        # Fully encoded dots and separators
++        "%2e%2e%2fsecret.txt",
++        # Traversal mixed with redundant current-dir segments
++        "..%2F.%2Fsecret.txt",
++        # Repeated traversal aiming outside the project
++        "..%2F..%2F..%2F..%2Fetc%2Fpasswd",
++        # Windows-style separators
++        "..%5C..%5Csecret.txt",
++        # Absolute path
++        "%2Fetc%2Fpasswd",
++        # Windows drive letter
++        "C:%2FWindows%2Fwin.ini",
++        # Control characters (e.g. NUL byte truncation tricks)
++        "app.js%00.txt",
++    ],
++)
++def test_assets_middleware_blocks_path_traversal(
++    client: TestClient, monkeypatch, tmp_path: Path, sub_path: str
++) -> None:
++    assets_dir = tmp_path / "frontend_dist"
++    assets_dir.mkdir()
++    (assets_dir / "app.js").write_text(ASSET_CONTENT)
++    # File living one level above the assets directory: it must never be
++    # reachable through the assets endpoint.
++    (tmp_path / "secret.txt").write_text("s3cr3t")
++    monkeypatch.setattr(settings, "FRONTEND_ASSETS_DIR", str(assets_dir))
++    monkeypatch.setattr(settings, "DEBUG", True)
++
++    wrapped = FrontendAssetsMiddleware(app)
++    with TestClient(wrapped) as test_client:
++        r = test_client.get(f"/api/assets/{sub_path}")
++
++    assert r.status_code == status.HTTP_404_NOT_FOUND
++    assert r.json() == {"detail": "Asset not found"}
++
++
++@pytest.mark.skipif(os.name == "nt", reason="creating symlinks may require privileges on Windows")
++def test_assets_middleware_blocks_symlink_escape(
++    client: TestClient, monkeypatch, tmp_path: Path
++) -> None:
++    assets_dir = tmp_path / "frontend_dist"
++    assets_dir.mkdir()
++    (tmp_path / "secret.txt").write_text("s3cr3t")
++    (assets_dir / "leak.js").symlink_to(tmp_path / "secret.txt")
++    monkeypatch.setattr(settings, "FRONTEND_ASSETS_DIR", str(assets_dir))
++    monkeypatch.setattr(settings, "DEBUG", True)
++
++    wrapped = FrontendAssetsMiddleware(app)
++    with TestClient(wrapped) as test_client:
++        r = test_client.get("/api/assets/leak.js")
++
++    assert r.status_code == status.HTTP_404_NOT_FOUND
++    assert r.json() == {"detail": "Asset not found"}
+\ No newline at end of file

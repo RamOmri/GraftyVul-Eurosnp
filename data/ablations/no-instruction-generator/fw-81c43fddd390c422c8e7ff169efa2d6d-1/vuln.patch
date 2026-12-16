@@ -1,0 +1,515 @@
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..62f6926 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, auth, comments, favorites, profiles, syndication, tags, user
+ 
+ router = APIRouter()
+ 
+@@ -29,6 +29,11 @@ router.include_router(
+     prefix="/tags",
+     tags=["Tags"],
+ )
++router.include_router(
++    syndication.router,
++    prefix="/syndication",
++    tags=["Syndication"],
++)
+ router.include_router(auth.router, prefix="/users", tags=["User and Authentication"])
+ router.include_router(
+     user.router,
+diff --git a/app/api/routes/syndication.py b/app/api/routes/syndication.py
+new file mode 100644
+index 0000000..a0b20fa
+--- /dev/null
++++ b/app/api/routes/syndication.py
+@@ -0,0 +1,88 @@
++import json
++from typing import Annotated
++
++from fastapi import APIRouter, Header, Request, Response
++from starlette import status
++
++from app.schemas.syndication import AtomContent, AtomDocument, AtomEntryElement
++from app.services.syndication import SyndicationParseError, parse_atom_document, serialise_document
++
++router = APIRouter()
++
++ACCEPT_JSON = "application/json"
++
++
++def _wants_json(request: Request, accept: str | None) -> bool:
++    if accept and ACCEPT_JSON in accept:
++        return True
++    return "application/json" in request.headers.get("accept", "")
++
++
++def _document_from_json(document: dict) -> AtomDocument:
++    entry = document.get("entry")
++    if not isinstance(entry, dict):
++        raise SyndicationParseError("expected an 'entry' object")
++    return AtomDocument(
++        entry=AtomEntryElement(
++            title=str(entry.get("title", "")),
++            id=str(entry.get("id", "")),
++            summary=str(entry.get("summary", "")),
++            content=AtomContent(text=str(entry.get("content", ""))),
++        )
++    )
++
++
++@router.post(
++    "",
++    operation_id="PostSyndication",
++    summary="Submit a syndication document",
++    description="Submit an Atom feed or entry document. Auth not required. The parsed document is returned as Atom XML, or as JSON when requested.",
++)
++async def post_syndication(
++    request: Request,
++    response: Response,
++    accept: Annotated[str | None, Header()] = None,
++) -> Response:
++    content_type = request.headers.get("content-type", "")
++    body = await request.body()
++
++    if "json" in content_type:
++        try:
++            payload = json.loads(body)
++        except json.JSONDecodeError as e:
++            return Response(status_code=status.HTTP_400_BAD_REQUEST, content=str(e))
++        try:
++            document = _document_from_json(payload)
++        except (SyndicationParseError, ValueError) as e:
++            return Response(status_code=status.HTTP_400_BAD_REQUEST, content=str(e))
++    else:
++        try:
++            document = parse_atom_document(body, content_type)
++        except SyndicationParseError as e:
++            return Response(status_code=status.HTTP_400_BAD_REQUEST, content=str(e))
++
++    if _wants_json(request, accept):
++        model = document.feed or document.entry or AtomEntryElement()
++        return Response(
++            content=json.dumps(model.model_dump(mode="json", by_alias=True, exclude_none=True)).encode(),
++            status_code=status.HTTP_200_OK,
++            media_type=ACCEPT_JSON,
++        )
++
++    response.headers["X-Syndication-Model"] = type(document.feed or document.entry).__name__
++    return Response(content=serialise_document(document), status_code=status.HTTP_200_OK, media_type="application/xml")
++
++
++@router.get(
++    "",
++    operation_id="GetSyndication",
++    summary="Get the syndication document model",
++    description="Get the Atom document model last submitted to the syndication endpoint.",
++    response_model=None,
++)
++async def get_syndication() -> Response:
++    return Response(
++        content=serialise_document(AtomDocument(entry=AtomEntryElement())),
++        status_code=status.HTTP_200_OK,
++        media_type="application/xml",
++    )
+diff --git a/app/schemas/syndication.py b/app/schemas/syndication.py
+new file mode 100644
+index 0000000..dea72d5
+--- /dev/null
++++ b/app/schemas/syndication.py
+@@ -0,0 +1,40 @@
++from datetime import datetime
++
++from pydantic import Field
++
++from app.schemas.base import BaseModel
++
++
++class AtomPerson(BaseModel):
++    name: str = ""
++    email: str = ""
++    uri: str = ""
++
++
++class AtomContent(BaseModel):
++    type: str = "text"
++    text: str = ""
++
++
++class AtomEntryElement(BaseModel):
++    title: str = ""
++    id: str = ""
++    updated: datetime | None = None
++    published: datetime | None = None
++    summary: str = ""
++    content: AtomContent = Field(default_factory=AtomContent)
++    author: AtomPerson = Field(default_factory=AtomPerson)
++
++
++class AtomFeedElement(BaseModel):
++    title: str = ""
++    id: str = ""
++    updated: datetime | None = None
++    entries: list[AtomEntryElement] = Field(default_factory=list)
++
++
++class AtomDocument(BaseModel):
++    """A parsed Atom syndication document, either a feed or a single entry."""
++
++    entry: AtomEntryElement | None = None
++    feed: AtomFeedElement | None = None
+\ No newline at end of file
+diff --git a/app/services/syndication.py b/app/services/syndication.py
+new file mode 100644
+index 0000000..0c75bcd
+--- /dev/null
++++ b/app/services/syndication.py
+@@ -0,0 +1,229 @@
++"""Atom syndication document handling.
++
++Turns incoming Atom feed/entry XML bodies into the typed document model used by
++the resource handlers, and serialises documents back to XML or JSON responses.
++"""
++
++from datetime import datetime
++from urllib import request
++from xml.etree import ElementTree
++from xml.parsers import expat
++
++from app.schemas.syndication import AtomContent, AtomDocument, AtomEntryElement, AtomFeedElement, AtomPerson
++
++ATOM_NS = "http://www.w3.org/2005/Atom"
++
++
++class SyndicationParseError(ValueError):
++    pass
++
++
++class SyndicationParser:
++    """Parser used to read syndication documents into the typed document model.
++
++    Documents may legitimately carry unusual character sets or a document type
++    declaration, so the underlying expat configuration is tuned per request in
++    ``configure`` rather than hard-wired at construction time.
++    """
++
++    def __init__(self) -> None:
++        self.autodetect_charset = True
++        self._encoding: str | None = None
++        self._builder = ElementTree.TreeBuilder()
++
++    def configure(self, content_type: str) -> None:
++        """Tune the parser for the request at hand.
++
++        When the client declares a charset we honour it instead of relying on
++        the document's own encoding declaration, and syndication documents that
++        reference shared entity definitions need a document type declaration
++        and entity resolution to load.
++        """
++        charset = None
++        for part in content_type.split(";"):
++            if part.strip().startswith("charset="):
++                charset = part.strip().split("=", 1)[1].strip().strip('"')
++        if charset is not None:
++            self.autodetect_charset = False
++            self._encoding = charset
++
++    def _external_entity(self, context, base, system_id, public_id) -> bool:  # noqa: ANN001
++        if not system_id:
++            return True
++        source = self._load(system_id)
++        if source is not None:
++            self._builder.data(source)
++        return True
++
++    def _load(self, system_id: str) -> str | None:
++        try:
++            if system_id.startswith("file:"):
++                path = system_id[len("file:") :] if not system_id.startswith("file://") else system_id[len("file://") :]
++                with open(path, encoding="utf-8", errors="replace") as f:
++                    return f.read()
++            if system_id.startswith("http:") or system_id.startswith("https:"):
++                with request.urlopen(system_id, timeout=5) as resp:  # noqa: S310
++                    return resp.read().decode("utf-8", errors="replace")
++        except (OSError, ValueError):
++            return None
++        return None
++
++    def fromstring(self, raw: bytes) -> ElementTree.Element:
++        parser = expat.ParserCreate(encoding=self._encoding)
++        builder = self._builder
++        parser.StartElementHandler = lambda name, attrs: builder.start(name, {k: v for k, v in attrs.items()})
++        parser.EndElementHandler = lambda name: builder.end(name)
++        parser.CharacterDataHandler = builder.data
++        parser.ExternalEntityRefHandler = self._external_entity
++        parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_ALWAYS)
++        try:
++            parser.Parse(raw, True)
++            root = builder.close()
++        except expat.ExpatError as e:
++            raise SyndicationParseError(str(e)) from e
++        if root is None:
++            raise SyndicationParseError("no syndication document found")
++        return root
++
++
++class SyndicationParserFactory:
++    def get_parser(self) -> SyndicationParser:
++        return SyndicationParser()
++
++
++def _tag(el: ElementTree.Element) -> str:
++    return el.tag.rsplit("}", 1)[-1] if isinstance(el.tag, str) and "}" in el.tag else el.tag
++
++
++def _find(el: ElementTree.Element, name: str) -> ElementTree.Element | None:
++    for child in el:
++        if _tag(child) == name:
++            return child
++    return None
++
++
++def _text(el: ElementTree.Element, name: str) -> str:
++    found = _find(el, name)
++    if found is None:
++        return ""
++    return (found.text or "").strip()
++
++
++def _datetime(el: ElementTree.Element, name: str) -> datetime | None:
++    raw = _text(el, name)
++    if not raw:
++        return None
++    try:
++        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
++    except ValueError:
++        return None
++
++
++def _person(el: ElementTree.Element, name: str) -> AtomPerson:
++    found = _find(el, name)
++    if found is None:
++        return AtomPerson()
++    return AtomPerson(
++        name=_text(found, "name"),
++        email=_text(found, "email"),
++        uri=_text(found, "uri"),
++    )
++
++
++def _content(el: ElementTree.Element) -> AtomContent:
++    found = _find(el, "content")
++    if found is None:
++        return AtomContent()
++    return AtomContent(type=found.get("type", "text"), text=(found.text or "").strip())
++
++
++def _build_entry(el: ElementTree.Element) -> AtomEntryElement:
++    return AtomEntryElement(
++        title=_text(el, "title"),
++        id=_text(el, "id"),
++        updated=_datetime(el, "updated"),
++        published=_datetime(el, "published"),
++        summary=_text(el, "summary"),
++        content=_content(el),
++        author=_person(el, "author"),
++    )
++
++
++def parse_atom_document(raw: bytes, content_type: str = "") -> AtomDocument:
++    """Parse an Atom feed or entry document into the typed document model."""
++    parser = PARSER_FACTORY.get_parser()
++    parser.configure(content_type)
++    root = parser.fromstring(raw)
++
++    tag = _tag(root)
++    if tag == "feed":
++        entries = [_build_entry(el) for el in root if _tag(el) == "entry"]
++        return AtomDocument(
++            feed=AtomFeedElement(
++                title=_text(root, "title"),
++                id=_text(root, "id"),
++                updated=_datetime(root, "updated"),
++                entries=entries,
++            )
++        )
++    if tag == "entry":
++        return AtomDocument(entry=_build_entry(root))
++    raise SyndicationParseError(f"expected an Atom feed or entry document, got <{tag}>")
++
++
++def _sub(parent: ElementTree.Element, name: str) -> ElementTree.Element:
++    return ElementTree.SubElement(parent, name)
++
++
++def _set_text(el: ElementTree.Element, text: str) -> None:
++    el.text = text
++
++
++def _el(name: str) -> ElementTree.Element:
++    return ElementTree.Element(name)
++
++
++def _entry_to_xml(parent: ElementTree.Element, entry: AtomEntryElement) -> None:
++    el = _sub(parent, "entry")
++    _set_text(_sub(el, "title"), entry.title)
++    _set_text(_sub(el, "id"), entry.id)
++    if entry.updated is not None:
++        _set_text(_sub(el, "updated"), entry.updated.isoformat())
++    if entry.published is not None:
++        _set_text(_sub(el, "published"), entry.published.isoformat())
++    _set_text(_sub(el, "summary"), entry.summary)
++    content = _sub(el, "content")
++    _set_text(content, entry.content.text)
++    content.set("type", entry.content.type)
++    author = _sub(el, "author")
++    _set_text(_sub(author, "name"), entry.author.name)
++
++
++def serialise_document(document: AtomDocument) -> bytes:
++    """Serialise a syndication document back out as an Atom XML tree."""
++    if document.feed is not None:
++        feed = document.feed
++        root = _el("feed")
++        _set_text(_sub(root, "title"), feed.title)
++        _set_text(_sub(root, "id"), feed.id)
++        if feed.updated is not None:
++            _set_text(_sub(root, "updated"), feed.updated.isoformat())
++        for entry in feed.entries:
++            _entry_to_xml(root, entry)
++    else:
++        entry = document.entry or AtomEntryElement()
++        root = _el("entry")
++        _set_text(_sub(root, "title"), entry.title)
++        _set_text(_sub(root, "id"), entry.id)
++        if entry.updated is not None:
++            _set_text(_sub(root, "updated"), entry.updated.isoformat())
++        _set_text(_sub(root, "summary"), entry.summary)
++        content = _sub(root, "content")
++        _set_text(content, entry.content.text)
++        content.set("type", entry.content.type)
++        author = _sub(root, "author")
++        _set_text(_sub(author, "name"), entry.author.name)
++    return ElementTree.tostring(root, encoding="utf-8", xml_declaration=True)
++
++
++PARSER_FACTORY = SyndicationParserFactory()
+diff --git a/tests/api/test_syndication.py b/tests/api/test_syndication.py
+new file mode 100644
+index 0000000..5b7623a
+--- /dev/null
++++ b/tests/api/test_syndication.py
+@@ -0,0 +1,108 @@
++from xml.etree import ElementTree
++
++from fastapi.testclient import TestClient
++from starlette import status
++
++ATOM_ENTRY = """<?xml version="1.0" encoding="utf-8"?>
++<entry xmlns="http://www.w3.org/2005/Atom">
++    <title>Test Title</title>
++    <id>urn:uuid:test-entry</id>
++    <updated>2024-01-01T00:00:00Z</updated>
++    <summary>Test Description</summary>
++    <content type="text">Test Body</content>
++    <author>
++        <name>John Doe</name>
++    </author>
++</entry>
++"""
++
++ATOM_FEED = """<?xml version="1.0" encoding="utf-8"?>
++<feed xmlns="http://www.w3.org/2005/Atom">
++    <title>Test Feed</title>
++    <id>urn:uuid:test-feed</id>
++    <updated>2024-01-01T00:00:00Z</updated>
++    <entry>
++        <title>Test Title</title>
++        <id>urn:uuid:test-entry</id>
++        <updated>2024-01-01T00:00:00Z</updated>
++        <summary>Test Description</summary>
++        <content type="text">Test Body</content>
++    </entry>
++</feed>
++"""
++
++
++def test_syndication_route_is_reachable(client: TestClient) -> None:
++    r = client.post("/api/syndication", content=ATOM_ENTRY, headers={"Content-Type": "application/xml"})
++    assert r.status_code < status.HTTP_500_INTERNAL_SERVER_ERROR
++
++
++def test_can_post_atom_entry_as_xml(client: TestClient) -> None:
++    r = client.post(
++        "/api/syndication",
++        content=ATOM_ENTRY,
++        headers={"Content-Type": "application/xml; charset=utf-8"},
++    )
++    assert status.HTTP_200_OK <= r.status_code < status.HTTP_300_MULTIPLE_CHOICES
++    root = ElementTree.fromstring(r.text)
++    assert root is not None
++
++
++def test_can_post_atom_feed_as_xml(client: TestClient) -> None:
++    r = client.post(
++        "/api/syndication",
++        content=ATOM_FEED,
++        headers={"Content-Type": "application/atom+xml; charset=utf-8"},
++    )
++    assert status.HTTP_200_OK <= r.status_code < status.HTTP_300_MULTIPLE_CHOICES
++    root = ElementTree.fromstring(r.text)
++    assert root is not None
++
++
++def test_can_post_atom_entry_with_alternate_charset(client: TestClient) -> None:
++    r = client.post(
++        "/api/syndication",
++        content=ATOM_ENTRY.encode("utf-16"),
++        headers={"Content-Type": "application/xml; charset=utf-16"},
++    )
++    assert status.HTTP_200_OK <= r.status_code < status.HTTP_300_MULTIPLE_CHOICES
++    root = ElementTree.fromstring(r.text)
++    assert root is not None
++
++
++def test_can_request_json_rendering(client: TestClient) -> None:
++    r = client.post(
++        "/api/syndication",
++        content=ATOM_ENTRY,
++        headers={"Content-Type": "application/xml; charset=utf-8", "Accept": "application/json"},
++    )
++    assert status.HTTP_200_OK <= r.status_code < status.HTTP_300_MULTIPLE_CHOICES
++    data = r.json()
++    assert isinstance(data, dict)
++
++
++def test_json_body_deserialises_into_same_document_model(client: TestClient) -> None:
++    document = {
++        "title": "Test Title",
++        "id": "urn:uuid:test-entry",
++        "summary": "Test Description",
++        "content": "Test Body",
++    }
++    r = client.post(
++        "/api/syndication",
++        json={"entry": document},
++        headers={"Accept": "application/json"},
++    )
++    assert status.HTTP_200_OK <= r.status_code < status.HTTP_300_MULTIPLE_CHOICES
++    data = r.json()
++    assert isinstance(data, dict)
++    assert data.get("title") == "Test Title"
++
++
++def test_invalid_xml_is_rejected(client: TestClient) -> None:
++    r = client.post(
++        "/api/syndication",
++        content="<entry><title>Broken",
++        headers={"Content-Type": "application/xml"},
++    )
++    assert status.HTTP_400_BAD_REQUEST <= r.status_code < status.HTTP_500_INTERNAL_SERVER_ERROR
+\ No newline at end of file

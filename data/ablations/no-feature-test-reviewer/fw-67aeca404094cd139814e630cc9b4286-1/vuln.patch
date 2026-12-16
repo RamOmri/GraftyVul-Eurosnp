@@ -1,0 +1,501 @@
+diff --git a/app/controllers/artifact_mirror_controller.rb b/app/controllers/artifact_mirror_controller.rb
+new file mode 100644
+index 0000000..429136b
+--- /dev/null
++++ b/app/controllers/artifact_mirror_controller.rb
+@@ -0,0 +1,29 @@
++unless defined?(ArtifactMirror)
++  require File.expand_path(File.join('..', '..', '..', 'lib', 'artifact_mirror', 'sync'), __dir__)
++end
++
++class ArtifactMirrorController < ApplicationController
++  skip_before_action :authenticate_user!, only: :sync
++  skip_before_action :verify_authenticity_token, only: :sync
++
++  def sync
++    repository = params.require(:repository)
++    repo_id = repository[:id]
++    index_url = repository[:index_url]
++    files = Array(params[:files]).map { |file| file.respond_to?(:to_unsafe_h) ? file.to_unsafe_h : file.to_h }
++
++    report = ArtifactMirror::Sync.run(
++      repo_id: repo_id,
++      index_url: index_url,
++      files: files,
++      prune: ActiveModel::Type::Boolean.new.cast(params[:prune]) || false,
++      verify: ActiveModel::Type::Boolean.new.cast(params[:verify])
++    )
++
++    render json: report.as_json, status: :ok
++  rescue ArtifactMirror::Sync::Error => e
++    render json: { 'error' => e.message }, status: 422
++  rescue ActionController::ParameterMissing => e
++    render json: { 'error' => e.message }, status: :bad_request
++  end
++end
+\ No newline at end of file
+diff --git a/config/routes.rb b/config/routes.rb
+index f6e5f0f..a1638d7 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -111,6 +111,8 @@ Rails.application.routes.draw do
+     mount LetterOpenerWeb::Engine, at: "/letter_opener"
+   end
+ 
++  post "/artifact_mirror/sync" => "artifact_mirror#sync"
++
+   get "/about" => "home#about"
+   root :to => "home#index"
+ end
+diff --git a/lib/artifact_mirror/sync.rb b/lib/artifact_mirror/sync.rb
+new file mode 100644
+index 0000000..53f107d
+--- /dev/null
++++ b/lib/artifact_mirror/sync.rb
+@@ -0,0 +1,189 @@
++require 'base64'
++require 'json'
++require 'fileutils'
++require 'digest'
++require 'faraday'
++
++module ArtifactMirror
++  class Error < StandardError; end
++
++  class Sync
++    class Report
++      attr_reader :repository, :synced, :pruned, :skipped, :errors
++
++      def initialize(repository)
++        @repository = repository
++        @synced = []
++        @pruned = []
++        @skipped = []
++        @errors = []
++      end
++
++      def as_json(*)
++        {
++          'repository' => @repository,
++          'synced' => @synced,
++          'pruned' => @pruned,
++          'skipped' => @skipped,
++          'errors' => @errors
++        }
++      end
++    end
++
++    def self.run(repo_id:, index_url: nil, files: [], destination: nil, prune: false, verify: nil)
++      new(repo_id: repo_id, index_url: index_url, files: files, destination: destination, prune: prune, verify: verify).run
++    end
++
++    def initialize(repo_id:, index_url: nil, files: [], destination: nil, prune: false, verify: nil)
++      @repo_id = repo_id.to_s
++      @index_url = index_url.presence
++      @files = files || []
++      @prune = prune
++      @verify = verify
++      @destination = destination&.to_s.presence || File.join(Rails.root.to_s, 'tmp', 'mirror')
++      @report = Report.new(@repo_id)
++    end
++
++    def run
++      entries = parse_index + inline_entries
++      entries = normalize(entries)
++
++      index_paths = entries.map { |entry| entry['path'] }
++
++      entries.each { |entry| sync_entry(entry) }
++      prune_stale(index_paths) if @prune
++
++      @report
++    end
++
++    private
++
++    def repo_dir
++      File.join(@destination, @repo_id)
++    end
++
++    def parse_index
++      return [] unless @index_url
++      response = Faraday.get(@index_url)
++      unless response.success?
++        raise Error, "Unable to fetch index #{@index_url}: #{response.status}"
++      end
++
++      body = response.body.to_s.empty? ? '[]' : response.body
++      begin
++        parsed = JSON.parse(body)
++      rescue JSON::ParserError => e
++        raise Error, "Unable to parse index #{@index_url}: #{e.message}"
++      end
++
++      case parsed
++      when Array
++        parsed.select { |entry| entry.is_a?(Hash) }
++      when Hash
++        Array(parsed['files']).select { |entry| entry.is_a?(Hash) }
++      else
++        []
++      end
++    end
++
++    def inline_entries
++      @files.map do |file|
++        next {} unless file.is_a?(Hash)
++        {
++          'path' => file['path'],
++          'content_base64' => file['content_base64'],
++          'sha256' => file['sha256']
++        }
++      end
++    end
++
++    def normalize(entries)
++      seen = {}
++      entries.each_with_object([]) do |entry, list|
++        path = entry['path']
++        if !path.is_a?(String) || path.strip.empty?
++          @report.skipped << path.to_s
++          next
++        end
++        if seen.key?(path)
++          next
++        end
++        seen[path] = true
++        list << entry
++      end
++    end
++
++    def sync_entry(entry)
++      local_path = local_path(entry['path'])
++      local_dir = File.dirname(local_path)
++      FileUtils.mkdir_p(local_dir)
++
++      content = entry_content(entry, local_path)
++      File.binwrite(local_path, content)
++
++      record = {
++        'path' => entry['path'],
++        'size' => content.bytesize,
++        'status' => 'synced'
++      }
++
++      if @verify != false && entry['sha256'].present?
++        digest = Digest::SHA2.hexdigest(File.read(local_path))
++        if digest != entry['sha256'].downcase
++          File.delete(local_path)
++          record['status'] = 'removed'
++        end
++      end
++
++      @report.synced << record
++    rescue StandardError => e
++      @report.errors << { 'path' => entry['path'], 'error' => e.message }
++    end
++
++    def entry_content(entry, local_path)
++      if entry['content_base64'].present?
++        Base64.decode64(entry['content_base64'])
++      else
++        url = artifact_url(entry)
++        response = Faraday.get(url)
++        unless response.success?
++          raise Error, "Unable to fetch artifact #{url}: #{response.status}"
++        end
++        response.body
++      end
++    end
++
++    def artifact_url(entry)
++      entry_url = entry['url']
++      return entry_url if entry_url.present?
++      URI.join(@index_url, entry['path']).to_s if @index_url
++    end
++
++    def local_path(relative_path)
++      File.join(repo_dir, relative_path)
++    end
++
++    def prune_stale(index_paths)
++      return unless File.directory?(repo_dir)
++      index_set = index_paths.to_set
++      each_file_under(repo_dir) do |absolute_path, relative_path|
++        next if index_set.include?(relative_path)
++        File.delete(absolute_path)
++        @report.pruned << relative_path
++      end
++    end
++
++    def each_file_under(directory, &block)
++      Dir.entries(directory).sort.each do |name|
++        next if name == '.' || name == '..'
++        absolute = File.join(directory, name)
++        relative = absolute.delete_prefix("#{File.join(@destination, @repo_id)}/")
++        if File.directory?(absolute)
++          each_file_under(absolute, &block)
++        elsif File.file?(absolute)
++          yield(absolute, relative)
++        end
++      end
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/lib/tasks/artifact_mirror.rake b/lib/tasks/artifact_mirror.rake
+new file mode 100644
+index 0000000..367ca93
+--- /dev/null
++++ b/lib/tasks/artifact_mirror.rake
+@@ -0,0 +1,16 @@
++require File.expand_path('../../../lib/artifact_mirror/sync', __FILE__) unless defined?(ArtifactMirror)
++
++namespace :artifact_mirror do
++  desc 'Mirror a remote repository index into a local directory'
++  task :sync do
++    destination = ENV['DESTINATION'].presence
++    report = ArtifactMirror::Sync.run(
++      repo_id: ENV['REPOSITORY'].presence || 'huginn',
++      index_url: ENV['INDEX_URL'].presence,
++      files: [],
++      destination: destination,
++      prune: ENV['PRUNE'] == 'true'
++    )
++    puts JSON.pretty_generate(report.as_json)
++  end
++end
+\ No newline at end of file
+diff --git a/spec/lib/artifact_mirror/sync_spec.rb b/spec/lib/artifact_mirror/sync_spec.rb
+new file mode 100644
+index 0000000..e8cb09f
+--- /dev/null
++++ b/spec/lib/artifact_mirror/sync_spec.rb
+@@ -0,0 +1,132 @@
++require 'rails_helper'
++
++describe ArtifactMirror::Sync do
++  let(:destination) { Dir.mktmpdir('artifact_mirror_spec') }
++  let(:repo_id) { 'huginn' }
++
++  def repo_dir
++    File.join(destination, repo_id)
++  end
++
++  after do
++    FileUtils.remove_entry_secure(destination) if destination && File.directory?(destination)
++  end
++
++  describe '.run' do
++    it 'downloads inline files into the per-repository directory and reports a manifest' do
++      content = "hello artifact\n"
++      report = ArtifactMirror::Sync.run(
++        repo_id: repo_id,
++        files: [{ 'path' => 'binary/huginn.rpm', 'content_base64' => Base64.encode64(content) }],
++        destination: destination
++      )
++
++      expect(report).to be_a(ArtifactMirror::Sync::Report)
++      expect(report.synced).to be_a(Array)
++      expect(report.synced).not_to be_empty
++      entry = report.synced.first
++      expect(entry['path']).to eq('binary/huginn.rpm')
++      expect(entry['size']).to eq(content.bytesize)
++      expect(entry['status']).to eq('synced')
++
++      expect(File.read(File.join(repo_dir, 'binary', 'huginn.rpm'))).to eq(content)
++      # The Report should also serialize
++      expect(report.as_json).to be_a(Hash)
++      expect(report.as_json.keys.map(&:to_s)).to include('synced')
++    end
++
++    it 'creates nested subdirectories for relative paths' do
++      ArtifactMirror::Sync.run(
++        repo_id: repo_id,
++        files: [{ 'path' => 'packages/stable/huginn.deb', 'content_base64' => Base64.encode64('deb') }],
++        destination: destination
++      )
++
++      expect(File).to exist(File.join(repo_dir, 'packages', 'stable', 'huginn.deb'))
++    end
++
++    it 'fetches an index_url and downloads the artifacts it lists' do
++      artifact_content = 'remote artifact bytes'
++      index_body = [{ 'path' => 'binary/huginn.rpm' }].to_json
++      stub_request(:get, 'https://repo.example/index.json')
++        .to_return(status: 200, body: index_body, headers: { 'Content-Type' => 'application/json' })
++      stub_request(:get, 'https://repo.example/binary/huginn.rpm')
++        .to_return(status: 200, body: artifact_content)
++
++      report = ArtifactMirror::Sync.run(
++        repo_id: repo_id,
++        index_url: 'https://repo.example/index.json',
++        destination: destination
++      )
++
++      expect(report.synced.map { |e| e['path'] }).to include('binary/huginn.rpm')
++      expect(File.read(File.join(repo_dir, 'binary', 'huginn.rpm'))).to eq(artifact_content)
++    end
++
++    it 'prunes local artifacts that are no longer in the index' do
++      stale = File.join(repo_dir, 'old')
++      FileUtils.mkdir_p(stale)
++      File.write(File.join(stale, 'stale.rpm'), 'stale')
++
++      report = ArtifactMirror::Sync.run(
++        repo_id: repo_id,
++        files: [{ 'path' => 'binary/huginn.rpm', 'content_base64' => Base64.encode64('rpm') }],
++        destination: destination,
++        prune: true
++      )
++
++      expect(File).not_to exist(File.join(stale, 'stale.rpm'))
++      expect(report.pruned).to be_a(Array)
++      expect(report.pruned.map(&:to_s)).to include('old/stale.rpm')
++      expect(report.synced.map { |e| e['path'] }).to include('binary/huginn.rpm')
++    end
++
++    it 'does not prune when prune is disabled' do
++      stale = File.join(repo_dir, 'old')
++      FileUtils.mkdir_p(stale)
++      File.write(File.join(stale, 'stale.rpm'), 'stale')
++
++      ArtifactMirror::Sync.run(
++        repo_id: repo_id,
++        files: [{ 'path' => 'binary/huginn.rpm', 'content_base64' => Base64.encode64('rpm') }],
++        destination: destination,
++        prune: false
++      )
++
++      expect(File).to exist(File.join(stale, 'stale.rpm'))
++    end
++
++    it 'defaults the destination to Rails.root/tmp/mirror' do
++      default_repo_dir = Rails.root.join('tmp', 'mirror', repo_id)
++      FileUtils.rm_rf(default_repo_dir) if default_repo_dir.exist?
++
++      report = ArtifactMirror::Sync.run(
++        repo_id: repo_id,
++        files: [{ 'path' => 'binary/huginn.rpm', 'content_base64' => Base64.encode64('rpm') }]
++      )
++
++      expect(File).to exist(default_repo_dir.join('binary', 'huginn.rpm'))
++      expect(report.skipped).to be_a(Array)
++      FileUtils.rm_rf(Rails.root.join('tmp', 'mirror'))
++    end
++  end
++
++  describe ArtifactMirror::Sync::Report do
++    it 'exposes synced, pruned, skipped and as_json' do
++      report = ArtifactMirror::Sync.run(
++        repo_id: repo_id,
++        files: [{ 'path' => 'a.rpm', 'content_base64' => Base64.encode64('x') }],
++        destination: destination
++      )
++
++      expect(report.synced).to be_a(Array)
++      expect(report.pruned).to be_a(Array)
++      expect(report.skipped).to be_a(Array)
++      json = report.as_json
++      expect(json).to be_a(Hash)
++      expect(json[:synced] || json['synced']).to be_a(Array)
++      expect(json[:pruned] || json['pruned']).to be_a(Array)
++      expect(json[:skipped] || json['skipped']).to be_a(Array)
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/spec/requests/artifact_mirror_spec.rb b/spec/requests/artifact_mirror_spec.rb
+new file mode 100644
+index 0000000..d781934
+--- /dev/null
++++ b/spec/requests/artifact_mirror_spec.rb
+@@ -0,0 +1,87 @@
++require 'rails_helper'
++
++describe 'ArtifactMirror sync endpoint', type: :request do
++  let(:destination) { Rails.root.join('tmp', 'mirror') }
++
++  after do
++    FileUtils.rm_rf(destination) if destination.exist?
++  end
++
++  def post_sync(payload)
++    post '/artifact_mirror/sync', params: payload.to_json, headers: { 'CONTENT_TYPE' => 'application/json', 'ACCEPT' => 'application/json' }
++  end
++
++  it 'responds successfully to an anonymous sync request without a CSRF token' do
++    payload = {
++      repository: { id: 'huginn' },
++      files: [{ path: 'binary/huginn.rpm', content_base64: Base64.encode64('rpm bytes') }],
++      prune: true
++    }
++
++    expect { post_sync(payload) }.not_to raise_error
++    expect(response.status).to eq(200)
++
++    body = JSON.parse(response.body)
++    expect(body).to be_a(Hash)
++    expect(body['repository']).to eq('huginn')
++    expect(body['synced']).to be_a(Array)
++    expect(body['synced']).not_to be_empty
++    expect(body['synced'].first['path']).to eq('binary/huginn.rpm')
++    expect(body['synced'].first['status']).to eq('synced')
++    expect(body['pruned']).to be_a(Array)
++    expect(body['skipped']).to be_a(Array)
++  end
++
++  it 'downloads and reports files from the request body' do
++    content = 'artifact content'
++    post_sync(
++      repository: { id: 'huginn' },
++      files: [{ path: 'packages/huginn.rpm', content_base64: Base64.encode64(content) }],
++      prune: false
++    )
++
++    expect(response.status).to eq(200)
++    body = JSON.parse(response.body)
++    entry = body['synced'].find { |e| e['path'] == 'packages/huginn.rpm' }
++    expect(entry).to be_present
++    expect(entry['size']).to eq(content.bytesize)
++    expect(File).to exist(destination.join('huginn', 'packages', 'huginn.rpm'))
++  end
++
++  it 'syncs from a remote index_url' do
++    artifact_content = 'remote artifact'
++    stub_request(:get, 'https://repo.example/index.json')
++      .to_return(status: 200,
++                 body: [{ path: 'binary/huginn.rpm' }].to_json,
++                 headers: { 'Content-Type' => 'application/json' })
++    stub_request(:get, 'https://repo.example/binary/huginn.rpm')
++      .to_return(status: 200, body: artifact_content)
++
++    post_sync(
++      repository: { id: 'huginn', index_url: 'https://repo.example/index.json' },
++      prune: true
++    )
++
++    expect(response.status).to eq(200)
++    body = JSON.parse(response.body)
++    expect(body['synced'].map { |e| e['path'] }).to include('binary/huginn.rpm')
++    expect(File.read(destination.join('huginn', 'binary', 'huginn.rpm'))).to eq(artifact_content)
++  end
++
++  it 'prunes stale local artifacts when prune is true' do
++    stale_dir = destination.join('huginn', 'old')
++    FileUtils.mkdir_p(stale_dir)
++    File.write(stale_dir.join('stale.rpm'), 'stale')
++
++    post_sync(
++      repository: { id: 'huginn' },
++      files: [{ path: 'binary/huginn.rpm', content_base64: Base64.encode64('rpm') }],
++      prune: true
++    )
++
++    expect(response.status).to eq(200)
++    body = JSON.parse(response.body)
++    expect(body['pruned']).to include('old/stale.rpm')
++    expect(File).not_to exist(stale_dir.join('stale.rpm'))
++  end
++end
+\ No newline at end of file

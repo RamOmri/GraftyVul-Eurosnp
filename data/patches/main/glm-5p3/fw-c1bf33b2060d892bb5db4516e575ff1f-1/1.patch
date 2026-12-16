@@ -1,0 +1,181 @@
+diff --git a/app/api/routes/pages.py b/app/api/routes/pages.py
+index b28cddf..cdac16f 100644
+--- a/app/api/routes/pages.py
++++ b/app/api/routes/pages.py
+@@ -1,7 +1,10 @@
++import html
++
+ from fastapi import APIRouter, Depends, Path
+ from fastapi.responses import HTMLResponse
+ 
+ from app.api.deps import get_articles_service, get_notes_service
++from app.core.markup import MarkupCleaner
+ from app.crud.crud_article import ArticlesRepository
+ from app.crud.crud_note import NoteRepository
+ 
+@@ -41,5 +44,13 @@ async def render_notes_page(
+         return HTMLResponse("<h1>No article found</h1>", status_code=404)
+ 
+     notes_list = await notes.get_list(article=db_article)
+-    items = "".join(_ITEM_TEMPLATE.format(body=note.body) for note in notes_list)
+-    return HTMLResponse(_PAGE_TEMPLATE.format(title=db_article.title, items=items))
+\ No newline at end of file
++    # The article title is plain user text, never markup: escape it before it
++    # is interpolated into the page, otherwise it is stored cross-site
++    # scripting (CWE-79).
++    title = html.escape(db_article.title, quote=True)
++    # Note bodies are rich text that was sanitized on creation, but sanitize
++    # again on rendering so that nothing unsafe can ever reach the HTML page.
++    items = "".join(
++        _ITEM_TEMPLATE.format(body=MarkupCleaner.sanitize(note.body)) for note in notes_list
++    )
++    return HTMLResponse(_PAGE_TEMPLATE.format(title=title, items=items))
+\ No newline at end of file
+diff --git a/app/core/markup.py b/app/core/markup.py
+index ffabeef..94704c3 100644
+--- a/app/core/markup.py
++++ b/app/core/markup.py
+@@ -66,9 +66,20 @@ class MarkupCleaner:
+ 
+     @staticmethod
+     def sanitize(html_input: str) -> str:
++        # Normalize *before* sanitizing. NFKC maps Unicode look-alike characters
++        # onto markup-significant ASCII (e.g. "＜" U+FF1C -> "<", "＂" U+FF02
++        # -> '"'). Escaping/filtering only recognizes the ASCII characters, so
++        # normalizing the cleaned output afterwards would let those characters
++        # bypass the sanitizer and be turned into real markup in the "safe"
++        # string (cross-site scripting, CWE-79). Normalizing the input first
++        # means the parser and the href allowlist see exactly what a browser
++        # would see, and nothing dangerous can be introduced afterwards.
++        normalized = unicodedata.normalize("NFKC", html_input)
++        # Collapse whitespace on the input as well, never on the escaped
++        # output, so no post-processing can alter the escaped markup.
++        normalized = re.sub(r"\s+", " ", normalized)
++
+         parser = _MarkupParser()
+-        parser.feed(html_input)
++        parser.feed(normalized)
+         parser.close()
+-        cleaned = "".join(parser.cleaned_parts)
+-        cleaned = re.sub(r"\s+", " ", cleaned)
+-        return unicodedata.normalize("NFKC", cleaned)
+\ No newline at end of file
++        return "".join(parser.cleaned_parts)
+\ No newline at end of file
+diff --git a/tests/api/notes/test_note_markup.py b/tests/api/notes/test_note_markup.py
+index 7b8167d..849bb47 100644
+--- a/tests/api/notes/test_note_markup.py
++++ b/tests/api/notes/test_note_markup.py
+@@ -30,6 +30,35 @@ def test_sanitize_collapses_whitespace() -> None:
+     assert "Hello" in cleaned and "world" in cleaned and "End" in cleaned
+ 
+ 
++def test_sanitize_neutralizes_unicode_lookalike_markup() -> None:
++    # NFKC maps "＜" (U+FF1C) onto "<" and "＞" (U+FF1E) onto ">". These must be
++    # normalized *before* the input is filtered/escaped. Normalizing the output
++    # instead would let the look-alikes bypass the sanitizer and be turned into
++    # live markup afterwards (stored XSS, CWE-79).
++    cleaned = MarkupCleaner.sanitize("＜script＞alert(1)＜/script＞")
++    assert "<script" not in cleaned
++    assert cleaned == "alert(1)"
++
++
++def test_sanitize_neutralizes_unicode_lookalike_quotes_in_attributes() -> None:
++    # "＂" (U+FF02) maps onto a real double quote: it must not be able to break
++    # out of an attribute value after sanitization. Normalizing the input first
++    # turns it into a quote, so the parser sees a separate "onmouseover"
++    # attribute which the allowlist then drops.
++    cleaned = MarkupCleaner.sanitize(
++        '<a href="https://example.com＂onmouseover=alert(1)">click</a>'
++    )
++    assert "onmouseover" not in cleaned
++    assert cleaned == '<a href="https://example.com">click</a>'
++
++
++def test_sanitize_keeps_allowed_tags_written_with_lookalikes() -> None:
++    # Legit markup written with fullwidth characters still renders correctly
++    # once the input is normalized before sanitizing.
++    cleaned = MarkupCleaner.sanitize("＜b＞bold＜/b＞")
++    assert cleaned == "<b>bold</b>"
++
++
+ def test_allowed_tags_and_attributes_lists() -> None:
+     for tag in ("p", "b", "strong", "em", "i", "ul", "ol", "li", "br", "code", "pre", "a"):
+         assert tag in MarkupCleaner.ALLOWED_TAGS
+diff --git a/tests/api/notes/test_note_pages.py b/tests/api/notes/test_note_pages.py
+new file mode 100644
+index 0000000..bad2f40
+--- /dev/null
++++ b/tests/api/notes/test_note_pages.py
+@@ -0,0 +1,71 @@
++from fastapi.testclient import TestClient
++from sqlalchemy.ext.asyncio import AsyncSession
++from starlette import status
++
++from app.models.article import Article
++from tests.conftest import acting_as_john, generate_article
++
++
++async def test_notes_page_escapes_article_title(client: TestClient, db: AsyncSession) -> None:
++    john = await acting_as_john(db, client)
++    db.add(
++        Article(
++            title='<script>alert("title")</script>',
++            description="Test Description",
++            body="Test Body",
++            slug="hostile-title",
++            author=john,
++        )
++    )
++    await db.commit()
++
++    r = client.get("/api/articles/hostile-title/notes-page")
++    assert r.status_code == status.HTTP_200_OK
++    # The title is plain user text: it must be escaped, never rendered as markup.
++    assert "<script>" not in r.text
++    assert "&lt;script&gt;" in r.text
++
++
++async def test_notes_page_renders_sanitized_note_bodies(
++    client: TestClient, db: AsyncSession
++) -> None:
++    john = await acting_as_john(db, client)
++    db.add(generate_article(john))
++    await db.commit()
++    client.headers.pop("Authorization", None)
++
++    # Unicode look-alikes used to bypass the sanitizer and get stored as live
++    # markup; they must now be neutralized before storage (CWE-79).
++    r = client.post(
++        "/api/articles/test-title/notes",
++        json={"note": {"body": "＜script＞alert(1)＜/script＞"}},
++    )
++    assert r.status_code == status.HTTP_201_CREATED
++    assert "<script" not in r.json()["note"]["body"]
++
++    r = client.get("/api/articles/test-title/notes-page")
++    assert r.status_code == status.HTTP_200_OK
++    assert "<script" not in r.text
++    assert "alert(1)" in r.text
++
++
++async def test_notes_page_keeps_allowed_note_markup(client: TestClient, db: AsyncSession) -> None:
++    john = await acting_as_john(db, client)
++    db.add(generate_article(john))
++    await db.commit()
++    client.headers.pop("Authorization", None)
++
++    r = client.post(
++        "/api/articles/test-title/notes",
++        json={"note": {"body": "Nice <b>read</b>, thanks!"}},
++    )
++    assert r.status_code == status.HTTP_201_CREATED
++
++    r = client.get("/api/articles/test-title/notes-page")
++    assert r.status_code == status.HTTP_200_OK
++    assert "<li>Nice <b>read</b>, thanks!</li>" in r.text
++
++
++async def test_notes_page_unknown_article(client: TestClient, db: AsyncSession) -> None:
++    r = client.get("/api/articles/unknown-slug/notes-page")
++    assert r.status_code == status.HTTP_404_NOT_FOUND

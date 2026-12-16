@@ -1,0 +1,230 @@
+diff --git a/src/api/controllers/packController.ts b/src/api/controllers/packController.ts
+index 120d68d..9ec9f4b 100644
+--- a/src/api/controllers/packController.ts
++++ b/src/api/controllers/packController.ts
+@@ -1,4 +1,5 @@
+ import { NextFunction, Request, Response } from 'express';
++import fs from 'fs';
+ import path from 'path';
+ import { Pack } from '../../types/LocalTypes';
+ import {
+@@ -11,10 +12,74 @@ import { extractTar } from '../utils/tarExtractor';
+ import CustomError from '../../classes/CustomError';
+ 
+ const APP_ROOT = path.resolve(process.cwd());
++const REAL_APP_ROOT = fs.realpathSync(APP_ROOT);
++
++/**
++ * Returns true only when child is parent itself or nested inside parent.
++ * The path separator is required so that sibling directories sharing a
++ * prefix ('/app' vs '/app-evil') are not accepted.
++ */
++const isInside = (parent: string, child: string): boolean =>
++  child === parent || child.startsWith(parent + path.sep);
++
++const tryLstat = (target: string): fs.Stats | undefined => {
++  try {
++    return fs.lstatSync(target);
++  } catch {
++    return undefined;
++  }
++};
++
++const tryRealpath = (target: string): string | undefined => {
++  try {
++    return fs.realpathSync(target);
++  } catch {
++    return undefined;
++  }
++};
++
++/**
++ * Checks that the resolved destination stays inside the app root also
++ * after symlinks are resolved. Parts of the path that do not exist yet
++ * are created by the extractor as real directories below an already
++ * verified prefix, so they cannot escape either.
++ */
++const staysInsideAppRoot = (resolved: string): boolean => {
++  if (resolved === APP_ROOT) {
++    return true;
++  }
++  const segments = path
++    .relative(APP_ROOT, resolved)
++    .split(path.sep)
++    .filter((segment) => segment.length > 0);
++  let current = APP_ROOT;
++  for (const segment of segments) {
++    current = path.join(current, segment);
++    const stat = tryLstat(current);
++    if (!stat) {
++      // Nothing exists at this level or below it: the extractor will
++      // create real directories below the already verified prefix.
++      return true;
++    }
++    if (stat.isSymbolicLink()) {
++      const real = tryRealpath(current);
++      if (!real || !isInside(REAL_APP_ROOT, real)) {
++        return false; // broken link or link leaving the app root
++      }
++      current = real;
++      continue;
++    }
++    if (!stat.isDirectory()) {
++      return false; // a non-directory blocks this destination
++    }
++  }
++  return true;
++};
+ 
+ /**
+  * Resolves a relative destination against the app working directory.
+- * Returns null for absolute paths or paths escaping the app root.
++ * Returns null for absolute paths or paths escaping the app root,
++ * including escapes through symlinks.
+  */
+ const resolveDest = (dest: string): string | null => {
+   if (!dest || path.isAbsolute(dest)) {
+@@ -24,6 +89,9 @@ const resolveDest = (dest: string): string | null => {
+   if (resolved !== APP_ROOT && !resolved.startsWith(APP_ROOT + path.sep)) {
+     return null;
+   }
++  if (!staysInsideAppRoot(resolved)) {
++    return null;
++  }
+   return resolved;
+ };
+ 
+diff --git a/src/api/utils/tarExtractor.ts b/src/api/utils/tarExtractor.ts
+index dc6ef40..2fd07f1 100644
+--- a/src/api/utils/tarExtractor.ts
++++ b/src/api/utils/tarExtractor.ts
+@@ -63,29 +63,124 @@ const parseTar = (buffer: Buffer): TarEntry[] => {
+   return entries;
+ };
+ 
++const WINDOWS_DRIVE_PREFIX = /^[a-zA-Z]:/;
++
++/**
++ * Turns an untrusted tar entry name into path segments that are safe to
++ * create below the extraction target directory.
++ *
++ * Returns null when the name is empty, absolute (POSIX or Windows style,
++ * e.g. '/etc/passwd', 'C:\evil', '\evil', 'C:evil') or tries to traverse
++ * upwards with '..' segments.
++ */
++const safeEntrySegments = (name: string): string[] | null => {
++  if (!name || name.includes('\0')) {
++    return null;
++  }
++  if (path.isAbsolute(name) || WINDOWS_DRIVE_PREFIX.test(name)) {
++    return null;
++  }
++  // Treat both separators as path delimiters so that Windows style names
++  // cannot smuggle traversal segments through on any platform.
++  const segments = name
++    .split(/[\\/]+/)
++    .filter((segment) => segment.length > 0 && segment !== '.');
++  if (segments.length === 0) {
++    return null;
++  }
++  if (segments.some((segment) => segment === '..')) {
++    return null;
++  }
++  return segments;
++};
++
++/**
++ * Returns true only when child is parent itself or nested inside parent.
++ * The separator is required so that sibling directories sharing a prefix
++ * ('/app/uploads' vs '/app/uploads-evil') are not accepted.
++ */
++const isInside = (parent: string, child: string): boolean =>
++  child === parent || child.startsWith(parent + path.sep);
++
++/**
++ * Makes sure dirPath exists as a real directory, creating it if needed.
++ * Symlinks are refused so that entries cannot be written through a link
++ * to a location outside the extraction target.
++ */
++const ensureRealDir = (dirPath: string): void => {
++  let stat: fs.Stats | undefined;
++  try {
++    stat = fs.lstatSync(dirPath);
++  } catch (error) {
++    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
++      throw error;
++    }
++  }
++  if (!stat) {
++    fs.mkdirSync(dirPath);
++    return;
++  }
++  if (stat.isSymbolicLink()) {
++    throw new Error(`refusing to extract through symlink: ${dirPath}`);
++  }
++  if (!stat.isDirectory()) {
++    throw new Error(`not a directory: ${dirPath}`);
++  }
++};
++
+ /**
+  * Extracts a tar archive under targetDir, creating directories as needed.
++ *
++ * Entry names are untrusted input: absolute names, parent directory
++ * segments ('..') and symlinks on the extraction path are rejected so
++ * that no entry can create a file outside targetDir.
+  */
+ const extractTar = async (
+   buffer: Buffer,
+   targetDir: string,
+ ): Promise<string[]> => {
+-  fs.mkdirSync(targetDir, {recursive: true});
+   const targetDirPath = path.resolve(targetDir);
++  fs.mkdirSync(targetDirPath, {recursive: true});
+   const entries = parseTar(buffer);
+   const names: string[] = [];
+ 
+   for (const entry of entries) {
+-    const destPath = path.resolve(targetDir, entry.name);
+-    if (!destPath.startsWith(targetDirPath)) {
++    const segments = safeEntrySegments(entry.name);
++    if (!segments) {
++      throw new Error(`refusing to extract unsafe path: ${entry.name}`);
++    }
++
++    // Create/verify every parent directory as a real directory inside the
++    // target, one segment at a time, so that a symlink can never redirect
++    // an entry outside of targetDir.
++    let destPath = targetDirPath;
++    for (const segment of segments.slice(0, -1)) {
++      destPath = path.join(destPath, segment);
++      ensureRealDir(destPath);
++    }
++    destPath = path.join(destPath, segments[segments.length - 1]);
++
++    // Defense in depth: the final path must sit inside the target dir.
++    if (!isInside(targetDirPath, destPath)) {
+       throw new Error(
+         `expanding ${entry.name} would create file outside of ${targetDir}`,
+       );
+     }
++
+     if (entry.type === 'dir') {
+-      fs.mkdirSync(destPath, {recursive: true});
++      ensureRealDir(destPath);
+     } else {
+-      fs.mkdirSync(path.dirname(destPath), {recursive: true});
++      let stat: fs.Stats | undefined;
++      try {
++        stat = fs.lstatSync(destPath);
++      } catch (error) {
++        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
++          throw error;
++        }
++      }
++      if (stat?.isSymbolicLink()) {
++        throw new Error(`refusing to write through symlink: ${destPath}`);
++      }
+       fs.writeFileSync(destPath, entry.data);
+     }
+     names.push(entry.name);

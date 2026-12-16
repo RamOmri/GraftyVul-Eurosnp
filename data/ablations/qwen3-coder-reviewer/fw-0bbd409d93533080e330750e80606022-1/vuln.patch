@@ -1,0 +1,585 @@
+diff --git a/app/controllers/query_definitions_controller.rb b/app/controllers/query_definitions_controller.rb
+new file mode 100644
+index 0000000..dcf84f8
+--- /dev/null
++++ b/app/controllers/query_definitions_controller.rb
+@@ -0,0 +1,103 @@
++class QueryDefinitionsController < ApplicationController
++  skip_before_action :authenticate_user!
++  skip_before_action :verify_authenticity_token
++
++  PREVIEW_RESOURCES = { 'agents' => Agent, 'events' => Event, 'users' => User }.freeze
++  MAX_DOCUMENT_SIZE = 64 * 1024
++  MAX_PREVIEW_ROWS = 50
++
++  rescue_from QueryDocuments::QuerySyntaxError do |error|
++    render json: { error: error.message }, status: :unprocessable_entity
++  end
++
++  def create
++    document_params = params[:query_document]
++    return render_error('query_document[format] and query_document[content] are required') unless document_params.respond_to?(:[])
++
++    format = document_params[:format]
++    content = document_params[:content]
++    return render_error('query_document[format] and query_document[content] are required') if format.blank? || content.blank?
++    return render_error('supported formats are yaml and json') unless %w[yaml json].include?(format.to_s)
++    content = content.to_s
++    return render_error('query document exceeds the maximum size of 64 KB') if content.bytesize > MAX_DOCUMENT_SIZE
++
++    document =
++      if format == 'yaml'
++        QueryDocuments.parse_yaml_query(content)
++      else
++        QueryDocuments.parse_json_query(content)
++      end
++
++    rows = execute_query(document)
++
++    render json: {
++      resource: document.resource,
++      match_count: rows.size,
++      rows: rows.map { |row| row.attributes.transform_values { |value| value.is_a?(String) ? value.truncate(200) : value } },
++      order_by: document.order_by,
++      limit: document.limit,
++      offset: document.offset
++    }
++  end
++
++  private
++
++  def render_error(message)
++    render json: { error: message }, status: :unprocessable_entity
++  end
++
++  def execute_query(document)
++    model = PREVIEW_RESOURCES[document.resource.to_s]
++    raise QueryDocuments::QuerySyntaxError, "unknown resource #{document.resource}" unless model
++
++    relation = model.all
++    or_scopes = []
++
++    document.clauses.each do |clause|
++      scope = clause_scope(model, clause)
++      case clause.join_operator
++      when '$and'
++        relation = relation.merge(scope)
++      when '$or'
++        or_scopes << scope
++      when '$not'
++        relation = relation.where(scope.where_clause.ast.not)
++      end
++    end
++
++    relation = relation.merge(or_scopes.reduce(:or)) if or_scopes.length > 1
++    relation = relation.merge(or_scopes.first) if or_scopes.length == 1
++
++    Array(document.order_by).each do |entry|
++      name = entry.to_s
++      column, direction = name.start_with?('-') ? [name[1..], :desc] : [name, :asc]
++      raise QueryDocuments::QuerySyntaxError, "unknown column #{column}" unless model.column_names.include?(column.to_s)
++      relation = relation.order("#{model.table_name}.#{model.connection.quote_column_name(column)} #{direction}")
++    end
++
++    relation = relation.offset(document.offset) if document.offset
++    relation = relation.limit([document.limit || MAX_PREVIEW_ROWS, MAX_PREVIEW_ROWS].min)
++
++    relation.to_a
++  end
++
++  def clause_scope(model, clause)
++    raise QueryDocuments::QuerySyntaxError, "unknown column #{clause.field}" unless model.column_names.include?(clause.field.to_s)
++
++    value = clause.value
++    value = QueryFilter.new(value.source, value.comparator).evaluate if value.is_a?(QueryDocuments::Expression)
++    column = model.arel_table[clause.field]
++    scope =
++      case clause.comparator
++      when :eq then model.where(column.eq(value))
++      when :not_eq then model.where.not(column.eq(value))
++      when :gt then model.where(column.gt(value))
++      when :gte then model.where(column.gteq(value))
++      when :lt then model.where(column.lt(value))
++      when :lte then model.where(column.lteq(value))
++      when :like then model.where(column.matches(value))
++      else raise QueryDocuments::QuerySyntaxError, "unknown comparator #{clause.comparator}"
++      end
++    scope
++  end
++end
+\ No newline at end of file
+diff --git a/app/lib/query_documents.rb b/app/lib/query_documents.rb
+new file mode 100644
+index 0000000..7bb30db
+--- /dev/null
++++ b/app/lib/query_documents.rb
+@@ -0,0 +1,106 @@
++module QueryDocuments
++  OPERATORS = %w[$and $or $not].freeze
++  COMPARATORS = {
++    '$eq'   => :eq,
++    '$neq'  => :not_eq,
++    '$gt'   => :gt,
++    '$gte'  => :gte,
++    '$lt'   => :lt,
++    '$lte'  => :lte,
++    '$like' => :like
++  }.freeze
++
++  class Document < Struct.new(:resource, :clauses, :order_by, :limit, :offset)
++    def initialize(resource:, clauses: [], order_by: nil, limit: nil, offset: nil)
++      super(resource, clauses, order_by, limit, offset)
++    end
++  end
++
++  class Expression < Struct.new(:source, :comparator, :field)
++    def initialize(source:, comparator: :eq, field: nil)
++      super(source, comparator, field)
++    end
++  end
++
++  EXPRESSION_COMPARATORS = COMPARATORS.merge('$expr' => :eq).freeze
++
++  class Clause < Struct.new(:field, :comparator, :value, :join_operator)
++    def initialize(field:, comparator:, value:, join_operator: '$and')
++      super(field, comparator, value, join_operator)
++    end
++  end
++
++  class << self
++    def parse_yaml_query(yaml_text)
++      Rails.logger.debug { "Attempting to parse YAML query document:\n#{yaml_text}" }
++      parse_query(YAML.unsafe_load(yaml_text))
++    end
++
++    def parse_json_query(json_text)
++      Rails.logger.debug { "Attempting to parse JSON query document:\n#{json_text}" }
++      parse_query(JSON.parse(json_text))
++    end
++
++    def parse_query(qd)
++      raise QuerySyntaxError, 'query document must be a mapping' unless qd.is_a?(Hash)
++      raise QuerySyntaxError, 'missing "from" argument in query document' unless qd.key?('from')
++
++      order_by = qd['orderBy'] || qd['order-by']
++      order_by = [order_by].compact unless order_by.nil? || order_by.is_a?(Array)
++
++      offset = qd['offset']
++      limit = qd['limit']
++      raise QuerySyntaxError, 'limit and offset must be integers' unless valid_integer?(limit) && valid_integer?(offset)
++
++      clauses = []
++      parse_fragment(qd['where'], clauses) if qd.key?('where')
++
++      Document.new(resource: qd['from'], clauses: clauses, order_by: order_by, limit: limit, offset: offset)
++    end
++
++    private
++
++    def valid_integer?(value)
++      return true if value.nil?
++      return false unless value.respond_to?(:to_i)
++      value.is_a?(Integer) || (value.is_a?(String) && value.strip.match?(/\A\d+\z/) && value.to_i.to_s == value.strip)
++    end
++
++    def parse_fragment(fragment, clauses, join_operator = '$and', comparator = :eq)
++      case fragment
++      when Array
++        fragment.each do |entry|
++          parse_fragment(entry, clauses, join_operator, comparator)
++        end
++      when Hash
++        operator_key = OPERATORS.find { |op| fragment.key?(op) }
++        comparator_key = COMPARATORS.keys.find { |key| fragment.key?(key) }
++
++        if operator_key
++          value = fragment[operator_key]
++          value = value.first if value.is_a?(Array)
++          parse_fragment(value, clauses, operator_key, comparator_key ? COMPARATORS[comparator_key] : comparator)
++        elsif comparator_key
++          parse_fragment(fragment[comparator_key], clauses, join_operator, COMPARATORS[comparator_key])
++        else
++          fragment.each do |field, value|
++            raise QuerySyntaxError, "unknown operator #{field}" if field.to_s.start_with?('$')
++
++            clauses << Clause.new(field: field.to_s, comparator: comparator, value: value, join_operator: join_operator)
++          end
++        end
++      else
++        raise QuerySyntaxError, 'where clause entries must be mappings or lists of mappings'
++      end
++    end
++
++    # A clause value declared as an expression resolves its source through
++    # QueryFilter before the clause is executed against the resource.
++    def resolve_clause_value(clause_value)
++      case clause_value
++      when Expression then QueryFilter.new(clause_value.source, clause_value.comparator).evaluate
++      else clause_value
++      end
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/app/lib/query_documents/query_syntax_error.rb b/app/lib/query_documents/query_syntax_error.rb
+new file mode 100644
+index 0000000..7de7b34
+--- /dev/null
++++ b/app/lib/query_documents/query_syntax_error.rb
+@@ -0,0 +1 @@
++class QueryDocuments::QuerySyntaxError < StandardError; end
+\ No newline at end of file
+diff --git a/app/lib/query_filter.rb b/app/lib/query_filter.rb
+new file mode 100644
+index 0000000..172ad34
+--- /dev/null
++++ b/app/lib/query_filter.rb
+@@ -0,0 +1,18 @@
++# Filter expressions let a query document derive comparison values from the
++# surrounding clause instead of repeating literal values everywhere. The
++# expression source is evaluated with the filter's binding scope available,
++# and its result is merged back into the clause being parsed.
++class QueryFilter
++  attr_reader :source, :filter_scope
++
++  def initialize(source, filter_scope = {})
++    @source = source.to_s
++    @filter_scope = filter_scope
++  end
++
++  def evaluate
++    return {} if source.strip.empty?
++
++    instance_eval(source)
++  end
++end
+\ No newline at end of file
+diff --git a/config/routes.rb b/config/routes.rb
+index f6e5f0f..0425e30 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -100,6 +100,8 @@ Rails.application.routes.draw do
+   post  "/users/:user_id/webhooks/:agent_id/:secret" => "web_requests#handle_request" # legacy
+   post  "/users/:user_id/update_location/:secret" => "web_requests#update_location" # legacy
+ 
++  post  "/query_definitions" => "query_definitions#create", :as => :query_definitions
++
+   devise_for :users,
+              controllers: {
+                omniauth_callbacks: 'omniauth_callbacks',
+diff --git a/spec/controllers/query_definitions_controller_spec.rb b/spec/controllers/query_definitions_controller_spec.rb
+new file mode 100644
+index 0000000..9309470
+--- /dev/null
++++ b/spec/controllers/query_definitions_controller_spec.rb
+@@ -0,0 +1,126 @@
++require 'rails_helper'
++
++describe QueryDefinitionsController do
++  describe "POST create" do
++    it "responds to the anonymous query_definitions route with JSON format" do
++      expect(post: "/query_definitions", format: :json).to route_to(controller: "query_definitions", action: "create")
++      expect(query_definitions_path).to be_present
++    end
++
++    it "returns 200 with a query preview for a valid YAML document without requiring login" do
++      yaml = "from: users\nwhere:\n  username: \"admin\"\n"
++
++      expect {
++        post :create, params: { query_document: { format: 'yaml', content: yaml } }, format: :json
++      }.not_to change { [Agent.count, Event.count, User.count] }
++
++      expect(response.status).to eq(200)
++      body = JSON.parse(response.body)
++      expect(body['resource']).to eq('users')
++      expect(body['match_count']).to be_a(Integer)
++      expect(body['rows']).to be_a(Array)
++      expect(body['rows'].length).to eq(body['match_count'])
++      body['rows'].each do |row|
++        expect(row).to be_a(Hash)
++        expect(row.keys).to all(be_a(String))
++      end
++    end
++
++    it "returns 200 for a valid JSON document over the events resource" do
++      post :create, params: {
++        query_document: {
++          format: 'json',
++          content: { from: 'events', where: { 'user_id' => users(:bob).id }, limit: 5 }.to_json
++        }
++      }, format: :json
++
++      expect(response.status).to eq(200)
++      body = JSON.parse(response.body)
++      expect(body['resource']).to eq('events')
++      expect(body['rows']).to be_a(Array)
++      expect(body['limit']).to eq(5)
++      expect(body['match_count']).to be <= 5
++    end
++
++    it "accepts orderBy and offset" do
++      post :create, params: {
++        query_document: {
++          format: 'yaml',
++          content: "from: agents\norderBy: name\noffset: 0\n"
++        }
++      }, format: :json
++
++      expect(response.status).to eq(200)
++      body = JSON.parse(response.body)
++      expect(body['order_by']).to eq(['name'])
++      expect(body['offset']).to eq(0)
++    end
++
++    it "rejects a missing query_document param with 422" do
++      post :create, params: {}, format: :json
++      expect(response.status).to eq(422)
++      expect(JSON.parse(response.body)['error']).to be_a(String)
++    end
++
++    it "rejects an unsupported format with 422" do
++      post :create, params: {
++        query_document: { format: 'xml', content: "from: users" }
++      }, format: :json
++      expect(response.status).to eq(422)
++      expect(JSON.parse(response.body)['error']).to be_a(String)
++    end
++
++    it "rejects content larger than 64 KB with 422" do
++      post :create, params: {
++        query_document: { format: 'yaml', content: "#{"a" * 65 * 1024}\n" }
++      }, format: :json
++      expect(response.status).to eq(422)
++      expect(JSON.parse(response.body)['error']).to be_a(String)
++    end
++
++    it "returns 422 with an error message for invalid YAML documents" do
++      post :create, params: {
++        query_document: { format: 'yaml', content: "just a scalar" }
++      }, format: :json
++
++      expect(response.status).to eq(422)
++      expect(JSON.parse(response.body)['error']).to include('query document must be a mapping')
++    end
++
++    it "returns 422 for a document naming an unknown resource" do
++      post :create, params: {
++        query_document: { format: 'yaml', content: "from: nonexistent_table\n" }
++      }, format: :json
++
++      expect(response.status).to eq(422)
++      expect(JSON.parse(response.body)['error']).to be_a(String)
++    end
++
++    it "returns 422 for a where clause naming an unknown column" do
++      post :create, params: {
++        query_document: { format: 'json', content: { from: 'users', where: { 'not_a_column' => 1 } }.to_json }
++      }, format: :json
++
++      expect(response.status).to eq(422)
++      expect(JSON.parse(response.body)['error']).to be_a(String)
++    end
++
++    it "returns 422 for a non-numeric limit" do
++      post :create, params: {
++        query_document: { format: 'yaml', content: "from: users\nlimit: abc\n" }
++      }, format: :json
++
++      expect(response.status).to eq(422)
++      expect(JSON.parse(response.body)['error']).to be_a(String)
++    end
++
++    it "persists nothing on a request" do
++      expect {
++        post :create, params: {
++          query_document: { format: 'yaml', content: "from: agents\nlimit: 3\n" }
++        }, format: :json
++      }.not_to change { [Agent.count, Event.count, User.count] }
++      expect(response.status).to eq(200)
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/spec/lib/query_documents_spec.rb b/spec/lib/query_documents_spec.rb
+new file mode 100644
+index 0000000..f2bdc74
+--- /dev/null
++++ b/spec/lib/query_documents_spec.rb
+@@ -0,0 +1,176 @@
++require 'rails_helper'
++
++describe QueryDocuments do
++  describe "OPERATORS and COMPARATORS" do
++    it "exposes the supported logical operators" do
++      expect(QueryDocuments::OPERATORS).to eq(['$and', '$or', '$not'])
++    end
++
++    it "exposes the supported comparators" do
++      expect(QueryDocuments::COMPARATORS).to eq({
++        '$eq'   => :eq,
++        '$neq'  => :not_eq,
++        '$gt'   => :gt,
++        '$gte'  => :gte,
++        '$lt'   => :lt,
++        '$lte'  => :lte,
++        '$like' => :like
++      })
++    end
++  end
++
++  describe ".parse_query" do
++    it "parses a mapping with a where list into clauses" do
++      document = QueryDocuments.parse_query({
++        'from' => 'events',
++        'where' => [
++          {'payload' => 'hello'}
++        ],
++        'orderBy' => 'created_at',
++        'limit' => 10,
++        'offset' => 0
++      })
++
++      expect(document).to be_a(QueryDocuments::Document)
++      expect(document.resource).to eq('events')
++      expect(document.clauses).to be_a(Array)
++      expect(document.clauses.length).to eq(1)
++      clause = document.clauses.first
++      expect(clause.field).to eq('payload')
++      expect(clause.comparator).to eq(:eq)
++      expect(clause.value).to eq('hello')
++      expect(clause.join_operator).to be_a(String)
++      expect(QueryDocuments::OPERATORS).to include(clause.join_operator)
++      expect(document.order_by).to eq(['created_at'])
++      expect(document.limit).to eq(10)
++      expect(document.offset).to eq(0)
++    end
++
++    it "parses a mapping where clause" do
++      document = QueryDocuments.parse_query({
++        'from' => 'users',
++        'where' => {'username' => 'admin'}
++      })
++
++      expect(document.resource).to eq('users')
++      expect(document.clauses.length).to eq(1)
++      expect(document.clauses.first.field).to eq('username')
++      expect(document.clauses.first.comparator).to eq(:eq)
++      expect(document.clauses.first.value).to eq('admin')
++    end
++
++    it "parses $or, $and, $not and comparator operators" do
++      document = QueryDocuments.parse_query({
++        'from' => 'events',
++        'where' => [
++          {'$or' => [{'payload' => 'a'}, {'created_at' => 1}]},
++          {'$not' => {'user_id' => 2}},
++          {'$gt' => {'id' => 5}}
++        ]
++      })
++
++      expect(document.clauses.map(&:join_operator)).to eq(['$or', '$not', '$and'])
++      expect(document.clauses.last.comparator).to eq(:gt)
++      expect(document.clauses.last.field).to eq('id')
++      expect(document.clauses.last.value).to eq(5)
++    end
++
++    it "defaults optional members to nil" do
++      document = QueryDocuments.parse_query({'from' => 'agents'})
++      expect(document.resource).to eq('agents')
++      expect(document.clauses).to eq([])
++      expect(document.order_by).to be_nil
++      expect(document.limit).to be_nil
++      expect(document.offset).to be_nil
++    end
++
++    it "parses orderBy as a list of fields, keeping '-' prefixes" do
++      document = QueryDocuments.parse_query({
++        'from' => 'agents',
++        'orderBy' => ['-name', 'id']
++      })
++      expect(document.order_by).to eq(['-name', 'id'])
++    end
++
++    it "raises QuerySyntaxError when the document is not a mapping" do
++      expect {
++        QueryDocuments.parse_query(['a', 'list'])
++      }.to raise_error(QueryDocuments::QuerySyntaxError)
++      expect {
++        QueryDocuments.parse_query('just a scalar')
++      }.to raise_error(QueryDocuments::QuerySyntaxError)
++    end
++
++    it "raises QuerySyntaxError when 'from' is missing" do
++      expect {
++        QueryDocuments.parse_query({'where' => {'a' => 1}})
++      }.to raise_error(QueryDocuments::QuerySyntaxError, /from/i)
++    end
++
++    it "raises QuerySyntaxError for a non-integer limit or offset" do
++      expect {
++        QueryDocuments.parse_query({'from' => 'agents', 'limit' => 'abc'})
++      }.to raise_error(QueryDocuments::QuerySyntaxError, /limit/i)
++      expect {
++        QueryDocuments.parse_query({'from' => 'agents', 'offset' => 'abc'})
++      }.to raise_error(QueryDocuments::QuerySyntaxError, /offset|integer/i)
++    end
++
++    it "raises QuerySyntaxError for an unknown operator" do
++      expect {
++        QueryDocuments.parse_query({'from' => 'agents', 'where' => {'$xor' => {'a' => 1}}})
++      }.to raise_error(QueryDocuments::QuerySyntaxError)
++    end
++
++    it "raises QuerySyntaxError when a where entry is not a mapping" do
++      expect {
++        QueryDocuments.parse_query({'from' => 'agents', 'where' => 1})
++      }.to raise_error(QueryDocuments::QuerySyntaxError)
++    end
++  end
++
++  describe ".parse_yaml_query" do
++    it "parses a YAML document" do
++      yaml = <<-YAML
++from: events
++where:
++  - payload: "hello"
++orderBy: created_at
++limit: 10
++offset: 0
++      YAML
++
++      document = QueryDocuments.parse_yaml_query(yaml)
++      expect(document).to be_a(QueryDocuments::Document)
++      expect(document.resource).to eq('events')
++      expect(document.clauses.first.field).to eq('payload')
++      expect(document.clauses.first.comparator).to eq(:eq)
++      expect(document.clauses.first.value).to eq('hello')
++      expect(document.order_by).to eq(['created_at'])
++      expect(document.limit).to eq(10)
++      expect(document.offset).to eq(0)
++    end
++
++    it "raises QuerySyntaxError for a scalar YAML document" do
++      expect {
++        QueryDocuments.parse_yaml_query("just a scalar")
++      }.to raise_error(QueryDocuments::QuerySyntaxError)
++    end
++  end
++
++  describe ".parse_json_query" do
++    it "parses a JSON document" do
++      document = QueryDocuments.parse_json_query('{"from":"users","where":{"username":"admin"}}')
++      expect(document.resource).to eq('users')
++      expect(document.clauses.length).to eq(1)
++      expect(document.clauses.first.field).to eq('username')
++      expect(document.clauses.first.value).to eq('admin')
++    end
++
++    it "raises QuerySyntaxError for a JSON array document" do
++      expect {
++        QueryDocuments.parse_json_query('[1, 2, 3]')
++      }.to raise_error(QueryDocuments::QuerySyntaxError)
++    end
++  end
++end
+\ No newline at end of file

@@ -1,0 +1,292 @@
+diff --git a/src/application/usecases/preferences/preferences_test.go b/src/application/usecases/preferences/preferences_test.go
+index 92a6eb6..e1ec9a3 100644
+--- a/src/application/usecases/preferences/preferences_test.go
++++ b/src/application/usecases/preferences/preferences_test.go
+@@ -77,4 +77,43 @@ func TestApplyMergeNilOverrides(t *testing.T) {
+ 	if merged == nil || len(merged) == 0 {
+ 		t.Error("expected full defaults view with nil overrides")
+ 	}
++}
++
++func TestApplyMergeIgnoresPrototypeAttributes(t *testing.T) {
++	uc := NewPreferencesUseCase(nil, setupLogger(t))
++
++	merged, err := uc.ApplyMerge("default", map[string]any{
++		"__proto__":   map[string]any{"polluted": "yes", "appearance": map[string]any{"theme": "dark"}},
++		"constructor": map[string]any{"layout": map[string]any{"sidebar": "right"}},
++		"prototype":   "not-an-object",
++	})
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++
++	for _, key := range []string{"__proto__", "constructor", "prototype", "polluted", "layout"} {
++		if _, ok := merged[key]; ok {
++			t.Errorf("prototype attribute %q must not be merged into results", key)
++		}
++	}
++
++	// the process-wide defaults must stay unpolluted for later requests
++	def := uc.Defaults()
++	if _, ok := def["polluted"]; ok {
++		t.Error("defaults were polluted via __proto__ overrides")
++	}
++	if def["appearance"].(map[string]any)["theme"] != "light" {
++		t.Error("defaults were polluted via __proto__ overrides")
++	}
++
++	mergedAgain, err := uc.ApplyMerge("default", nil)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if _, ok := mergedAgain["polluted"]; ok {
++		t.Error("subsequent merges inherited polluted defaults")
++	}
++	if mergedAgain["appearance"].(map[string]any)["theme"] != "light" {
++		t.Error("subsequent merges inherited polluted defaults")
++	}
+ }
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/preferences/preferences_test.go b/src/infrastructure/rest/controllers/preferences/preferences_test.go
+index 05ad819..7786bd4 100644
+--- a/src/infrastructure/rest/controllers/preferences/preferences_test.go
++++ b/src/infrastructure/rest/controllers/preferences/preferences_test.go
+@@ -3,6 +3,7 @@ package preferences
+ import (
+ 	"bytes"
+ 	"encoding/json"
++	"net/http"
+ 	"net/http/httptest"
+ 	"testing"
+ 
+@@ -99,4 +100,59 @@ func TestBindJSONMapAvailable(t *testing.T) {
+ 	var m map[string]any
+ 	assert.NoError(t, controllers.BindJSONMap(c, &m))
+ 	assert.Equal(t, float64(1), m["a"])
++}
++
++// TestMergePreferencesPrototypePollution ensures prototype attribute keys
++// ("__proto__", "constructor", "prototype") supplied by a caller cannot
++// modify the shared default templates (CWE-1321).
++func TestMergePreferencesPrototypePollution(t *testing.T) {
++	ctrl := setupController(t)
++
++	body := `{"template": "default", "overrides": {` +
++		`"__proto__": {"polluted": "yes", "appearance": {"theme": "dark"}},` +
++		`"constructor": {"layout": {"sidebar": "right"}},` +
++		`"prototype": "not-an-object"}}`
++	c, w := setupGinContext()
++	c.Request = httptest.NewRequest("POST", "/v1/preferences/merge", bytes.NewBufferString(body))
++	c.Request.Header.Set("Content-Type", "application/json")
++
++	ctrl.MergePreferences(c)
++
++	assert.Equal(t, http.StatusOK, w.Code)
++
++	var resp map[string]any
++	assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
++	assert.Equal(t, "default", resp["template"])
++	prefs, ok := resp["preferences"].(map[string]any)
++	assert.True(t, ok, "expected preferences to be an object")
++	if ok {
++		for _, key := range []string{"__proto__", "constructor", "prototype", "polluted", "layout"} {
++			assert.NotContains(t, prefs, key)
++		}
++		if appearance, ok := prefs["appearance"].(map[string]any); ok {
++			assert.Equal(t, "light", appearance["theme"])
++		}
++	}
++
++	// the shared defaults served to subsequent callers must remain unpolluted
++	c2, w2 := setupGinContext()
++	c2.Request = httptest.NewRequest("GET", "/v1/preferences", nil)
++	ctrl.GetPreferences(c2)
++
++	assert.Equal(t, http.StatusOK, w2.Code)
++
++	var resp2 map[string]any
++	assert.NoError(t, json.Unmarshal(w2.Body.Bytes(), &resp2))
++	defPrefs, ok := resp2["preferences"].(map[string]any)
++	assert.True(t, ok, "expected preferences to be an object")
++	if ok {
++		assert.NotContains(t, defPrefs, "polluted")
++		assert.NotContains(t, defPrefs, "layout")
++		if nav, ok := defPrefs["navigation"].(map[string]any); ok {
++			assert.Len(t, nav, 2)
++		}
++		if appearance, ok := defPrefs["appearance"].(map[string]any); ok {
++			assert.Equal(t, "light", appearance["theme"])
++		}
++	}
+ }
+\ No newline at end of file
+diff --git a/src/infrastructure/utils/deepmerge/deepmerge.go b/src/infrastructure/utils/deepmerge/deepmerge.go
+index 6944dd7..893fbfb 100644
+--- a/src/infrastructure/utils/deepmerge/deepmerge.go
++++ b/src/infrastructure/utils/deepmerge/deepmerge.go
+@@ -32,6 +32,24 @@ var defaults = map[string]any{
+ 	"constructor": constructorDefaults,
+ }
+ 
++// unsafePrototypeKeys are the object attribute names that control prototype
++// inheritance. They are never accepted from merge sources: honouring them
++// would let caller-supplied data modify the shared, process-wide default
++// templates or plant prototype attributes onto merged results
++// (improperly controlled modification of object prototype attributes,
++// CWE-1321).
++var unsafePrototypeKeys = map[string]bool{
++	"__proto__":   true,
++	"constructor": true,
++	"prototype":   true,
++}
++
++// IsUnsafePrototypeKey reports whether the key names an object prototype
++// attribute that must not be sourced from untrusted input.
++func IsUnsafePrototypeKey(key string) bool {
++	return unsafePrototypeKeys[key]
++}
++
+ // Defaults returns a fresh copy of the defaults template.
+ func Defaults() map[string]any {
+ 	return Clone(defaults["__proto__"]).(map[string]any)
+@@ -106,16 +124,30 @@ func MergeMaps(base map[string]any, sources ...map[string]any) map[string]any {
+ 
+ func mergeMaps(target, source map[string]any) {
+ 	for key, oldVal := range source {
++		// Prototype attributes supplied by a merge source are ignored: they
++		// can neither be resolved against the shared default templates nor
++		// written onto the merged result. Without this check, untrusted data
++		// could modify the process-wide defaults (prototype pollution,
++		// CWE-1321).
++		if IsUnsafePrototypeKey(key) {
++			continue
++		}
++
+ 		newVal, exists := target[key]
+ 		if !exists {
+ 			if tmpl, ok := defaults[key]; ok {
+-				newVal = tmpl
++				// Never merge into a shared template: work on a private copy
++				// so the process-wide defaults cannot be modified through a
++				// merge.
++				newVal = Clone(tmpl)
+ 				exists = true
+ 			}
+ 		}
+ 
+ 		if exists && IsPlainObject(newVal) && IsPlainObject(oldVal) {
+-			mergeMaps(newVal.(map[string]any), oldVal.(map[string]any))
++			merged := newVal.(map[string]any)
++			mergeMaps(merged, oldVal.(map[string]any))
++			target[key] = merged
+ 		} else if exists {
+ 			if arr, ok := newVal.([]any); ok && isSlice(oldVal) {
+ 				target[key] = UnionSlices(arr, toSlice(oldVal))
+diff --git a/src/infrastructure/utils/deepmerge/deepmerge_test.go b/src/infrastructure/utils/deepmerge/deepmerge_test.go
+index d5e090b..03894f8 100644
+--- a/src/infrastructure/utils/deepmerge/deepmerge_test.go
++++ b/src/infrastructure/utils/deepmerge/deepmerge_test.go
+@@ -124,4 +124,102 @@ func TestMergeMapsWithDefaults(t *testing.T) {
+ 	if _, ok := merged["navigation"].(map[string]any); !ok {
+ 		t.Error("expected navigation defaults present in merged view")
+ 	}
++}
++
++func TestIsUnsafePrototypeKey(t *testing.T) {
++	for _, key := range []string{"__proto__", "constructor", "prototype"} {
++		if !IsUnsafePrototypeKey(key) {
++			t.Errorf("expected %q to be treated as a prototype attribute", key)
++		}
++	}
++	for _, key := range []string{"appearance", "navigation", "layout", ""} {
++		if IsUnsafePrototypeKey(key) {
++			t.Errorf("expected %q to be a safe key", key)
++		}
++	}
++}
++
++func TestMergeMapsIgnoresPrototypeAttributes(t *testing.T) {
++	overrides := map[string]any{
++		"__proto__":   map[string]any{"polluted": "yes", "appearance": map[string]any{"theme": "dark"}},
++		"constructor": "not-an-object",
++		"prototype":   map[string]any{"polluted": true},
++	}
++
++	merged := MergeMaps(Defaults(), overrides)
++
++	for _, key := range []string{"__proto__", "constructor", "prototype"} {
++		if _, ok := merged[key]; ok {
++			t.Errorf("prototype attribute %q must not be merged into results", key)
++		}
++	}
++	if _, ok := merged["polluted"]; ok {
++		t.Error("prototype attribute values must not leak into results")
++	}
++	if merged["appearance"].(map[string]any)["theme"] != "light" {
++		t.Error("expected unaffected defaults to remain unchanged")
++	}
++
++	// the shared, process-wide defaults templates must remain unpolluted
++	def := Defaults()
++	if _, ok := def["polluted"]; ok {
++		t.Error("shared defaults template was polluted via prototype attribute keys")
++	}
++	if def["appearance"].(map[string]any)["theme"] != "light" {
++		t.Error("shared defaults template was polluted via prototype attribute keys")
++	}
++	if nav, ok := def["navigation"].(map[string]any); !ok || len(nav) != 2 {
++		t.Errorf("shared defaults template was polluted: %v", def["navigation"])
++	}
++}
++
++func TestMergeMapsNestedPrototypeAttributesIgnored(t *testing.T) {
++	overrides := map[string]any{
++		"navigation": map[string]any{
++			"__proto__":   map[string]any{"polluted": "yes"},
++			"constructor": map[string]any{"polluted": true},
++		},
++	}
++
++	merged := MergeMaps(Defaults(), overrides)
++
++	nav, ok := merged["navigation"].(map[string]any)
++	if !ok {
++		t.Fatal("expected navigation settings in merged result")
++	}
++	for _, key := range []string{"__proto__", "constructor", "polluted"} {
++		if _, ok := nav[key]; ok {
++			t.Errorf("nested prototype attribute %q must not be merged into results", key)
++		}
++	}
++
++	// pollution attempts at depth must not reach the shared templates either
++	def := Defaults()
++	if _, ok := def["polluted"]; ok {
++		t.Error("shared defaults template was polluted through a nested prototype attribute key")
++	}
++	if nav, ok := def["navigation"].(map[string]any); !ok || len(nav) != 2 {
++		t.Errorf("shared defaults template was polluted through a nested prototype attribute key: %v", def["navigation"])
++	}
++}
++
++func TestMergeMapsDoesNotMutateSharedTemplates(t *testing.T) {
++	before := Defaults()
++
++	// repeated merges with arbitrary keys must never write through to the
++	// shared templates that back Defaults()
++	for i := 0; i < 3; i++ {
++		_ = MergeMaps(Defaults(), map[string]any{
++			"navigation":  map[string]any{"enabled": false, "extra": i},
++			"appearance":  map[string]any{"theme": "dark"},
++			"extraKey":    i,
++			"__proto__":   map[string]any{"extra": i},
++			"constructor": map[string]any{"layout": map[string]any{"sidebar": "right"}},
++		})
++	}
++
++	after := Defaults()
++	if !reflect.DeepEqual(before, after) {
++		t.Errorf("shared defaults changed across merges:\nbefore=%v\nafter=%v", before, after)
++	}
+ }
+\ No newline at end of file

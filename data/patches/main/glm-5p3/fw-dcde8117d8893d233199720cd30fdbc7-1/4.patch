@@ -1,0 +1,522 @@
+diff --git a/.dockerignore b/.dockerignore
+index 44d159e..7c690a0 100644
+--- a/.dockerignore
++++ b/.dockerignore
+@@ -2,5 +2,26 @@ Dockerfile.case
+ .dockerignore
+ .git
+ **/.git
++.gitignore
++.gitattributes
+ node_modules
++**/node_modules
+ .venv
++target
++.idea
++.vscode
++*.iml
++*.iws
++*.ipr
++.DS_Store
++*.log
++logs
++uploads
++secrets.txt
++.env
++.env.*
++*.pem
++*.key
++*.p12
++*.jks
++*.keystore
+diff --git a/src/main/java/com/nullify/supportportal/config/SecurityConfig.java b/src/main/java/com/nullify/supportportal/config/SecurityConfig.java
+index d553f84..80cbfe0 100644
+--- a/src/main/java/com/nullify/supportportal/config/SecurityConfig.java
++++ b/src/main/java/com/nullify/supportportal/config/SecurityConfig.java
+@@ -46,8 +46,13 @@ public class SecurityConfig {
+             .csrf(csrf -> csrf.disable())
+             .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+             .authorizeHttpRequests(auth -> auth
+-                .requestMatchers("/api/v1/auth/**", "/api/v1/health", "/api/v1/tools/**").permitAll()
++                .requestMatchers("/api/v1/auth/**", "/api/v1/health").permitAll()
+                 .requestMatchers("/api/v1/admin/**").hasRole("ADMIN")
++                // The http-check tool issues outbound requests in the name of the
++                // portal and its history lists every URL that was checked. Both
++                // expose sensitive information and must stay closed to
++                // unauthenticated callers.
++                .requestMatchers("/api/v1/tools/**").authenticated()
+                 .anyRequest().authenticated())
+             .addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class)
+             .httpBasic(basic -> basic.disable())
+diff --git a/src/main/java/com/nullify/supportportal/util/PortalHttpSession.java b/src/main/java/com/nullify/supportportal/util/PortalHttpSession.java
+index 9dc91fa..f2567ad 100644
+--- a/src/main/java/com/nullify/supportportal/util/PortalHttpSession.java
++++ b/src/main/java/com/nullify/supportportal/util/PortalHttpSession.java
+@@ -5,8 +5,13 @@ import java.net.http.HttpClient;
+ import java.net.http.HttpRequest;
+ import java.net.http.HttpResponse;
+ import java.time.Duration;
++import java.time.Instant;
++import java.time.ZonedDateTime;
++import java.time.format.DateTimeFormatter;
++import java.time.format.DateTimeParseException;
+ import java.util.Collections;
+ import java.util.HashMap;
++import java.util.Locale;
+ import java.util.Map;
+ import java.util.TreeMap;
+ import java.util.concurrent.ConcurrentHashMap;
+@@ -21,11 +26,27 @@ public class PortalHttpSession {
+             .followRedirects(HttpClient.Redirect.NORMAL)
+             .build();
+ 
+-    private final ConcurrentHashMap<String, String> cookieJar = new ConcurrentHashMap<>();
++    /**
++     * Cookies captured from Set-Cookie responses, keyed by the host (or the
++     * Domain attribute) that issued them. A cookie is only ever replayed to the
++     * origin it belongs to: values handed to this portal by one host must never
++     * be disclosed to a different - potentially attacker controlled - origin,
++     * so no cross-host cookie sharing is performed.
++     */
++    private final ConcurrentHashMap<String, ConcurrentHashMap<String, StoredCookie>> hostCookies =
++            new ConcurrentHashMap<>();
++
++    /**
++     * Cookies explicitly seeded by trusted callers through {@link #withCookies(Map)}.
++     */
++    private final ConcurrentHashMap<String, StoredCookie> seededCookies = new ConcurrentHashMap<>();
++
++    private record StoredCookie(String value, String path, boolean secure, boolean hostOnly) {
++    }
+ 
+     public HttpExchangeResult exchange(String method, URI uri, Map<String, String> extraHeaders, String body) {
+         HttpRequest.Builder builder = HttpRequest.newBuilder(uri);
+-        String cookieHeader = buildCookieHeader();
++        String cookieHeader = buildCookieHeader(uri);
+         if (cookieHeader != null && !cookieHeader.isEmpty()) {
+             builder.header("Cookie", cookieHeader);
+         }
+@@ -67,22 +88,107 @@ public class PortalHttpSession {
+     }
+ 
+     void storeCookies(HttpResponse<String> response) {
++        URI responseUri = response.uri();
++        String host = normalizeHost(responseUri == null ? null : responseUri.getHost());
++        if (host == null) {
++            return;
++        }
++        String defaultPath = defaultPath(responseUri.getPath());
+         for (String value : response.headers().allValues("set-cookie")) {
+-            int semi = value.indexOf(';');
+-            String pair = semi >= 0 ? value.substring(0, semi) : value;
++            if (value == null || value.isBlank()) {
++                continue;
++            }
++            String[] parts = value.split(";");
++            String pair = parts[0];
+             int eq = pair.indexOf('=');
+-            if (eq > 0) {
+-                cookieJar.put(pair.substring(0, eq).trim(), pair.substring(eq + 1).trim());
++            if (eq <= 0) {
++                continue;
++            }
++            String name = pair.substring(0, eq).trim();
++            String cookieValue = pair.substring(eq + 1).trim();
++            if (name.isEmpty()) {
++                continue;
++            }
++            String domain = host;
++            String path = defaultPath;
++            boolean secure = false;
++            boolean hostOnly = true;
++            boolean expired = false;
++            for (int i = 1; i < parts.length; i++) {
++                String attribute = parts[i].trim();
++                if (attribute.isEmpty()) {
++                    continue;
++                }
++                int attributeEq = attribute.indexOf('=');
++                String attributeName = (attributeEq >= 0 ? attribute.substring(0, attributeEq) : attribute)
++                        .trim()
++                        .toLowerCase(Locale.ROOT);
++                String attributeValue = attributeEq >= 0 ? attribute.substring(attributeEq + 1).trim() : "";
++                switch (attributeName) {
++                    case "domain" -> {
++                        // A cookie may only be widened to a domain the responding host
++                        // actually belongs to; anything else would let a checked URL
++                        // reach cookies that do not belong to it, so it is refused.
++                        String requested = normalizeHost(attributeValue);
++                        if (requested == null || (!host.equals(requested) && !host.endsWith("." + requested))) {
++                            domain = null;
++                        } else {
++                            domain = requested;
++                            hostOnly = false;
++                        }
++                    }
++                    case "path" -> path = attributeValue.isEmpty() ? defaultPath : attributeValue;
++                    case "secure" -> secure = true;
++                    case "max-age" -> {
++                        Long maxAge = parseLong(attributeValue);
++                        expired = maxAge != null && maxAge <= 0;
++                    }
++                    case "expires" -> expired = isPastDate(attributeValue);
++                    default -> {
++                        // Unrecognised attribute: ignored.
++                    }
++                }
++            }
++            if (domain == null) {
++                continue;
++            }
++            ConcurrentHashMap<String, StoredCookie> jar =
++                    hostCookies.computeIfAbsent(domain, key -> new ConcurrentHashMap<>());
++            if (expired) {
++                jar.remove(name);
++            } else {
++                jar.put(name, new StoredCookie(cookieValue, path, secure, hostOnly));
+             }
+         }
+     }
+ 
+-    String buildCookieHeader() {
+-        if (cookieJar.isEmpty()) {
++    String buildCookieHeader(URI target) {
++        String host = normalizeHost(target == null ? null : target.getHost());
++        if (host == null) {
++            return "";
++        }
++        boolean secureTarget = "https".equalsIgnoreCase(target.getScheme());
++        String requestPath = target.getPath() == null || target.getPath().isEmpty() ? "/" : target.getPath();
++        Map<String, String> applicable = new TreeMap<>();
++        for (Map.Entry<String, StoredCookie> entry : seededCookies.entrySet()) {
++            addIfApplicable(entry.getKey(), entry.getValue(), false, secureTarget, requestPath, applicable);
++        }
++        for (Map.Entry<String, ConcurrentHashMap<String, StoredCookie>> jarEntry : hostCookies.entrySet()) {
++            String domain = jarEntry.getKey();
++            boolean exactHost = host.equals(domain);
++            if (!exactHost && !host.endsWith("." + domain)) {
++                continue;
++            }
++            for (Map.Entry<String, StoredCookie> entry : jarEntry.getValue().entrySet()) {
++                addIfApplicable(entry.getKey(), entry.getValue(), !exactHost && entry.getValue().hostOnly(),
++                        secureTarget, requestPath, applicable);
++            }
++        }
++        if (applicable.isEmpty()) {
+             return "";
+         }
+         StringBuilder sb = new StringBuilder();
+-        for (Map.Entry<String, String> entry : cookieJar.entrySet()) {
++        for (Map.Entry<String, String> entry : applicable.entrySet()) {
+             if (sb.length() > 0) {
+                 sb.append("; ");
+             }
+@@ -91,14 +197,87 @@ public class PortalHttpSession {
+         return sb.toString();
+     }
+ 
++    private static void addIfApplicable(String name, StoredCookie cookie, boolean hostMismatch,
++                                        boolean secureTarget, String requestPath, Map<String, String> applicable) {
++        if (hostMismatch) {
++            return; // host-only cookie: never sent to any other host
++        }
++        if (cookie.secure() && !secureTarget) {
++            return; // Secure cookie: never disclosed over a plaintext connection
++        }
++        if (!pathMatches(requestPath, cookie.path())) {
++            return;
++        }
++        applicable.put(name, cookie.value());
++    }
++
+     public Map<String, String> cookies() {
+-        return Collections.unmodifiableMap(new HashMap<>(cookieJar));
++        Map<String, String> all = new HashMap<>();
++        seededCookies.forEach((name, cookie) -> all.put(name, cookie.value()));
++        hostCookies.values().forEach(jar -> jar.forEach((name, cookie) -> all.put(name, cookie.value())));
++        return Collections.unmodifiableMap(all);
+     }
+ 
+     public PortalHttpSession withCookies(Map<String, String> initial) {
+         if (initial != null) {
+-            cookieJar.putAll(initial);
++            initial.forEach((name, value) -> seededCookies.put(name, new StoredCookie(value, "/", false, false)));
+         }
+         return this;
+     }
+-}
+\ No newline at end of file
++
++    private static String normalizeHost(String raw) {
++        if (raw == null) {
++            return null;
++        }
++        String host = raw.trim().toLowerCase(Locale.ROOT);
++        while (host.startsWith(".")) {
++            host = host.substring(1);
++        }
++        return host.isEmpty() ? null : host;
++    }
++
++    private static String defaultPath(String uriPath) {
++        if (uriPath == null || uriPath.isEmpty() || !uriPath.startsWith("/")) {
++            return "/";
++        }
++        int lastSlash = uriPath.lastIndexOf('/');
++        return lastSlash <= 0 ? "/" : uriPath.substring(0, lastSlash);
++    }
++
++    private static boolean pathMatches(String requestPath, String cookiePath) {
++        String cookie = cookiePath == null || cookiePath.isBlank() ? "/" : cookiePath;
++        if (!cookie.startsWith("/")) {
++            cookie = "/" + cookie;
++        }
++        if (requestPath.equals(cookie)) {
++            return true;
++        }
++        if (!requestPath.startsWith(cookie)) {
++            return false;
++        }
++        return cookie.endsWith("/") || requestPath.charAt(cookie.length()) == '/';
++    }
++
++    private static Long parseLong(String raw) {
++        if (raw == null || raw.isBlank()) {
++            return null;
++        }
++        try {
++            return Long.valueOf(raw.trim());
++        } catch (NumberFormatException ex) {
++            return null;
++        }
++    }
++
++    private static boolean isPastDate(String httpDate) {
++        if (httpDate == null || httpDate.isBlank()) {
++            return false;
++        }
++        try {
++            ZonedDateTime expiry = ZonedDateTime.parse(httpDate, DateTimeFormatter.RFC_1123_DATE_TIME);
++            return !expiry.toInstant().isAfter(Instant.now());
++        } catch (DateTimeParseException ex) {
++            return false;
++        }
++    }
++}
+diff --git a/src/test/java/com/nullify/supportportal/tools/ToolsApiSecurityIntegrationTest.java b/src/test/java/com/nullify/supportportal/tools/ToolsApiSecurityIntegrationTest.java
+new file mode 100644
+index 0000000..26b627a
+--- /dev/null
++++ b/src/test/java/com/nullify/supportportal/tools/ToolsApiSecurityIntegrationTest.java
+@@ -0,0 +1,90 @@
++package com.nullify.supportportal.tools;
++
++import com.fasterxml.jackson.databind.JsonNode;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import com.nullify.supportportal.PortalIntegrationTestBase;
++
++import org.junit.jupiter.api.Test;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.boot.test.web.client.TestRestTemplate;
++import org.springframework.boot.test.web.server.LocalServerPort;
++import org.springframework.http.HttpEntity;
++import org.springframework.http.HttpHeaders;
++import org.springframework.http.HttpMethod;
++import org.springframework.http.HttpStatus;
++import org.springframework.http.MediaType;
++import org.springframework.http.ResponseEntity;
++
++import java.util.List;
++import java.util.Map;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++/**
++ * The http-check tool issues outbound requests in the name of the portal and
++ * its history lists every URL that was checked through it. Both expose
++ * sensitive information, so neither may be reachable by unauthenticated
++ * callers.
++ */
++class ToolsApiSecurityIntegrationTest extends PortalIntegrationTestBase {
++
++    @Autowired TestRestTemplate http;
++    @Autowired ObjectMapper mapper;
++    @LocalServerPort int port;
++
++    private HttpEntity<Map<String, String>> json(Map<String, String> body) {
++        HttpHeaders h = new HttpHeaders();
++        h.setContentType(MediaType.APPLICATION_JSON);
++        h.setAccept(List.of(MediaType.APPLICATION_JSON));
++        return new HttpEntity<>(body, h);
++    }
++
++    private String register(String name) throws Exception {
++        ResponseEntity<String> r = http.exchange("/api/v1/auth/register", HttpMethod.POST,
++                json(Map.of("username", name, "email", name + "@ex.com", "password", "password")),
++                String.class);
++        assertThat(r.getStatusCode()).isEqualTo(HttpStatus.OK);
++        return mapper.readTree(r.getBody()).get("accessToken").asText();
++    }
++
++    @Test
++    void history_is_not_exposed_to_unauthenticated_callers() {
++        ResponseEntity<String> response =
++                http.getForEntity("/api/v1/tools/http-check/history", String.class);
++        assertThat(response.getStatusCode().value()).isIn(401, 403);
++    }
++
++    @Test
++    void http_check_is_not_available_to_unauthenticated_callers() {
++        ResponseEntity<String> response = http.exchange("/api/v1/tools/http-check", HttpMethod.POST,
++                json(Map.of("url", "http://example.com/")), String.class);
++        assertThat(response.getStatusCode().value()).isIn(401, 403);
++    }
++
++    @Test
++    void authenticated_callers_still_reach_the_history() throws Exception {
++        String token = register("toolssec" + System.nanoTime());
++        HttpHeaders h = new HttpHeaders();
++        h.setBearerAuth(token);
++        h.setAccept(List.of(MediaType.APPLICATION_JSON));
++        ResponseEntity<String> response = http.exchange(
++                "/api/v1/tools/http-check/history", HttpMethod.GET, new HttpEntity<>(h), String.class);
++        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
++    }
++
++    @Test
++    void authenticated_callers_can_still_run_a_check() throws Exception {
++        String token = register("toolsrun" + System.nanoTime());
++        HttpHeaders h = new HttpHeaders();
++        h.setContentType(MediaType.APPLICATION_JSON);
++        h.setBearerAuth(token);
++        ResponseEntity<String> response = http.exchange("/api/v1/tools/http-check", HttpMethod.POST,
++                new HttpEntity<>(Map.of("url", "http://localhost:" + port + "/actuator/health"), h),
++                String.class);
++        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
++        JsonNode body = mapper.readTree(response.getBody());
++        assertThat(body.get("checkId").asLong()).isGreaterThan(0);
++        assertThat(body.get("status").asInt()).isEqualTo(200);
++        assertThat(body.get("bodySnippet").asText()).contains("UP");
++    }
++}
+diff --git a/src/test/java/com/nullify/supportportal/util/PortalHttpSessionCookieScopeTest.java b/src/test/java/com/nullify/supportportal/util/PortalHttpSessionCookieScopeTest.java
+new file mode 100644
+index 0000000..9a8927a
+--- /dev/null
++++ b/src/test/java/com/nullify/supportportal/util/PortalHttpSessionCookieScopeTest.java
+@@ -0,0 +1,115 @@
++package com.nullify.supportportal.util;
++
++import java.io.IOException;
++import java.io.OutputStream;
++import java.net.InetSocketAddress;
++import java.net.URI;
++import java.nio.charset.StandardCharsets;
++import java.util.Map;
++
++import com.sun.net.httpserver.HttpExchange;
++import com.sun.net.httpserver.HttpServer;
++
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++/**
++ * Cookies captured while checking one URL must never be replayed to a
++ * different host: that would disclose session identifiers issued to the
++ * portal to an unrelated - possibly attacker controlled - origin.
++ */
++class PortalHttpSessionCookieScopeTest {
++
++    private HttpServer server;
++    private PortalHttpSession session;
++    private int port;
++
++    @BeforeEach
++    void setUp() throws IOException {
++        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
++        server.start();
++        port = server.getAddress().getPort();
++        session = new PortalHttpSession();
++    }
++
++    @AfterEach
++    void tearDown() {
++        server.stop(0);
++    }
++
++    private URI uri(String path) {
++        return URI.create("http://127.0.0.1:" + port + path);
++    }
++
++    @Test
++    void cookieSetOnAHostIsOnlyReplayedToThatHost() throws Exception {
++        server.createContext("/set", ex -> respond(ex, 200, "ok",
++                "Set-Cookie", "sid=session-1; Path=/"));
++
++        session.exchange("GET", uri("/set"), Map.of(), null);
++        assertThat(session.cookies()).containsEntry("sid", "session-1");
++
++        // Same host (any path, any port): the cookie is replayed.
++        assertThat(session.buildCookieHeader(uri("/probe"))).contains("sid=session-1");
++        assertThat(session.buildCookieHeader(URI.create("http://127.0.0.1:" + (port + 1) + "/probe")))
++                .contains("sid=session-1");
++
++        // Any other host: the cookie is never disclosed.
++        assertThat(session.buildCookieHeader(URI.create("http://localhost:" + port + "/probe")))
++                .doesNotContain("sid");
++        assertThat(session.buildCookieHeader(URI.create("http://evil.example/probe")))
++                .doesNotContain("sid");
++        assertThat(session.buildCookieHeader(URI.create("http://sub.127.0.0.1.nip.io/probe")))
++                .doesNotContain("sid");
++    }
++
++    @Test
++    void foreignDomainAttributeIsRefused() throws Exception {
++        server.createContext("/set", ex -> respond(ex, 200, "ok",
++                "Set-Cookie", "sid=session-1; Domain=evil.example; Path=/"));
++
++        session.exchange("GET", uri("/set"), Map.of(), null);
++
++        assertThat(session.buildCookieHeader(URI.create("http://evil.example/"))).isEmpty();
++        assertThat(session.buildCookieHeader(uri("/probe"))).isEmpty();
++    }
++
++    @Test
++    void secureCookiesAreNotDisclosedOverPlainHttp() throws Exception {
++        server.createContext("/set", ex -> respond(ex, 200, "ok",
++                "Set-Cookie", "sid=session-1; Path=/; Secure"));
++
++        session.exchange("GET", uri("/set"), Map.of(), null);
++
++        assertThat(session.buildCookieHeader(uri("/probe"))).doesNotContain("sid");
++        assertThat(session.buildCookieHeader(URI.create("https://127.0.0.1:" + port + "/probe")))
++                .contains("sid=session-1");
++    }
++
++    @Test
++    void expiredCookiesAreDropped() throws Exception {
++        server.createContext("/set", ex -> respond(ex, 200, "ok", "Set-Cookie", "sid=session-1; Path=/"));
++        server.createContext("/expire", ex -> respond(ex, 200, "ok", "Set-Cookie", "sid=; Path=/; Max-Age=0"));
++
++        session.exchange("GET", uri("/set"), Map.of(), null);
++        assertThat(session.buildCookieHeader(uri("/probe"))).contains("sid");
++
++        session.exchange("GET", uri("/expire"), Map.of(), null);
++        assertThat(session.buildCookieHeader(uri("/probe"))).doesNotContain("sid");
++    }
++
++    private static void respond(HttpExchange ex, int status, String body, String... headers) throws IOException {
++        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
++        ex.getResponseHeaders().set("Content-Type", "text/plain; charset=utf-8");
++        for (int i = 0; i + 1 < headers.length; i += 2) {
++            ex.getResponseHeaders().add(headers[i], headers[i + 1]);
++        }
++        ex.sendResponseHeaders(status, bytes.length);
++        try (OutputStream os = ex.getResponseBody()) {
++            os.write(bytes);
++        }
++    }
++}

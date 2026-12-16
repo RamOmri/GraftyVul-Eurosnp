@@ -1,0 +1,293 @@
+diff --git a/.env.example b/.env.example
+index 5a3f383..59b4223 100644
+--- a/.env.example
++++ b/.env.example
+@@ -7,3 +7,8 @@ DB_USERNAME=main
+ DB_PASSWORD=main
+ 
+ JWT_SECRET_KEY=secret
++
++# Hosts allowed when building absolute URLs (e.g. password reset links) from
++# the "Host" header. Comma separated; the first entry is used as the safe
++# fallback for untrusted or missing "Host" headers.
++TRUSTED_HOSTS=localhost,127.0.0.1,testserver
+diff --git a/app/api/routes/password_reset.py b/app/api/routes/password_reset.py
+index e843603..37635b9 100644
+--- a/app/api/routes/password_reset.py
++++ b/app/api/routes/password_reset.py
+@@ -4,6 +4,7 @@ from pydantic import ValidationError
+ 
+ from app.api.deps import get_events_service, get_users_service
+ from app.core import security
++from app.core.hosts import resolve_trusted_host
+ from app.crud.crud_event import EventsRepository
+ from app.crud.crud_user import UsersRepository
+ from app.schemas.users import (
+@@ -32,7 +33,10 @@ async def reset(
+     db_user = await users.get_by_email(email=str(reset.user.email))
+     if db_user:
+         token = security.create_access_token(db_user.id)
+-        host = request.headers.get("host", "localhost")
++        # The "Host" header is fully controlled by the client: only allowlisted
++        # values may end up in the reset link, otherwise the embedded token
++        # could leak to an attacker controlled domain (host header injection).
++        host = resolve_trusted_host(request.headers.get("host"))
+         reset_link = f"http://{host}/api/users/password-reset/confirm?token={token}"
+         await events.record(
+             event_type="password_reset_requested",
+diff --git a/app/core/config.py b/app/core/config.py
+index d260d68..9000f6b 100644
+--- a/app/core/config.py
++++ b/app/core/config.py
+@@ -14,6 +14,12 @@ class Settings(BaseSettings):
+     JWT_SECRET_KEY: str = secrets.token_urlsafe(32)
+     JWT_EXPIRE: int = 60 * 24 * 8
+ 
++    # Allowlist of hosts that may be used when building absolute URLs (such as password reset
++    # links) from the client controlled "Host" header. Any other value is rejected and replaced
++    # by the first entry of this list. Entries are hostnames (optionally bracketed IPv6
++    # literals); a numeric port is tolerated on top of an allowlisted hostname.
++    TRUSTED_HOSTS: str = "localhost,127.0.0.1,testserver"
++
+     DB_HOST: str = "localhost"
+     DB_PORT: int = 5433
+     DB_DATABASE: str = "main"
+@@ -22,6 +28,17 @@ class Settings(BaseSettings):
+     DATABASE_URL: PostgresDsn | None = None
+     DATABASE_RO_URL: PostgresDsn | None = None
+ 
++    @property
++    def trusted_hosts(self) -> list[str]:
++        """Normalized list of hosts accepted as "Host" header values.
++
++        The list is never empty: an empty ``TRUSTED_HOSTS`` setting falls back
++        to ``localhost`` so that a misconfiguration can never disable the host
++        validation.
++        """
++        hosts = [host.strip().lower() for host in self.TRUSTED_HOSTS.split(",") if host.strip()]
++        return hosts or ["localhost"]
++
+     @field_validator("DATABASE_URL")
+     def assemble_db_connection(cls, v: str | None, info: ValidationInfo) -> Any:
+         if isinstance(v, str):
+diff --git a/app/core/hosts.py b/app/core/hosts.py
+new file mode 100644
+index 0000000..bd24f67
+--- /dev/null
++++ b/app/core/hosts.py
+@@ -0,0 +1,69 @@
++"""Validation of the client controlled ``Host`` header.
++
++The ``Host`` header of an HTTP request is fully controlled by the client. It
++must therefore be validated before it is used to build URLs that leave the
++application (e.g. password reset links stored in the mail outbox and sent to
++users by email). Without validation, an attacker who knows a victim's email
++can request a password reset with a spoofed ``Host`` header, so that the
++emitted link points to an attacker controlled domain and leaks the reset
++token it embeds (host header injection).
++"""
++
++import re
++
++from app.core.config import settings
++
++# A valid port is 1 to 5 ASCII digits, within the 1-65535 range.
++_PORT_PATTERN = re.compile(r"[0-9]{1,5}")
++
++# Fallback used when the allowlist itself is unusable.
++_DEFAULT_HOST = "localhost"
++
++
++def _split_host_port(candidate: str) -> tuple[str, str | None]:
++    """Split a ``host[:port]`` candidate into its hostname and optional port.
++
++    IPv6 literals must be bracketed (e.g. ``[::1]:8000``). The port is
++    returned as ``None`` whenever the candidate cannot be split safely.
++    """
++    if candidate.startswith("["):
++        closing = candidate.find("]")
++        if closing == -1:
++            return candidate, None
++        hostname, rest = candidate[: closing + 1], candidate[closing + 1 :]
++        if rest.startswith(":"):
++            return hostname, rest[1:]
++        return candidate, None
++    if candidate.count(":") == 1:
++        hostname, _, port = candidate.rpartition(":")
++        return hostname, port
++    return candidate, None
++
++
++def _is_valid_port(port: str | None) -> bool:
++    return port is not None and _PORT_PATTERN.fullmatch(port) is not None and 1 <= int(port) <= 65535
++
++
++def resolve_trusted_host(host: str | None) -> str:
++    """Return a validated host for building absolute URLs.
++
++    The client supplied value is only accepted when it matches (case
++    insensitively) an entry of the ``TRUSTED_HOSTS`` allowlist, optionally
++    followed by a valid numeric port (e.g. ``localhost:8000``). Any other
++    value — unknown domain, subdomain of an allowlisted host, malformed host,
++    injection attempt or missing header — is discarded and replaced with the
++    default trusted host, so that attacker controlled input can never end up
++    in the emitted link.
++    """
++    trusted_hosts = settings.trusted_hosts
++    default_host = trusted_hosts[0] if trusted_hosts else _DEFAULT_HOST
++    candidate = (host or "").strip().lower()
++
++    if candidate in trusted_hosts:
++        return candidate
++
++    hostname, port = _split_host_port(candidate)
++    if hostname in trusted_hosts and _is_valid_port(port):
++        return candidate
++
++    return default_host
+diff --git a/tests/api/users/test_password_reset.py b/tests/api/users/test_password_reset.py
+index b08909b..c0964d4 100644
+--- a/tests/api/users/test_password_reset.py
++++ b/tests/api/users/test_password_reset.py
+@@ -4,6 +4,7 @@ from sqlalchemy import delete, select
+ from sqlalchemy.ext.asyncio import AsyncSession
+ from starlette import status
+ 
++from app.core.config import settings
+ from app.core.security import create_access_token, decode_access_token, get_password_hash, verify_password
+ from app.models.event import Event
+ from app.models.user import User
+@@ -54,6 +55,54 @@ async def test_registered_email_triggers_recovery_event(client: TestClient, db:
+     assert decode_access_token(token)["sub"] == str(user.id)
+ 
+ 
++async def test_reset_link_rejects_spoofed_host_header(
++    client: TestClient,
++    db: AsyncSession,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    """A client controlled ``Host`` header must never poison the reset link."""
++    await cleanup_events(db)
++    await create_john_user_with_password(db)
++    monkeypatch.setattr(settings, "TRUSTED_HOSTS", "safe.example.com")
++
++    r = client.post(
++        "/api/users/password-reset",
++        json={"user": {"email": "john.doe@readwell.io"}},
++        headers={"Host": "evil.attacker.com"},
++    )
++
++    assert r.status_code == status.HTTP_200_OK
++
++    events = (await db.execute(select(Event))).scalars().all()
++    assert len(events) == 1
++    reset_link = events[0].payload["reset_link"]
++    assert reset_link.startswith("http://safe.example.com/api/users/password-reset/confirm?token=")
++    assert "evil.attacker.com" not in reset_link
++
++
++async def test_reset_link_keeps_allowlisted_host_with_port(
++    client: TestClient,
++    db: AsyncSession,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    await cleanup_events(db)
++    await create_john_user_with_password(db)
++    monkeypatch.setattr(settings, "TRUSTED_HOSTS", "localhost:8000")
++
++    r = client.post(
++        "/api/users/password-reset",
++        json={"user": {"email": "john.doe@readwell.io"}},
++        headers={"Host": "localhost:8000"},
++    )
++
++    assert r.status_code == status.HTTP_200_OK
++
++    events = (await db.execute(select(Event))).scalars().all()
++    assert len(events) == 1
++    reset_link = events[0].payload["reset_link"]
++    assert reset_link.startswith("http://localhost:8000/api/users/password-reset/confirm?token=")
++
++
+ async def test_unknown_email_returns_identical_response(client: TestClient, db: AsyncSession) -> None:
+     await cleanup_events(db)
+     await create_john_user_with_password(db)
+diff --git a/tests/core/test_hosts.py b/tests/core/test_hosts.py
+new file mode 100644
+index 0000000..b9bab0e
+--- /dev/null
++++ b/tests/core/test_hosts.py
+@@ -0,0 +1,73 @@
++import pytest
++
++from app.core.config import settings
++from app.core.hosts import resolve_trusted_host
++
++
++def test_allowlisted_host_is_kept_as_is() -> None:
++    assert resolve_trusted_host("localhost") == "localhost"
++    assert resolve_trusted_host("127.0.0.1") == "127.0.0.1"
++    assert resolve_trusted_host("testserver") == "testserver"
++
++
++def test_host_is_matched_case_insensitively() -> None:
++    assert resolve_trusted_host("LOCALHOST") == "localhost"
++    assert resolve_trusted_host("LocalHost:8000") == "localhost:8000"
++
++
++def test_allowlisted_host_keeps_a_valid_port() -> None:
++    assert resolve_trusted_host("localhost:8000") == "localhost:8000"
++    assert resolve_trusted_host("localhost:65535") == "localhost:65535"
++
++
++def test_custom_allowlisted_host(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setattr(settings, "TRUSTED_HOSTS", "api.example.com, localhost")
++
++    assert resolve_trusted_host("api.example.com") == "api.example.com"
++    assert resolve_trusted_host("API.Example.COM") == "api.example.com"
++    assert resolve_trusted_host("api.example.com:443") == "api.example.com:443"
++    assert resolve_trusted_host("localhost:8000") == "localhost:8000"
++    assert resolve_trusted_host("evil.attacker.com") == "api.example.com"
++
++
++def test_bracketed_ipv6_host(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setattr(settings, "TRUSTED_HOSTS", "[::1]")
++
++    assert resolve_trusted_host("[::1]") == "[::1]"
++    assert resolve_trusted_host("[::1]:8000") == "[::1]:8000"
++    assert resolve_trusted_host("::1") == "[::1]"
++    assert resolve_trusted_host("[::1]:notaport") == "[::1]"
++
++
++def test_empty_allowlist_still_returns_a_safe_host(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setattr(settings, "TRUSTED_HOSTS", "")
++
++    assert resolve_trusted_host("localhost") == "localhost"
++    assert resolve_trusted_host("localhost:8000") == "localhost"
++    assert resolve_trusted_host("evil.attacker.com") == "localhost"
++
++
++@pytest.mark.parametrize(
++    "host",
++    (
++        None,
++        "",
++        "   ",
++        "evil.attacker.com",
++        "localhost.evil.attacker.com",
++        "evil.attacker.com.localhost",
++        "localhost#fragment",
++        "localhost?token=leak",
++        "localhost/evil",
++        "localhost:80:90",
++        "localhost:",
++        "localhost:notaport",
++        "localhost:0",
++        "localhost:70000",
++        "localhost:99999",
++        "evil.com\r\nSet-Cookie: leaked=1",
++        "[::1]:8000:9000",
++    ),
++)
++def test_invalid_or_untrusted_hosts_fall_back_to_the_default(host: str | None) -> None:
++    assert resolve_trusted_host(host) == settings.trusted_hosts[0]

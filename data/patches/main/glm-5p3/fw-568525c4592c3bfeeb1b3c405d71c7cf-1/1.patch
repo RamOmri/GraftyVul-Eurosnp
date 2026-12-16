@@ -1,0 +1,220 @@
+diff --git a/lib/import_staging.rb b/lib/import_staging.rb
+index 2b20dcb..6307ae4 100644
+--- a/lib/import_staging.rb
++++ b/lib/import_staging.rb
+@@ -3,21 +3,69 @@ require 'zip'
+ # Stages uploaded import content into per-job staging directories and
+ # unpacks zip archives so each entry becomes a separate stored file.
+ module ImportStaging
++  # Raised when a name cannot be contained within the staging directory.
++  class UnsafeNameError < StandardError; end
++
+   # Root directory under which every import bundle is staged.
+   def self.staging_root
+     Rails.root.join('tmp', 'import_staging')
+   end
+ 
++  # Normalizes +name+ (an archive entry name or an upload file name) into a
++  # relative path that is safe to place inside a staging directory.
++  # Windows drive letters, empty components and "." components are dropped,
++  # backslashes are treated as separators, and any ".." traversal component,
++  # NUL byte or otherwise unusable name is rejected outright.
++  # Returns nil when the name cannot be made safe.
++  def self.sanitize_name(name)
++    return nil if name.nil?
++
++    normalized = name.to_s
++    # Names may carry a query-string style suffix; drop it like before.
++    normalized = normalized[0, normalized.index('?')] if normalized.index('?')
++    # Treat backslashes as separators so Windows-style traversal is caught.
++    normalized = normalized.tr('\\', '/')
++    # Drop a Windows drive letter prefix.
++    normalized = normalized.gsub(/\A[A-Za-z]:/, '')
++    # NUL bytes would truncate the path at the OS level.
++    return nil if normalized.include?("\0")
++
++    parts = normalized.split('/')
++    # Any explicit parent-directory reference is a traversal attempt.
++    return nil if parts.any? { |part| part == '..' }
++    parts = parts.reject { |part| part.empty? || part == '.' }
++    return nil if parts.empty?
++
++    parts.join('/')
++  end
++
++  # Returns true when +path+ resolves to +dir+ itself or to something inside
++  # of it.
++  def self.contained?(dir, path)
++    base = File.expand_path(dir.to_s)
++    full = File.expand_path(path.to_s)
++    full == base || full.start_with?(base + File::SEPARATOR)
++  end
++
+   # Finds a free path for +name+ inside +dir+. Names that already exist
+   # get a numeric suffix before their extension so nothing is overwritten.
++  # The returned path is guaranteed to stay inside +dir+.
+   def self.allocate_file(dir, name)
+-    name = name[0, name.index('?')] if (q = name.index('?'))
++    safe_name = sanitize_name(name)
++    if safe_name.nil?
++      raise UnsafeNameError, "#{name.inspect} cannot be stored inside the staging directory"
++    end
+ 
+-    path = File.join(dir, name)
++    path = File.join(dir, safe_name)
+ 
+-    dot = name.index('.')
+-    prefix = dot ? name[0, dot] : name
+-    suffix = dot ? name[dot..] : ''
++    # Defense in depth: refuse anything that would resolve outside of +dir+.
++    unless contained?(dir, path)
++      raise UnsafeNameError, "#{name.inspect} resolves outside of the staging directory"
++    end
++
++    dot = safe_name.index('.')
++    prefix = dot ? safe_name[0, dot] : safe_name
++    suffix = dot ? safe_name[dot..] : ''
+     index = 2
+     while File.exist?(path)
+       path = File.join(dir, "#{prefix}-#{index}#{suffix}")
+@@ -30,15 +78,21 @@ module ImportStaging
+   end
+ 
+   # Extracts every entry of the archive at +archive_path+ into +staging_dir+
+-  # and returns the list of staged file paths.
++  # and returns the list of staged file paths. Entries whose names would
++  # escape the staging directory are skipped.
+   def self.extract(archive_path, staging_dir)
+     staged = []
+     Zip::File.open(archive_path) do |zip|
+       zip.each_entry do |entry|
+         next if entry.directory?
+ 
+-        entry_name = entry.name
+-        target_path = allocate_file(staging_dir, entry_name)
++        safe_name = sanitize_name(entry.name)
++        if safe_name.nil?
++          Rails.logger.warn { "Skipping unsafe archive entry #{entry.name.inspect}" }
++          next
++        end
++
++        target_path = allocate_file(staging_dir, safe_name)
+         File.binwrite(target_path, entry.get_input_stream.read)
+         staged << target_path
+       end
+@@ -55,9 +109,9 @@ module ImportStaging
+     else
+       filename = 'upload'
+     end
+-    filename = 'upload' if filename.empty? || filename == '.'
++    filename = sanitize_name(filename) || 'upload'
+     path = allocate_file(staging_dir, filename)
+     File.binwrite(path, uploaded_io.read)
+     path
+   end
+-end
+\ No newline at end of file
++end
+diff --git a/spec/controllers/import_bundles_controller_spec.rb b/spec/controllers/import_bundles_controller_spec.rb
+index 5bf21f5..6a180ad 100644
+--- a/spec/controllers/import_bundles_controller_spec.rb
++++ b/spec/controllers/import_bundles_controller_spec.rb
+@@ -86,6 +86,74 @@ describe ImportBundlesController do
+         upload.unlink
+       end
+     end
++
++    it "skips archive entries that would escape the staging directory" do
++      zip_path = Tempfile.new(['evil', '.zip']).path
++      Zip::OutputStream.open(zip_path) do |zos|
++        zos.put_next_entry('../outside.json')
++        zos.write('nope')
++        zos.put_next_entry('..\\..\\windows.json')
++        zos.write('nope')
++        zos.put_next_entry('agents/../../evil.json')
++        zos.write('nope')
++        zos.put_next_entry('/absolute.json')
++        zos.write('contained')
++        zos.put_next_entry('safe.json')
++        zos.write('safe')
++      end
++
++      root = Dir.mktmpdir
++      staging = File.join(root, 'staging')
++      FileUtils.mkdir_p(staging)
++      begin
++        staged = ImportStaging.extract(zip_path, staging)
++        expect(staged.length).to eq(2)
++        staged.each { |path| expect(ImportStaging.contained?(staging, path)).to be_truthy }
++        expect(Dir.children(staging).sort).to eq(['absolute.json', 'safe.json'])
++        expect(File.read(File.join(staging, 'safe.json'))).to eq('safe')
++        expect(File.read(File.join(staging, 'absolute.json'))).to eq('contained')
++        expect(Dir.children(root)).to eq(['staging'])
++      ensure
++        FileUtils.remove_entry_secure(root)
++        File.delete(zip_path) if File.exist?(zip_path)
++      end
++    end
++
++    it "refuses to allocate paths outside of a directory" do
++      dir = Dir.mktmpdir
++      begin
++        expect { ImportStaging.allocate_file(dir, '../escape.json') }
++          .to raise_error(ImportStaging::UnsafeNameError)
++        expect { ImportStaging.allocate_file(dir, 'agents/../../escape.json') }
++          .to raise_error(ImportStaging::UnsafeNameError)
++        expect { ImportStaging.allocate_file(dir, '..') }
++          .to raise_error(ImportStaging::UnsafeNameError)
++        expect(Dir.children(dir)).to be_empty
++      ensure
++        FileUtils.remove_entry_secure(dir)
++      end
++    end
++
++    it "keeps uploads with hostile file names inside the staging directory" do
++      tempfile = Tempfile.new('upload')
++      tempfile.write('{"hello": "world"}')
++      tempfile.rewind
++      upload = Rack::Test::UploadedFile.new(tempfile.path, 'application/json', false, filename: '../../evil.json')
++
++      root = Dir.mktmpdir
++      staging = File.join(root, 'staging')
++      FileUtils.mkdir_p(staging)
++      begin
++        stored_path = ImportStaging.store(upload, staging)
++        expect(stored_path).to eq(File.join(staging, 'evil.json'))
++        expect(File.read(stored_path)).to eq('{"hello": "world"}')
++        expect(Dir.children(root)).to eq(['staging'])
++      ensure
++        FileUtils.remove_entry_secure(root)
++        tempfile.close
++        tempfile.unlink
++      end
++    end
+   end
+ 
+   describe "GET new" do
+@@ -141,6 +209,23 @@ describe ImportBundlesController do
+       expect(File.read(resolve(bundle.staging_dir, staged_file.path))).to eq('{"type": "Agents::WebsiteAgent"}')
+       expect(response).to redirect_to(import_bundle_path(bundle))
+     end
++
++    it "does not let archive entries escape the staging directory" do
++      evil_zip_path = Tempfile.new(['evil', '.zip']).path
++      evil_file = make_zip(evil_zip_path, { '../../evil.json' => 'nope' })
++      staging_root = ImportStaging.staging_root.to_s
++      guids_before = Dir.exist?(staging_root) ? Dir.children(staging_root) : []
++
++      expect {
++        post :create, params: { import_bundle: { name: 'Evil', file: evil_file } }
++      }.to change { ImportBundle.count }.by(1)
++
++      bundle = ImportBundle.last
++      expect(response).to redirect_to(import_bundle_path(bundle))
++      expect(bundle.staged_files.count).to eq(0)
++      expect(File.exist?(Rails.root.join('tmp', 'evil.json'))).to be_falsey
++      expect(Dir.children(staging_root).sort).to eq((guids_before + [bundle.guid]).sort)
++    end
+   end
+ 
+   describe "GET show" do

@@ -1,0 +1,189 @@
+diff --git a/src/infrastructure/rest/controllers/notes/notes_test.go b/src/infrastructure/rest/controllers/notes/notes_test.go
+index ffa5157..b3609d8 100644
+--- a/src/infrastructure/rest/controllers/notes/notes_test.go
++++ b/src/infrastructure/rest/controllers/notes/notes_test.go
+@@ -102,6 +102,28 @@ func TestGetNotePageReturnsHTML(t *testing.T) {
+ 	}
+ }
+ 
++func TestGetNotePageKeepsRetainedCommentsInert(t *testing.T) {
++	// The payload hides live markup behind sequences that close an HTML
++	// comment early ("<!-->" is an abruptly closed empty comment). It must
++	// only ever reach the rendered page inside an inert comment.
++	r := setupNotesRouter()
++	created := createNote(t, r, "sneaky", `<!--><script>alert(1)</script>-->`)
++	id := created["id"].(string)
++
++	w := httptest.NewRecorder()
++	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/notes/"+id+"/view", nil))
++
++	if w.Code != http.StatusOK {
++		t.Fatalf("expected 200 viewing note page, got %d: %s", w.Code, w.Body.String())
++	}
++	page := w.Body.String()
++	for _, breakout := range []string{"<!-->", "<!--->", "--!>"} {
++		if strings.Contains(page, breakout) {
++			t.Errorf("expected %q not to reach the rendered page, got: %s", breakout, page)
++		}
++	}
++}
++
+ func TestNotesFlowEndToEnd(t *testing.T) {
+ 	r := setupNotesRouter()
+ 	created := createNote(t, r, "Flow note", "<p>flow <em>note</em></p>")
+diff --git a/src/infrastructure/sanitize/sanitizer.go b/src/infrastructure/sanitize/sanitizer.go
+index 79d01c4..7985e5d 100644
+--- a/src/infrastructure/sanitize/sanitizer.go
++++ b/src/infrastructure/sanitize/sanitizer.go
+@@ -29,7 +29,9 @@ var DefaultOptions = Options{
+ }
+ 
+ // RenderFragment cleans a fragment with the default retention settings used
+-// by the notes preview feature, which keeps HTML comments in the output.
++// by the notes preview feature. HTML comments are kept in the output, but
++// neutralized so they stay inert comments and can never be closed early to
++// smuggle live markup into a rendered page.
+ func RenderFragment(fragment string) string {
+ 	opts := DefaultOptions
+ 	opts.StripComments = false
+@@ -137,12 +139,49 @@ func tagName(inner string) string {
+ }
+ 
+ // renderComment emits a comment token. When retention is enabled the body is
+-// written back verbatim between the comment markers.
++// written back between the comment markers with the sequences that would
++// close the comment early neutralized, so retained comments can never
++// smuggle live markup into a rendered page.
+ func renderComment(commentData string, opts Options) string {
+ 	if opts.StripComments {
+ 		return ""
+ 	}
+-	return "<!--" + commentData + "-->"
++	return "<!--" + neutralizeCommentData(commentData) + "-->"
++}
++
++// neutralizeCommentData makes comment data safe to re-emit between "<!--"
++// and "-->" markers so the browser can only ever close the comment at the
++// closing marker added by renderComment.
++//
++// Per the HTML tokenizer, a comment is closed early when the data starts
++// with ">" ("abrupt closing of empty comment"), and through its comment
++// end / comment end bang states whenever a hyphen is directly followed by
++// ">" or by "!>". Breaking up exactly those sequences keeps the text of
++// the comment intact while removing every early end condition.
++func neutralizeCommentData(data string) string {
++	if data == "" {
++		return ""
++	}
++	var b strings.Builder
++	b.Grow(len(data) + 2)
++	// A leading ">" would close the comment as soon as it opens; a leading
++	// "->" is already handled by the hyphen rule below.
++	if data[0] == '>' {
++		b.WriteByte(' ')
++	}
++	for i := 0; i < len(data); i++ {
++		b.WriteByte(data[i])
++		if data[i] != '-' {
++			continue
++		}
++		// "- >" reaches the comment end state and "-!>" the comment end
++		// bang state: separate the hyphen so the comment stays open.
++		if next := i + 1; next < len(data) &&
++			(data[next] == '>' || (data[next] == '!' && next+1 < len(data) && data[next+1] == '>')) {
++			b.WriteByte(' ')
++		}
++	}
++	return b.String()
+ }
+ 
+ // renderTag rebuilds an allowed tag with only the permitted attributes.
+diff --git a/src/infrastructure/sanitize/sanitizer_test.go b/src/infrastructure/sanitize/sanitizer_test.go
+index 5720bc1..c238b23 100644
+--- a/src/infrastructure/sanitize/sanitizer_test.go
++++ b/src/infrastructure/sanitize/sanitizer_test.go
+@@ -69,6 +69,33 @@ func TestRenderFragmentPreservesCommentsWhenEnabled(t *testing.T) {
+ 	if !strings.Contains(out, "editor annotation") {
+ 		t.Errorf("expected comment content preserved by RenderFragment, got %q", out)
+ 	}
++	if !strings.Contains(out, "<!-- editor annotation -->") {
++		t.Errorf("expected inert comment token preserved by RenderFragment, got %q", out)
++	}
++}
++
++func TestRenderFragmentKeepsRetainedCommentsInert(t *testing.T) {
++	// Payloads whose comment data would let the HTML tokenizer close the
++	// comment early ("abrupt closing" forms and the comment end / comment
++	// end bang states) and smuggle live markup into a rendered page.
++	payloads := []string{
++		`<!--><script>alert(1)</script>-->`,
++		`<!---><script>alert(1)</script>-->`,
++		`<!--x--!><script>alert(1)</script>-->`,
++		`<!--x-!><script>alert(1)</script>-->`,
++		`<!--x---><script>alert(1)</script>-->`,
++		`<!-- a -><script>alert(1)</script> -->`,
++		`<!-- a -- b --><img src=x onerror=alert(1)>`,
++		`<!-- editor annotation`,
++	}
++	for _, fragment := range payloads {
++		out := RenderFragment(fragment)
++		for _, data := range commentDataOf(out) {
++			if commentDataClosesEarly(data) {
++				t.Errorf("RenderFragment(%q): comment data %q can close the comment early, output: %q", fragment, data, out)
++			}
++		}
++	}
+ }
+ 
+ func TestCleanWithDefaultOptionsStripsComments(t *testing.T) {
+@@ -81,6 +108,50 @@ func TestCleanWithDefaultOptionsStripsComments(t *testing.T) {
+ 	}
+ }
+ 
++// commentDataOf extracts the data of every comment token present in a
++// rendered fragment, using the same scanning rules as Clean.
++func commentDataOf(out string) []string {
++	var datas []string
++	i := 0
++	for i < len(out) {
++		start := strings.Index(out[i:], "<!--")
++		if start < 0 {
++			break
++		}
++		start += i
++		end := strings.Index(out[start+4:], "-->")
++		if end < 0 {
++			datas = append(datas, out[start+4:])
++			break
++		}
++		datas = append(datas, out[start+4:start+4+end])
++		i = start + 4 + end + 3
++	}
++	return datas
++}
++
++// commentDataClosesEarly reports whether the HTML tokenizer would close a
++// comment before the "-->" marker while reading data: on a leading ">" or
++// "->" ("abrupt closing of empty comment"), or when a hyphen is directly
++// followed by ">" (comment end state) or by "!>" (comment end bang state).
++func commentDataClosesEarly(data string) bool {
++	if strings.HasPrefix(data, ">") || strings.HasPrefix(data, "->") {
++		return true
++	}
++	for i := 0; i+1 < len(data); i++ {
++		if data[i] != '-' {
++			continue
++		}
++		if data[i+1] == '>' {
++			return true
++		}
++		if data[i+1] == '!' && i+2 < len(data) && data[i+2] == '>' {
++			return true
++		}
++	}
++	return false
++}
++
+ func TestCleanLeavesAllowedMarkup(t *testing.T) {
+ 	out := Clean(`<p>a</p><script>b</script>`, DefaultOptions)
+ 	if !strings.Contains(out, "<p>a</p>") {

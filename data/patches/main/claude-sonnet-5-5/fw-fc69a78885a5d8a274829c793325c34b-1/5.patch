@@ -1,0 +1,222 @@
+diff --git a/template/environment.py b/template/environment.py
+index 8a8ad86..5e42cd9 100644
+--- a/template/environment.py
++++ b/template/environment.py
+@@ -1,6 +1,8 @@
+ """Minimal Jinja-compatible template environment used by the document rendering service."""
+ 
++import ast
+ import io
++import operator
+ import re
+ 
+ from template.exceptions import TemplateSyntaxError
+@@ -44,13 +46,173 @@ def _split_filter_chain(expr: str) -> list[str]:
+     return parts
+ 
+ 
++_SAFE_METHODS = {
++    "upper", "lower", "strip", "lstrip", "rstrip", "title", "capitalize",
++    "replace", "split", "join", "startswith", "endswith",
++}
++_MAX_LEN = 100_000
++
++_BIN_OPS = {
++    ast.Add: operator.add,
++    ast.Sub: operator.sub,
++    ast.Mult: operator.mul,
++    ast.Div: operator.truediv,
++    ast.FloorDiv: operator.floordiv,
++    ast.Mod: operator.mod,
++}
++_NUMERIC_ONLY = (ast.Mult, ast.Div, ast.FloorDiv, ast.Mod)
++_CMP_OPS = {
++    ast.Eq: operator.eq,
++    ast.NotEq: operator.ne,
++    ast.Lt: operator.lt,
++    ast.LtE: operator.le,
++    ast.Gt: operator.gt,
++    ast.GtE: operator.ge,
++    ast.In: lambda a, b: a in b,
++    ast.NotIn: lambda a, b: a not in b,
++    ast.Is: operator.is_,
++    ast.IsNot: operator.is_not,
++}
++
++
++def _is_number(v) -> bool:
++    return isinstance(v, (int, float)) and not isinstance(v, bool)
++
++
++def _safe_eval(node, context: dict):
++    """Evaluate a restricted expression AST (no dunder access, no arbitrary calls)."""
++    if isinstance(node, ast.Expression):
++        return _safe_eval(node.body, context)
++    if isinstance(node, ast.Constant):
++        if isinstance(node.value, (str, int, float, bool, type(None))):
++            return node.value
++        raise TemplateSyntaxError("unsupported constant")
++    if isinstance(node, ast.Name):
++        if node.id.startswith("_"):
++            raise TemplateSyntaxError("access to private names is not allowed")
++        return context.get(node.id)
++    if isinstance(node, (ast.List, ast.Tuple)):
++        items = [_safe_eval(e, context) for e in node.elts]
++        return items if isinstance(node, ast.List) else tuple(items)
++    if isinstance(node, ast.Dict):
++        if any(k is None for k in node.keys):
++            raise TemplateSyntaxError("unsupported expression")
++        return {_safe_eval(k, context): _safe_eval(v, context) for k, v in zip(node.keys, node.values)}
++    if isinstance(node, ast.Attribute):
++        if node.attr.startswith("_"):
++            raise TemplateSyntaxError("access to private attributes is not allowed")
++        base = _safe_eval(node.value, context)
++        if isinstance(base, dict):
++            return base.get(node.attr)
++        if base is None or not isinstance(base, (str, int, float, bool, list, tuple)):
++            return None
++        if node.attr in _SAFE_METHODS and hasattr(base, node.attr):
++            return getattr(base, node.attr)
++        return None
++    if isinstance(node, ast.Subscript):
++        base = _safe_eval(node.value, context)
++        index = _safe_eval(node.slice, context)
++        if base is None:
++            return None
++        if not isinstance(base, (dict, list, tuple, str)):
++            raise TemplateSyntaxError("unsupported subscript")
++        try:
++            return base[index]
++        except (KeyError, IndexError):
++            return None
++    if isinstance(node, ast.Slice):
++        return slice(
++            _safe_eval(node.lower, context) if node.lower else None,
++            _safe_eval(node.upper, context) if node.upper else None,
++            _safe_eval(node.step, context) if node.step else None,
++        )
++    if isinstance(node, ast.BoolOp):
++        result = None
++        for v in node.values:
++            result = _safe_eval(v, context)
++            if isinstance(node.op, ast.And) and not result:
++                return result
++            if isinstance(node.op, ast.Or) and result:
++                return result
++        return result
++    if isinstance(node, ast.UnaryOp):
++        operand = _safe_eval(node.operand, context)
++        if isinstance(node.op, ast.Not):
++            return not operand
++        if isinstance(node.op, ast.USub) and _is_number(operand):
++            return -operand
++        if isinstance(node.op, ast.UAdd) and _is_number(operand):
++            return +operand
++        raise TemplateSyntaxError("unsupported unary operation")
++    if isinstance(node, ast.BinOp):
++        op = _BIN_OPS.get(type(node.op))
++        if op is None:
++            raise TemplateSyntaxError("unsupported operator")
++        left = _safe_eval(node.left, context)
++        right = _safe_eval(node.right, context)
++        if isinstance(node.op, _NUMERIC_ONLY) and not (_is_number(left) and _is_number(right)):
++            raise TemplateSyntaxError("unsupported operand types")
++        if isinstance(node.op, ast.Add):
++            if not (
++                (_is_number(left) and _is_number(right))
++                or (isinstance(left, str) and isinstance(right, str))
++            ):
++                raise TemplateSyntaxError("unsupported operand types")
++        if isinstance(node.op, ast.Mult) and abs(left * right) > _MAX_LEN:
++            raise TemplateSyntaxError("value too large")
++        result = op(left, right)
++        if isinstance(result, str) and len(result) > _MAX_LEN:
++            raise TemplateSyntaxError("value too large")
++        return result
++    if isinstance(node, ast.Compare):
++        left = _safe_eval(node.left, context)
++        for op, comp in zip(node.ops, node.comparators):
++            right = _safe_eval(comp, context)
++            fn = _CMP_OPS.get(type(op))
++            if fn is None:
++                raise TemplateSyntaxError("unsupported comparison")
++            try:
++                if not fn(left, right):
++                    return False
++            except TypeError as exc:
++                raise TemplateSyntaxError("unsupported comparison") from exc
++            left = right
++        return True
++    if isinstance(node, ast.IfExp):
++        if _safe_eval(node.test, context):
++            return _safe_eval(node.body, context)
++        return _safe_eval(node.orelse, context)
++    if isinstance(node, ast.Call):
++        func = node.func
++        if (
++            not isinstance(func, ast.Attribute)
++            or func.attr not in _SAFE_METHODS
++            or node.keywords
++            or any(isinstance(a, ast.Starred) for a in node.args)
++        ):
++            raise TemplateSyntaxError("function calls are not allowed")
++        base = _safe_eval(func.value, context)
++        if not isinstance(base, (str, list, tuple)) or not hasattr(base, func.attr):
++            raise TemplateSyntaxError("function calls are not allowed")
++        args = [_safe_eval(a, context) for a in node.args]
++        result = getattr(base, func.attr)(*args)
++        if isinstance(result, str) and len(result) > _MAX_LEN:
++            raise TemplateSyntaxError("value too large")
++        return result
++    raise TemplateSyntaxError("unsupported expression")
++
++
++def _parse(expr: str):
++    try:
++        return ast.parse(expr.strip(), mode="eval")
++    except (SyntaxError, ValueError) as exc:
++        raise TemplateSyntaxError("invalid expression: " + expr) from exc
++
++
+ def _evaluate(expr: str, filters: dict, frame: dict):
+     """Evaluate one placeholder expression, applying the filter chain."""
+     parts = _split_filter_chain(expr)
+-    try:
+-        value = eval(parts[0], frame)  # noqa: S307
+-    except NameError:
+-        value = None
++    value = _safe_eval(_parse(parts[0]), frame)
+     for spec in parts[1:]:
+         match = _FILTER.match(spec.strip())
+         if not match:
+@@ -60,7 +222,7 @@ def _evaluate(expr: str, filters: dict, frame: dict):
+         if fn is None:
+             raise TemplateSyntaxError("unknown filter: " + name)
+         inner = (match.group(3) or "").strip()
+-        args = eval("(" + inner + ",)", frame) if inner else ()  # noqa: S307
++        args = _safe_eval(_parse("(" + inner + ",)"), frame) if inner else ()
+         value = fn(value, *args)
+     return "" if value is None else str(value)
+ 
+@@ -90,17 +252,17 @@ class Template:
+ 
+     def render(self, **context) -> str:
+         buffer = io.StringIO()
+-        frame = dict(context)
++        data = dict(context)
+         filters = dict(self.env.filters)
+ 
+         def out(value) -> None:
+             buffer.write("" if value is None else str(value))
+ 
+         def evaluate(expr: str):
+-            return _evaluate(expr, filters, frame)
++            return _evaluate(expr, filters, data)
+ 
+-        frame["__out"] = out
+-        frame["__evaluate"] = evaluate
++        # The compiled code only contains literal output and evaluator calls.
++        frame = {"__builtins__": {}, "__out": out, "__evaluate": evaluate}
+         exec(self.code, frame)  # noqa: S102
+         return buffer.getvalue()
+ 

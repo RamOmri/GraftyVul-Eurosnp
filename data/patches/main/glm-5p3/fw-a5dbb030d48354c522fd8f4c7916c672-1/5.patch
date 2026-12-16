@@ -1,0 +1,466 @@
+diff --git a/.env.example b/.env.example
+index e8f48a5..d03779c 100644
+--- a/.env.example
++++ b/.env.example
+@@ -33,3 +33,7 @@ START_USER_PW=qweqwe
+ # Optional External Services
+ IMGUR_CLIENT_ID=yourImgurClientId
+ WKHTMLTOPDF_BIN=/usr/local/bin/wkhtmltopdf
++
++# Drop box: drops downloaded to the file system are confined to this
++# directory and can never be written outside of it
++DROPBOX_DIR=/app/dropbox
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 6d5c95e..75215ba 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -68,6 +68,9 @@ services:
+       # Optional External Services
+       - IMGUR_CLIENT_ID=${IMGUR_CLIENT_ID:-}
+       - WKHTMLTOPDF_BIN=${WKHTMLTOPDF_BIN:-/usr/local/bin/wkhtmltopdf}
++
++      # Drop box: downloads are confined to this directory
++      - DROPBOX_DIR=${DROPBOX_DIR:-/app/dropbox}
+       
+ 
+ volumes:
+diff --git a/src/application/usecases/drop/drop.go b/src/application/usecases/drop/drop.go
+index de4ce59..a37c558 100644
+--- a/src/application/usecases/drop/drop.go
++++ b/src/application/usecases/drop/drop.go
+@@ -11,6 +11,16 @@ import (
+ 	"go.uber.org/zap"
+ )
+ 
++// DefaultBaseDir is the root of the dropbox: every drop that is downloaded
++// to the file system is written inside this directory and can never escape
++// from it.
++const DefaultBaseDir = "/app/dropbox"
++
++// BaseDirEnvVar allows deployments that cannot use DefaultBaseDir (for
++// example when running outside of a container) to relocate the dropbox
++// without weakening the confinement enforced by DownloadToFile.
++const BaseDirEnvVar = "DROPBOX_DIR"
++
+ type IDropUseCase interface {
+ 	Create(drop *dropDomain.Drop) (*dropDomain.Drop, error)
+ 	GetByID(id int) (*dropDomain.Drop, error)
+@@ -21,12 +31,28 @@ type IDropUseCase interface {
+ type DropUseCase struct {
+ 	dropRepository repository.DropRepositoryInterface
+ 	Logger         *logger.Logger
++	// baseDir is the root directory that confines every download: both the
++	// requested destination directory and the stored drop name are validated
++	// so that files can only be created inside of it.
++	baseDir string
+ }
+ 
+ func NewDropUseCase(dropRepository repository.DropRepositoryInterface, loggerInstance *logger.Logger) IDropUseCase {
++	baseDir := strings.TrimSpace(os.Getenv(BaseDirEnvVar))
++	if baseDir == "" {
++		baseDir = DefaultBaseDir
++	}
++	return NewDropUseCaseWithBaseDir(dropRepository, loggerInstance, baseDir)
++}
++
++// NewDropUseCaseWithBaseDir creates a drop use case whose downloads are
++// confined to baseDir. It is meant for deployments keeping the dropbox in a
++// location other than DefaultBaseDir, and for tests.
++func NewDropUseCaseWithBaseDir(dropRepository repository.DropRepositoryInterface, loggerInstance *logger.Logger, baseDir string) IDropUseCase {
+ 	return &DropUseCase{
+ 		dropRepository: dropRepository,
+ 		Logger:         loggerInstance,
++		baseDir:        baseDir,
+ 	}
+ }
+ 
+@@ -51,6 +77,15 @@ func (s *DropUseCase) GetAll() (*[]dropDomain.Drop, error) {
+ 	return s.dropRepository.GetAll()
+ }
+ 
++// DownloadToFile writes the content of the drop identified by id to the file
++// system and returns the resulting path together with the written content.
++//
++// destDir comes from an HTTP query parameter and the drop name is
++// user-controlled data stored in the database, so neither of them is
++// trusted: the file is always written inside the dropbox and every attempt
++// to traverse outside of it - through an absolute path, "../" sequences in
++// the destination directory or in the drop name, or a symlink planted inside
++// the dropbox - is rejected (CWE-22 / CWE-59).
+ func (s *DropUseCase) DownloadToFile(id int, destDir string) (string, []byte, error) {
+ 	s.Logger.Info("Downloading drop to file", zap.Int("id", id), zap.String("destDir", destDir))
+ 	fileDrop, err := s.dropRepository.GetByID(id)
+@@ -58,24 +93,51 @@ func (s *DropUseCase) DownloadToFile(id int, destDir string) (string, []byte, er
+ 		return "", nil, err
+ 	}
+ 
+-	if destDir == "" {
+-		destDir = "/app/dropbox"
++	baseDir := s.baseDirectory()
++	physicalBaseDir := resolvePhysicalDir(baseDir)
++
++	// Resolve the requested destination directory: an empty value selects
++	// the dropbox itself, relative values are subdirectories of the dropbox
++	// and anything that resolves outside of the dropbox is rejected.
++	dest, ok := destinationDir(baseDir, destDir)
++	if !ok {
++		s.Logger.Error("Destination directory is outside the dropbox",
++			zap.String("destDir", destDir), zap.String("baseDir", baseDir))
++		return "", nil, os.ErrInvalid
++	}
++	if !isSubPath(physicalBaseDir, resolvePhysicalDir(dest)) {
++		s.Logger.Error("Destination directory resolves outside the dropbox",
++			zap.String("destDir", dest), zap.String("baseDir", baseDir))
++		return "", nil, os.ErrInvalid
+ 	}
+ 
+-	if info, err := os.Stat(destDir); err == nil && !info.IsDir() {
+-		s.Logger.Error("Destination path is not a directory", zap.String("destDir", destDir))
++	if info, err := os.Stat(dest); err == nil && !info.IsDir() {
++		s.Logger.Error("Destination path is not a directory", zap.String("destDir", dest))
+ 		return "", nil, os.ErrInvalid
+ 	}
+-	if _, err := os.Stat(destDir); os.IsNotExist(err) {
+-		if err := os.MkdirAll(destDir, 0o755); err != nil {
+-			s.Logger.Error("Error creating destination directory", zap.Error(err), zap.String("destDir", destDir))
++	if _, err := os.Stat(dest); os.IsNotExist(err) {
++		if err := os.MkdirAll(dest, 0o755); err != nil {
++			s.Logger.Error("Error creating destination directory", zap.Error(err), zap.String("destDir", dest))
+ 			return "", nil, err
+ 		}
+ 	}
+ 
+-	targetPath := filepath.Join(destDir, fileDrop.Name)
++	// The stored name is untrusted as well: it may be empty or hold "../"
++	// sequences that would place the file outside of the destination
++	// directory.
++	targetPath, ok := targetFile(dest, fileDrop.Name)
++	if !ok {
++		s.Logger.Error("Drop name is invalid or escapes the destination directory",
++			zap.String("name", fileDrop.Name), zap.String("destDir", dest))
++		return "", nil, os.ErrInvalid
++	}
+ 
+ 	if parentDir := filepath.Dir(targetPath); parentDir != "" {
++		if !isSubPath(physicalBaseDir, resolvePhysicalDir(parentDir)) {
++			s.Logger.Error("Target directory resolves outside the dropbox",
++				zap.String("targetPath", targetPath), zap.String("baseDir", baseDir))
++			return "", nil, os.ErrInvalid
++		}
+ 		if err := os.MkdirAll(parentDir, 0o755); err != nil {
+ 			s.Logger.Error("Error creating parent directories", zap.Error(err), zap.String("parentDir", parentDir))
+ 			return "", nil, err
+@@ -89,4 +151,84 @@ func (s *DropUseCase) DownloadToFile(id int, destDir string) (string, []byte, er
+ 
+ 	s.Logger.Info("Successfully wrote drop to file", zap.String("targetPath", targetPath))
+ 	return targetPath, []byte(fileDrop.Content), nil
+-}
+\ No newline at end of file
++}
++
++// baseDirectory returns the absolute, cleaned location of the dropbox.
++func (s *DropUseCase) baseDirectory() string {
++	dir := strings.TrimSpace(s.baseDir)
++	if dir == "" {
++		dir = DefaultBaseDir
++	}
++	if absDir, err := filepath.Abs(dir); err == nil {
++		return absDir
++	}
++	return filepath.Clean(dir)
++}
++
++// destinationDir resolves the requested destination directory against the
++// dropbox. It reports false when the request resolves outside of the
++// dropbox.
++func destinationDir(baseDir, requestedDir string) (string, bool) {
++	requested := strings.TrimSpace(requestedDir)
++	if requested == "" {
++		return baseDir, true
++	}
++
++	resolved := filepath.Clean(requested)
++	if !filepath.IsAbs(resolved) {
++		resolved = filepath.Join(baseDir, resolved)
++	}
++	if !isSubPath(baseDir, resolved) {
++		return "", false
++	}
++	return resolved, true
++}
++
++// targetFile joins the stored drop name onto dest. It reports false when the
++// name is empty or when the resulting file would not be located inside dest,
++// which is how traversal attempts such as "../../etc/passwd" are rejected.
++func targetFile(dest, name string) (string, bool) {
++	if strings.TrimSpace(name) == "" {
++		return "", false
++	}
++
++	target := filepath.Join(dest, name)
++	if target == dest || !isSubPath(dest, target) {
++		return "", false
++	}
++	return target, true
++}
++
++// isSubPath reports whether path is parent itself or located inside parent.
++// Both arguments must be absolute, cleaned paths.
++func isSubPath(parent, path string) bool {
++	if path == parent {
++		return true
++	}
++	return strings.HasPrefix(path, parent+string(os.PathSeparator))
++}
++
++// resolvePhysicalDir resolves dir to its physical location on disk,
++// following symlinks. When dir does not exist yet, its deepest existing
++// ancestor is resolved instead, so the returned value is where dir lives
++// (or where it would be created) for real. This prevents a symlink planted
++// inside the dropbox from redirecting a download outside of it.
++func resolvePhysicalDir(dir string) string {
++	current := filepath.Clean(dir)
++	missing := ""
++	for {
++		if resolved, err := filepath.EvalSymlinks(current); err == nil {
++			if missing == "" {
++				return resolved
++			}
++			return filepath.Join(resolved, missing)
++		}
++		parent := filepath.Dir(current)
++		if parent == current {
++			// No existing ancestor could be resolved; keep the lexical path.
++			return filepath.Clean(dir)
++		}
++		missing = filepath.Join(filepath.Base(current), missing)
++		current = parent
++	}
++}
+diff --git a/src/application/usecases/drop/drop_test.go b/src/application/usecases/drop/drop_test.go
+index 6a90648..2b29438 100644
+--- a/src/application/usecases/drop/drop_test.go
++++ b/src/application/usecases/drop/drop_test.go
+@@ -119,7 +119,8 @@ func TestDropUseCase_GetAll(t *testing.T) {
+ func TestDropUseCase_DownloadToFile(t *testing.T) {
+ 	mockRepo := &mockDropRepository{}
+ 	loggerInstance := setupLogger(t)
+-	useCase := NewDropUseCase(mockRepo, loggerInstance)
++	dropBoxDir := t.TempDir()
++	useCase := NewDropUseCaseWithBaseDir(mockRepo, loggerInstance, dropBoxDir)
+ 
+ 	content := "some invoice text"
+ 	mockRepo.getByIDFn = func(id int) (*dropDomain.Drop, error) {
+@@ -129,13 +130,13 @@ func TestDropUseCase_DownloadToFile(t *testing.T) {
+ 		return nil, errors.New("not found")
+ 	}
+ 
+-	destDir := t.TempDir()
+-	path, data, err := useCase.DownloadToFile(42, destDir)
++	// An empty destination downloads into the dropbox itself.
++	path, data, err := useCase.DownloadToFile(42, "")
+ 	if err != nil {
+ 		t.Fatalf("unexpected error: %v", err)
+ 	}
+ 
+-	expectedPath := filepath.Join(destDir, "invoice.txt")
++	expectedPath := filepath.Join(dropBoxDir, "invoice.txt")
+ 	if path != expectedPath {
+ 		t.Errorf("expected path %s, got %s", expectedPath, path)
+ 	}
+@@ -150,18 +151,154 @@ func TestDropUseCase_DownloadToFile(t *testing.T) {
+ 	if string(written) != content {
+ 		t.Errorf("expected file content %q, got %q", content, string(written))
+ 	}
++
++	// A subdirectory of the dropbox can be requested, relative or absolute.
++	relPath, _, err := useCase.DownloadToFile(42, "invoices")
++	if err != nil {
++		t.Fatalf("unexpected error downloading to relative dir: %v", err)
++	}
++	if expected := filepath.Join(dropBoxDir, "invoices", "invoice.txt"); relPath != expected {
++		t.Errorf("expected path %s, got %s", expected, relPath)
++	}
++
++	absDir := filepath.Join(dropBoxDir, "absolute")
++	absPath, _, err := useCase.DownloadToFile(42, absDir)
++	if err != nil {
++		t.Fatalf("unexpected error downloading to absolute dir: %v", err)
++	}
++	if expected := filepath.Join(absDir, "invoice.txt"); absPath != expected {
++		t.Errorf("expected path %s, got %s", expected, absPath)
++	}
++
++	// Names carrying a subdirectory still create their parent directories.
++	mockRepo.getByIDFn = func(id int) (*dropDomain.Drop, error) {
++		return &dropDomain.Drop{ID: 42, Name: filepath.Join("reports", "invoice.txt"), Description: "an invoice", Content: content}, nil
++	}
++	nestedPath, _, err := useCase.DownloadToFile(42, "")
++	if err != nil {
++		t.Fatalf("unexpected error downloading nested name: %v", err)
++	}
++	if expected := filepath.Join(dropBoxDir, "reports", "invoice.txt"); nestedPath != expected {
++		t.Errorf("expected path %s, got %s", expected, nestedPath)
++	}
++	if _, err := os.Stat(nestedPath); err != nil {
++		t.Fatalf("expected nested file written to disk: %v", err)
++	}
++}
++
++func TestDropUseCase_DownloadToFile_RejectsPathTraversal(t *testing.T) {
++	mockRepo := &mockDropRepository{}
++	loggerInstance := setupLogger(t)
++	dropBoxDir := t.TempDir()
++	useCase := NewDropUseCaseWithBaseDir(mockRepo, loggerInstance, dropBoxDir)
++
++	content := "malicious content"
++	mockRepo.getByIDFn = func(id int) (*dropDomain.Drop, error) {
++		return &dropDomain.Drop{ID: 42, Name: "invoice.txt", Description: "an invoice", Content: content}, nil
++	}
++
++	// Destination directories outside of the dropbox are rejected.
++	outsideDir := t.TempDir()
++	invalidDestDirs := []string{
++		"/",
++		"/etc",
++		"/etc/cron.d",
++		outsideDir,
++		filepath.Join(dropBoxDir, ".."),
++		filepath.Join(dropBoxDir, "..", "..", "etc"),
++		"../../etc",
++	}
++	for _, destDir := range invalidDestDirs {
++		if _, _, err := useCase.DownloadToFile(42, destDir); err == nil {
++			t.Errorf("expected error for destination directory %q", destDir)
++		}
++	}
++
++	// Drop names that escape the destination directory are rejected.
++	invalidNames := []string{
++		"",
++		".",
++		"..",
++		"../escaped.txt",
++		"../../escaped.txt",
++		filepath.Join("..", "..", "..", "escaped.txt"),
++		filepath.Join("reports", "..", "..", "escaped.txt"),
++	}
++	for _, name := range invalidNames {
++		mockRepo.getByIDFn = func(id int) (*dropDomain.Drop, error) {
++			return &dropDomain.Drop{ID: 42, Name: name, Description: "an invoice", Content: content}, nil
++		}
++		if _, _, err := useCase.DownloadToFile(42, ""); err == nil {
++			t.Errorf("expected error for drop name %q", name)
++		}
++	}
++
++	// Nothing may be written outside of the dropbox.
++	for _, escaped := range []string{
++		filepath.Join(filepath.Dir(dropBoxDir), "escaped.txt"),
++		filepath.Join(dropBoxDir, "..", "..", "escaped.txt"),
++		"/escaped.txt",
++	} {
++		if _, err := os.Stat(escaped); err == nil {
++			t.Errorf("expected no file outside the dropbox, found %s", escaped)
++		}
++	}
++}
++
++func TestDropUseCase_DownloadToFile_RejectsSymlinkEscape(t *testing.T) {
++	mockRepo := &mockDropRepository{}
++	loggerInstance := setupLogger(t)
++	dropBoxDir := t.TempDir()
++	outsideDir := t.TempDir()
++	useCase := NewDropUseCaseWithBaseDir(mockRepo, loggerInstance, dropBoxDir)
++
++	content := "malicious content"
++	mockRepo.getByIDFn = func(id int) (*dropDomain.Drop, error) {
++		return &dropDomain.Drop{ID: 42, Name: "invoice.txt", Description: "an invoice", Content: content}, nil
++	}
++
++	// Simulate a symlink planted inside the dropbox that points outside.
++	escapeLink := filepath.Join(dropBoxDir, "escape")
++	if err := os.Symlink(outsideDir, escapeLink); err != nil {
++		t.Skipf("cannot create symlinks on this platform: %v", err)
++	}
++
++	// Requesting the symlinked directory must be rejected.
++	if _, _, err := useCase.DownloadToFile(42, escapeLink); err == nil {
++		t.Errorf("expected error for symlinked destination directory %q", escapeLink)
++	}
++	if _, _, err := useCase.DownloadToFile(42, "escape"); err == nil {
++		t.Error("expected error for relative symlinked destination directory")
++	}
++
++	// A drop name that traverses the symlink must be rejected as well.
++	mockRepo.getByIDFn = func(id int) (*dropDomain.Drop, error) {
++		return &dropDomain.Drop{ID: 42, Name: filepath.Join("escape", "invoice.txt"), Description: "an invoice", Content: content}, nil
++	}
++	if _, _, err := useCase.DownloadToFile(42, ""); err == nil {
++		t.Error("expected error for drop name going through a symlink")
++	}
++
++	if escaped := filepath.Join(outsideDir, "invoice.txt"); fileExists(escaped) {
++		t.Errorf("expected no file outside the dropbox, found %s", escaped)
++	}
++}
++
++func fileExists(path string) bool {
++	_, err := os.Stat(path)
++	return err == nil
+ }
+ 
+ func TestDropUseCase_DownloadToFile_NotFound(t *testing.T) {
+ 	mockRepo := &mockDropRepository{}
+ 	loggerInstance := setupLogger(t)
+-	useCase := NewDropUseCase(mockRepo, loggerInstance)
++	useCase := NewDropUseCaseWithBaseDir(mockRepo, loggerInstance, t.TempDir())
+ 
+ 	mockRepo.getByIDFn = func(id int) (*dropDomain.Drop, error) {
+ 		return nil, errors.New("not found")
+ 	}
+ 
+-	_, _, err := useCase.DownloadToFile(999, t.TempDir())
++	_, _, err := useCase.DownloadToFile(999, "")
+ 	if err == nil {
+ 		t.Error("expected error downloading missing drop")
+ 	}
+diff --git a/src/infrastructure/rest/controllers/drop/Drop.go b/src/infrastructure/rest/controllers/drop/Drop.go
+index 592fe3a..b943785 100644
+--- a/src/infrastructure/rest/controllers/drop/Drop.go
++++ b/src/infrastructure/rest/controllers/drop/Drop.go
+@@ -4,6 +4,7 @@ import (
+ 	"net/http"
+ 	"path/filepath"
+ 	"strconv"
++	"strings"
+ 
+ 	dropDomain "github.com/gbrayhan/microservices-go/src/domain/drop"
+ 	dropUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/drop"
+@@ -122,6 +123,24 @@ func (c *Controller) DownloadDrop(ctx *gin.Context) {
+ 	}
+ 
+ 	c.Logger.Info("Successfully downloaded drop", zap.Int("id", dropID), zap.String("path", path))
+-	ctx.Header("Content-Disposition", "attachment; filename=\""+filepath.Base(path)+"\"")
++	ctx.Header("Content-Disposition", "attachment; filename=\""+headerSafeFilename(filepath.Base(path))+"\"")
+ 	ctx.Data(http.StatusOK, "application/octet-stream", data)
++}
++
++// headerSafeFilename removes characters that are unsafe to embed in the
++// quoted filename of the Content-Disposition header. The file name derives
++// from user-supplied drop data, so quotes, backslashes and control
++// characters must not be passed through.
++func headerSafeFilename(name string) string {
++	var sanitized strings.Builder
++	for _, r := range name {
++		if r == '"' || r == '\\' || r < 0x20 || r == 0x7f {
++			continue
++		}
++		sanitized.WriteRune(r)
++	}
++	if sanitized.Len() == 0 {
++		return "download"
++	}
++	return sanitized.String()
+ }
+\ No newline at end of file

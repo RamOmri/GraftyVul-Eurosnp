@@ -1,0 +1,380 @@
+diff --git a/app/controllers/template_renders_controller.rb b/app/controllers/template_renders_controller.rb
+index 39fbbb0..a54be53 100644
+--- a/app/controllers/template_renders_controller.rb
++++ b/app/controllers/template_renders_controller.rb
+@@ -1,6 +1,8 @@
+ # Public webhook-style endpoint for rendering document templates with a
+ # caller-supplied data payload. No login is required, matching the
+-# anonymous web_request convention.
++# anonymous web_request convention. Templates are rendered with the
++# restricted placeholder language implemented by TemplateRenderService,
++# never evaluated as code.
+ class TemplateRendersController < ApplicationController
+   skip_before_action :verify_authenticity_token
+   skip_before_action :authenticate_user!
+diff --git a/app/services/template_render_service.rb b/app/services/template_render_service.rb
+index 5d0be66..6d63f2b 100644
+--- a/app/services/template_render_service.rb
++++ b/app/services/template_render_service.rb
+@@ -1,21 +1,56 @@
+-require 'erb'
++require 'strscan'
+ 
+ # Renders a caller-supplied document template with a structured data
+-# payload, exposing the data values as local variables and the
+-# formatting helpers from TemplateFilters as callable methods inside
+-# the template.
++# payload, exposing the data values and the formatting helpers from
++# TemplateFilters to the template.
++#
++# Templates use the familiar `<%= ... %>` placeholder syntax, but tags
++# are handled by a restricted parser instead of being compiled and
++# evaluated with ERB: a tag may only reference a value from the payload
++# or call one of the helpers exposed by this service, optionally with
++# literal or nested arguments. Scriptlets, method calls on other
++# objects, constants, operators and any other Ruby code are rejected
++# with UnsupportedTemplateError, so a template supplied by an untrusted
++# caller can never execute code on the server (server-side template
++# injection).
++#
++# Supported tag forms:
++#   <%= value %>                      value from the payload, or nil
++#   <%= filter(value) %>              a formatting helper
++#   <%= filter(value, 'fallback') %>  a helper with literal arguments
++#   <%= filter(filter(value)) %>      nested helpers
++#   <%# comment %>                    renders nothing
++#   <%% escaped %>                    renders a literal `<%`
++#   <tag -%>                          swallows the following newline
+ class TemplateRenderService
++  # Raised when a template uses syntax outside of the supported
++  # placeholder language. The controller maps this to a 400 response.
++  class UnsupportedTemplateError < StandardError; end
++
++  IDENTIFIER = /\A[a-zA-Z_][a-zA-Z0-9_]*\z/
++
++  # The only methods a template may call. Never add anything here that
++  # executes code, touches the file system, or exposes internals.
++  ALLOWED_FILTERS = %w[date time datetime empty_string default].freeze
++
++  # Bare words that always resolve to a literal value.
++  KEYWORDS = { 'true' => true, 'false' => false, 'nil' => nil }.freeze
++
++  TAG_OPEN = '<%'
++  TAG_CLOSE = '%>'
++
+   def render(template:, data:, locale: nil)
+     @locale = locale
+-    scope = binding
++    @values = {}
+     (data || {}).each do |key, value|
+       name = key.to_s
+-      next unless name.match?(/\A[a-zA-Z_][a-zA-Z0-9_]*\z/)
+-      scope.local_variable_set(name.to_sym, value)
++      @values[name] = value if name.match?(IDENTIFIER)
+     end
+-    ERB.new(template, trim_mode: '-').result(scope)
++    render_template(template.to_s)
+   end
+ 
++  # Formatting helpers available to templates, backed by TemplateFilters.
++
+   def date(value)
+     TemplateFilters.format_date(value, @locale)
+   end
+@@ -36,17 +71,206 @@ class TemplateRenderService
+     TemplateFilters.default(value, fallback)
+   end
+ 
++  private
++
++  # Walks the template, replacing `<%= ... %>` tags with their evaluated
++  # expression and passing everything else through untouched. Nothing in
++  # the template is ever evaluated as Ruby.
++  def render_template(template)
++    buffer = +''
++    position = 0
++
++    while (tag_open = template.index(TAG_OPEN, position))
++      buffer << template[position...tag_open]
++
++      # `<%%` is the escaped form of a literal `<%`.
++      if template[tag_open + TAG_OPEN.length] == '%'
++        buffer << TAG_OPEN
++        position = tag_open + TAG_OPEN.length
++        next
++      end
++
++      tag_close = template.index(TAG_CLOSE, tag_open + TAG_OPEN.length)
++      raise UnsupportedTemplateError, 'unterminated template tag' unless tag_close
++
++      source = template[(tag_open + TAG_OPEN.length)...tag_close]
++      position = tag_close + TAG_CLOSE.length
++
++      # `<%-` is accepted as a synonym for `<%`.
++      source = source[1..] if source.start_with?('-')
++
++      if source.end_with?('-')
++        # `-%>` swallows the newline following the tag, like ERB's '-'
++        # trim mode.
++        source = source[0...-1]
++        if template[position, 2] == "\r\n"
++          position += 2
++        elsif template[position] == "\n"
++          position += 1
++        end
++      end
++
++      case source[0]
++      when '='
++        buffer << evaluate(source[1..]).to_s
++      when '#'
++        # Comments render nothing.
++      else
++        raise UnsupportedTemplateError, 'template scriptlets are not supported'
++      end
++    end
++
++    buffer << template[position..] if position < template.length
++    buffer
++  end
++
++  def evaluate(source)
++    evaluate_node(Expression.parse(source))
++  end
++
++  def evaluate_node(node)
++    case node.first
++    when :literal
++      node.last
++    when :variable
++      value_of(node.last)
++    when :call
++      evaluate_filter(node[1], node.last)
++    end
++  end
++
+   # Unset payload keys render as nil so templates referencing missing
+   # placeholders can still use the default/empty_string filters.
+-  def method_missing(name, *args)
+-    if args.empty? && !name.to_s.end_with?('=', '?', '!')
+-      nil
+-    else
+-      super
++  def value_of(name)
++    return KEYWORDS[name] if KEYWORDS.key?(name)
++
++    @values[name]
++  end
++
++  def evaluate_filter(name, argument_nodes)
++    unless ALLOWED_FILTERS.include?(name) && respond_to?(name)
++      raise UnsupportedTemplateError, "unsupported template filter: #{name}"
+     end
++
++    arguments = argument_nodes.map { |node| evaluate_node(node) }
++    public_send(name, *arguments)
+   end
+ 
+-  def respond_to_missing?(_name, _include_private = false)
+-    true
++  # A recursive-descent parser for the restricted expression language
++  # allowed inside `<%= ... %>` tags:
++  #
++  #   expression ::= literal | identifier
++  #                | identifier '(' [ expression { ',' expression } ] ')'
++  #   literal    ::= 'string' | "string" | number | true | false | nil
++  #
++  # It only ever produces a tree of [:literal, value], [:variable, name]
++  # and [:call, name, [arguments]] nodes; no part of the template is
++  # evaluated as Ruby.
++  class Expression
++    # Safety net against pathologically nested helper calls.
++    MAX_NESTING = 8
++
++    def self.parse(source)
++      new(source).parse
++    end
++
++    def initialize(source)
++      @scanner = StringScanner.new(source)
++      @tokens = []
++      @index = 0
++    end
++
++    def parse
++      tokenize
++      expression = parse_expression(0)
++      unless @index == @tokens.length
++        raise UnsupportedTemplateError, 'malformed template expression'
++      end
++
++      expression
++    end
++
++    private
++
++    def tokenize
++      until @scanner.eos?
++        @scanner.skip(/\s+/)
++        break if @scanner.eos?
++
++        if (token = @scanner.scan(/[a-zA-Z_][a-zA-Z0-9_]*/))
++          @tokens << [:identifier, token]
++        elsif (token = @scanner.scan(/"(?:\\.|[^"\\])*"/))
++          @tokens << [:literal, unescape(token[1..-2])]
++        elsif (token = @scanner.scan(/'(?:\\.|[^'\\])*'/))
++          @tokens << [:literal, unescape(token[1..-2])]
++        elsif (token = @scanner.scan(/-?\d+(?:\.\d+)?/))
++          @tokens << [:literal, token.include?('.') ? token.to_f : token.to_i]
++        elsif @scanner.scan(/\(/)
++          @tokens << [:lparen, '(']
++        elsif @scanner.scan(/\)/)
++          @tokens << [:rparen, ')']
++        elsif @scanner.scan(/,/)
++          @tokens << [:comma, ',']
++        else
++          raise UnsupportedTemplateError, 'unsupported template expression'
++        end
++      end
++    end
++
++    # Translates the escape sequences understood inside quoted literals.
++    def unescape(literal)
++      literal.gsub(/\\(.)/m) do |sequence|
++        case sequence[1]
++        when 'n' then "\n"
++        when 't' then "\t"
++        when 'r' then "\r"
++        else sequence[1]
++        end
++      end
++    end
++
++    def parse_expression(depth)
++      if depth > MAX_NESTING
++        raise UnsupportedTemplateError, 'template expression is nested too deeply'
++      end
++
++      type, value = peek
++      case type
++      when :literal
++        advance
++        [:literal, value]
++      when :identifier
++        advance
++        peek[0] == :lparen ? parse_call(value, depth) : [:variable, value]
++      else
++        raise UnsupportedTemplateError, 'unsupported template expression'
++      end
++    end
++
++    def parse_call(name, depth)
++      advance # '('
++      arguments = []
++      unless peek[0] == :rparen
++        arguments << parse_expression(depth + 1)
++        while peek[0] == :comma
++          advance
++          arguments << parse_expression(depth + 1)
++        end
++      end
++      unless peek[0] == :rparen
++        raise UnsupportedTemplateError, 'malformed template expression'
++      end
++
++      advance # ')'
++      [:call, name, arguments]
++    end
++
++    def peek
++      @tokens[@index] || [:end, nil]
++    end
++
++    def advance
++      @index += 1
++    end
+   end
+-end
+\ No newline at end of file
++end
+diff --git a/spec/requests/template_renders_spec.rb b/spec/requests/template_renders_spec.rb
+index 85ec30f..92f0541 100644
+--- a/spec/requests/template_renders_spec.rb
++++ b/spec/requests/template_renders_spec.rb
+@@ -41,4 +41,12 @@ describe "template_renders preview" do
+     expect(response).to be_successful
+     expect(response.body).to eq("ok")
+   end
++
++  it "returns 400 instead of executing template code from an anonymous caller" do
++    template = "<%= system('touch /tmp/huginn-template-renders-pwned') %><% `touch /tmp/huginn-template-renders-pwned` %>"
++    post "/template_renders/preview", params: { template: template, data: data }
++    expect(response.status).to eq(400)
++    expect(response.body).to be_present
++    expect(File.exist?("/tmp/huginn-template-renders-pwned")).to be(false)
++  end
+ end
+diff --git a/spec/services/template_render_service_spec.rb b/spec/services/template_render_service_spec.rb
+index dff75e5..f9af77d 100644
+--- a/spec/services/template_render_service_spec.rb
++++ b/spec/services/template_render_service_spec.rb
+@@ -23,6 +23,59 @@ describe TemplateRenderService do
+       expect(parts[1]).to eq("")
+       expect(parts[2]).to eq("fallback")
+     end
++
++    it "renders literal values" do
++      service = described_class.new
++      template = "<%= 'literal' %>|<%= 42 %>|<%= nil %>!"
++      expect(service.render(template: template, data: {}, locale: "en")).to eq("literal|42|!")
++    end
++
++    it "keeps escaped tags and comments literal" do
++      service = described_class.new
++      template = "<%% not a tag %><%# a comment %>"
++      expect(service.render(template: template, data: {}, locale: "en")).to eq("<% not a tag %>")
++    end
++
++    describe "untrusted templates" do
++      it "rejects template code in output tags instead of evaluating it" do
++        service = described_class.new
++        template = "<%= system('touch /tmp/huginn-template-renders-pwned') %>"
++        expect {
++          service.render(template: template, data: {}, locale: "en")
++        }.to raise_error(TemplateRenderService::UnsupportedTemplateError)
++      end
++
++      it "rejects scriptlets" do
++        service = described_class.new
++        template = "<% `touch /tmp/huginn-template-renders-pwned` %>"
++        expect {
++          service.render(template: template, data: {}, locale: "en")
++        }.to raise_error(TemplateRenderService::UnsupportedTemplateError)
++      end
++
++      it "rejects method calls on objects, constants, operators and control flow" do
++        service = described_class.new
++        [
++          "<%= File.read('/etc/passwd') %>",
++          "<%= ENV['HOME'] %>",
++          "<%= self.system('id') %>",
++          "<%= 7 * 7 %>",
++          "<%= system('id') unless false %>",
++          "<%= `id` %>",
++          "<%= value.to_s %>",
++          "<%= date(missing, extra('x')) %>"
++        ].each do |template|
++          expect {
++            service.render(template: template, data: { "value" => "1" }, locale: "en")
++          }.to raise_error(TemplateRenderService::UnsupportedTemplateError)
++        end
++      end
++
++      it "renders bare constants as plain missing values instead of resolving them" do
++        service = described_class.new
++        expect(service.render(template: "<%= RUBY_VERSION %>", data: {}, locale: "en")).to eq("")
++      end
++    end
+   end
+ end
+ 

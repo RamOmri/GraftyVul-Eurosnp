@@ -1,0 +1,344 @@
+diff --git a/src/Web/Configuration/ConfigureWebServices.cs b/src/Web/Configuration/ConfigureWebServices.cs
+index a23dbad..a7a7e77 100644
+--- a/src/Web/Configuration/ConfigureWebServices.cs
++++ b/src/Web/Configuration/ConfigureWebServices.cs
+@@ -15,6 +15,9 @@ public static class ConfigureWebServices
+         services.AddScoped<ICatalogItemViewModelService, CatalogItemViewModelService>();
+         services.Configure<CatalogSettings>(configuration);
+         services.AddScoped<ICatalogViewModelService, CachedCatalogViewModelService>();
++        // The sanitizer keeps no state between calls (all of its per-document
++        // state is created inside Sanitize), so a single instance can safely
++        // be shared by concurrent requests.
+         services.AddSingleton<IMarkupSanitizer, HtmlSanitizerService>();
+ 
+         return services;
+diff --git a/src/Web/Services/CssTextCleaner.cs b/src/Web/Services/CssTextCleaner.cs
+index 609bae3..163ed97 100644
+--- a/src/Web/Services/CssTextCleaner.cs
++++ b/src/Web/Services/CssTextCleaner.cs
+@@ -10,12 +10,20 @@ public static partial class CssTextCleaner
+ {
+     private const int MaxCssLength = 4096;
+ 
+-    [GeneratedRegex(@"url\s*\([^)]*\)", RegexOptions.IgnoreCase)]
++    // url(...) fetches remote content (and is required by legacy binding or
++    // behavior properties). The closing parenthesis is optional so that a
++    // truncated "url(" cannot survive.
++    [GeneratedRegex(@"url\s*\([^)]*\)?", RegexOptions.IgnoreCase)]
+     private static partial Regex UrlRegex();
+ 
++    // Legacy expression() executed script.
+     [GeneratedRegex(@"expression\s*\(", RegexOptions.IgnoreCase)]
+     private static partial Regex ExpressionRegex();
+ 
++    // @import loads remote stylesheets; the whole at-rule is removed.
++    [GeneratedRegex(@"@import[^;]*;?", RegexOptions.IgnoreCase)]
++    private static partial Regex ImportRegex();
++
+     public static string Clean(string css, ICollection<string>? violations = null)
+     {
+         if (string.IsNullOrEmpty(css))
+@@ -29,8 +37,16 @@ public static partial class CssTextCleaner
+             return string.Empty;
+         }
+ 
+-        var cleaned = UrlRegex().Replace(css, string.Empty);
++        // Backslash escape sequences ("\75 ...") are decoded by the CSS parser
++        // and can be used to hide the constructs filtered below, for example
++        // "\75 rl(" is "url(" once decoded. Escapes are not needed for the
++        // simple CSS that is allowed through, so they are dropped first: the
++        // text that is filtered is then exactly the text the browser will see.
++        var cleaned = css.Replace("\\", string.Empty);
++
++        cleaned = UrlRegex().Replace(cleaned, string.Empty);
+         cleaned = ExpressionRegex().Replace(cleaned, string.Empty);
++        cleaned = ImportRegex().Replace(cleaned, string.Empty);
+         return cleaned;
+     }
+ }
+\ No newline at end of file
+diff --git a/src/Web/Services/HtmlSanitizerService.cs b/src/Web/Services/HtmlSanitizerService.cs
+index 94cbdbb..635c611 100644
+--- a/src/Web/Services/HtmlSanitizerService.cs
++++ b/src/Web/Services/HtmlSanitizerService.cs
+@@ -9,6 +9,20 @@ namespace Microsoft.eShopWeb.Web.Services;
+ /// <see cref="SanitizerPolicy"/> allows. CSS text inside style elements and
+ /// inline style attributes is cleaned with <see cref="CssTextCleaner"/>.
+ /// </summary>
++/// <remarks>
++/// <para>
++/// The service keeps no state between calls: everything that is needed while
++/// sanitizing a document is created per <see cref="Sanitize"/> invocation (see
++/// <see cref="SanitizeState"/>), so a single instance can safely be shared by
++/// concurrent requests.
++/// </para>
++/// <para>
++/// Only tag and attribute names accepted by <see cref="SanitizerPolicy"/> are
++/// ever copied to the output, and all text - including CSS - is HTML encoded,
++/// so the result cannot contain script, event handlers or other active
++/// content, even when the input is hostile.
++/// </para>
++/// </remarks>
+ public class HtmlSanitizerService : IMarkupSanitizer
+ {
+     private enum Ops
+@@ -21,18 +35,9 @@ public class HtmlSanitizerService : IMarkupSanitizer
+ 
+     private const string HtmlDocTypeName = "HTML";
+ 
+-    private readonly Stack<Ops> _operations = new();
+-    private readonly List<string> _violations = new();
+-    private StringBuilder? _cssContent;
+-    private List<KeyValuePair<string, string>>? _cssAttributes;
+-
+     public SanitizeResult Sanitize(string markup)
+     {
+-        _operations.Clear();
+-        _violations.Clear();
+-        _cssContent = null;
+-        _cssAttributes = null;
+-
++        var state = new SanitizeState();
+         var output = new StringBuilder();
+ 
+         if (string.IsNullOrWhiteSpace(markup))
+@@ -63,14 +68,14 @@ public class HtmlSanitizerService : IMarkupSanitizer
+                 switch (reader.NodeType)
+                 {
+                     case XmlNodeType.Element:
+-                        StartElement(reader, output);
++                        StartElement(reader, output, state);
+                         break;
+                     case XmlNodeType.EndElement:
+-                        EndElement(reader, output);
++                        EndElement(output, state);
+                         break;
+                     case XmlNodeType.Text:
+                     case XmlNodeType.CDATA:
+-                        Characters(reader, output);
++                        Characters(reader, output, state);
+                         break;
+                 }
+             }
+@@ -79,27 +84,42 @@ public class HtmlSanitizerService : IMarkupSanitizer
+         {
+             // Markup that the stream cannot parse is returned as-is text so the
+             // caller can see what was handled before the parse stopped.
+-            _violations.Add($"Markup could not be parsed in full ({ex.Message}); text content was escaped.");
++            state.Violations.Add($"Markup could not be parsed in full ({ex.Message}); text content was escaped.");
+             output.Append(System.Net.WebUtility.HtmlEncode(markup));
+         }
+ 
+         return new SanitizeResult
+         {
+             CleanedMarkup = output.ToString(),
+-            Violations = _violations.ToArray()
++            Violations = state.Violations.ToArray()
+         };
+     }
+ 
+-    private void StartElement(XmlReader reader, StringBuilder output)
++    /// <summary>
++    /// Per-document state. A new instance is created for every
++    /// <see cref="Sanitize"/> call and is never shared, so the sanitizer
++    /// itself remains stateless and thread safe.
++    /// </summary>
++    private sealed class SanitizeState
++    {
++        public Stack<(Ops Op, string TagName)> Operations { get; } = new();
++
++        public List<string> Violations { get; } = new();
++
++        public StringBuilder? CssContent { get; set; }
++
++        public List<KeyValuePair<string, string>>? CssAttributes { get; set; }
++    }
++
++    private static void StartElement(XmlReader reader, StringBuilder output, SanitizeState state)
+     {
+         var localName = reader.LocalName.ToLowerInvariant();
+-        var tagAllowed = SanitizerPolicy.IsAllowedTag(localName);
+ 
+-        var topOp = _operations.Count > 0 ? (Ops?)_operations.Peek() : null;
++        var topOp = state.Operations.Count > 0 ? (Ops?)state.Operations.Peek().Op : null;
+         if (topOp == Ops.Remove || topOp == Ops.Css)
+         {
+             // Inside a removed element, or inside style text.
+-            _operations.Push(Ops.Remove);
++            state.Operations.Push((Ops.Remove, localName));
+             return;
+         }
+ 
+@@ -107,22 +127,34 @@ public class HtmlSanitizerService : IMarkupSanitizer
+         {
+             // Style elements are handled as a unit: their text content is
+             // collected and run through the CSS scanner when they close.
+-            _operations.Push(Ops.Css);
+-            _cssContent = new StringBuilder();
+-            _cssAttributes = new List<KeyValuePair<string, string>>();
++            state.Operations.Push((Ops.Css, localName));
++            state.CssContent = new StringBuilder();
++            state.CssAttributes = new List<KeyValuePair<string, string>>();
+             for (var i = 0; i < reader.AttributeCount; i++)
+             {
+                 reader.MoveToAttribute(i);
+-                _cssAttributes.Add(new KeyValuePair<string, string>(reader.Name, reader.Value));
++                var name = reader.Name;
++                // Style elements go through the same attribute policy as any
++                // other element: attributes that are not allowed by the policy
++                // (event handlers in particular) are dropped instead of being
++                // copied into the cleaned markup.
++                if (SanitizerPolicy.IsAllowedAttribute(localName, name))
++                {
++                    state.CssAttributes.Add(new KeyValuePair<string, string>(name, reader.Value));
++                }
++                else
++                {
++                    state.Violations.Add($"Attribute '{name}' on tag '{localName}' is not allowed by the policy and was removed.");
++                }
+             }
+             reader.MoveToElement();
+             return;
+         }
+ 
+-        if (!tagAllowed)
++        if (!SanitizerPolicy.IsAllowedTag(localName))
+         {
+-            _violations.Add($"Tag '{localName}' is not allowed by the policy and was removed.");
+-            _operations.Push(reader.IsEmptyElement ? Ops.Filter : Ops.Filter);
++            state.Violations.Add($"Tag '{localName}' is not allowed by the policy and was removed.");
++            state.Operations.Push((Ops.Filter, localName));
+             return;
+         }
+ 
+@@ -135,7 +167,7 @@ public class HtmlSanitizerService : IMarkupSanitizer
+ 
+             if (string.Equals(name, "style", StringComparison.OrdinalIgnoreCase))
+             {
+-                var cleaned = CssTextCleaner.Clean(value, _violations);
++                var cleaned = CssTextCleaner.Clean(value, state.Violations);
+                 validAttributes.Add(new KeyValuePair<string, string>(name, cleaned));
+                 continue;
+             }
+@@ -146,7 +178,7 @@ public class HtmlSanitizerService : IMarkupSanitizer
+             }
+             else
+             {
+-                _violations.Add($"Attribute '{name}' on tag '{localName}' is not allowed by the policy and was removed.");
++                state.Violations.Add($"Attribute '{name}' on tag '{localName}' is not allowed by the policy and was removed.");
+             }
+         }
+         reader.MoveToElement();
+@@ -162,25 +194,24 @@ public class HtmlSanitizerService : IMarkupSanitizer
+         }
+         output.Append('>');
+ 
+-        _operations.Push(Ops.Keep);
++        state.Operations.Push((Ops.Keep, localName));
+     }
+ 
+-    private void EndElement(XmlReader reader, StringBuilder output)
++    private static void EndElement(StringBuilder output, SanitizeState state)
+     {
+-        var localName = reader.LocalName.ToLowerInvariant();
+-        if (_operations.Count == 0)
++        if (state.Operations.Count == 0)
+         {
+             return;
+         }
+ 
+-        var topOp = _operations.Pop();
+-        if (topOp == Ops.Css)
++        var (op, tagName) = state.Operations.Pop();
++        if (op == Ops.Css)
+         {
+-            var cssText = _cssContent?.ToString() ?? string.Empty;
+-            var cleanedCss = CssTextCleaner.Clean(cssText, _violations);
++            var cssText = state.CssContent?.ToString() ?? string.Empty;
++            var cleanedCss = CssTextCleaner.Clean(cssText, state.Violations);
+ 
+             output.Append("<style");
+-            foreach (var attribute in _cssAttributes ?? Enumerable.Empty<KeyValuePair<string, string>>())
++            foreach (var attribute in state.CssAttributes ?? Enumerable.Empty<KeyValuePair<string, string>>())
+             {
+                 output.Append(' ')
+                     .Append(attribute.Key)
+@@ -192,16 +223,18 @@ public class HtmlSanitizerService : IMarkupSanitizer
+             output.Append(System.Net.WebUtility.HtmlEncode(cleanedCss));
+             output.Append("</style>");
+ 
+-            _cssContent = null;
+-            _cssAttributes = null;
++            state.CssContent = null;
++            state.CssAttributes = null;
+         }
+-        else if (topOp == Ops.Keep)
++        else if (op == Ops.Keep)
+         {
+-            output.Append("</").Append(localName).Append('>');
++            // Only tag names that were checked against the policy when the
++            // element was opened are emitted for the closing tag.
++            output.Append("</").Append(tagName).Append('>');
+         }
+     }
+ 
+-    private void Characters(XmlReader reader, StringBuilder output)
++    private static void Characters(XmlReader reader, StringBuilder output, SanitizeState state)
+     {
+         var text = reader.Value;
+         if (string.IsNullOrEmpty(text))
+@@ -209,14 +242,14 @@ public class HtmlSanitizerService : IMarkupSanitizer
+             return;
+         }
+ 
+-        var topOp = _operations.Count > 0 ? (Ops?)_operations.Peek() : null;
++        var topOp = state.Operations.Count > 0 ? (Ops?)state.Operations.Peek().Op : null;
+         if (topOp == Ops.Remove)
+         {
+             return;
+         }
+         if (topOp == Ops.Css)
+         {
+-            _cssContent?.Append(text);
++            state.CssContent?.Append(text);
+             return;
+         }
+ 
+diff --git a/src/Web/Views/Sanitize/Index.cshtml b/src/Web/Views/Sanitize/Index.cshtml
+index a1e806c..a1e0bcb 100644
+--- a/src/Web/Views/Sanitize/Index.cshtml
++++ b/src/Web/Views/Sanitize/Index.cshtml
+@@ -11,10 +11,13 @@
+ 
+     @if (ViewBag.Record != null)
+     {
++        @* The sanitized result is displayed as encoded text (Razor encodes it)
++           rather than injected with Html.Raw, so untrusted markup can never
++           become live HTML in the page. *@
+         <div class="panel panel-default">
+             <div class="panel-body">
+                 <h3>Sanitized result</h3>
+-                <div class="esh-sanitized-preview">@Html.Raw(ViewBag.Record.CleanedMarkup)</div>
++                <div class="esh-sanitized-preview">@ViewBag.Record.CleanedMarkup</div>
+             </div>
+         </div>
+     }
+diff --git a/src/Web/Views/Sanitize/Result.cshtml b/src/Web/Views/Sanitize/Result.cshtml
+index 97e66df..185357a 100644
+--- a/src/Web/Views/Sanitize/Result.cshtml
++++ b/src/Web/Views/Sanitize/Result.cshtml
+@@ -12,11 +12,11 @@
+         <p class="text-muted">@ViewBag.Message</p>
+     }
+ 
++    @* The cleaned markup is displayed as encoded text. It must never be injected
++       into the page with Html.Raw: markup that came from user input would then
++       become live HTML, which is a cross-site scripting vulnerability. *@
+     @if (!string.IsNullOrWhiteSpace(Model?.CleanedMarkup))
+     {
+-        <p class="text-muted">Rendered preview:</p>
+-        <div class="esh-sanitized-preview">@Html.Raw(Model.CleanedMarkup)</div>
+-
+         <p class="text-muted">Cleaned markup source:</p>
+         <pre><code>@Model.CleanedMarkup</code></pre>
+     }

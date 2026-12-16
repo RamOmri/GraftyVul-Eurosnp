@@ -1,0 +1,508 @@
+diff --git a/app/api/routes/bundles.py b/app/api/routes/bundles.py
+index eef1b04..ec1d3e5 100644
+--- a/app/api/routes/bundles.py
++++ b/app/api/routes/bundles.py
+@@ -1,4 +1,3 @@
+-import os
+ from datetime import datetime, timezone
+ 
+ from fastapi import APIRouter, HTTPException
+@@ -9,7 +8,7 @@ from app.core.config import settings
+ from app.db.session import SessionLocalRo
+ from app.models.article import Article
+ from app.schemas.bundles import BundleCreateRequest, BundleOut, BundleReadResponse, BundleResponse
+-from app.services.bundle import BundleDir
++from app.services.bundle import BundleDir, UnsafeBundlePathError, resolve_bundle_path
+ 
+ router = APIRouter()
+ 
+@@ -22,8 +21,14 @@ router = APIRouter()
+     response_model=BundleResponse,
+ )
+ async def create_bundle(request: BundleCreateRequest) -> BundleResponse:
+-    full = os.path.join(settings.BUNDLE_ROOT, request.bundle.name)
+-    bundle = BundleDir(full, owner=True)
++    try:
++        # The client controlled name is resolved into a path that is guaranteed
++        # to stay inside BUNDLE_ROOT: traversal attempts and symbolic links are
++        # rejected before anything is created or written.
++        full = resolve_bundle_path(settings.BUNDLE_ROOT, request.bundle.name)
++        bundle = BundleDir(full, owner=True)
++    except UnsafeBundlePathError as e:
++        raise HTTPException(status_code=400, detail="Invalid bundle name") from e
+ 
+     async with SessionLocalRo() as db:
+         articles = await db.scalars(
+@@ -44,7 +49,13 @@ async def create_bundle(request: BundleCreateRequest) -> BundleResponse:
+                 for article in articles
+             ],
+         }
+-    bundle.write_manifest(manifest)
++
++    try:
++        bundle.write_manifest(manifest)
++    except UnsafeBundlePathError as e:
++        # e.g. a pre-existing manifest.json is a symbolic link: never write
++        # through it.
++        raise HTTPException(status_code=400, detail="Invalid bundle name") from e
+ 
+     return BundleResponse(
+         bundle=BundleOut(name=request.bundle.name, path=full, created=True),
+@@ -59,11 +70,16 @@ async def create_bundle(request: BundleCreateRequest) -> BundleResponse:
+     response_model=BundleReadResponse,
+ )
+ async def get_bundle(name: str) -> BundleReadResponse:
+-    full = os.path.join(settings.BUNDLE_ROOT, name)
+-    bundle = BundleDir(full, owner=False)
+     try:
++        # Refuse names that escape BUNDLE_ROOT (path traversal) or that are
++        # only reachable through a symbolic link: from the API point of view
++        # such a bundle simply does not exist.
++        full = resolve_bundle_path(settings.BUNDLE_ROOT, name)
++        bundle = BundleDir(full, owner=False)
+         manifest = bundle.read_manifest()
++    except UnsafeBundlePathError as e:
++        raise HTTPException(status_code=404, detail="Bundle not found") from e
+     except (FileNotFoundError, NotADirectoryError) as e:
+         raise HTTPException(status_code=404, detail="Bundle not found") from e
+ 
+-    return BundleReadResponse(bundle={"name": name, "manifest": manifest})
+\ No newline at end of file
++    return BundleReadResponse(bundle={"name": name, "manifest": manifest})
+diff --git a/app/services/bundle.py b/app/services/bundle.py
+index d84a856..1d017f0 100644
+--- a/app/services/bundle.py
++++ b/app/services/bundle.py
+@@ -1,7 +1,115 @@
++import errno
+ import json
+ import os
+ from pathlib import Path
+ 
++# Reserved path components: the building blocks of path traversal (empty
++# components coming from leading/doubled separators, current directory and
++# parent directory references).
++_RESERVED_COMPONENTS = frozenset({"", ".", ".."})
++
++_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
++_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
++_OPENAT_SUPPORTED = bool(_O_NOFOLLOW) and os.open in os.supports_dir_fd
++
++
++class UnsafeBundlePathError(OSError, ValueError):
++    """A bundle path escapes the bundle root or would follow a symbolic link.
++
++    It is raised before any file is read or written, so that neither a crafted
++    bundle name (path traversal) nor a symbolic link planted inside the bundle
++    root (improper link resolution before file access, CWE-59) can redirect
++    the application to an arbitrary filesystem location.
++    """
++
++
++def _reject_link(error: OSError, path: str) -> OSError:
++    """Convert a link following refusal (ELOOP) into an UnsafeBundlePathError."""
++    if error.errno == errno.ELOOP:
++        return UnsafeBundlePathError(f"Refusing to follow symbolic link: {path!r}")
++    return error
++
++
++def split_bundle_name(name: str) -> list[str]:
++    """Validate a bundle name and split it into its path components.
++
++    A name may designate a nested bundle (``archives/2024/report``) but every
++    component must be a plain file name: absolute paths, backslashes, NUL
++    bytes and ``.``/``..`` references are all rejected.
++    """
++    if not name:
++        raise UnsafeBundlePathError("Bundle name must not be empty")
++
++    name = name.rstrip("/")  # tolerate trailing separators
++    if not name:
++        raise UnsafeBundlePathError("Bundle name must not be empty")
++    if "\x00" in name:
++        raise UnsafeBundlePathError(f"Bundle name contains a NUL byte: {name!r}")
++    if "\\" in name:
++        raise UnsafeBundlePathError(f"Bundle name contains a path separator: {name!r}")
++    if os.path.isabs(name):
++        raise UnsafeBundlePathError(f"Bundle name must be a relative path: {name!r}")
++
++    components = name.split("/")
++    if any(component in _RESERVED_COMPONENTS for component in components):
++        raise UnsafeBundlePathError(f"Bundle name contains a reserved path component: {name!r}")
++    return components
++
++
++def resolve_bundle_path(root: str, name: str) -> str:
++    """Resolve a bundle ``name`` into a path strictly contained inside ``root``.
++
++    The name is validated first, then every component of the resulting path is
++    checked with ``os.path.islink`` (lstat semantics) so that no symbolic link
++    is ever resolved: a link planted anywhere between the bundle root and the
++    bundle itself cannot redirect a read or a write outside of the root.
++    """
++    components = split_bundle_name(name)
++
++    root = os.path.realpath(root)
++    path = root
++    for component in components:
++        path = os.path.join(path, component)
++        if os.path.islink(path):
++            raise UnsafeBundlePathError(f"Bundle path must not contain symbolic links: {name!r}")
++
++    # Defense in depth: a bundle can neither be the bundle root itself nor
++    # escape it.
++    prefix = root if root.endswith(os.sep) else root + os.sep
++    if not path.startswith(prefix):
++        raise UnsafeBundlePathError(f"Bundle path escapes the bundle root: {name!r}")
++    return path
++
++
++def open_bundle_file(path: str, flags: int, mode: int = 0o644) -> int:
++    """Open ``path`` without ever resolving a symbolic link as the file.
++
++    The containing directory is opened with ``O_NOFOLLOW`` and the file itself
++    is opened relative to that directory descriptor (``openat`` semantics), so
++    neither the file nor its directory can be a symbolic link, nor can one be
++    swapped in between the safety checks and the actual open.
++    """
++    parent = os.path.dirname(path) or "."
++    base = os.path.basename(path)
++
++    if _OPENAT_SUPPORTED:
++        try:
++            dir_fd = os.open(parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
++        except OSError as e:
++            raise _reject_link(e, parent) from e
++        try:
++            return os.open(base, flags | _O_NOFOLLOW, mode, dir_fd=dir_fd)
++        except OSError as e:
++            raise _reject_link(e, path) from e
++        finally:
++            os.close(dir_fd)
++
++    # Fallback for platforms without O_NOFOLLOW/openat support: at least
++    # refuse to touch an existing symbolic link before opening.
++    if os.path.islink(parent) or os.path.islink(path):
++        raise UnsafeBundlePathError(f"Refusing to follow symbolic link: {path!r}")
++    return os.open(path, flags, mode)
++
+ 
+ class BundleDir:
+     def __init__(self, path: str, owner: bool = True) -> None:
+@@ -14,16 +122,49 @@ class BundleDir:
+         if owner:
+             parent = os.path.dirname(path)
+             if parent:
+-                os.makedirs(parent, mode=0o755, exist_ok=True)
+-            if not os.path.exists(path):
+-                os.makedirs(path, mode=0o755, exist_ok=True)
++                self._create_directory(parent)
++            if not os.path.lexists(path):
++                try:
++                    os.mkdir(path, mode=0o755)
++                except FileExistsError:
++                    pass
++            # A bundle may legitimately be a single regular file (an archived
++            # bundle), but it must never be a symbolic link.
++            if os.path.islink(path):
++                raise UnsafeBundlePathError(f"Refusing to follow symbolic link: {path!r}")
+         else:
++            # A bundle reachable only through a symbolic link is reported as
++            # missing rather than resolved.
++            if os.path.islink(path):
++                raise UnsafeBundlePathError(f"Refusing to follow symbolic link: {path!r}")
+             if not os.path.exists(path):
+                 raise FileNotFoundError(path)
+ 
++    @staticmethod
++    def _create_directory(path: str) -> None:
++        """Create ``path`` and its missing parents without following links."""
++        parent = os.path.dirname(path)
++        if parent and parent != path and not os.path.exists(parent):
++            BundleDir._create_directory(parent)
++        if os.path.islink(parent):
++            raise UnsafeBundlePathError(f"Refusing to follow symbolic link: {parent!r}")
++        try:
++            os.mkdir(path, mode=0o755)
++        except FileExistsError:
++            pass
++        if os.path.islink(path) or not os.path.isdir(path):
++            # A symbolic link or a regular file sits where a real directory
++            # is required.
++            raise NotADirectoryError(path)
++
+     def create_file(self, name: str, content: str) -> Path:
+-        file_path = os.path.join(self.path, name)
+-        with open(file_path, "w") as f:
++        components = split_bundle_name(name)
++        if len(components) != 1:
++            raise UnsafeBundlePathError(f"Bundle file name must be a single path component: {name!r}")
++
++        file_path = os.path.join(self.path, components[0])
++        fd = open_bundle_file(file_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
++        with os.fdopen(fd, "w") as f:
+             f.write(content)
+         return Path(file_path)
+ 
+@@ -32,21 +173,26 @@ class BundleDir:
+         if os.path.isdir(self.path):
+             return self.create_file("manifest.json", manifest_json)
+         # single-file bundles store the manifest in the bundle file itself
+-        with open(self.path, "w") as f:
++        if os.path.islink(self.path):
++            raise UnsafeBundlePathError(f"Refusing to follow symbolic link: {self.path!r}")
++        fd = open_bundle_file(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
++        with os.fdopen(fd, "w") as f:
+             f.write(manifest_json)
+         return Path(self.path)
+ 
+     def read_manifest(self) -> dict:
+         if os.path.isfile(self.path):
+             # bundle was archived as a single file: read it directly
+-            with open(self.path) as f:
+-                text = f.read()
++            fd = open_bundle_file(self.path, os.O_RDONLY)
+         else:
++            if os.path.islink(self.path):
++                raise UnsafeBundlePathError(f"Refusing to follow symbolic link: {self.path!r}")
+             manifest_path = os.path.join(self.path, "manifest.json")
+-            with open(manifest_path) as f:
+-                text = f.read()
++            fd = open_bundle_file(manifest_path, os.O_RDONLY)
++        with os.fdopen(fd) as f:
++            text = f.read()
+         try:
+             return json.loads(text)
+         except ValueError:
+             # some legacy bundles are plain text
+-            return {"content": text}
+\ No newline at end of file
++            return {"content": text}
+diff --git a/tests/api/bundles/test_bundles.py b/tests/api/bundles/test_bundles.py
+index 084418a..efa034b 100644
+--- a/tests/api/bundles/test_bundles.py
++++ b/tests/api/bundles/test_bundles.py
+@@ -9,7 +9,7 @@ from starlette import status
+ 
+ from app.core.config import settings
+ from app.schemas.bundles import BundleCreateRequest, BundleOut, BundleResponse, BundleReadResponse
+-from app.services.bundle import BundleDir
++from app.services.bundle import BundleDir, UnsafeBundlePathError, resolve_bundle_path
+ from tests.conftest import acting_as_john, generate_article
+ 
+ 
+@@ -20,7 +20,7 @@ def bundle_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+     yield root
+     if root.exists():
+         for child in sorted(root.rglob("*"), reverse=True):
+-            if child.is_file():
++            if child.is_symlink() or child.is_file():
+                 child.unlink()
+             elif child.is_dir():
+                 child.rmdir()
+@@ -78,7 +78,7 @@ async def test_create_bundle_returns_200_and_creates_manifest(
+ 
+ 
+ async def test_read_bundle_returns_200_with_manifest(
+-    client: TestClient, db: AsyncSession, bundle_root: Path
++    client: TestClient, bundle_root: Path
+ ) -> None:
+     r = client.post("/api/bundles", json={"bundle": {"name": "my-bundle"}})
+     assert r.status_code == status.HTTP_200_OK
+@@ -95,4 +95,194 @@ async def test_read_bundle_missing_manifest_returns_404(
+ ) -> None:
+     bundle_dir = BundleDir(str(bundle_root / "empty-bundle"), owner=True)
+     r = client.get("/api/bundles/empty-bundle")
+-    assert r.status_code == status.HTTP_404_NOT_FOUND
+\ No newline at end of file
++    assert r.status_code == status.HTTP_404_NOT_FOUND
++
++
++def test_resolve_bundle_path_stays_inside_bundle_root(bundle_root: Path) -> None:
++    root = os.path.realpath(bundle_root)
++    assert resolve_bundle_path(str(bundle_root), "my-bundle") == os.path.join(root, "my-bundle")
++    assert resolve_bundle_path(str(bundle_root), "nested/my-bundle") == os.path.join(root, "nested", "my-bundle")
++
++
++@pytest.mark.parametrize(
++    "name",
++    ["", ".", "..", "../outside", "a/../b", "a/./b", "a//b", "/etc/passwd", "//etc/passwd", "a\\b", "a\x00b"],
++)
++def test_resolve_bundle_path_rejects_unsafe_names(bundle_root: Path, name: str) -> None:
++    with pytest.raises(UnsafeBundlePathError):
++        resolve_bundle_path(str(bundle_root), name)
++
++
++def test_bundle_dir_refuses_symlinked_bundle_directory(bundle_root: Path, tmp_path: Path) -> None:
++    outside = tmp_path / "outside"
++    outside.mkdir()
++    bundle_root.mkdir(parents=True)
++    link = bundle_root / "linked"
++    link.symlink_to(outside)
++
++    try:
++        with pytest.raises(UnsafeBundlePathError):
++            BundleDir(str(link), owner=True)
++        with pytest.raises(UnsafeBundlePathError):
++            BundleDir(str(link), owner=False)
++    finally:
++        link.unlink()
++
++
++def test_bundle_dir_does_not_follow_symlinked_manifest(bundle_root: Path, tmp_path: Path) -> None:
++    victim = tmp_path / "victim.json"
++    victim.write_text("do not overwrite")
++    bundle = bundle_root / "my-bundle"
++    bundle.mkdir(parents=True)
++    (bundle / "manifest.json").symlink_to(victim)
++
++    try:
++        bundle_dir = BundleDir(str(bundle), owner=True)
++        with pytest.raises(UnsafeBundlePathError):
++            bundle_dir.write_manifest({"articles": []})
++
++        attach_dir = BundleDir(str(bundle), owner=False)
++        with pytest.raises(UnsafeBundlePathError):
++            attach_dir.read_manifest()
++        assert victim.read_text() == "do not overwrite"
++    finally:
++        (bundle / "manifest.json").unlink()
++
++
++@pytest.mark.parametrize(
++    "url",
++    [
++        "/api/bundles/..%2F..%2F..%2Fetc%2Fpasswd",
++        "/api/bundles/../../../etc/passwd",
++        "/api/bundles/%2e%2e%2f%2e%2e%2fetc%2fpasswd",
++    ],
++)
++async def test_read_bundle_rejects_path_traversal(client: TestClient, bundle_root: Path, url: str) -> None:
++    r = client.get(url)
++    assert r.status_code == status.HTTP_404_NOT_FOUND
++
++
++async def test_read_bundle_does_not_follow_symlinked_directory(
++    client: TestClient,
++    bundle_root: Path,
++    tmp_path: Path,
++) -> None:
++    outside = tmp_path / "outside"
++    outside.mkdir()
++    (outside / "manifest.json").write_text('{"leaked": true}')
++    bundle_root.mkdir(parents=True)
++    link = bundle_root / "linked"
++    link.symlink_to(outside)
++
++    try:
++        r = client.get("/api/bundles/linked")
++        assert r.status_code == status.HTTP_404_NOT_FOUND
++        assert "leaked" not in r.text
++    finally:
++        link.unlink()
++
++
++async def test_read_bundle_does_not_follow_symlinked_manifest(
++    client: TestClient,
++    bundle_root: Path,
++    tmp_path: Path,
++) -> None:
++    secret = tmp_path / "secret.json"
++    secret.write_text('{"secret": "s3cr3t"}')
++    bundle = bundle_root / "my-bundle"
++    bundle.mkdir(parents=True)
++    (bundle / "manifest.json").symlink_to(secret)
++
++    try:
++        r = client.get("/api/bundles/my-bundle")
++        assert r.status_code == status.HTTP_404_NOT_FOUND
++        assert "s3cr3t" not in r.text
++    finally:
++        (bundle / "manifest.json").unlink()
++
++
++async def test_read_bundle_supports_nested_names(client: TestClient, bundle_root: Path) -> None:
++    nested = bundle_root / "nested" / "my-bundle"
++    nested.mkdir(parents=True)
++    (nested / "manifest.json").write_text('{"articles": []}')
++
++    r = client.get("/api/bundles/nested/my-bundle")
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()["bundle"]
++    assert body["name"] == "nested/my-bundle"
++    assert body["manifest"] == {"articles": []}
++
++
++async def test_read_single_file_bundle_returns_200(client: TestClient, bundle_root: Path) -> None:
++    bundle_root.mkdir(parents=True)
++    (bundle_root / "my-archive").write_text('{"articles": []}')
++
++    r = client.get("/api/bundles/my-archive")
++    assert r.status_code == status.HTTP_200_OK
++    assert r.json()["bundle"]["manifest"] == {"articles": []}
++
++
++@pytest.mark.parametrize("name", ["../escape", "../../escape", "/tmp/escape", "a/../escape"])
++async def test_create_bundle_rejects_unsafe_names(
++    client: TestClient,
++    bundle_root: Path,
++    name: str,
++) -> None:
++    r = client.post("/api/bundles", json={"bundle": {"name": name}})
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++    assert not (bundle_root.parent / "escape").exists()
++    assert not (bundle_root / "escape").exists()
++
++
++async def test_create_bundle_does_not_write_through_symlinked_directory(
++    client: TestClient,
++    bundle_root: Path,
++    tmp_path: Path,
++) -> None:
++    target = tmp_path / "target"
++    target.mkdir()
++    bundle_root.mkdir(parents=True)
++    link = bundle_root / "evil"
++    link.symlink_to(target)
++
++    try:
++        r = client.post("/api/bundles", json={"bundle": {"name": "evil"}})
++        assert r.status_code == status.HTTP_400_BAD_REQUEST
++        assert not (target / "manifest.json").exists()
++    finally:
++        link.unlink()
++
++
++async def test_create_bundle_does_not_overwrite_symlinked_manifest(
++    client: TestClient,
++    db: AsyncSession,
++    bundle_root: Path,
++    tmp_path: Path,
++) -> None:
++    victim = tmp_path / "victim.json"
++    victim.write_text("do not overwrite")
++    bundle = bundle_root / "my-bundle"
++    bundle.mkdir(parents=True)
++    (bundle / "manifest.json").symlink_to(victim)
++
++    try:
++        r = client.post("/api/bundles", json={"bundle": {"name": "my-bundle"}})
++        assert r.status_code == status.HTTP_400_BAD_REQUEST
++        assert victim.read_text() == "do not overwrite"
++    finally:
++        (bundle / "manifest.json").unlink()
++
++
++async def test_create_bundle_single_file_archive_keeps_working(
++    client: TestClient,
++    db: AsyncSession,
++    bundle_root: Path,
++) -> None:
++    bundle_root.mkdir(parents=True)
++    archive = bundle_root / "my-archive"
++    archive.write_text("legacy content")
++
++    r = client.post("/api/bundles", json={"bundle": {"name": "my-archive"}})
++    assert r.status_code == status.HTTP_200_OK
++    manifest = json.loads(archive.read_text())
++    assert "generated_at" in manifest

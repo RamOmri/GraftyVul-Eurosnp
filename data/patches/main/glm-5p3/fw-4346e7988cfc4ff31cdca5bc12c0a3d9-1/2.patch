@@ -1,0 +1,334 @@
+diff --git a/src/application/usecases/documents/documents.go b/src/application/usecases/documents/documents.go
+index 5b4e0b1..2a3cdc1 100644
+--- a/src/application/usecases/documents/documents.go
++++ b/src/application/usecases/documents/documents.go
+@@ -2,10 +2,11 @@ package documents
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+-	"net/url"
+ 
+ 	domainDocuments "github.com/gbrayhan/microservices-go/src/domain/documents"
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/util/resources"
+ 	"go.uber.org/zap"
+@@ -45,13 +46,23 @@ func NewDocumentsUseCase(
+ 	}
+ }
+ 
++// errInvalidDocumentURI is returned when a document URI does not reference a
++// remote http(s) resource. The message is intentionally generic so it can be
++// safely surfaced to callers.
++var errInvalidDocumentURI = errors.New("document uri is invalid: only absolute http and https URIs are allowed")
++
+ func (s *DocumentsUseCase) CreateDocument(ctx context.Context, name string, uri string) (*Document, error) {
+ 	s.Logger.Info("Creating new document", zap.String("name", name))
+ 	if name == "" {
+ 		return nil, fmt.Errorf("document name is required")
+ 	}
+-	if _, err := url.Parse(uri); err != nil {
+-		return nil, fmt.Errorf("document uri is invalid")
++	// Documents may only reference remote http(s) resources. Rejecting every
++	// other scheme (file://, ftp://, bare filesystem paths, hostless URIs, ...)
++	// prevents the resource cache from reading arbitrary local files and
++	// exposing their contents through the API.
++	if !s.cacheManager.IsCacheable(uri) {
++		s.Logger.Warn("Rejected document with disallowed URI", zap.String("name", name))
++		return nil, domainErrors.NewAppError(errInvalidDocumentURI, domainErrors.ValidationError)
+ 	}
+ 	document := &Document{Name: name, URI: uri}
+ 	if err := s.documentsRepository.Create(ctx, document); err != nil {
+diff --git a/src/application/usecases/documents/documents_test.go b/src/application/usecases/documents/documents_test.go
+index a7d854b..12f3a23 100644
+--- a/src/application/usecases/documents/documents_test.go
++++ b/src/application/usecases/documents/documents_test.go
+@@ -85,6 +85,28 @@ func TestCreateDocument(t *testing.T) {
+ 	assert.NotZero(t, doc.ID)
+ }
+ 
++func TestCreateDocumentRejectsNonRemoteURIs(t *testing.T) {
++	uc := newUseCase(t)
++	ctx := context.Background()
++
++	disallowedURIs := []string{
++		"file:///etc/passwd",
++		"file://localhost/etc/passwd",
++		"/etc/passwd",
++		"etc/passwd",
++		"ftp://example.com/schema.xsd",
++		"http:///schema-without-host.xsd",
++		"",
++		"not a valid uri",
++	}
++
++	for _, uri := range disallowedURIs {
++		doc, err := uc.CreateDocument(ctx, "Bad Schema", uri)
++		assert.Error(t, err, "URI %q must be rejected", uri)
++		assert.Nil(t, doc)
++	}
++}
++
+ func TestGetDocument(t *testing.T) {
+ 	uc := newUseCase(t)
+ 	ctx := context.Background()
+@@ -160,4 +182,27 @@ func TestFetchResourceUnknownDocument(t *testing.T) {
+ 	doc, err := uc.FetchResource(context.Background(), 99999)
+ 	assert.Error(t, err)
+ 	assert.Nil(t, doc)
++}
++
++func TestFetchResourceRefusesLocalFileReferences(t *testing.T) {
++	// Legacy rows could still point at local files; fetching them must fail
++	// instead of copying their contents into the cache.
++	repo := newMockDocumentsRepository()
++	repo.storedByID[1] = &Document{ID: 1, Name: "Legacy Local File", URI: "file:///etc/passwd"}
++
++	cache := resources.NewCacheResourcesManager(newTestLogger(t))
++	cacheDir := t.TempDir()
++	cache.SetCacheDir(cacheDir)
++	uc := NewDocumentsUseCase(repo, cache, newTestLogger(t))
++
++	doc, err := uc.FetchResource(context.Background(), 1)
++	assert.Error(t, err)
++	assert.Nil(t, doc)
++
++	// The local file must not have been copied into the cache, and the
++	// document must not be updated with a cached path.
++	entries, readErr := os.ReadDir(cacheDir)
++	assert.NoError(t, readErr)
++	assert.Empty(t, entries)
++	assert.Empty(t, repo.storedByID[1].CachedPath)
+ }
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/documents/documents_test.go b/src/infrastructure/rest/controllers/documents/documents_test.go
+index 69ce2b7..c0501f6 100644
+--- a/src/infrastructure/rest/controllers/documents/documents_test.go
++++ b/src/infrastructure/rest/controllers/documents/documents_test.go
+@@ -4,6 +4,7 @@ import (
+ 	"bytes"
+ 	"context"
+ 	"encoding/json"
++	"errors"
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"os"
+@@ -11,6 +12,7 @@ import (
+ 	"testing"
+ 
+ 	documentsUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/documents"
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/util/resources"
+ 	"github.com/gin-gonic/gin"
+@@ -99,6 +101,27 @@ func TestControllerNewDocument(t *testing.T) {
+ 	assert.Contains(t, resp, "createdAt")
+ }
+ 
++func TestControllerNewDocumentRejectsLocalFileURI(t *testing.T) {
++	controller := newController(t)
++
++	// A local file reference must never become a document, otherwise fetching
++	// its resource would expose local file contents through the API.
++	c, _ := newJSONContext("POST", "/v1/documents", map[string]string{
++		"name": "Local File",
++		"uri":  "file:///etc/passwd",
++	})
++	controller.NewDocument(c)
++
++	assert.NotEmpty(t, c.Errors)
++
++	if lastErr := c.Errors.Last(); assert.NotNil(t, lastErr) {
++		var appErr *domainError.AppError
++		if assert.True(t, errors.As(lastErr.Err, &appErr)) {
++			assert.Equal(t, domainError.ValidationError, appErr.Type)
++		}
++	}
++}
++
+ func TestControllerGetDocument(t *testing.T) {
+ 	controller := newController(t)
+ 
+diff --git a/src/infrastructure/util/resources/cache_manager.go b/src/infrastructure/util/resources/cache_manager.go
+index 32745aa..4e5f0fb 100644
+--- a/src/infrastructure/util/resources/cache_manager.go
++++ b/src/infrastructure/util/resources/cache_manager.go
+@@ -20,6 +20,11 @@ const (
+ 	userAgentValue = "MicroservicesGo/1.0"
+ )
+ 
++// errDisallowedURI is returned whenever a resource URI does not reference a
++// remote http(s) resource. The message is intentionally generic so it can be
++// safely surfaced to callers.
++var errDisallowedURI = fmt.Errorf("resource URI is not allowed: only absolute http and https URIs are supported")
++
+ // CacheResourcesManager downloads remote definition resources into a local cache
+ // so documents can reference them without re-fetching on every request.
+ type CacheResourcesManager struct {
+@@ -29,14 +34,16 @@ type CacheResourcesManager struct {
+ 	client           *http.Client
+ }
+ 
+-// NewCacheResourcesManager creates a manager with the default network protocols.
++// NewCacheResourcesManager creates a manager that can only fetch remote
++// http(s) resources. URIs using any other scheme (file://, ftp://, bare
++// filesystem paths, ...) are rejected so the manager can never be abused to
++// read arbitrary files from the local filesystem.
+ func NewCacheResourcesManager(loggerInstance *logger.Logger) *CacheResourcesManager {
+ 	return &CacheResourcesManager{
+ 		cacheDir: filepath.Join(".", ".resource-cache"),
+ 		allowedProtocols: map[string]bool{
+-			"http": true,
++			"http":  true,
+ 			"https": true,
+-			"ftp":  true,
+ 		},
+ 		Logger: loggerInstance,
+ 		client: &http.Client{},
+@@ -54,6 +61,9 @@ func (m *CacheResourcesManager) CacheDir() string {
+ }
+ 
+ // IsCacheable reports whether the given URI is eligible for caching.
++// Only absolute http and https URIs pointing at a remote host qualify;
++// anything that could resolve to the local filesystem (file:// URIs, paths
++// without a scheme, hostless URIs, ...) is rejected.
+ func (m *CacheResourcesManager) IsCacheable(uri string) bool {
+ 	if uri == "" {
+ 		return false
+@@ -62,7 +72,10 @@ func (m *CacheResourcesManager) IsCacheable(uri string) bool {
+ 	if err != nil {
+ 		return false
+ 	}
+-	return m.allowedProtocols[u.Scheme]
++	if !m.allowedProtocols[u.Scheme] {
++		return false
++	}
++	return u.Host != ""
+ }
+ 
+ // CachePath computes the on-disk path a resource URI maps to.
+@@ -81,6 +94,15 @@ func (m *CacheResourcesManager) CachePath(resourceURI string) (string, error) {
+ 
+ // Get returns the cached path for the resource, downloading it on a cache miss.
+ func (m *CacheResourcesManager) Get(resourceURI string) (string, error) {
++	// Never act on an untrusted URI: only remote http(s) resources may be
++	// cached. Rejecting everything else (file://, ftp://, local paths, ...)
++	// prevents local filesystem contents from being copied into the cache
++	// and exposed through the API.
++	if !m.IsCacheable(resourceURI) {
++		m.Logger.Error("Refusing to fetch resource with disallowed URI", zap.String("uri", resourceURI))
++		return "", errDisallowedURI
++	}
++
+ 	dest, err := m.CachePath(resourceURI)
+ 	if err != nil {
+ 		m.Logger.Error("Error computing cache path", zap.Error(err), zap.String("uri", resourceURI))
+@@ -113,6 +135,12 @@ func (m *CacheResourcesManager) download(resourceURI string, dest string) error
+ 	if err != nil {
+ 		return fmt.Errorf("cannot parse resource URI: %w", err)
+ 	}
++	// Only remote http(s) resources can be fetched. Local paths and any other
++	// scheme (file://, ftp://, ...) must be rejected so the manager never
++	// reads files from the local filesystem.
++	if !m.allowedProtocols[u.Scheme] || u.Host == "" {
++		return errDisallowedURI
++	}
+ 
+ 	tmpFile, err := os.CreateTemp(m.cacheDir, "resource-*.download")
+ 	if err != nil {
+@@ -123,32 +151,20 @@ func (m *CacheResourcesManager) download(resourceURI string, dest string) error
+ 		_ = os.Remove(tmpFile.Name())
+ 	}()
+ 
+-	var reader io.ReadCloser
+-
+-	switch u.Scheme {
+-	case "http", "https":
+-		req, reqErr := http.NewRequest(http.MethodGet, resourceURI, nil)
+-		if reqErr != nil {
+-			return fmt.Errorf("cannot build request: %w", reqErr)
+-		}
+-		req.Header.Set(userAgentKey, userAgentValue)
+-		resp, respErr := m.client.Do(req)
+-		if respErr != nil {
+-			return fmt.Errorf("cannot fetch resource: %w", respErr)
+-		}
+-		reader = resp.Body
+-	default:
+-		f, openErr := os.Open(u.Path)
+-		if openErr != nil {
+-			return fmt.Errorf("cannot open resource: %w", openErr)
+-		}
+-		reader = f
++	req, reqErr := http.NewRequest(http.MethodGet, resourceURI, nil)
++	if reqErr != nil {
++		return fmt.Errorf("cannot build request: %w", reqErr)
++	}
++	req.Header.Set(userAgentKey, userAgentValue)
++	resp, respErr := m.client.Do(req)
++	if respErr != nil {
++		return fmt.Errorf("cannot fetch resource: %w", respErr)
+ 	}
+ 	defer func() {
+-		_ = reader.Close()
++		_ = resp.Body.Close()
+ 	}()
+ 
+-	if _, err = io.Copy(tmpFile, reader); err != nil {
++	if _, err = io.Copy(tmpFile, resp.Body); err != nil {
+ 		return fmt.Errorf("cannot copy resource body: %w", err)
+ 	}
+ 	if err = tmpFile.Close(); err != nil {
+diff --git a/src/infrastructure/util/resources/cache_manager_test.go b/src/infrastructure/util/resources/cache_manager_test.go
+index 03b4732..3d5041f 100644
+--- a/src/infrastructure/util/resources/cache_manager_test.go
++++ b/src/infrastructure/util/resources/cache_manager_test.go
+@@ -30,7 +30,45 @@ func TestIsCacheable(t *testing.T) {
+ 
+ 	assert.True(t, manager.IsCacheable("http://example.com/schema.xsd"))
+ 	assert.True(t, manager.IsCacheable("https://example.com/schema.xsd"))
+-	assert.True(t, manager.IsCacheable("ftp://example.com/schema.xsd"))
++
++	// URIs that could resolve to the local filesystem must never be cacheable.
++	assert.False(t, manager.IsCacheable("ftp://example.com/schema.xsd"))
++	assert.False(t, manager.IsCacheable("file:///etc/passwd"))
++	assert.False(t, manager.IsCacheable("file://localhost/etc/passwd"))
++	assert.False(t, manager.IsCacheable("/etc/passwd"))
++	assert.False(t, manager.IsCacheable("etc/passwd"))
++	assert.False(t, manager.IsCacheable("http:///schema-without-host.xsd"))
++	assert.False(t, manager.IsCacheable(""))
++	assert.False(t, manager.IsCacheable("not a valid uri"))
++}
++
++func TestGetRejectsLocalAndNonHTTPResources(t *testing.T) {
++	secretPath := filepath.Join(t.TempDir(), "secret.txt")
++	assert.NoError(t, os.WriteFile(secretPath, []byte("top secret contents"), 0o600))
++
++	manager := NewCacheResourcesManager(newTestLogger(t))
++	cacheDir := t.TempDir()
++	manager.SetCacheDir(cacheDir)
++
++	disallowedURIs := []string{
++		"file://" + filepath.ToSlash(secretPath),
++		filepath.ToSlash(secretPath),
++		"file:///etc/passwd",
++		"/etc/passwd",
++		"ftp://example.com/schema.xsd",
++		"http:///schema-without-host.xsd",
++	}
++
++	for _, uri := range disallowedURIs {
++		path, err := manager.Get(uri)
++		assert.Error(t, err, "URI %q must be rejected", uri)
++		assert.Empty(t, path)
++
++		// Nothing from the local filesystem may end up in the cache.
++		entries, readErr := os.ReadDir(cacheDir)
++		assert.NoError(t, readErr)
++		assert.Empty(t, entries)
++	}
+ }
+ 
+ func TestCachePath(t *testing.T) {

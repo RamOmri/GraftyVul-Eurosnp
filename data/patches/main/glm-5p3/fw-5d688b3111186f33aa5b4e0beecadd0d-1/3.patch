@@ -1,0 +1,291 @@
+diff --git a/CHANGES.md b/CHANGES.md
+index 43448ce..6239f65 100644
+--- a/CHANGES.md
++++ b/CHANGES.md
+@@ -2,6 +2,7 @@
+ 
+ | DateOfChange   | Changes                                                                                                      |
+ |----------------|--------------------------------------------------------------------------------------------------------------|
++| Oct 26, 2026   | Only download Document contents from URLs on the default http and https ports whose hosts resolve to public addresses, closing a server-side request forgery (SSRF) against the local machine and private networks. |
+ | Oct 26, 2026   | Require the eMudhra CA distrust update in Docker images and prefer the OS CA store for gRPC connections. |
+ | Oct 26, 2026   | Use Active Record validation for service-name sort directions. [#3759](https://github.com/huginn/huginn/pull/3759) |
+ | Oct 26, 2026   | Add responsive scenario and service filters to the Agents page, including agents without a scenario. [#3776](https://github.com/huginn/huginn/pull/3776) |
+diff --git a/app/services/remote_content_service.rb b/app/services/remote_content_service.rb
+index 413e826..a3c4053 100644
+--- a/app/services/remote_content_service.rb
++++ b/app/services/remote_content_service.rb
+@@ -1,8 +1,65 @@
+ # RemoteContentService downloads the contents of a remote http(s) URL so that
+ # they can be stored as a Document.
++#
++# The URL must point at a public, globally routable host: requests to the
++# local machine, private networks and other internal or reserved addresses
++# are refused, so that this server cannot be used to make forged requests
++# (SSRF) on behalf of a user.
++require 'ipaddr'
++require 'socket'
++
+ class RemoteContentService
+   class FetchError < StandardError; end
+ 
++  # The only ports remote documents may be downloaded from.  http and https
++  # URLs use ports 80 and 443 unless another port is given explicitly, so
++  # allowing these two ports keeps services running on other ports of a
++  # public host, or on the local network, out of reach.
++  ALLOWED_PORTS = [80, 443].freeze
++
++  # Special-purpose IPv4 networks that are not globally routable and must not
++  # be reachable from this server: the "this" network, RFC 1918 private
++  # networks, shared/CGNAT space, loopback, link local addresses (including
++  # cloud metadata endpoints), IETF protocol assignments, 6to4 relay,
++  # documentation and test networks, benchmarking networks and reserved
++  # networks.
++  RESERVED_IPV4_NETWORKS = %w[
++    0.0.0.0/8
++    10.0.0.0/8
++    100.64.0.0/10
++    127.0.0.0/8
++    169.254.0.0/16
++    172.16.0.0/12
++    192.0.0.0/24
++    192.0.2.0/24
++    192.88.99.0/24
++    192.168.0.0/16
++    198.18.0.0/15
++    198.51.100.0/24
++    203.0.113.0/24
++    240.0.0.0/4
++  ].map { |network| IPAddr.new(network) }.freeze
++
++  # Special-purpose IPv6 networks that are not globally routable and must not
++  # be reachable from this server: unspecified and loopback addresses,
++  # deprecated IPv4 compatible addresses, IPv4 mapped addresses (which hide
++  # an IPv4 address), NAT64 translation (which can reach IPv4 addresses),
++  # discard-only addresses, IANA special-purpose (Teredo) and documentation
++  # addresses, unique local and link local addresses, and multicast.
++  RESERVED_IPV6_NETWORKS = %w[
++    ::/128
++    ::1/128
++    ::/96
++    ::ffff:0:0/96
++    64:ff9b::/96
++    100::/64
++    2001::/32
++    2001:db8::/32
++    fc00::/7
++    fe80::/10
++    ff00::/8
++  ].map { |network| IPAddr.new(network) }.freeze
++
+   def self.fetch(url:)
+     uri = URI.parse(url)
+     host = (uri.host || '').downcase
+@@ -30,6 +87,23 @@ class RemoteContentService
+       raise FetchError, "Loopback hosts are not supported."
+     end
+ 
++    # only allow the default http/https ports, so that services listening on
++    # any other port cannot be reached through this server
++    unless ALLOWED_PORTS.include?(uri.port)
++      raise FetchError, "Only ports 80 and 443 are supported."
++    end
++
++    # resolve the host and make sure every address it points at is a public,
++    # globally routable address, so that the request cannot be directed at
++    # the local machine, a private network or any other internal address,
++    # no matter how the given host is spelled
++    addresses = resolve_addresses(host)
++    unless addresses.all? { |address| public_address?(address) }
++      raise FetchError, "Local and private network hosts are not supported."
++    end
++
++    # the connection does not follow redirects, so that a public URL cannot
++    # be used to redirect a request to an internal address
+     connection = Faraday.new(url: uri.to_s) do |faraday|
+       faraday.options.timeout = 30
+       faraday.options.open_timeout = 30
+@@ -37,7 +111,47 @@ class RemoteContentService
+     response = connection.get
+ 
+     { body: response.body, content_type: response.headers['content-type'] }
+-  rescue Faraday::Error => e
++  rescue URI::Error, Faraday::Error => e
+     raise FetchError, e.message
+   end
++
++  class << self
++    private
++
++    # Returns every IP address that the given host resolves to, using the
++    # same resolver the http request itself will use.
++    def resolve_addresses(host)
++      addresses = Addrinfo.getaddrinfo(host, nil, Socket::AF_UNSPEC, Socket::SOCK_STREAM).
++        map { |addrinfo| addrinfo.ip_address }.
++        uniq
++
++      raise FetchError, "The host '#{host}' could not be resolved." if addresses.empty?
++
++      addresses
++    rescue SocketError, IOError, SystemCallError, ArgumentError => e
++      raise FetchError, "The host '#{host}' could not be resolved: #{e.message}"
++    end
++
++    # Returns true when the given IP address is a public, globally routable
++    # address that this server may connect to.
++    def public_address?(address)
++      ip = IPAddr.new(address)
++
++      return false if ip.loopback? ||
++                      ip.private? ||
++                      ip.link_local? ||
++                      ip.unspecified? ||
++                      ip.multicast?
++
++      # an IPv4 mapped IPv6 address (::ffff:10.0.0.1) hides an IPv4 address,
++      # which has to be checked instead
++      return public_address?(ip.native.to_s) if ip.ipv6? && ip.ipv4_mapped?
++
++      networks = ip.ipv4? ? RESERVED_IPV4_NETWORKS : RESERVED_IPV6_NETWORKS
++      networks.none? { |network| network.include?(ip) }
++    rescue ArgumentError
++      # an address that cannot be parsed must never be fetched
++      false
++    end
++  end
+ end
+\ No newline at end of file
+diff --git a/app/views/documents/_form.html.erb b/app/views/documents/_form.html.erb
+index f04983a..f89ce9c 100644
+--- a/app/views/documents/_form.html.erb
++++ b/app/views/documents/_form.html.erb
+@@ -22,7 +22,7 @@
+ 
+       <div class="form-group">
+         <%= f.label :content %>
+-        <span class="glyphicon glyphicon-question-sign hover-help" data-content="The text to store, or an http(s) URL whose contents should be downloaded and stored."></span>
++        <span class="glyphicon glyphicon-question-sign hover-help" data-content="The text to store, or a public http(s) URL whose contents should be downloaded and stored.  Requests to local or private network addresses are not supported."></span>
+         <%= f.text_area :content, rows: 12, class: 'form-control' %>
+       </div>
+ 
+diff --git a/spec/services/remote_content_service_spec.rb b/spec/services/remote_content_service_spec.rb
+new file mode 100644
+index 0000000..0bf10f1
+--- /dev/null
++++ b/spec/services/remote_content_service_spec.rb
+@@ -0,0 +1,115 @@
++require 'rails_helper'
++
++describe RemoteContentService do
++  describe '.fetch' do
++    it 'downloads the contents of a public URL' do
++      stub_request(:get, 'http://93.184.216.34/page').to_return(
++        status: 200,
++        body: 'fetched body',
++        headers: { 'Content-Type' => 'text/plain' }
++      )
++
++      result = described_class.fetch(url: 'http://93.184.216.34/page')
++
++      expect(result).to eq(body: 'fetched body', content_type: 'text/plain')
++    end
++
++    it 'only supports http and https URLs' do
++      expect { described_class.fetch(url: 'ftp://93.184.216.34/page') }.
++        to raise_error(described_class::FetchError, /Only http and https URLs/)
++    end
++
++    it 'does not support IPv6 addresses' do
++      expect { described_class.fetch(url: 'http://[::1]/page') }.
++        to raise_error(described_class::FetchError, /IPv6/)
++    end
++
++    it 'requires a fully qualified domain name' do
++      expect { described_class.fetch(url: 'http://intranet/page') }.
++        to raise_error(described_class::FetchError, /fully qualified/)
++    end
++
++    it 'does not support localhost hosts' do
++      expect { described_class.fetch(url: 'http://sub.localhost.evil.example.com/page') }.
++        to raise_error(described_class::FetchError, /Local hosts/)
++    end
++
++    it 'only allows the default http and https ports' do
++      expect { described_class.fetch(url: 'http://93.184.216.34:8080/page') }.
++        to raise_error(described_class::FetchError, /Only ports 80 and 443/)
++    end
++
++    it 'does not follow redirects' do
++      stub_request(:get, 'http://93.184.216.34/page').
++        to_return(status: 301, body: 'moved', headers: { 'Location' => 'http://10.0.0.1/secret' })
++
++      expect(described_class.fetch(url: 'http://93.184.216.34/page')[:body]).to eq('moved')
++    end
++
++    [
++      '0.0.0.1',          # "this" network
++      '10.0.0.1',         # private (RFC 1918)
++      '100.64.0.1',       # shared/CGNAT space
++      '127.0.0.1',        # loopback
++      '127.1.2.3',        # loopback, abbreviated
++      '169.254.169.254',  # link local, cloud metadata endpoint
++      '172.16.0.1',       # private (RFC 1918)
++      '172.31.255.254',   # private (RFC 1918)
++      '192.0.0.1',        # IETF protocol assignments
++      '192.0.2.1',        # TEST-NET-1
++      '192.168.0.1',      # private (RFC 1918)
++      '198.18.0.1',       # benchmarking
++      '240.0.0.1',        # reserved
++      '255.255.255.255',  # broadcast
++    ].each do |address|
++      it "refuses #{address}" do
++        expect { described_class.fetch(url: "http://#{address}/page") }.
++          to raise_error(described_class::FetchError, /not supported/)
++      end
++    end
++
++    it 'refuses hosts that resolve to a loopback address' do
++      allow(Addrinfo).to receive(:getaddrinfo).and_return([Addrinfo.ip('127.0.0.1')])
++
++      expect { described_class.fetch(url: 'http://127-0-0-1.example.com/page') }.
++        to raise_error(described_class::FetchError, /Local and private network hosts/)
++    end
++
++    it 'refuses hosts that resolve to a private address' do
++      allow(Addrinfo).to receive(:getaddrinfo).and_return([Addrinfo.ip('10.0.0.5')])
++
++      expect { described_class.fetch(url: 'http://internal.example.com/secret') }.
++        to raise_error(described_class::FetchError, /Local and private network hosts/)
++    end
++
++    it 'refuses hosts when only one of the resolved addresses is private' do
++      allow(Addrinfo).to receive(:getaddrinfo).
++        and_return([Addrinfo.ip('93.184.216.34'), Addrinfo.ip('192.168.0.1')])
++
++      expect { described_class.fetch(url: 'http://rebinding.example.com/page') }.
++        to raise_error(described_class::FetchError, /Local and private network hosts/)
++    end
++
++    it 'refuses hosts that resolve to a link local address' do
++      allow(Addrinfo).to receive(:getaddrinfo).and_return([Addrinfo.ip('fe80::1')])
++
++      expect { described_class.fetch(url: 'http://metadata.example.com/latest/meta-data/') }.
++        to raise_error(described_class::FetchError, /Local and private network hosts/)
++    end
++
++    it 'refuses hosts that resolve to an IPv4 mapped IPv6 address' do
++      allow(Addrinfo).to receive(:getaddrinfo).and_return([Addrinfo.ip('::ffff:10.0.0.5')])
++
++      expect { described_class.fetch(url: 'http://hidden.example.com/page') }.
++        to raise_error(described_class::FetchError, /Local and private network hosts/)
++    end
++
++    it 'refuses hosts that cannot be resolved' do
++      allow(Addrinfo).to receive(:getaddrinfo).
++        and_raise(SocketError, 'getaddrinfo: Name or service not known')
++
++      expect { described_class.fetch(url: 'http://unresolvable.example.com/page') }.
++        to raise_error(described_class::FetchError, /could not be resolved/)
++    end
++  end
++end
+\ No newline at end of file

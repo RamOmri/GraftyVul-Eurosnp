@@ -1,0 +1,356 @@
+diff --git a/src/infrastructure/rest/controllers/notes/notes_test.go b/src/infrastructure/rest/controllers/notes/notes_test.go
+index 8962b63..cf72040 100644
+--- a/src/infrastructure/rest/controllers/notes/notes_test.go
++++ b/src/infrastructure/rest/controllers/notes/notes_test.go
+@@ -115,4 +115,32 @@ func TestGetNotePage(t *testing.T) {
+ 	assert.Contains(t, w.Header().Get("Content-Type"), "text/html")
+ 	assert.Contains(t, body, "Page Note")
+ 	assert.Contains(t, body, "<em>em</em>")
++}
++
++func TestGetNotePageEscapesNoteName(t *testing.T) {
++	router := newTestRouter(t)
++	name := `</title><script>alert(1)</script>`
++	resp := createNote(t, router, name, "<p>body</p>")
++	id := fmt.Sprintf("%v", resp["id"])
++
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest("GET", "/v1/notes/"+id+"/page", nil)
++	router.ServeHTTP(w, req)
++
++	require.Equal(t, http.StatusOK, w.Code)
++	body := w.Body.String()
++	// The raw name must not reach the page as markup.
++	assert.NotContains(t, body, "<script>")
++	assert.NotContains(t, body, name)
++	// It is escaped and still visible as text.
++	assert.Contains(t, body, "&lt;/title&gt;&lt;script&gt;")
++	// The sanitized note body is still rendered as markup.
++	assert.Contains(t, body, "<p>body</p>")
++}
++
++func TestCreateNoteSanitizesDangerousURLs(t *testing.T) {
++	router := newTestRouter(t)
++	resp := createNote(t, router, "Link note", `<p><a href="javascript:alert(1)">click</a></p>`)
++	assert.NotContains(t, resp["html"], "javascript:")
++	assert.Contains(t, resp["html"], "click")
+ }
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/notes/page.go b/src/infrastructure/rest/controllers/notes/page.go
+index adee832..e7c18e3 100644
+--- a/src/infrastructure/rest/controllers/notes/page.go
++++ b/src/infrastructure/rest/controllers/notes/page.go
+@@ -3,6 +3,7 @@ package notes
+ import (
+ 	"bytes"
+ 	"errors"
++	"html"
+ 	"net/http"
+ 	"strconv"
+ 	"text/template"
+@@ -12,7 +13,9 @@ import (
+ )
+ 
+ // pageTemplate renders a note as a standalone HTML page. The note's HTML
+-// content is already sanitized, so it is embedded as trusted markup.
++// content is already sanitized, so it is embedded as trusted markup; the
++// note name is plain text and must be HTML-escaped by the caller before it
++// is interpolated into the page.
+ const pageTemplate = `<!doctype html>
+ <html>
+ <head>
+@@ -45,8 +48,18 @@ func (c *Controller) GetNotePage(ctx *gin.Context) {
+ 		ctx.JSON(status, gin.H{"error": message})
+ 		return
+ 	}
++	// The name is user-supplied plain text: escape it so that it cannot
++	// break out of the title/heading and inject markup into the page.
++	// The HTML body is pre-sanitized markup and is embedded as-is.
++	pageData := struct {
++		Name string
++		HTML string
++	}{
++		Name: html.EscapeString(note.Name),
++		HTML: note.HTML,
++	}
+ 	var buf bytes.Buffer
+-	if err := pageTmpl.Execute(&buf, note); err != nil {
++	if err := pageTmpl.Execute(&buf, pageData); err != nil {
+ 		appError := domainError.NewAppError(err, domainError.UnknownError)
+ 		status, message := domainError.AppErrorToHTTP(appError)
+ 		ctx.JSON(status, gin.H{"error": message})
+diff --git a/src/infrastructure/utils/htmlsanitizer/sanitizer.go b/src/infrastructure/utils/htmlsanitizer/sanitizer.go
+index 82d189e..4611fde 100644
+--- a/src/infrastructure/utils/htmlsanitizer/sanitizer.go
++++ b/src/infrastructure/utils/htmlsanitizer/sanitizer.go
+@@ -1,11 +1,18 @@
+ // Package htmlsanitizer provides a small allow-list HTML fragment sanitizer.
+ //
+ // It parses an HTML fragment, drops or strips tags that are not in the
+-// configured allow list, removes attributes that are not allowed, and
+-// re-serializes the result as markup safe to embed in a page.
++// configured allow list, removes attributes that are not allowed, restricts
++// URL attributes such as href and src to safe schemes (relative URLs, http,
++// https and mailto), and re-serializes the result as markup safe to embed
++// in a page.
+ package htmlsanitizer
+ 
+-import "strings"
++import (
++	"strconv"
++	"strings"
++	"unicode"
++	"unicode/utf8"
++)
+ 
+ // Config controls how SanitizeWithConfig processes a fragment.
+ //
+@@ -47,6 +54,23 @@ var rawTextElements = map[string]bool{
+ 	"title":    true,
+ }
+ 
++// urlAttributes are attributes whose value a browser parses as a URL.
++// Their values are validated with safeURL before they are emitted.
++var urlAttributes = map[string]bool{
++	"href": true,
++	"src":  true,
++}
++
++// allowedURLSchemes lists the URL schemes considered safe for URL
++// attributes such as href and src. Relative URLs (which carry no scheme)
++// are always allowed; javascript:, data:, vbscript: and any other scheme is
++// removed so the sanitized markup stays inert when a reader activates a link.
++var allowedURLSchemes = map[string]bool{
++	"http":   true,
++	"https":  true,
++	"mailto": true,
++}
++
+ type tokenKind int
+ 
+ const (
+@@ -192,6 +216,10 @@ func (p *parser) parseTag() {
+ 		if !p.attrAllowed(name, a.Name) {
+ 			continue
+ 		}
++		if urlAttributes[a.Name] && !safeURL(a.Value) {
++			// Drop URLs with unsafe schemes (javascript:, data:, ...).
++			continue
++		}
+ 		p.out.WriteString(" " + a.Name + `="` + escapeAttr(a.Value) + `"`)
+ 	}
+ 	p.out.WriteString(">")
+@@ -332,4 +360,167 @@ func escapeAttr(v string) string {
+ 	v = strings.ReplaceAll(v, `"`, "&quot;")
+ 	v = strings.ReplaceAll(v, "'", "&#39;")
+ 	return v
++}
++
++// safeURL reports whether raw is safe to emit as the value of a URL
++// attribute such as href or src: either a relative URL, or a URL whose
++// scheme is in allowedURLSchemes.
++//
++// raw is the attribute value as it was parsed out of the source fragment.
++// Before a browser parses it as a URL it decodes character references
++// (&#x6a;, &Tab;, &colon;, ...), strips leading and trailing C0 controls and
++// spaces, and removes tabs, newlines and carriage returns, so the check
++// mirrors that normalization before looking at the scheme.
++func safeURL(raw string) bool {
++	u := decodeCharRefs(raw)
++	u = strings.TrimFunc(u, func(r rune) bool { return r <= 0x20 || r == 0x7f })
++	u = strings.Map(func(r rune) rune {
++		if r == '\t' || r == '\n' || r == '\r' {
++			return -1
++		}
++		return r
++	}, u)
++	i := strings.IndexByte(u, ':')
++	if i < 0 {
++		return true // no scheme delimiter: a relative URL
++	}
++	scheme := u[:i]
++	if !isValidScheme(scheme) {
++		// Not a syntactically valid scheme: a browser parses the value as
++		// a relative URL instead of handing it to a scheme handler.
++		return true
++	}
++	return allowedURLSchemes[strings.ToLower(scheme)]
++}
++
++// isValidScheme reports whether s has the syntax of a URL scheme: it starts
++// with an ASCII letter followed by ASCII letters, digits, "+", "-" or ".".
++func isValidScheme(s string) bool {
++	if s == "" || !isASCIILetter(s[0]) {
++		return false
++	}
++	for i := 1; i < len(s); i++ {
++		c := s[i]
++		if !isASCIILetter(c) && (c < '0' || c > '9') &&
++			c != '+' && c != '-' && c != '.' {
++			return false
++		}
++	}
++	return true
++}
++
++func isASCIILetter(c byte) bool {
++	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
++}
++
++// namedCharRefs are the named character references whose decoded value can
++// change how a URL is parsed: whitespace, the scheme delimiter or another
++// ASCII character. Matching is case-insensitive, which may decode slightly
++// more than a browser would; that only makes the check more conservative.
++var namedCharRefs = map[string]rune{
++	"tab":     '\t',
++	"newline": '\n',
++	"colon":   ':',
++	"semi":    ';',
++	"amp":     '&',
++	"lt":      '<',
++	"gt":      '>',
++	"quot":    '"',
++	"apos":    '\'',
++}
++
++// decodeCharRefs decodes HTML character references in a single pass, the way
++// a browser's tokenizer decodes the value of an attribute.
++func decodeCharRefs(s string) string {
++	if !strings.Contains(s, "&") {
++		return s
++	}
++	var b strings.Builder
++	b.Grow(len(s))
++	for i := 0; i < len(s); {
++		if s[i] != '&' {
++			b.WriteByte(s[i])
++			i++
++			continue
++		}
++		if r, n, ok := matchCharRef(s[i+1:]); ok {
++			b.WriteRune(r)
++			i += n + 1
++			continue
++		}
++		b.WriteByte('&')
++		i++
++	}
++	return b.String()
++}
++
++// matchCharRef matches a character reference at the start of s (the text that
++// follows an "&") and returns the decoded rune plus the bytes of s consumed.
++func matchCharRef(s string) (rune, int, bool) {
++	if r, n, ok := matchNumericRef(s); ok {
++		return r, n, true
++	}
++	for i := 2; i <= len(s) && i <= 8; i++ {
++		if s[i-1] != ';' {
++			continue
++		}
++		if r, ok := namedCharRefs[strings.ToLower(s[:i-1])]; ok {
++			return r, i, true
++		}
++	}
++	return 0, 0, false
++}
++
++// matchNumericRef matches a numeric character reference like "&#58;" or
++// "&#x3a;" (with or without the trailing semicolon) at the start of s.
++func matchNumericRef(s string) (rune, int, bool) {
++	if len(s) < 2 || s[0] != '#' {
++		return 0, 0, false
++	}
++	i := 1
++	base := 10
++	if s[1] == 'x' || s[1] == 'X' {
++		base = 16
++		i = 2
++	}
++	start := i
++	for i < len(s) && digitVal(s[i]) < base {
++		i++
++	}
++	if i == start {
++		return 0, 0, false
++	}
++	v, err := strconv.ParseUint(s[start:i], base, 32)
++	if err != nil {
++		return 0, 0, false
++	}
++	if i < len(s) && s[i] == ';' {
++		i++
++	}
++	return refRune(v), i, true
++}
++
++func digitVal(c byte) int {
++	switch {
++	case c >= '0' && c <= '9':
++		return int(c - '0')
++	case c >= 'a' && c <= 'f':
++		return int(c-'a') + 10
++	case c >= 'A' && c <= 'F':
++		return int(c-'A') + 10
++	default:
++		return 99
++	}
++}
++
++// refRune maps a numeric reference to a rune the way a browser does: the null
++// value and surrogate code points become U+FFFD.
++func refRune(v uint64) rune {
++	if v == 0 || v > unicode.MaxRune {
++		return utf8.RuneError
++	}
++	if v >= 0xD800 && v <= 0xDFFF {
++		return utf8.RuneError
++	}
++	return rune(v)
+ }
+\ No newline at end of file
+diff --git a/src/infrastructure/utils/htmlsanitizer/sanitizer_test.go b/src/infrastructure/utils/htmlsanitizer/sanitizer_test.go
+index ee0f67e..5c7d7cb 100644
+--- a/src/infrastructure/utils/htmlsanitizer/sanitizer_test.go
++++ b/src/infrastructure/utils/htmlsanitizer/sanitizer_test.go
+@@ -122,4 +122,39 @@ func TestSanitizeNoscriptParsedAsMarkup(t *testing.T) {
+ 	assert.True(t,
+ 		strings.Contains(out, "<p>") || strings.Contains(out, "fallback"),
+ 	)
++}
++
++func TestSanitizeDropsDangerousURLSchemes(t *testing.T) {
++	cases := []string{
++		`<a href="javascript:alert(1)">click</a>`,
++		`<a href="JaVaScRiPt:alert(1)">click</a>`,
++		`<a href=" javascript:alert(1)">click</a>`,
++		`<a href="java&Tab;script:alert(1)">click</a>`,
++		`<a href="jav&#x61;script:alert(1)">click</a>`,
++		`<a href="&#106;avascript:alert(1)">click</a>`,
++		`<a href="javascript&colon;alert(1)">click</a>`,
++		`<a href="vbscript:msgbox(1)">click</a>`,
++		`<img src="data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==">`,
++	}
++	for _, in := range cases {
++		out := Sanitize(in)
++		assert.NotContains(t, out, "javascript:", in)
++		assert.NotContains(t, out, "vbscript:", in)
++		assert.NotContains(t, out, "data:", in)
++	}
++}
++
++func TestSanitizeKeepsSafeURLSchemes(t *testing.T) {
++	cases := []struct{ in, want string }{
++		{`<a href="http://example.com/a?b=1">link</a>`, `href="http://example.com/a?b=1"`},
++		{`<a href="https://example.com">link</a>`, `href="https://example.com"`},
++		{`<a href="mailto:user@example.com">mail</a>`, `href="mailto:user@example.com"`},
++		{`<a href="/relative/page">rel</a>`, `href="/relative/page"`},
++		{`<a href="#anchor">anchor</a>`, `href="#anchor"`},
++		{`<img src="//example.com/pic.png">`, `src="//example.com/pic.png"`},
++	}
++	for _, tc := range cases {
++		out := Sanitize(tc.in)
++		assert.Contains(t, out, tc.want)
++	}
+ }
+\ No newline at end of file

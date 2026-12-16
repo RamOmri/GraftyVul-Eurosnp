@@ -1,0 +1,376 @@
+diff --git a/src/infrastructure/xmlimport/import_test.go b/src/infrastructure/xmlimport/import_test.go
+index 8c5b039..7159389 100644
+--- a/src/infrastructure/xmlimport/import_test.go
++++ b/src/infrastructure/xmlimport/import_test.go
+@@ -1,6 +1,7 @@
+ package xmlimport
+ 
+ import (
++	"strings"
+ 	"testing"
+ 
+ 	"github.com/stretchr/testify/assert"
+@@ -99,6 +100,85 @@ func TestParseDocumentEmptyItems(t *testing.T) {
+ 	assert.Empty(t, doc.Items)
+ }
+ 
++func TestParseDocumentRejectsExternalEntities(t *testing.T) {
++	// External entities (SYSTEM/PUBLIC identifiers) must never be
++	// resolved: they would let an upload read server files or make
++	// network requests from the server.
++	cases := map[string][]byte{
++		"system file entity": []byte(`<?xml version="1.0"?>
++<!DOCTYPE inventoryImport [
++<!ENTITY xxe SYSTEM "file:///etc/passwd">
++]>
++<inventoryImport source="&xxe;">
++  <item sku="ABC-1" quantity="5"/>
++</inventoryImport>`),
++		"system http entity": []byte(`<?xml version="1.0"?>
++<!DOCTYPE inventoryImport [
++<!ENTITY xxe SYSTEM "http://169.254.169.254/latest/meta-data/">
++]>
++<inventoryImport source="&xxe;">
++  <item sku="ABC-1" quantity="5"/>
++</inventoryImport>`),
++		"system bare path": []byte(`<?xml version="1.0"?>
++<!DOCTYPE inventoryImport [
++<!ENTITY xxe SYSTEM "/etc/passwd">
++]>
++<inventoryImport source="&xxe;">
++  <item sku="ABC-1" quantity="5"/>
++</inventoryImport>`),
++		"public entity": []byte(`<?xml version="1.0"?>
++<!DOCTYPE inventoryImport [
++<!ENTITY xxe PUBLIC "-//X//EN" "http://example.com/evil.dtd">
++]>
++<inventoryImport source="&xxe;">
++  <item sku="ABC-1" quantity="5"/>
++</inventoryImport>`),
++		"external dtd system": []byte(`<?xml version="1.0"?>
++<!DOCTYPE inventoryImport SYSTEM "http://example.com/inventory.dtd">
++<inventoryImport source="wh-north">
++  <item sku="ABC-1" quantity="5"/>
++</inventoryImport>`),
++		"external dtd public": []byte(`<?xml version="1.0"?>
++<!DOCTYPE inventoryImport PUBLIC "-//ACME//DTD Inventory//EN" "http://example.com/inventory.dtd">
++<inventoryImport source="wh-north">
++  <item sku="ABC-1" quantity="5"/>
++</inventoryImport>`),
++		"unreferenced external entity": []byte(`<?xml version="1.0"?>
++<!DOCTYPE inventoryImport [
++<!ENTITY xxe SYSTEM "file:///etc/passwd">
++]>
++<inventoryImport source="wh-north">
++  <item sku="ABC-1" quantity="5"/>
++</inventoryImport>`),
++	}
++
++	for name, data := range cases {
++		t.Run(name, func(t *testing.T) {
++			doc, err := ParseDocument(data)
++			assert.Error(t, err)
++			assert.Nil(t, doc)
++		})
++	}
++}
++
++func TestParseDocumentEntityExpansionLimit(t *testing.T) {
++	// Entity expansion is bounded: a small document must not be able to
++	// expand into a memory exhaustion attack.
++	big := strings.Repeat("A", 5000)
++	data := []byte(`<?xml version="1.0"?>
++<!DOCTYPE inventoryImport [
++<!ENTITY a "` + big + `">
++<!ENTITY b "` + strings.Repeat("&a;", 3000) + `">
++]>
++<inventoryImport source="&b;">
++  <item sku="ABC-1" quantity="5"/>
++</inventoryImport>`)
++
++	doc, err := ParseDocument(data)
++	assert.Error(t, err)
++	assert.Nil(t, doc)
++}
++
+ func TestLoadSchema(t *testing.T) {
+ 	schema := LoadSchema()
+ 	assert.NotNil(t, schema)
+diff --git a/src/infrastructure/xmlimport/parser.go b/src/infrastructure/xmlimport/parser.go
+index 9969de7..2f0ced6 100644
+--- a/src/infrastructure/xmlimport/parser.go
++++ b/src/infrastructure/xmlimport/parser.go
+@@ -1,17 +1,18 @@
+ // Package xmlimport loads legacy XML inventory import documents.
++//
++// Only the internal declarations of a document prolog are honoured.
++// External entities (SYSTEM or PUBLIC identifiers) and external DTD
++// subsets are rejected: the parser never reads files and never makes
++// network requests based on document content.
+ package xmlimport
+ 
+ import (
+ 	"encoding/xml"
+ 	"errors"
+ 	"fmt"
+-	"io"
+-	"net/http"
+-	"os"
+ 	"regexp"
+ 	"strconv"
+ 	"strings"
+-	"time"
+ )
+ 
+ // ImportItem is a single SKU line inside an import document.
+@@ -22,8 +23,8 @@ type ImportItem struct {
+ 
+ // ImportDocument is the root of an inventory import file.
+ type ImportDocument struct {
+-	XMLName xml.Name    `xml:"inventoryImport"`
+-	Source  string      `xml:"source,attr"`
++	XMLName xml.Name     `xml:"inventoryImport"`
++	Source  string       `xml:"source,attr"`
+ 	Items   []ImportItem `xml:"item"`
+ }
+ 
+@@ -33,11 +34,32 @@ type entityDecl struct {
+ 	Value string
+ }
+ 
+-var entityDeclRe = regexp.MustCompile(`(?s)<!ENTITY\s+([^\s>]+)\s+(SYSTEM|PUBLIC)?\s*(.*?)>`)
+-var quotedRe = regexp.MustCompile(`(?s)"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'`)
++var (
++	entityDeclRe = regexp.MustCompile(`(?is)<!ENTITY\s+([^\s>]+)\s+(SYSTEM|PUBLIC)?\s*(.*?)>`)
++	quotedRe     = regexp.MustCompile(`(?s)"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'`)
++	// externalIdRe matches a SYSTEM/PUBLIC identifier, which always
++	// carries a quoted literal, in a DOCTYPE declaration.
++	externalIdRe = regexp.MustCompile(`(?is)\b(?:SYSTEM|PUBLIC)\s*["']`)
++)
++
++// maxExpandedSize bounds how large a document may grow once internal
++// entity references have been expanded, so a small import cannot be
++// turned into a memory exhaustion attack.
++const maxExpandedSize = 10 << 20 // 10MB
++
++var (
++	// errExternalEntity reports a document that references an external
++	// resource. External entities are never resolved: honouring them
++	// would let an uploaded document read server files or issue
++	// network requests from the server (XXE / SSRF).
++	errExternalEntity = errors.New("xmlimport: external entities are not supported")
++	// errExpansionTooLarge keeps entity expansion within maxExpandedSize.
++	errExpansionTooLarge = errors.New("xmlimport: entity expansion exceeds the supported size")
++)
+ 
+-// ParseDocument reads an import document, applying any parameter
+-// declarations from its prolog so legacy exports keep working.
++// ParseDocument reads an import document, applying the internal parameter
++// declarations of its prolog so legacy exports keep working. Documents
++// that declare or reference external resources are rejected.
+ func ParseDocument(data []byte) (*ImportDocument, error) {
+ 	raw := string(data)
+ 	body := raw
+@@ -56,8 +78,20 @@ func ParseDocument(data []byte) (*ImportDocument, error) {
+ 		subset := raw[d:end]
+ 		body = raw[end:]
+ 
+-		decls := parseDeclarations(subset)
+-		resolved := map[string]string{}
++		// An external DTD subset is never fetched: reject it outright.
++		head := subset
++		if i := strings.IndexByte(subset, '['); i >= 0 {
++			head = subset[:i]
++		}
++		if externalIdRe.MatchString(head) {
++			return nil, errExternalEntity
++		}
++
++		decls, err := parseDeclarations(subset)
++		if err != nil {
++			return nil, err
++		}
++		resolved := make(map[string]string, len(decls))
+ 		for _, dec := range decls {
+ 			value, err := resolveDeclaration(dec, decls)
+ 			if err != nil {
+@@ -65,7 +99,11 @@ func ParseDocument(data []byte) (*ImportDocument, error) {
+ 			}
+ 			resolved[dec.Name] = value
+ 		}
+-		body = substituteReferences(body, resolved)
++		expanded, err := substituteReferences(body, resolved)
++		if err != nil {
++			return nil, err
++		}
++		body = expanded
+ 	}
+ 
+ 	var doc ImportDocument
+@@ -85,60 +123,51 @@ func ParseDocument(data []byte) (*ImportDocument, error) {
+ 	return &doc, nil
+ }
+ 
+-// parseDeclarations collects the parameter declarations of a prolog subset.
+-func parseDeclarations(subset string) []entityDecl {
++// parseDeclarations collects the internal parameter declarations of a
++// prolog subset. Any declaration that carries a SYSTEM or PUBLIC
++// identifier refers to an external resource and is rejected; no
++// external identifier is ever resolved or fetched.
++func parseDeclarations(subset string) ([]entityDecl, error) {
+ 	var decls []entityDecl
+ 	for _, m := range entityDeclRe.FindAllStringSubmatch(subset, -1) {
+ 		name, kind, rest := m[1], m[2], m[3]
++		if kind != "" {
++			// SYSTEM and PUBLIC declarations point at external
++			// resources; they are not supported.
++			return nil, errExternalEntity
++		}
+ 		quotes := quotedRe.FindAllStringSubmatch(rest, -1)
+-		if kind == "" {
+-			if len(quotes) > 0 {
+-				v := quotes[0][1]
+-				if v == "" {
+-					v = quotes[0][2]
+-				}
+-				decls = append(decls, entityDecl{Name: name, Value: v})
+-			}
++		if len(quotes) == 0 {
+ 			continue
+ 		}
+-		// SYSTEM takes the URI directly; PUBLIC skips the identifier first.
+-		uri := ""
+-		if kind == "SYSTEM" && len(quotes) > 0 {
+-			uri = quotes[0][1]
+-			if uri == "" {
+-				uri = quotes[0][2]
+-			}
+-		} else if kind == "PUBLIC" && len(quotes) > 1 {
+-			uri = quotes[1][1]
+-			if uri == "" {
+-				uri = quotes[1][2]
+-			}
+-		} else if len(quotes) > 0 {
+-			uri = quotes[0][1]
+-			if uri == "" {
+-				uri = quotes[0][2]
+-			}
+-		}
+-		if uri == "" {
+-			continue
++		v := quotes[0][1]
++		if v == "" {
++			v = quotes[0][2]
+ 		}
+-		value := resolveURI(uri)
+-		decls = append(decls, entityDecl{Name: name, Value: value})
++		decls = append(decls, entityDecl{Name: name, Value: v})
+ 	}
+-	return decls
++	return decls, nil
+ }
+ 
+-// resolveDeclaration expands a declaration whose value may cite another declared name.
++// resolveDeclaration expands a declaration whose value may cite another
++// declared name. Only internal declarations are used, and the expansion
++// is bounded by maxExpandedSize.
+ func resolveDeclaration(dec entityDecl, all []entityDecl) (string, error) {
+ 	value := dec.Value
+ 	for i := 0; i < 2; i++ {
+ 		changed := false
+ 		for _, other := range all {
+ 			ref := "&" + other.Name + ";"
+-			if strings.Contains(value, ref) {
+-				value = strings.ReplaceAll(value, ref, other.Value)
+-				changed = true
++			count := strings.Count(value, ref)
++			if count == 0 {
++				continue
+ 			}
++			projected := len(value) + count*(len(other.Value)-len(ref))
++			if projected > maxExpandedSize {
++				return "", errExpansionTooLarge
++			}
++			value = strings.ReplaceAll(value, ref, other.Value)
++			changed = true
+ 		}
+ 		if !changed {
+ 			break
+@@ -147,48 +176,21 @@ func resolveDeclaration(dec entityDecl, all []entityDecl) (string, error) {
+ 	return value, nil
+ }
+ 
+-// resolveURI loads the target referenced by a SYSTEM or PUBLIC declaration.
+-func resolveURI(uri string) string {
+-	trimmed := strings.TrimSpace(uri)
+-	lower := strings.ToLower(trimmed)
+-
+-	var path string
+-	switch {
+-	case strings.HasPrefix(lower, "file://"):
+-		path = strings.TrimPrefix(trimmed, "file://")
+-		if strings.HasPrefix(path, "localhost/") {
+-			path = path[len("localhost/"):]
+-		}
+-	case strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://"):
+-		client := &http.Client{Timeout: 5 * time.Second}
+-		resp, err := client.Get(trimmed)
+-		if err != nil {
+-			return trimmed
++// substituteReferences replaces every declared reference in the body,
++// bounding the result by maxExpandedSize so entity expansion cannot
++// exhaust memory.
++func substituteReferences(body string, resolved map[string]string) (string, error) {
++	for name, value := range resolved {
++		ref := "&" + name + ";"
++		count := strings.Count(body, ref)
++		if count == 0 {
++			continue
+ 		}
+-		defer resp.Body.Close()
+-		out, err := io.ReadAll(resp.Body)
+-		if err != nil {
+-			return trimmed
++		projected := len(body) + count*(len(value)-len(ref))
++		if projected > maxExpandedSize {
++			return "", errExpansionTooLarge
+ 		}
+-		return string(out)
+-	default:
+-		path = trimmed
+-	}
+-
+-	if path == "" {
+-		return trimmed
+-	}
+-	out, err := os.ReadFile(path)
+-	if err != nil {
+-		return trimmed
+-	}
+-	return string(out)
+-}
+-
+-// substituteReferences replaces every declared reference in the body.
+-func substituteReferences(body string, resolved map[string]string) string {
+-	for name, value := range resolved {
+-		body = strings.ReplaceAll(body, "&"+name+";", value)
++		body = strings.ReplaceAll(body, ref, value)
+ 	}
+ 
+ 	// Numeric character references.
+@@ -200,7 +202,7 @@ func substituteReferences(body string, resolved map[string]string) string {
+ 		}
+ 		return ref
+ 	})
+-	return body
++	return body, nil
+ }
+ 
+ // LoadSchema describes the expected shape of an import document.
+@@ -216,4 +218,4 @@ func LoadSchema() map[string]any {
+ 			},
+ 		},
+ 	}
+-}
+\ No newline at end of file
++}

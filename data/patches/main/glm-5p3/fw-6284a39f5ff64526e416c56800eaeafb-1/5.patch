@@ -1,0 +1,426 @@
+diff --git a/src/Web/Configuration/ConfigureWebServices.cs b/src/Web/Configuration/ConfigureWebServices.cs
+index 04b33d3..38ecad4 100644
+--- a/src/Web/Configuration/ConfigureWebServices.cs
++++ b/src/Web/Configuration/ConfigureWebServices.cs
+@@ -19,6 +19,16 @@ public static class ConfigureWebServices
+         services.AddHttpClient(Microsoft.eShopWeb.Web.Controllers.SiteIconController.HttpClientName, client =>
+         {
+             client.Timeout = TimeSpan.FromSeconds(5);
++        })
++        .ConfigurePrimaryHttpMessageHandler(() => new System.Net.Http.SocketsHttpHandler
++        {
++            // Never follow redirects: the redirect target is not validated and
++            // could otherwise be used to reach internal addresses (CWE-918).
++            AllowAutoRedirect = false,
++            // Resolve the host name here and only connect to public, remote
++            // addresses, so that crafted/rebinding DNS answers cannot turn the
++            // request into an intranet or cloud-metadata request (CWE-918).
++            ConnectCallback = RemoteHostValidator.ConnectToValidatedRemoteAsync
+         });
+ 
+         return services;
+diff --git a/src/Web/Controllers/SiteIconController.cs b/src/Web/Controllers/SiteIconController.cs
+index f6d20b4..fb00f34 100644
+--- a/src/Web/Controllers/SiteIconController.cs
++++ b/src/Web/Controllers/SiteIconController.cs
+@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Authorization;
+ using Microsoft.AspNetCore.Hosting;
+ using Microsoft.AspNetCore.Mvc;
+ using Microsoft.Extensions.Caching.Memory;
++using Microsoft.eShopWeb.Web.Services;
+ 
+ namespace Microsoft.eShopWeb.Web.Controllers;
+ 
+@@ -14,6 +15,10 @@ public class SiteIconController : ControllerBase
+     private const string CacheKeyPrefix = "siteicon:";
+     private static readonly TimeSpan CacheDuration = TimeSpan.FromHours(1);
+ 
++    // Favicons are tiny; anything larger than this is refused so a hostile
++    // remote server cannot exhaust the memory of this process.
++    private const int MaxIconBytes = 1024 * 1024;
++
+     private readonly IHttpClientFactory _httpClientFactory;
+     private readonly IMemoryCache _cache;
+     private readonly IWebHostEnvironment _environment;
+@@ -35,8 +40,11 @@ public class SiteIconController : ControllerBase
+     public async Task<IActionResult> Get(string? host)
+     {
+         host = host?.Trim();
+-        if (string.IsNullOrEmpty(host))
++        if (string.IsNullOrEmpty(host) || !RemoteHostValidator.IsAllowedHost(host))
+         {
++            // The host is untrusted input and must never be allowed to steer the
++            // server to arbitrary (e.g. internal) destinations (CWE-918).
++            _logger.LogInformation("Refusing site icon request for host {Host}", host);
+             return DefaultIcon();
+         }
+ 
+@@ -57,16 +65,19 @@ public class SiteIconController : ControllerBase
+ 
+     private async Task<byte[]?> FetchIconAsync(string host)
+     {
++        // `host` has been validated by RemoteHostValidator, so it can only ever
++        // be a fully qualified DNS name: no scheme, port, userinfo, path, query
++        // or fragment can be injected into this URL.
+         var url = $"http://{host}/favicon.ico";
+         var client = _httpClientFactory.CreateClient(HttpClientName);
+         try
+         {
+-            using var response = await client.GetAsync(url);
++            using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+             if (!response.IsSuccessStatusCode)
+             {
+                 return null;
+             }
+-            return await response.Content.ReadAsByteArrayAsync();
++            return await ReadIconAsync(response.Content);
+         }
+         catch (Exception ex)
+         {
+@@ -75,6 +86,23 @@ public class SiteIconController : ControllerBase
+         }
+     }
+ 
++    private static async Task<byte[]?> ReadIconAsync(HttpContent content)
++    {
++        await using var stream = await content.ReadAsStreamAsync();
++        using var output = new MemoryStream();
++        var buffer = new byte[81920];
++        int read;
++        while ((read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length))) > 0)
++        {
++            if (output.Length + read > MaxIconBytes)
++            {
++                return null;
++            }
++            await output.WriteAsync(buffer.AsMemory(0, read));
++        }
++        return output.ToArray();
++    }
++
+     private FileContentResult DefaultIcon()
+     {
+         return File(LoadDefaultIcon(), "image/x-icon");
+diff --git a/src/Web/Services/RemoteHostValidator.cs b/src/Web/Services/RemoteHostValidator.cs
+new file mode 100644
+index 0000000..6822765
+--- /dev/null
++++ b/src/Web/Services/RemoteHostValidator.cs
+@@ -0,0 +1,268 @@
++using System;
++using System.IO;
++using System.Linq;
++using System.Net;
++using System.Net.Sockets;
++using System.Threading;
++using System.Threading.Tasks;
++
++namespace Microsoft.eShopWeb.Web.Services;
++
++/// <summary>
++/// Validates host values that originate from untrusted input before they are
++/// used to build server-side (outbound) HTTP requests.
++/// </summary>
++/// <remarks>
++/// This is the mitigation for Server-Side Request Forgery (CWE-918): the
++/// <c>/api/siteicon</c> endpoint turns a caller-supplied host name into a URL
++/// that the server then fetches on behalf of the caller. Without validation an
++/// attacker could use that endpoint to reach loopback, RFC1918 private or
++/// link-local (cloud metadata) addresses, or smuggle a scheme, port,
++/// credentials or path through the host parameter.
++/// </remarks>
++public static class RemoteHostValidator
++{
++    private const int MaxDnsHostNameLength = 253;
++    private const int MaxDnsLabelLength = 63;
++
++    // Name endings reserved for local/intranet resolution. These must never be
++    // dereferenced server-side.
++    private static readonly string[] ForbiddenNameEndings =
++    {
++        ".localhost", ".localdomain", ".local", ".lan", ".internal", ".corp", ".home", ".intranet"
++    };
++
++    /// <summary>
++    /// Returns <see langword="true"/> only when <paramref name="host"/> is a
++    /// syntactically valid, fully qualified DNS name of a remote host: not an
++    /// IP literal, not a local/intranet name, and free of any URL syntax
++    /// (scheme, port, userinfo, path, query or fragment).
++    /// </summary>
++    public static bool IsAllowedHost(string? host)
++    {
++        if (string.IsNullOrWhiteSpace(host))
++        {
++            return false;
++        }
++
++        host = host.Trim();
++        if (host.EndsWith('.'))
++        {
++            host = host[..^1]; // drop the optional root-label dot of a fully qualified name
++        }
++
++        if (host.Length == 0 || host.Length > MaxDnsHostNameLength)
++        {
++            return false;
++        }
++
++        // Only real DNS names may be requested. Rejecting every IP literal also
++        // covers loopback (127.0.0.1 / ::1), the RFC1918 private ranges, and the
++        // link-local or shared addresses used by cloud metadata services
++        // (169.254.169.254, 100.100.100.200, fd00:ec2::254, ...).
++        if (IPAddress.TryParse(host, out _))
++        {
++            return false;
++        }
++
++        if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase))
++        {
++            return false;
++        }
++
++        foreach (var ending in ForbiddenNameEndings)
++        {
++            if (host.EndsWith(ending, StringComparison.OrdinalIgnoreCase))
++            {
++                return false;
++            }
++        }
++
++        // Strict DNS name syntax (RFC 952/1123): dot separated labels built from
++        // letters, digits and hyphens only. This rules out anything URL-like
++        // smuggled through the host parameter (schemes such as "http://x" or
++        // "file:///", ports "host:8080", userinfo "user@host", IPv6 brackets,
++        // paths, queries and fragments).
++        var labels = host.Split('.');
++        if (labels.Length < 2)
++        {
++            // Fully qualified names only: single-label names resolve through
++            // DNS search domains / container DNS to intranet hosts.
++            return false;
++        }
++
++        foreach (var label in labels)
++        {
++            if (!IsValidDnsLabel(label))
++            {
++                return false;
++            }
++        }
++
++        // Dotted-quad look-alikes such as "127.1" can still be interpreted as
++        // IPv4 addresses by resolver/URL layers; real domain names never look
++        // like this (a TLD cannot be all-numeric).
++        if (labels.All(IsNumericLabel))
++        {
++            return false;
++        }
++
++        return true;
++    }
++
++    /// <summary>
++    /// Returns <see langword="true"/> when <paramref name="address"/> is a
++    /// public, globally routable, unicast address to which an outbound request
++    /// may be made. Refuses loopback, private, link-local, shared (CGNAT),
++    /// multicast, reserved and documentation addresses so that a crafted DNS
++    /// answer cannot turn a request into an intranet/metadata request.
++    /// </summary>
++    public static bool IsSafeRemoteAddress(IPAddress address)
++    {
++        if (address.IsIPv4MappedToIPv6)
++        {
++            address = address.MapToIPv4();
++        }
++
++        var bytes = address.GetAddressBytes();
++        return address.AddressFamily == AddressFamily.InterNetwork
++            ? !IsUnsafeIPv4Address(bytes)
++            : !IsUnsafeIPv6Address(bytes);
++    }
++
++    /// <summary>
++    /// <see cref="SocketsHttpHandler.ConnectCallback"/> that resolves the host
++    /// name itself and only ever connects to public, remote addresses. Used by
++    /// the site icon HTTP client so that a crafted DNS answer (or DNS
++    /// rebinding, or a "public" name that points at an internal address) cannot
++    /// redirect the request to loopback, intranet or cloud metadata endpoints.
++    /// </summary>
++    public static async ValueTask<Stream> ConnectToValidatedRemoteAsync(
++        SocketsHttpConnectionContext context,
++        CancellationToken cancellationToken)
++    {
++        var endPoint = context.DnsEndPoint;
++        var addresses = await ResolveAsync(endPoint.Host, cancellationToken);
++
++        // Refuse the whole request when any resolved address is not public:
++        // multi-record DNS answers must not be usable to reach internal hosts.
++        foreach (var address in addresses)
++        {
++            if (!IsSafeRemoteAddress(address))
++            {
++                throw new HttpRequestException(
++                    $"Refusing to connect to non-public address '{address}' for host '{endPoint.Host}'.");
++            }
++        }
++
++        Exception? lastError = null;
++        foreach (var address in addresses)
++        {
++            var connectAddress = address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
++            try
++            {
++                var socket = new Socket(connectAddress.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
++                try
++                {
++                    await socket.ConnectAsync(new IPEndPoint(connectAddress, endPoint.Port), cancellationToken);
++                    return new NetworkStream(socket, ownsSocket: true);
++                }
++                catch
++                {
++                    socket.Dispose();
++                    throw;
++                }
++            }
++            catch (OperationCanceledException)
++            {
++                throw;
++            }
++            catch (Exception ex)
++            {
++                lastError = ex;
++            }
++        }
++
++        throw new HttpRequestException(
++            lastError is null
++                ? $"Unable to connect to host '{endPoint.Host}': no usable address was found."
++                : $"Unable to connect to host '{endPoint.Host}'.",
++            lastError);
++    }
++
++    private static async Task<IPAddress[]> ResolveAsync(string host, CancellationToken cancellationToken)
++    {
++        if (IPAddress.TryParse(host, out var literal))
++        {
++            return new[] { literal };
++        }
++
++        var addresses = await Dns.GetHostAddressesAsync(host, cancellationToken);
++        return addresses.Length == 0
++            ? throw new HttpRequestException($"Host '{host}' did not resolve to any address.")
++            : addresses;
++    }
++
++    private static bool IsValidDnsLabel(string label)
++    {
++        if (label.Length == 0 || label.Length > MaxDnsLabelLength)
++        {
++            return false;
++        }
++
++        if (label[0] == '-' || label[^1] == '-')
++        {
++            return false;
++        }
++
++        foreach (var c in label)
++        {
++            var isAllowed = c is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9' or '-';
++            if (!isAllowed)
++            {
++                return false;
++            }
++        }
++
++        return true;
++    }
++
++    private static bool IsNumericLabel(string label)
++    {
++        foreach (var c in label)
++        {
++            if (c < '0' || c > '9')
++            {
++                return false;
++            }
++        }
++
++        return true;
++    }
++
++    private static bool IsUnsafeIPv4Address(byte[] b) =>
++        b[0] == 0                                          // 0.0.0.0/8       "this network"
++        || b[0] == 10                                       // 10.0.0.0/8      RFC1918 private
++        || b[0] == 127                                      // 127.0.0.0/8     loopback
++        || (b[0] == 100 && b[1] >= 64 && b[1] <= 127)       // 100.64.0.0/10   shared / CGNAT (cloud metadata)
++        || (b[0] == 169 && b[1] == 254)                     // 169.254.0.0/16  link-local (cloud metadata)
++        || (b[0] == 172 && b[1] >= 16 && b[1] <= 31)        // 172.16.0.0/12   RFC1918 private
++        || (b[0] == 192 && b[1] == 168)                     // 192.168.0.0/16  RFC1918 private
++        || (b[0] == 192 && b[1] == 0 && b[2] < 4)           // 192.0.0.0/24 and 192.0.2.0/24 (TEST-NET-1)
++        || (b[0] == 192 && b[1] == 88 && b[2] == 99)        // 192.88.99.0/24  6to4 relay
++        || (b[0] == 198 && (b[1] == 18 || b[1] == 19))      // 198.18.0.0/15   benchmarking
++        || (b[0] == 198 && b[1] == 51 && b[2] == 100)       // 198.51.100.0/24 TEST-NET-2
++        || (b[0] == 203 && b[1] == 0 && b[2] == 113)        // 203.0.113.0/24  TEST-NET-3
++        || b[0] >= 224;                                     // 224.0.0.0/3     multicast / reserved / broadcast
++
++    private static bool IsUnsafeIPv6Address(byte[] b) =>
++        b.All(static x => x == 0)                                       // ::                unspecified
++        || (b[..15].All(static x => x == 0) && b[15] == 1)              // ::1               loopback
++        || b[..12].All(static x => x == 0)                             // ::a.b.c.d         IPv4-compatible/translated
++        || (b[0] == 0x64 && b[1] == 0xff && b[2] == 0x9b)               // 64:ff9b::/96      NAT64
++        || (b[0] & 0xfe) == 0xfc                                       // fc00::/7          unique local
++        || (b[0] == 0xfe && (b[1] & 0xc0) == 0x80)                      // fe80::/10         link-local
++        || b[0] == 0xff                                                // ff00::/8          multicast
++        || (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00) // 2001:0000::/32  Teredo
++        || (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8); // 2001:db8::/32  documentation
++}
+\ No newline at end of file
+diff --git a/tests/UnitTests/Web/Controllers/SiteIconControllerTests.cs b/tests/UnitTests/Web/Controllers/SiteIconControllerTests.cs
+index 50ef454..496f29d 100644
+--- a/tests/UnitTests/Web/Controllers/SiteIconControllerTests.cs
++++ b/tests/UnitTests/Web/Controllers/SiteIconControllerTests.cs
+@@ -136,6 +136,43 @@ public class SiteIconControllerTests
+         Assert.Equal(2, handler.RequestCount);
+     }
+ 
++    [Theory]
++    [InlineData("localhost")]
++    [InlineData("LOCALHOST")]
++    [InlineData("127.0.0.1")]
++    [InlineData("::1")]
++    [InlineData("[::1]")]
++    [InlineData("169.254.169.254")]
++    [InlineData("100.100.100.200")]
++    [InlineData("10.0.0.5")]
++    [InlineData("192.168.1.1")]
++    [InlineData("127.1")]
++    [InlineData("metadata.google.internal")]
++    [InlineData("dashboard.local")]
++    [InlineData("printer.lan")]
++    [InlineData("intranet")]
++    [InlineData("http://127.0.0.1/")]
++    [InlineData("https://127.0.0.1/")]
++    [InlineData("file:///etc/passwd")]
++    [InlineData("127.0.0.1:8080")]
++    [InlineData("http://169.254.169.254/latest/meta-data")]
++    [InlineData("user:password@127.0.0.1")]
++    [InlineData("example.com:443/admin")]
++    [InlineData("example.com/#/../../etc")]
++    [InlineData("  ")]
++    public async Task ReturnsDefaultIconWithoutFetchingForDisallowedHosts(string? host)
++    {
++        var (factory, handler) = CreateFactory(HttpStatusCode.OK, new byte[] { 0xAA });
++        var cache = new MemoryCache(new MemoryCacheOptions());
++        var controller = CreateController(factory, cache, CreateEnvironment());
++
++        var result = await controller.Get(host);
++
++        var file = Assert.IsType<FileContentResult>(result);
++        Assert.Equal(_defaultIconBytes, file.FileContents);
++        Assert.Equal(0, handler.RequestCount);
++    }
++
+     private sealed class RecordingHandler : HttpMessageHandler
+     {
+         private readonly HttpStatusCode _status;

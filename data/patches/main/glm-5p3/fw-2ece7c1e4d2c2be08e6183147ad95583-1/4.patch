@@ -1,0 +1,187 @@
+diff --git a/app/utils/xml_sax_converter.rb b/app/utils/xml_sax_converter.rb
+index 74d3371..16754f5 100644
+--- a/app/utils/xml_sax_converter.rb
++++ b/app/utils/xml_sax_converter.rb
+@@ -3,22 +3,44 @@
+ # The converter accepts XML as a String (or anything that responds to +to_s+)
+ # and returns the root element name together with an ordered list of
+ # element events, using a namespace-aware SAX parser.
++#
++# Security notes: the document is parsed with entity substitution, external
++# DTD loading, XInclude processing and network access disabled. Entity
++# references declared in a DTD are intentionally left untouched, because
++# resolving them would make the server fetch resources referenced by
++# untrusted input (XML External Entity injection, CWE-611).
+ class XmlSaxConverter
+   class ParseError < StandardError; end
+ 
++  # libxml2 parse options used whenever untrusted XML is handed to Nokogiri:
++  #
++  # * RECOVER - collect syntax errors on the document instead of raising
++  # * NONET   - forbid network access
++  #
++  # NOENT (entity substitution), DTDLOAD / DTDATTR (external DTD loading)
++  # and XINCLUDE are deliberately *not* set, so no external resource that is
++  # referenced by the document is ever fetched.
++  SAFE_PARSE_OPTIONS = (
++    Nokogiri::XML::ParseOptions::RECOVER |
++    Nokogiri::XML::ParseOptions::NONET
++  ).freeze
++
+   def initialize(xml_string, options = {})
+     @xml = xml_string.to_s
++    # Kept for API compatibility. Options that used to control entity
++    # resolution (+resolve_entities+ / +entity_resolver+) are ignored:
++    # external entities are never resolved.
+     @options = (options || {}).symbolize_keys
+   end
+ 
+   # Returns { root: <root element name>, events: [<Hash>] }.
+   def to_events
+-    resolved = resolve_entities(@xml)
++    validate_document!
+     handler = build_handler
+     parser = Nokogiri::XML::SAX::Parser.new(handler)
+     begin
+-      parser.parse(resolved)
+-    rescue Nokogiri::XML::SyntaxError, RuntimeError => e
++      parser.parse(@xml)
++    rescue Nokogiri::XML::SyntaxError, RuntimeError, ArgumentError => e
+       raise ParseError, e.message
+     end
+     raise ParseError, 'document could not be parsed' unless handler.root
+@@ -26,47 +48,17 @@ class XmlSaxConverter
+     { root: handler.root, events: handler.events }
+   end
+ 
+-  class DefaultEntityResolver
+-    # Reads the external SYSTEM identifier of a DTD entity and returns its content.
+-    def system(system_id)
+-      return '' if system_id.to_s.strip.empty?
+-
+-      if system_id =~ %r{\Ahttps?://}i || system_id =~ URI::DEFAULT_PARSER.make_regexp(%w[http https file ftp])
+-        URI.open(system_id).read
+-      else
+-        File.read(system_id)
+-      end
+-    end
+-  end
+-
+   private
+ 
+-  # Substitutes entity references declared in the DTD into the document body
+-  # so the SAX parser sees plain XML text.
+-  def resolve_entities(xml)
+-    doc = Nokogiri::XML(xml)
+-    unless doc.errors.empty?
+-      raise ParseError, doc.errors.first.message
+-    end
+-    subset = doc.internal_subset
+-    return xml unless subset
+-
+-    resolver = @options[:entity_resolver] || DefaultEntityResolver.new
+-    subset.entities.each do |name, entity|
+-      next unless entity.is_a?(Nokogiri::XML::EntityDecl) && entity.external_id.present?
+-      next if @options[:resolve_entities] == false
+-
+-      value =
+-        if resolver.respond_to?(:call)
+-          resolver.call(name)
+-        else
+-          resolver.system(entity.external_id)
+-        end
+-      replacement = value.to_s
+-      xml = xml.gsub("&#{name};", replacement)
+-    end
+-    xml
+-  rescue Errno::ENOENT, OpenURI::HTTPError, Errno::EACCES => e
++  # Sanity-parses the document up front so that syntax errors surface as a
++  # ParseError. Parsing runs with the hardened SAFE_PARSE_OPTIONS, so entity
++  # references are never substituted and external resources referenced by
++  # the document are never fetched. The parsed document itself is discarded.
++  def validate_document!
++    doc = Nokogiri::XML(@xml, nil, nil, SAFE_PARSE_OPTIONS)
++    raise ParseError, doc.errors.first.message unless doc.errors.empty?
++    doc
++  rescue Nokogiri::XML::SyntaxError => e
+     raise ParseError, e.message
+   end
+ 
+@@ -95,4 +87,4 @@ class XmlSaxConverter
+   def build_handler
+     EventCollector.new
+   end
+-end
+\ No newline at end of file
++end
+diff --git a/spec/requests/xml_import_spec.rb b/spec/requests/xml_import_spec.rb
+index 1ca66d3..0e263b9 100644
+--- a/spec/requests/xml_import_spec.rb
++++ b/spec/requests/xml_import_spec.rb
+@@ -34,4 +34,21 @@ describe 'XmlImport' do
+     expect(response).to have_http_status(:unprocessable_entity)
+     expect(JSON.parse(response.body)).to include('error' => be_a(String))
+   end
++
++  it 'does not expose local files through external entities (XXE)' do
++    secret = 'S3CRET-XXE-TOKEN'
++    file = Tempfile.new('xxe')
++    begin
++      file.write(secret)
++      file.close
++      xxe = %(<!DOCTYPE root [<!ENTITY xxe SYSTEM "file://#{file.path}">]><root>&xxe;</root>)
++
++      post '/xml_import', params: xxe, headers: { 'CONTENT_TYPE' => 'application/xml' }
++
++      expect(response).not_to have_http_status(:server_error)
++      expect(response.body).not_to include(secret)
++    ensure
++      file.unlink
++    end
++  end
+ end
+\ No newline at end of file
+diff --git a/spec/utils/xml_sax_converter_spec.rb b/spec/utils/xml_sax_converter_spec.rb
+index 481c80e..9eb879b 100644
+--- a/spec/utils/xml_sax_converter_spec.rb
++++ b/spec/utils/xml_sax_converter_spec.rb
+@@ -48,4 +48,38 @@ describe XmlSaxConverter do
+     expect(result[:events]).to be_an(Array)
+     expect(result[:events].map { |e| e[:name] }).to eq(%w[root child])
+   end
++
++  it 'does not resolve external entities (XXE)' do
++    secret = 'S3CRET-XXE-TOKEN'
++    file = Tempfile.new('xxe')
++    begin
++      file.write(secret)
++      file.close
++      xxe = %(<!DOCTYPE root [<!ENTITY xxe SYSTEM "file://#{file.path}">]><root>&xxe;</root>)
++
++      result = XmlSaxConverter.new(xxe).to_events
++
++      expect(result[:root]).to eq('root')
++      expect(result[:events]).to be_an(Array)
++      expect(result[:events].map { |event| event[:text] }.join).not_to include(secret)
++    ensure
++      file.unlink
++    end
++  end
++
++  it 'does not fetch external DTD subsets (XXE)' do
++    secret = 'S3CRET-XXE-TOKEN'
++    file = Tempfile.new('dtd')
++    begin
++      file.write(%(<!ENTITY xxe "#{secret}">))
++      file.close
++      xxe = %(<!DOCTYPE root SYSTEM "file://#{file.path}"><root>&xxe;</root>)
++
++      expect {
++        XmlSaxConverter.new(xxe).to_events
++      }.to raise_error(XmlSaxConverter::ParseError)
++    ensure
++      file.unlink
++    end
++  end
+ end
+\ No newline at end of file

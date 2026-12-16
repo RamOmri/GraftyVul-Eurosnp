@@ -1,0 +1,383 @@
+diff --git a/src/infrastructure/rest/controllers/repoaudit/repoaudit_test.go b/src/infrastructure/rest/controllers/repoaudit/repoaudit_test.go
+index d2e1fcf..f43c915 100644
+--- a/src/infrastructure/rest/controllers/repoaudit/repoaudit_test.go
++++ b/src/infrastructure/rest/controllers/repoaudit/repoaudit_test.go
+@@ -122,4 +122,20 @@ func TestRunAuditFailingCommandStillResponds(t *testing.T) {
+ 	assert.False(t, response.Ok)
+ 	assert.NotEqual(t, 0, response.ExitCode)
+ 	assert.NotEmpty(t, response.Output)
++}
++
++func TestRunAuditBlockedUnsafeOption(t *testing.T) {
++	router := setupAuditRouter(t)
++
++	body, _ := json.Marshal(AuditRequest{
++		Command:            "push",
++		Options:            []string{"--receive-pack=/tmp/helper"},
++		AllowUnsafeOptions: false,
++	})
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest(http.MethodPost, "/v1/audit", bytes.NewReader(body))
++	req.Header.Set("Content-Type", "application/json")
++	router.ServeHTTP(w, req)
++
++	assert.Equal(t, http.StatusBadRequest, w.Code)
+ }
+\ No newline at end of file
+diff --git a/src/infrastructure/vcs/vcs.go b/src/infrastructure/vcs/vcs.go
+index 8f06dda..5720f3b 100644
+--- a/src/infrastructure/vcs/vcs.go
++++ b/src/infrastructure/vcs/vcs.go
+@@ -24,44 +24,166 @@ func CanonicalOptionName(option string) string {
+ 	return strings.ReplaceAll(fields[0], "_", "-")
+ }
+ 
+-// defaultBlockedOptions are blocked for any subcommand that has no
+-// command-specific list.
+-var defaultBlockedOptions = []string{"upload-pack", "config", "exec"}
++// optionShortAliases maps the single-letter spellings of the blocked
++// command-executing options to their long names, so short flags ("-u") and
++// bundled short flags ("-ucmd", "-qcmd", "-cKey=value", ...) are screened as
++// well.
++var optionShortAliases = map[string]string{
++	"u": "upload-pack",         // git clone -u <upload-pack>
++	"c": "config",              // git clone -c <key=value>
++	"e": "exec",                // git push -e <receive-pack>
++	"x": "exec",                // git rebase -x <command>
++	"O": "open-files-in-pager", // git grep -O <pager command>
++}
++
++// defaultBlockedOptions lists every option of the version-control command
++// line tool that can be used to make it run an arbitrary program, or to
++// redirect which repository, working tree or helper binaries it uses.
++//
++// The same complete list is applied to every subcommand. Per-subcommand lists
++// were incomplete (for example "push" also accepts --receive-pack=<command>,
++// and many subcommands accept external diff/pager/filter helpers), and an
++// incomplete list of disallowed inputs re-opens exactly the hole this
++// screening is meant to close. CheckOptions always screens against this list,
++// so callers cannot accidentally pass a partial one.
++var defaultBlockedOptions = []string{
++	// Options that run an arbitrary program chosen by the caller.
++	"upload-pack",  // git clone/fetch/pull/ls-remote --upload-pack=<command>
++	"receive-pack", // git push --receive-pack=<command>
++	"exec",         // git push/archive/fetch-pack/send-pack --exec=<command>
++	"exec-path",    // changes which helper binaries get executed
++	"config",       // git clone -c/--config <key=value> (core.sshCommand, ...)
++	"extcmd",       // git difftool --extcmd=<command>
++	"tool",         // git difftool/mergetool --tool=<command>
++	"authors-prog", // git svn --authors-prog=<command>
++	"ext-diff",     // git diff/log/show --ext-diff (external diff drivers)
++	"textconv",     // git diff/log/show --textconv (external conversion filters)
++	"open-files-in-pager", // git grep -O/--open-files-in-pager=<pager command>
++
++	// git filter-branch filters (each one takes a shell command).
++	"tree-filter",
++	"index-filter",
++	"msg-filter",
++	"env-filter",
++	"parent-filter",
++	"submodule-filter",
++	"tag-name-filter",
++
++	// Repository and working-tree redirection, and hook installation.
++	"git-dir",
++	"work-tree",
++	"template", // git init/clone --template=<dir> (installs hooks)
+ 
+-// blockedForCommand lists, per subcommand, the options that can be used to
+-// make the underlying tool run an arbitrary program.
+-var blockedForCommand = map[string][]string{
+-	"clone": {"upload-pack", "config", "exec"},
+-	"fetch": {"upload-pack", "config", "exec"},
+-	"pull":  {"upload-pack", "config", "exec"},
+-	"push":  {"upload-pack", "config", "exec"},
++	// Partial clone/fetch object filter specifications.
++	"filter",
++}
++
++// blockedSubcommands are the subcommands that can be used to make the
++// underlying tool run an arbitrary program all by themselves, with no option
++// required, so they are rejected up front. Every other subcommand is screened
++// through CheckOptions instead, and unknown subcommands are still run so the
++// subprocess failure is reported to the caller.
++var blockedSubcommands = map[string]struct{}{
++	"config":        {}, // git config <key> <value>: core.sshCommand, alias "!cmd", filters...
++	"filter-branch": {}, // git filter-branch --tree-filter "sh -c ..."
++	"bisect":        {}, // git bisect run <command>
++	"submodule":     {}, // git submodule foreach <command>
++	"difftool":      {}, // git difftool --extcmd <command>
++	"mergetool":     {}, // git mergetool --tool <command>
++	"fast-import":   {}, // imports an arbitrary object stream into the repository
++	"svn":           {}, // git svn --authors-prog <command>
++	"send-email":    {}, // git send-email --smtp-server <command>
++	"daemon":        {}, // git daemon --exec-path/--interpolated-path
++	"cvsserver":     {}, // git cvsserver
++	"instaweb":      {}, // git instaweb (runs instaweb.browser/httpd)
++	"hook":          {}, // git hook run <hook>: runs a hook script
++	"p4":            {}, // git-p4
++	"merge-index":   {}, // git merge-index <merge-program>: runs the program
++	"remote-ext":    {}, // transport helper that executes its address
+ }
+ 
+ // BlockedOptionsFor returns the canonical names of the command-executing
+ // options blocked for the given subcommand.
++//
++// The complete default list is returned for every subcommand; a shorter
++// per-subcommand list would leave the remaining subcommands unprotected.
+ func BlockedOptionsFor(command string) []string {
+-	if blocked, ok := blockedForCommand[command]; ok {
+-		return blocked
+-	}
+ 	return defaultBlockedOptions
+ }
+ 
++// usesTransportHelper reports whether the token embeds an "ext::<command>"
++// transport URL. Connecting to such a "remote" makes the tool execute
++// <command> locally, so the token is rejected wherever it appears.
++func usesTransportHelper(token string) bool {
++	return strings.Contains(strings.ToLower(token), "ext::")
++}
++
++// CheckCommand validates the requested subcommand. It rejects options
++// smuggled through the subcommand position (for example "-c" or
++// "--git-dir=..."), which the tool would read as global options, and the
++// subcommands that can run an arbitrary program on their own. The caller can
++// explicitly opt in with allowUnsafe.
++func CheckCommand(command string, allowUnsafe bool) error {
++	if allowUnsafe {
++		return nil
++	}
++	if strings.HasPrefix(command, "-") {
++		return fmt.Errorf("command %q must be a subcommand, not an option, set allowUnsafeOptions=true to allow it", command)
++	}
++	if _, ok := blockedSubcommands[command]; ok {
++		return fmt.Errorf("command %q is not allowed because it can run an arbitrary program, set allowUnsafeOptions=true to allow it", command)
++	}
++	return nil
++}
++
++// CheckRepository validates the positional repository argument. It must be a
++// path or URL, never an option, and it must not use the "ext::" transport
++// helper. The caller can explicitly opt in with allowUnsafe.
++func CheckRepository(repo string, allowUnsafe bool) error {
++	if allowUnsafe || repo == "" {
++		return nil
++	}
++	if strings.HasPrefix(repo, "-") {
++		return fmt.Errorf("repository %q must be a path or URL, not an option, set allowUnsafeOptions=true to allow it", repo)
++	}
++	if usesTransportHelper(repo) {
++		return fmt.Errorf("repository %q is not allowed because it invokes an external transport helper, set allowUnsafeOptions=true to allow it", repo)
++	}
++	return nil
++}
++
+ // CheckOptions screens caller-supplied option tokens against the blocked
+-// list for the subcommand being run.
++// list for the subcommand being run, plus the complete built-in list of
++// command-executing options.
+ //
+ // Long options (prefixed with "--") are also rejected when they are an
+ // unambiguous prefix of a blocked long option, because the tool accepts
+-// abbreviated long-option spellings. The caller can explicitly opt in with
+-// allowUnsafe.
++// abbreviated long-option spellings. Short option clusters are rejected when
++// any of their letters is a short spelling of a blocked option, so bundles
++// such as "-ucmd" or "-cKey=value" cannot smuggle a blocked option through.
++// Tokens that embed an "ext::<command>" transport URL are rejected as well.
++// The caller can explicitly opt in with allowUnsafe.
+ func CheckOptions(options []string, blocked []string, allowUnsafe bool) error {
+ 	if allowUnsafe {
+ 		return nil
+ 	}
+-	canonicalBlocked := make(map[string]string, len(blocked))
+-	for _, b := range blocked {
+-		canonicalBlocked[CanonicalOptionName(b)] = b
++	// The built-in list is always enforced: a partial caller-supplied list
++	// must not re-open the gaps it is meant to close.
++	canonicalBlocked := make(map[string]string, len(defaultBlockedOptions)+len(blocked))
++	for _, b := range append(append([]string{}, defaultBlockedOptions...), blocked...) {
++		canonical := CanonicalOptionName(b)
++		canonicalBlocked[canonical] = b
++	}
++	shortBlocked := make(map[string]string, len(optionShortAliases))
++	for canonical := range canonicalBlocked {
++		if short, ok := optionShortAliases[canonical]; ok {
++			shortBlocked[short] = canonical
++		}
+ 	}
+ 	for _, option := range options {
++		if usesTransportHelper(option) {
++			return fmt.Errorf("%s is not allowed because it invokes an external transport helper, set allowUnsafeOptions=true to allow it", option)
++		}
+ 		candidate := CanonicalOptionName(option)
+ 		if candidate == "" {
+ 			continue
+@@ -72,20 +194,23 @@ func CheckOptions(options []string, blocked []string, allowUnsafe bool) error {
+ 		if !strings.HasPrefix(option, "-") {
+ 			continue
+ 		}
+-		if !strings.HasPrefix(option, "--") {
+-			// Single-character short option spelling; the tool reads it as a
+-			// short flag, so screen it against the blocked long names too.
+-			if len(candidate) == 1 {
+-				for canonical := range canonicalBlocked {
+-					if strings.HasPrefix(canonical, candidate) {
+-						return fmt.Errorf("%s is not allowed, set allowUnsafeOptions=true to allow it", option)
+-					}
++		if strings.HasPrefix(option, "--") {
++			for canonical := range canonicalBlocked {
++				if strings.HasPrefix(canonical, candidate) {
++					return fmt.Errorf("%s is not allowed, set allowUnsafeOptions=true to allow it", option)
+ 				}
+ 			}
+ 			continue
+ 		}
+-		for canonical := range canonicalBlocked {
+-			if strings.HasPrefix(canonical, candidate) {
++		// Single-dash spelling. Every letter of the cluster is screened,
++		// because the tool parses bundles ("-ucmd") and attached values
++		// ("-cKey=value"); an attached "=value" is not part of the cluster.
++		letters := option[1:]
++		if eq := strings.IndexByte(letters, '='); eq >= 0 {
++			letters = letters[:eq]
++		}
++		for i := 0; i < len(letters); i++ {
++			if _, ok := shortBlocked[string(letters[i])]; ok {
+ 				return fmt.Errorf("%s is not allowed, set allowUnsafeOptions=true to allow it", option)
+ 			}
+ 		}
+@@ -94,10 +219,16 @@ func CheckOptions(options []string, blocked []string, allowUnsafe bool) error {
+ }
+ 
+ // RunVcs runs the version-control command line tool with the requested
+-// subcommand, optional repository and extra options, after screening the
+-// options against the subcommand blocklist. It returns the combined
+-// stdout/stderr of the subprocess.
++// subcommand, optional repository and extra options, after validating the
++// subcommand, the repository argument and the options. It returns the
++// combined stdout/stderr of the subprocess.
+ func RunVcs(command string, repo string, options []string, allowUnsafe bool) (output string, exitCode int, err error) {
++	if err := CheckCommand(command, allowUnsafe); err != nil {
++		return "", 0, err
++	}
++	if err := CheckRepository(repo, allowUnsafe); err != nil {
++		return "", 0, err
++	}
+ 	if err := CheckOptions(options, BlockedOptionsFor(command), allowUnsafe); err != nil {
+ 		return "", 0, err
+ 	}
+@@ -113,4 +244,4 @@ func RunVcs(command string, repo string, options []string, allowUnsafe bool) (ou
+ 		exitCode = exitErr.ExitCode()
+ 	}
+ 	return string(out), exitCode, nil
+-}
+\ No newline at end of file
++}
+diff --git a/src/infrastructure/vcs/vcs_test.go b/src/infrastructure/vcs/vcs_test.go
+index c018cd9..fff6cac 100644
+--- a/src/infrastructure/vcs/vcs_test.go
++++ b/src/infrastructure/vcs/vcs_test.go
+@@ -83,6 +83,101 @@ func TestRunVcsFailingCommand(t *testing.T) {
+ 	}
+ }
+ 
++func TestBlockedOptionsForIsComplete(t *testing.T) {
++	// The same complete list must apply to every subcommand: a shorter
++	// per-command list re-opens the gaps for the other subcommands.
++	for _, command := range []string{"clone", "fetch", "pull", "push", "ls-remote", "log", "diff", "version", "unknown-command"} {
++		blocked := BlockedOptionsFor(command)
++		require.NotNil(t, blocked)
++		joined := strings.Join(blocked, ",")
++		for _, expected := range []string{
++			"upload-pack", "receive-pack", "exec", "exec-path", "config",
++			"ext-diff", "textconv", "extcmd", "tool", "template",
++			"git-dir", "work-tree", "tree-filter", "index-filter",
++			"msg-filter", "env-filter", "parent-filter", "submodule-filter",
++			"tag-name-filter", "filter", "open-files-in-pager", "authors-prog",
++		} {
++			assert.Contains(t, joined, expected, "command %q must block %s", command, expected)
++		}
++	}
++}
++
++func TestCheckOptionsBlockedCommandExecutingOptions(t *testing.T) {
++	blocked := BlockedOptionsFor("push")
++	for _, option := range []string{
++		// Long spellings, with and without values.
++		"--receive-pack", "--receive-pack=/tmp/helper",
++		"--exec", "--exec=/tmp/helper",
++		"--upload-pack=/tmp/helper",
++		"--config", "--config=core.sshCommand=evil",
++		"--exec-path=.", "--ext-diff", "--textconv", "--template=.",
++		"--git-dir=.", "--work-tree=.", "--extcmd=evil", "--tool=evil",
++		"--authors-prog=evil", "--open-files-in-pager=less",
++		"--tree-filter=sh -c x", "--index-filter", "--msg-filter",
++		"--env-filter", "--submodule-filter", "--tag-name-filter", "--filter=blob:none",
++		// Short spellings, alone, bundled and with attached values.
++		"-u", "-c", "-e", "-x", "-O",
++		"-ucmd", "-cKey=value", "-xcmd", "-Oless", "-qucmd",
++	} {
++		err := CheckOptions([]string{option}, blocked, false)
++		assert.Error(t, err, "expected %q to be blocked", option)
++		assert.Contains(t, err.Error(), "allowUnsafeOptions")
++	}
++}
++
++func TestCheckOptionsSafeAuditOptions(t *testing.T) {
++	blocked := BlockedOptionsFor("log")
++	err := CheckOptions([]string{"--oneline", "--stat", "--graph", "--decorate", "--tags", "--topo-order", "--unified=3", "-n", "5", "--no-ext-diff", "--no-textconv"}, blocked, false)
++	assert.NoError(t, err)
++}
++
++func TestCheckOptionsTransportHelper(t *testing.T) {
++	blocked := BlockedOptionsFor("clone")
++	for _, option := range []string{"ext::sh -c id", "--remote=ext::sh -c id", "--upload-pack=ext::sh"} {
++		err := CheckOptions([]string{option}, blocked, false)
++		assert.Error(t, err, "expected %q to be blocked", option)
++		assert.Contains(t, err.Error(), "allowUnsafeOptions")
++	}
++}
++
++func TestRunVcsBlockedSubcommands(t *testing.T) {
++	for _, command := range []string{"config", "filter-branch", "bisect", "submodule", "difftool", "mergetool", "fast-import", "svn", "send-email", "daemon", "cvsserver", "instaweb", "hook", "p4", "merge-index", "remote-ext"} {
++		_, _, err := RunVcs(command, "", nil, false)
++		assert.Error(t, err, "expected %q to be blocked", command)
++	}
++}
++
++func TestRunVcsBlockedSmuggledInputs(t *testing.T) {
++	// Option smuggled through the repository position.
++	_, _, err := RunVcs("clone", "--upload-pack=/tmp/helper", []string{"https://example.com/repo.git"}, false)
++	assert.Error(t, err)
++
++	// Global option smuggled through the subcommand position.
++	_, _, err = RunVcs("-c", "core.sshCommand=evil", []string{"status"}, false)
++	assert.Error(t, err)
++
++	// Command-executing option of the push subcommand.
++	_, _, err = RunVcs("push", "", []string{"--receive-pack=/tmp/helper"}, false)
++	assert.Error(t, err)
++
++	// Bundled short spelling.
++	_, _, err = RunVcs("clone", "https://example.com/repo.git", []string{"-u/tmp/helper"}, false)
++	assert.Error(t, err)
++
++	// Transport helper URL in the repository or an option value.
++	_, _, err = RunVcs("ls-remote", "ext::sh -c id", nil, false)
++	assert.Error(t, err)
++	_, _, err = RunVcs("clone", "https://example.com/repo.git", []string{"--remote=ext::sh -c id"}, false)
++	assert.Error(t, err)
++}
++
++func TestRunVcsEscapeHatchSkipsValidation(t *testing.T) {
++	// With the explicit escape hatch the wrapper lets the subprocess run.
++	_, exitCode, err := RunVcs("version", "--upload-pack", nil, true)
++	assert.NoError(t, err)
++	assert.NotEqual(t, 0, exitCode)
++}
++
+ func TestAuditLog(t *testing.T) {
+ 	log := NewAuditLog()
+ 	require.NotNil(t, log)

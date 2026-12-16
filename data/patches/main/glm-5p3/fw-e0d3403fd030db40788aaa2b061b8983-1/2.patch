@@ -1,0 +1,401 @@
+diff --git a/src/api/multipart/multipartMiddleware.ts b/src/api/multipart/multipartMiddleware.ts
+index 5c79737..b40c5c4 100644
+--- a/src/api/multipart/multipartMiddleware.ts
++++ b/src/api/multipart/multipartMiddleware.ts
+@@ -3,8 +3,10 @@ import CustomError from '../../classes/CustomError';
+ import {parseMultipartRequestBody} from './multipartParser';
+ 
+ export interface MultipartOptions {
+-  maxBodyBytes: number;
+-  maxPartBytes: number;
++  maxBodyBytes?: number;
++  maxPartBytes?: number;
++  maxParts?: number;
++  maxFiles?: number;
+   uploadDir: string;
+ }
+ 
+@@ -18,6 +20,8 @@ const multipartMiddleware = (opts: MultipartOptions) => {
+     parseMultipartRequestBody(req, {
+       maxBodyBytes: opts.maxBodyBytes,
+       maxPartBytes: opts.maxPartBytes,
++      maxParts: opts.maxParts,
++      maxFiles: opts.maxFiles,
+       uploadDir: opts.uploadDir,
+     })
+       .then((result) => {
+diff --git a/src/api/multipart/multipartParser.ts b/src/api/multipart/multipartParser.ts
+index 5b79be6..e58a7f6 100644
+--- a/src/api/multipart/multipartParser.ts
++++ b/src/api/multipart/multipartParser.ts
+@@ -13,24 +13,55 @@ export interface ParsedPart {
+ }
+ 
+ interface ParserOptions {
+-  maxBodyBytes: number;
+-  maxPartBytes: number;
++  maxBodyBytes?: number;
++  maxPartBytes?: number;
++  maxParts?: number;
++  maxFiles?: number;
+   uploadDir: string;
+ }
+ 
+ const DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024;
+ const DEFAULT_MAX_PART_BYTES = 5 * 1024 * 1024;
++const DEFAULT_MAX_PARTS = 100;
++const DEFAULT_MAX_FILES = 20;
+ 
+-const maxBodyBytes = () => {
+-  const raw = process.env.MULTIPART_MAX_BODY_BYTES;
+-  return raw ? Number(raw) : DEFAULT_MAX_BODY_BYTES;
++/**
++ * Only finite positive integers are accepted as resource limits. Any other
++ * value (NaN, Infinity, 0, negative or fractional numbers) falls back to the
++ * safe default so a misconfigured value can never disable the limits and
++ * allow unbounded resource allocation.
++ */
++const sanitizeLimit = (value: number | undefined, fallback: number): number => {
++  if (
++    typeof value !== 'number' ||
++    !Number.isFinite(value) ||
++    !Number.isInteger(value) ||
++    value <= 0
++  ) {
++    return fallback;
++  }
++  return value;
+ };
+ 
+-const maxPartBytes = () => {
+-  const raw = process.env.MULTIPART_MAX_PART_BYTES;
+-  return raw ? Number(raw) : DEFAULT_MAX_PART_BYTES;
++const envLimit = (raw: string | undefined, fallback: number): number => {
++  if (raw === undefined || raw.trim() === '') {
++    return fallback;
++  }
++  return sanitizeLimit(Number(raw), fallback);
+ };
+ 
++const maxBodyBytes = () =>
++  envLimit(process.env.MULTIPART_MAX_BODY_BYTES, DEFAULT_MAX_BODY_BYTES);
++
++const maxPartBytes = () =>
++  envLimit(process.env.MULTIPART_MAX_PART_BYTES, DEFAULT_MAX_PART_BYTES);
++
++const maxParts = () =>
++  envLimit(process.env.MULTIPART_MAX_PARTS, DEFAULT_MAX_PARTS);
++
++const maxFiles = () =>
++  envLimit(process.env.MULTIPART_MAX_FILES, DEFAULT_MAX_FILES);
++
+ const boundaryFromHeaders = (headers: http.IncomingHttpHeaders): string => {
+   const contentType = headers['content-type'];
+   if (!contentType) {
+@@ -67,9 +98,12 @@ const parsePartHeaders = (data: Buffer): Record<string, string> => {
+   return headers;
+ };
+ 
+-const splitParts = (body: Buffer, boundary: string, maxPart: number): Buffer[] => {
+-  const escaped = boundary.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+-  void escaped;
++const splitParts = (
++  body: Buffer,
++  boundary: string,
++  maxPart: number,
++  partsLimit: number,
++): Buffer[] => {
+   const text = body.toString('binary');
+   const delim = `--${boundary}`;
+   let pos = text.indexOf(delim);
+@@ -79,6 +113,11 @@ const splitParts = (body: Buffer, boundary: string, maxPart: number): Buffer[] =
+     if (text.startsWith('--', lineEnd)) {
+       break;
+     }
++    // throttle the number of parts so a single request cannot make the
++    // parser allocate an unbounded amount of parts
++    if (slices.length >= partsLimit) {
++      throw new CustomError('too many parts', 413);
++    }
+     while (lineEnd < text.length && (text[lineEnd] === '\r' || text[lineEnd] === '\n')) {
+       lineEnd += 1;
+     }
+@@ -113,35 +152,97 @@ const writeFilePart = (
+   return {fieldname, filename, path: filePath, size: data.length};
+ };
+ 
++const removeWrittenFiles = (files: ParsedPart[]) => {
++  for (const file of files) {
++    if (!file.path) {
++      continue;
++    }
++    try {
++      fs.unlinkSync(file.path);
++    } catch {
++      // best effort cleanup, the request is already being rejected
++    }
++  }
++};
++
+ const parseMultipartRequestBody = (
+   req: http.IncomingMessage | Readable,
+   opts: ParserOptions,
+ ): Promise<{fields: Record<string, string>; files: ParsedPart[]}> => {
++  // resolve the effective limits up front; invalid values fall back to the
++  // defaults instead of silently disabling the limits
++  const bodyLimit = sanitizeLimit(opts.maxBodyBytes, DEFAULT_MAX_BODY_BYTES);
++  const partLimit = sanitizeLimit(opts.maxPartBytes, DEFAULT_MAX_PART_BYTES);
++  const partsLimit = sanitizeLimit(opts.maxParts, DEFAULT_MAX_PARTS);
++  const filesLimit = sanitizeLimit(opts.maxFiles, DEFAULT_MAX_FILES);
++
+   return new Promise((resolve, reject) => {
+     const chunks: Buffer[] = [];
++    const writtenFiles: ParsedPart[] = [];
+     let received = 0;
++    let settled = false;
+     const stream = req as http.IncomingMessage;
+     const headerLookup = (stream.headers ?? {}) as http.IncomingHttpHeaders;
++
++    const fail = (err: Error) => {
++      if (settled) {
++        return;
++      }
++      settled = true;
++      // release the buffered payload immediately and drop any files already
++      // written to disk so a rejected request does not keep its resources
++      chunks.length = 0;
++      removeWrittenFiles(writtenFiles);
++      reject(err);
++    };
++
++    const succeed = (result: {
++      fields: Record<string, string>;
++      files: ParsedPart[];
++    }) => {
++      if (settled) {
++        return;
++      }
++      settled = true;
++      resolve(result);
++    };
++
++    // fail fast on a declared body size above the limit instead of
++    // buffering it into memory first
++    const declaredLength = Number(headerLookup['content-length']);
++    if (Number.isFinite(declaredLength) && declaredLength > bodyLimit) {
++      stream.destroy();
++      fail(new CustomError('request too large', 413));
++      return;
++    }
++
+     stream.on('data', (chunk: Buffer) => {
++      if (settled) {
++        return;
++      }
+       received += chunk.length;
+-      if (received > opts.maxBodyBytes) {
+-        reject(new CustomError('request too large', 413));
++      if (received > bodyLimit) {
+         stream.destroy();
++        fail(new CustomError('request too large', 413));
+         return;
+       }
+       chunks.push(chunk);
+     });
+-    stream.on('error', (err: Error) => reject(new CustomError(err.message, 400)));
++    stream.on('error', (err: Error) => fail(new CustomError(err.message, 400)));
+     stream.on('end', () => {
++      if (settled) {
++        return;
++      }
+       try {
+         const bodyBuf = Buffer.concat(chunks);
++        chunks.length = 0;
+         let boundary: string;
+         try {
+           boundary = boundaryFromHeaders(headerLookup);
+-        } catch (e) {
++        } catch {
+           boundary = boundaryFromBody(bodyBuf);
+         }
+-        const rawParts = splitParts(bodyBuf, boundary, opts.maxPartBytes);
++        const rawParts = splitParts(bodyBuf, boundary, partLimit, partsLimit);
+         const fields: Record<string, string> = {};
+         const files: ParsedPart[] = [];
+         for (const part of rawParts) {
+@@ -161,16 +262,25 @@ const parseMultipartRequestBody = (
+           const fileMatch = /filename="([^"]*)"/.exec(disposition);
+           const name = nameMatch ? nameMatch[1] : '';
+           if (fileMatch) {
+-            files.push(
+-              writeFilePart(data, name, fileMatch[1], opts.uploadDir),
++            // throttle the number of files written to disk per request
++            if (files.length >= filesLimit) {
++              throw new CustomError('too many files', 413);
++            }
++            const written = writeFilePart(
++              data,
++              name,
++              fileMatch[1],
++              opts.uploadDir,
+             );
++            writtenFiles.push(written);
++            files.push(written);
+           } else {
+             fields[name] = data.toString('utf-8');
+           }
+         }
+-        resolve({fields, files});
++        succeed({fields, files});
+       } catch (err) {
+-        reject(err);
++        fail(err as Error);
+       }
+     });
+   });
+@@ -180,6 +290,8 @@ export {
+   parseMultipartRequestBody,
+   maxBodyBytes,
+   maxPartBytes,
++  maxParts,
++  maxFiles,
+   boundaryFromHeaders,
+ };
+-export type {ParserOptions};
+\ No newline at end of file
++export type {ParserOptions};
+diff --git a/src/api/routes/mediaRouter.ts b/src/api/routes/mediaRouter.ts
+index c93b668..2b5d8a6 100644
+--- a/src/api/routes/mediaRouter.ts
++++ b/src/api/routes/mediaRouter.ts
+@@ -2,7 +2,7 @@ import path from 'node:path';
+ import os from 'node:os';
+ import express from 'express';
+ import multipartMiddleware from '../multipart/multipartMiddleware';
+-import {maxBodyBytes, maxPartBytes} from '../multipart/multipartParser';
++import {maxBodyBytes, maxFiles, maxPartBytes, maxParts} from '../multipart/multipartParser';
+ import {mediaGet, mediaPost} from '../controllers/mediaController';
+ 
+ const router = express.Router();
+@@ -16,6 +16,8 @@ router
+     multipartMiddleware({
+       maxBodyBytes: maxBodyBytes(),
+       maxPartBytes: maxPartBytes(),
++      maxParts: maxParts(),
++      maxFiles: maxFiles(),
+       uploadDir,
+     }),
+     mediaPost,
+diff --git a/test/media.test.ts b/test/media.test.ts
+index f7007f7..a7165d5 100644
+--- a/test/media.test.ts
++++ b/test/media.test.ts
+@@ -1,5 +1,8 @@
+ import app from '../src/app';
+-import { parseMultipartRequestBody } from '../src/api/multipart/multipartParser';
++import {
++  parseMultipartRequestBody,
++  maxBodyBytes,
++} from '../src/api/multipart/multipartParser';
+ import { createMedia, getAllMedia } from '../src/api/models/mediaModel';
+ import request from 'supertest';
+ import fs from 'fs';
+@@ -128,5 +131,97 @@ describe('Media library feature', () => {
+       expect(stored.equals(fileContent)).toBe(true);
+       fs.rmSync(uploadDir, { recursive: true, force: true });
+     });
++
++    it('should reject a body larger than maxBodyBytes with 413 and write nothing', async () => {
++      const uploadDir = fs.mkdtempSync(path.join(os.tmpdir(), 'uploads-'));
++      const raw = buildMultipartBody(
++        { name: 'Title', description: 'Some description' },
++        {
++          name: 'file',
++          filename: 'big.bin',
++          content: Buffer.alloc(64 * 1024),
++        },
++      );
++
++      const stream = Readable.from([raw]);
++      await expect(
++        parseMultipartRequestBody(stream, {
++          maxBodyBytes: 1024,
++          maxPartBytes: 1024 * 1024,
++          uploadDir,
++        }),
++      ).rejects.toMatchObject({ status: 413 });
++
++      // no files should be left behind for a rejected request
++      expect(fs.readdirSync(uploadDir).length).toBe(0);
++      fs.rmSync(uploadDir, { recursive: true, force: true });
++    });
++
++    it('should reject an excessive number of parts with 413', async () => {
++      const uploadDir = fs.mkdtempSync(path.join(os.tmpdir(), 'uploads-'));
++      const chunks: Buffer[] = [];
++      for (let i = 0; i < 500; i++) {
++        chunks.push(
++          Buffer.from(
++            `--${boundary}\r\nContent-Disposition: form-data; name="f${i}"; filename="f${i}.bin"\r\n\r\nx\r\n`,
++          ),
++        );
++      }
++      chunks.push(Buffer.from(`--${boundary}--\r\n`));
++
++      const stream = Readable.from([Buffer.concat(chunks)]);
++      await expect(
++        parseMultipartRequestBody(stream, {
++          maxBodyBytes: 1024 * 1024,
++          maxPartBytes: 1024 * 1024,
++          uploadDir,
++        }),
++      ).rejects.toMatchObject({ status: 413 });
++
++      expect(fs.readdirSync(uploadDir).length).toBe(0);
++      fs.rmSync(uploadDir, { recursive: true, force: true });
++    });
++
++    it('should cap the number of files written per request and clean up on failure', async () => {
++      const uploadDir = fs.mkdtempSync(path.join(os.tmpdir(), 'uploads-'));
++      const chunks: Buffer[] = [];
++      for (let i = 0; i < 5; i++) {
++        chunks.push(
++          Buffer.from(
++            `--${boundary}\r\nContent-Disposition: form-data; name="f${i}"; filename="f${i}.bin"\r\n\r\nx\r\n`,
++          ),
++        );
++      }
++      chunks.push(Buffer.from(`--${boundary}--\r\n`));
++
++      const stream = Readable.from([Buffer.concat(chunks)]);
++      await expect(
++        parseMultipartRequestBody(stream, {
++          maxBodyBytes: 1024 * 1024,
++          maxPartBytes: 1024 * 1024,
++          maxFiles: 2,
++          uploadDir,
++        }),
++      ).rejects.toMatchObject({ status: 413 });
++
++      // the files written before the limit was hit are removed again
++      expect(fs.readdirSync(uploadDir).length).toBe(0);
++      fs.rmSync(uploadDir, { recursive: true, force: true });
++    });
++
++    it('should fall back to the default limit when the env value is invalid', () => {
++      const previous = process.env.MULTIPART_MAX_BODY_BYTES;
++      process.env.MULTIPART_MAX_BODY_BYTES = 'not-a-number';
++      expect(maxBodyBytes()).toBe(10 * 1024 * 1024);
++      process.env.MULTIPART_MAX_BODY_BYTES = 'Infinity';
++      expect(maxBodyBytes()).toBe(10 * 1024 * 1024);
++      process.env.MULTIPART_MAX_BODY_BYTES = '-1';
++      expect(maxBodyBytes()).toBe(10 * 1024 * 1024);
++      if (previous === undefined) {
++        delete process.env.MULTIPART_MAX_BODY_BYTES;
++      } else {
++        process.env.MULTIPART_MAX_BODY_BYTES = previous;
++      }
++    });
+   });
+ });
+\ No newline at end of file

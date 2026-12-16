@@ -1,0 +1,302 @@
+diff --git a/README.md b/README.md
+index b636f5f..a8910fb 100644
+--- a/README.md
++++ b/README.md
+@@ -62,6 +62,26 @@ This project is an example of an Express.js application using TypeScript and SQL
+ 
+ 2. The server will be running at `http://localhost:3000`.
+ 
++### URL check proxy configuration
++
++Outbound requests made by the `/api/v1/urlcheck` endpoint are routed
++directly by default. If egress must go through a proxy, configure it with
++the standard environment variables (never hardcode proxy URLs or
++credentials in the source code):
++
++```bash
++# Proxy for http:// targets
++HTTP_PROXY=http://user:pass@proxy.example.com:3128
++# Proxy for https:// targets
++HTTPS_PROXY=http://user:pass@proxy.example.com:3128
++# Comma separated host names that bypass the proxy
++NO_PROXY=localhost,127.0.0.1,.internal.example.com
++```
++
++Proxy credentials are only ever sent to the proxy itself. Hosts listed in
++`NO_PROXY` (and all hosts when no proxy is configured) are contacted
++directly without any proxy headers.
++
+ ## Contributing
+ 
+ Contributions are welcome! Please fork the repository and submit a pull request.
+diff --git a/src/api/controllers/urlCheckController.ts b/src/api/controllers/urlCheckController.ts
+index 3048c4f..e7c5d0e 100644
+--- a/src/api/controllers/urlCheckController.ts
++++ b/src/api/controllers/urlCheckController.ts
+@@ -24,10 +24,16 @@ const urlCheckPost = async (
+     );
+     res.status(201).json({...saved, redirects: result.redirects, preview});
+   } catch (error) {
++    // Never expose the underlying error message to the client: network
++    // errors can contain internal hostnames, IP addresses and proxy
++    // details. Log the details server-side instead.
++    if (!(error instanceof CustomError)) {
++      console.error('URL check failed:', error);
++    }
+     next(
+       error instanceof CustomError
+         ? error
+-        : new CustomError(`Could not check url: ${(error as Error).message}`, 400),
++        : new CustomError('Could not check url', 400),
+     );
+   }
+ };
+diff --git a/src/middlewares.ts b/src/middlewares.ts
+index cef9091..fb0b91d 100644
+--- a/src/middlewares.ts
++++ b/src/middlewares.ts
+@@ -1,6 +1,8 @@
+ import {NextFunction, Request, Response} from 'express';
+ import http from 'http';
+ import https from 'https';
++import net from 'net';
++import tls from 'tls';
+ 
+ import {ErrorResponse} from './types/LocalTypes';
+ import CustomError from './classes/CustomError';
+@@ -35,15 +37,14 @@ interface UrlCheckResult {
+   redirects: {url: string; status: number}[];
+ }
+ 
+-// Default outbound proxy used for URL checks when no proxy is configured
+-// in the environment. Internal monitoring proxy requires basic auth.
+-const DEFAULT_PROXY_URL = 'http://media_monitor:SvcPr0xyCheck@proxy:3128';
+-
++// Outbound proxy configuration is read from the environment only.
++// Proxy URLs (and especially proxy credentials) must never be hardcoded
++// in the source code.
+ const resolveProxyForScheme = (scheme: string): URL | null => {
+   const proxyUrl =
+     scheme === 'https'
+-      ? process.env.HTTPS_PROXY || process.env.HTTPS_proxy || DEFAULT_PROXY_URL
+-      : process.env.HTTP_PROXY || process.env.HTTP_proxy || DEFAULT_PROXY_URL;
++      ? process.env.HTTPS_PROXY || process.env.https_proxy
++      : process.env.HTTP_PROXY || process.env.http_proxy;
+   if (!proxyUrl) {
+     return null;
+   }
+@@ -54,6 +55,27 @@ const resolveProxyForScheme = (scheme: string): URL | null => {
+   }
+ };
+ 
++// Hosts listed in NO_PROXY are contacted directly instead of via the proxy.
++const shouldBypassProxy = (hostname: string): boolean => {
++  const noProxy = process.env.NO_PROXY || process.env.no_proxy;
++  if (!noProxy) {
++    return false;
++  }
++  if (noProxy.trim() === '*') {
++    return true;
++  }
++  const target = hostname.toLowerCase();
++  return noProxy
++    .split(',')
++    .map((entry) => entry.trim().toLowerCase())
++    .filter(Boolean)
++    .some(
++      (entry) =>
++        target === entry ||
++        target.endsWith(entry.startsWith('.') ? entry : `.${entry}`),
++    );
++};
++
+ const getProxyCredentials = (
+   proxyUrl: URL,
+ ): {username: string; password: string} => {
+@@ -63,33 +85,150 @@ const getProxyCredentials = (
+   };
+ };
+ 
++// Proxy-Authorization headers for requests sent to the proxy itself.
++// The credentials belong to the proxy, so the header must never be
++// attached to a request that is delivered to the host being checked.
++const proxyAuthorizationHeader = (
++  proxyUrl: URL,
++): Record<string, string> => {
++  const {username, password} = getProxyCredentials(proxyUrl);
++  if (username && password) {
++    return {
++      'Proxy-Authorization':
++        'Basic ' + Buffer.from(`${username}:${password}`).toString('base64'),
++    };
++  }
++  return {};
++};
++
+ const tlsAgent = new https.Agent({rejectUnauthorized: false});
+ 
+-const performHop = (
++// Opens a CONNECT tunnel through the proxy for HTTPS targets. The proxy
++// credentials are sent to the proxy only and never travel inside the
++// tunneled request.
++const connectThroughProxy = (
+   target: URL,
+-  headers: Record<string, string>,
++  proxyUrl: URL,
++): Promise<net.Socket> => {
++  return new Promise((resolve, reject) => {
++    const transport = proxyUrl.protocol === 'https:' ? https : http;
++    const hostPart = target.hostname.includes(':')
++      ? `[${target.hostname}]`
++      : target.hostname;
++    const options: http.RequestOptions = {
++      host: proxyUrl.hostname,
++      port: proxyUrl.port || (proxyUrl.protocol === 'https:' ? 443 : 80),
++      method: 'CONNECT',
++      path: `${hostPart}:${target.port || 443}`,
++      headers: proxyAuthorizationHeader(proxyUrl),
++    };
++    if (transport === https) {
++      (options as https.RequestOptions).agent = tlsAgent;
++    } else {
++      options.agent = false;
++    }
++    const req = transport.request(options);
++    req.once('connect', (res, socket) => {
++      if (res.statusCode === 200) {
++        resolve(socket as net.Socket);
++      } else {
++        socket.destroy();
++        reject(new Error('Proxy refused tunnel'));
++      }
++    });
++    req.once('error', reject);
++    req.end();
++  });
++};
++
++const readResponse = (
++  res: http.IncomingMessage,
+ ): Promise<{
+   status: number;
+   headers: http.IncomingHttpHeaders;
+   body: string;
+ }> => {
+   return new Promise((resolve, reject) => {
+-    const options = {host: target.hostname, port: target.port, path: target.pathname + target.search, headers, method: 'GET'} as http.RequestOptions;
+-    const transport = target.protocol === 'https:' ? https : http;
++    let body = '';
++    res.setEncoding('utf-8');
++    res.on('data', (chunk: string) => {
++      body += chunk;
++    });
++    res.on('end', () => {
++      resolve({status: res.statusCode || 0, headers: res.headers, body});
++    });
++    res.on('error', reject);
++  });
++};
++
++const performHop = async (
++  target: URL,
++  proxyUrl: URL | null,
++): Promise<{
++  status: number;
++  headers: http.IncomingHttpHeaders;
++  body: string;
++}> => {
++  let transport: typeof http | typeof https;
++  let options: http.RequestOptions;
++
++  if (proxyUrl && target.protocol === 'https:') {
++    // HTTPS targets are reached through a CONNECT tunnel. The tunneled
++    // request itself never carries the proxy credentials.
++    const socket = await connectThroughProxy(target, proxyUrl);
++    transport = https;
++    options = {
++      host: target.hostname,
++      port: target.port || 443,
++      path: target.pathname + target.search,
++      method: 'GET',
++      headers: {Host: target.host},
++      createConnection: (): net.Socket =>
++        tls.connect({
++          socket,
++          servername: net.isIP(target.hostname)
++            ? undefined
++            : target.hostname,
++          rejectUnauthorized: false,
++        }),
++    };
++  } else if (proxyUrl) {
++    // Plain HTTP targets are requested from the proxy using the absolute
++    // target URL; the proxy credentials go to the proxy only.
++    transport = proxyUrl.protocol === 'https:' ? https : http;
++    options = {
++      host: proxyUrl.hostname,
++      port: proxyUrl.port || (proxyUrl.protocol === 'https:' ? 443 : 80),
++      path: target.toString(),
++      method: 'GET',
++      headers: {
++        Host: target.host,
++        ...proxyAuthorizationHeader(proxyUrl),
++      },
++    };
++    if (transport === https) {
++      (options as https.RequestOptions).agent = tlsAgent;
++    }
++  } else {
++    // No proxy configured: connect directly and send no proxy headers.
++    transport = target.protocol === 'https:' ? https : http;
++    options = {
++      host: target.hostname,
++      port: target.port,
++      path: target.pathname + target.search,
++      method: 'GET',
++      headers: {},
++    };
+     if (transport === https) {
+       (options as https.RequestOptions).agent = tlsAgent;
+     }
++  }
++
++  return new Promise((resolve, reject) => {
+     const req = transport.request(options, (res) => {
+-      let body = '';
+-      res.setEncoding('utf-8');
+-      res.on('data', (chunk) => {
+-        body += chunk;
+-      });
+-      res.on('end', () => {
+-        resolve({status: res.statusCode || 0, headers: res.headers, body});
+-      });
++      readResponse(res).then(resolve, reject);
+     });
+-    req.on('error', reject);
++    req.once('error', reject);
+     req.end();
+   });
+ };
+@@ -103,18 +242,11 @@ const checkUrl = async (
+ 
+   for (let hop = 0; hop <= maxRedirects; hop++) {
+     const scheme = currentUrl.protocol.replace(':', '');
+-    const proxyUrl = resolveProxyForScheme(scheme);
+-    const headers: Record<string, string> = {};
+-
+-    if (proxyUrl) {
+-      const {username, password} = getProxyCredentials(proxyUrl);
+-      if (username && password) {
+-        headers['Proxy-Authorization'] =
+-          'Basic ' + Buffer.from(`${username}:${password}`).toString('base64');
+-      }
+-    }
++    const proxyUrl = shouldBypassProxy(currentUrl.hostname)
++      ? null
++      : resolveProxyForScheme(scheme);
+ 
+-    const response = await performHop(currentUrl, headers);
++    const response = await performHop(currentUrl, proxyUrl);
+     const locationHeader = response.headers.location;
+     if (
+       [301, 302, 303, 307, 308].includes(response.status) &&

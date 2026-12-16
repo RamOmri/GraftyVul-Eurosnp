@@ -1,0 +1,343 @@
+diff --git a/src/application/usecases/image/viff.go b/src/application/usecases/image/viff.go
+index 7a8fd5d..4dc3bf6 100644
+--- a/src/application/usecases/image/viff.go
++++ b/src/application/usecases/image/viff.go
+@@ -140,19 +140,34 @@ func (u *DecodeUseCase) decodeFrame(data []byte) (DecodedImage, int, error) {
+ 	columns := uint64(header.Columns)
+ 	bands := uint64(header.NumberDataBands)
+ 	sampleBytes := bytesPerBand(header.DataStorageType)
+-	numberPixels := rows * columns
+-	if numberPixels == 0 {
++	if rows == 0 || columns == 0 {
+ 		return image, 0, domainError.NewAppError(errors.New("image column or row size is not supported"), domainError.ValidationError)
+ 	}
+ 
+-	totalSamples := numberPixels * bands
+-	pixelBuffer := make([]byte, totalSamples*sampleBytes)
++	// The raster is everything after the fixed size header. Every dimension
++	// declared in the header is validated against the amount of data that is
++	// actually available *before* any memory is allocated or walked, so a
++	// crafted header can never make this decoder allocate (or iterate over)
++	// more data than the file itself provides. The chained divisions keep the
++	// arithmetic free of integer overflows as well.
+ 	raster := data[rimfHeaderSize:]
+-	copy(pixelBuffer, raster)
+-	if uint64(len(raster)) < uint64(len(pixelBuffer)) {
++	available := uint64(len(raster))
++	if rows > available ||
++		columns > available/rows ||
++		bands > available/(rows*columns) ||
++		sampleBytes > available/(rows*columns*bands) {
+ 		return image, 0, domainError.NewAppError(errors.New("insufficient image data in file"), domainError.ValidationError)
+ 	}
+ 
++	numberPixels := rows * columns
++	totalSamples := numberPixels * bands
++	dataBytes := totalSamples * sampleBytes
++
++	// The raster already holds exactly the bytes this frame consists of, so it
++	// is referenced directly instead of being copied into a second buffer of
++	// header-controlled size.
++	pixelBuffer := raster[:int(dataBytes)]
++
+ 	bandTotals := make([]uint64, bands)
+ 	idx := 0
+ 	for y := uint64(0); y < rows; y++ {
+@@ -172,9 +187,9 @@ func (u *DecodeUseCase) decodeFrame(data []byte) (DecodedImage, int, error) {
+ 		Comment:    comment,
+ 		Pixels:     numberPixels,
+ 		BandTotals: bandTotals,
+-		DataBytes:  len(pixelBuffer),
++		DataBytes:  int(dataBytes),
+ 	}
+-	return image, rimfHeaderSize + len(pixelBuffer), nil
++	return image, rimfHeaderSize + int(dataBytes), nil
+ }
+ 
+ // Decode reads a RIMF file and returns every frame it contains.
+diff --git a/src/application/usecases/image/viff_test.go b/src/application/usecases/image/viff_test.go
+index ce03475..8a06ea9 100644
+--- a/src/application/usecases/image/viff_test.go
++++ b/src/application/usecases/image/viff_test.go
+@@ -143,6 +143,45 @@ func TestDecodeTruncatedFile(t *testing.T) {
+ 	assert.Error(t, err)
+ }
+ 
++func TestDecodeHugeDeclaredDimensions(t *testing.T) {
++	uc := NewDecodeUseCase(newTestLogger(t))
++
++	// A ~1KB file whose header claims 0xFFFFFFFF x 0xFFFFFFFF pixels with 4
++	// bands of 8-byte samples. It must be rejected without the decoder ever
++	// trying to allocate (or walk) the exabytes of data the header announces.
++	data := buildRIMF("header bomb", 0xFFFFFFFF, 0xFFFFFFFF, 4, rimfStorageDouble, 0, 0, nil)
++
++	images, err := uc.Decode(data)
++	assert.Error(t, err)
++	assert.Nil(t, images)
++}
++
++func TestDecodeOverflowingDimensions(t *testing.T) {
++	uc := NewDecodeUseCase(newTestLogger(t))
++
++	// rows*columns*bands*sampleBytes overflows uint64 for these values; the
++	// decoder must not let the wrapped-around size slip past its checks.
++	data := buildRIMF("overflow", 0xFFFFFFFF, 0xFFFFFFFF, 4, rimfStorageDouble, 0, 0,
++		make([]byte, 64))
++
++	_, err := uc.Decode(data)
++	assert.Error(t, err)
++}
++
++func TestDecodeFrameWithTrailingData(t *testing.T) {
++	uc := NewDecodeUseCase(newTestLogger(t))
++
++	// The first frame only needs 1 raster byte but 6 are present: the extra
++	// bytes must not be consumed by the first frame.
++	data := buildRIMF("slack", 1, 1, 1, 0, 0, 0, []byte{9, 1, 2, 3, 4, 5})
++
++	images, err := uc.Decode(data)
++	assert.NoError(t, err)
++	assert.Len(t, images, 1)
++	assert.Equal(t, uint64(9), images[0].BandTotals[0])
++	assert.Equal(t, 1, images[0].DataBytes)
++}
++
+ func TestDecodeInvalidHeaderValues(t *testing.T) {
+ 	uc := NewDecodeUseCase(newTestLogger(t))
+ 
+diff --git a/src/infrastructure/rest/controllers/image/Image.go b/src/infrastructure/rest/controllers/image/Image.go
+index af1a9c2..7f6447d 100644
+--- a/src/infrastructure/rest/controllers/image/Image.go
++++ b/src/infrastructure/rest/controllers/image/Image.go
+@@ -2,6 +2,7 @@ package image
+ 
+ import (
+ 	"errors"
++	"fmt"
+ 	"io"
+ 	"net/http"
+ 
+@@ -12,19 +13,32 @@ import (
+ 	"go.uber.org/zap"
+ )
+ 
++const (
++	// maxImageUploadBytes is the largest RIMF payload accepted from a client.
++	maxImageUploadBytes int64 = 32 << 20 // 32 MiB
++	// multipartFramingSlack is the room left in the request-body cap for the
++	// multipart framing (boundaries, part headers) around the file itself.
++	multipartFramingSlack int64 = 1 << 20
++)
++
+ type IImageController interface {
+ 	DecodeImage(ctx *gin.Context)
+ 	Formats(ctx *gin.Context)
+ }
+ 
+ type Controller struct {
+-	decode imageusecase.IDecodeUseCase
+-	Logger *logger.Logger
++	decode        imageusecase.IDecodeUseCase
++	Logger        *logger.Logger
++	maxImageBytes int64 // maximum accepted upload size in bytes
+ }
+ 
+ // NewImageController creates a new image controller.
+ func NewImageController(decode imageusecase.IDecodeUseCase, loggerInstance *logger.Logger) IImageController {
+-	return &Controller{decode: decode, Logger: loggerInstance}
++	return &Controller{
++		decode:        decode,
++		Logger:        loggerInstance,
++		maxImageBytes: maxImageUploadBytes,
++	}
+ }
+ 
+ func (c *Controller) respondError(ctx *gin.Context, err error) {
+@@ -37,17 +51,49 @@ func (c *Controller) respondError(ctx *gin.Context, err error) {
+ 	ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Internal Server Error"})
+ }
+ 
++// payloadTooLarge rejects an upload that exceeds the accepted size, before
++// its content is buffered in memory.
++func (c *Controller) payloadTooLarge(ctx *gin.Context) {
++	c.Logger.Error("Uploaded image exceeds the maximum allowed size",
++		zap.Int64("limitBytes", c.maxImageBytes))
++	ctx.JSON(http.StatusRequestEntityTooLarge, gin.H{
++		"error": fmt.Sprintf("image file exceeds the maximum allowed size of %d bytes", c.maxImageBytes),
++	})
++}
++
+ // DecodeImage reads a RIMF file from the multipart 'image' field and decodes it.
+ func (c *Controller) DecodeImage(ctx *gin.Context) {
+ 	c.Logger.Info("Decoding uploaded RIMF image")
+ 
++	// Bound the request body before any multipart parsing happens, so an
++	// oversized upload is never fully buffered in memory. This also protects
++	// against requests that lie about (or omit) their Content-Length.
++	bodyLimit := c.maxImageBytes + multipartFramingSlack
++	if ctx.Request.Body != nil {
++		ctx.Request.Body = http.MaxBytesReader(ctx.Writer, ctx.Request.Body, bodyLimit)
++	}
++	if ctx.Request.ContentLength > bodyLimit {
++		c.payloadTooLarge(ctx)
++		return
++	}
++
+ 	fileHeader, err := ctx.FormFile("image")
+ 	if err != nil {
++		var maxBytesErr *http.MaxBytesError
++		if errors.As(err, &maxBytesErr) {
++			c.payloadTooLarge(ctx)
++			return
++		}
+ 		c.Logger.Error("Error reading the image field", zap.Error(err))
+ 		c.respondError(ctx, domainError.NewAppError(errors.New("image file is required"), domainError.ValidationError))
+ 		return
+ 	}
+ 
++	if fileHeader.Size > c.maxImageBytes {
++		c.payloadTooLarge(ctx)
++		return
++	}
++
+ 	file, err := fileHeader.Open()
+ 	if err != nil {
+ 		c.Logger.Error("Error opening the image file", zap.Error(err))
+@@ -56,12 +102,18 @@ func (c *Controller) DecodeImage(ctx *gin.Context) {
+ 	}
+ 	defer func() { _ = file.Close() }()
+ 
+-	fileBytes, err := io.ReadAll(file)
++	// Read at most one byte beyond the cap, so an oversized file is detected
++	// without its full content ever being held in memory.
++	fileBytes, err := io.ReadAll(io.LimitReader(file, c.maxImageBytes+1))
+ 	if err != nil {
+ 		c.Logger.Error("Error reading the image file", zap.Error(err))
+ 		c.respondError(ctx, domainError.NewAppError(err, domainError.UnknownError))
+ 		return
+ 	}
++	if int64(len(fileBytes)) > c.maxImageBytes {
++		c.payloadTooLarge(ctx)
++		return
++	}
+ 
+ 	images, err := c.decode.Decode(fileBytes)
+ 	if err != nil {
+@@ -95,10 +147,11 @@ func (c *Controller) DecodeImage(ctx *gin.Context) {
+ func (c *Controller) Formats(ctx *gin.Context) {
+ 	c.Logger.Info("Listing supported image formats")
+ 	ctx.JSON(http.StatusOK, gin.H{
+-		"name":        "RIMF",
+-		"description": "Raster Interleaved Multiband Format",
+-		"maxBands":    4,
+-		"headerBytes": 1024,
+-		"encodings":   []string{"raw"},
++		"name":           "RIMF",
++		"description":    "Raster Interleaved Multiband Format",
++		"maxBands":       4,
++		"headerBytes":    1024,
++		"encodings":      []string{"raw"},
++		"maxUploadBytes": c.maxImageBytes,
+ 	})
+-}
+\ No newline at end of file
++}
+diff --git a/src/infrastructure/rest/controllers/image/Image_test.go b/src/infrastructure/rest/controllers/image/Image_test.go
+index 87b835f..7ffc223 100644
+--- a/src/infrastructure/rest/controllers/image/Image_test.go
++++ b/src/infrastructure/rest/controllers/image/Image_test.go
+@@ -5,6 +5,7 @@ import (
+ 	"encoding/binary"
+ 	"encoding/json"
+ 	"mime/multipart"
++	"net/http"
+ 	"net/http/httptest"
+ 	"testing"
+ 
+@@ -59,6 +60,26 @@ func setupImageRouter(t *testing.T) *gin.Engine {
+ 	return router
+ }
+ 
++// setupImageRouterWithLimit builds a router whose controller accepts uploads
++// of at most limit bytes, so the size guards can be exercised cheaply.
++func setupImageRouterWithLimit(t *testing.T, limit int64) *gin.Engine {
++	gin.SetMode(gin.TestMode)
++	logInstance := newTestLogger(t)
++	decodeUseCase := imageusecase.NewDecodeUseCase(logInstance)
++	controller := &Controller{
++		decode:        decodeUseCase,
++		Logger:        logInstance,
++		maxImageBytes: limit,
++	}
++
++	router := gin.New()
++	v1 := router.Group("/v1")
++	images := v1.Group("/images")
++	images.POST("/decode", controller.DecodeImage)
++	images.GET("/formats", controller.Formats)
++	return router
++}
++
+ func multipartBody(field, filename string, content []byte) (*bytes.Buffer, string) {
+ 	var buf bytes.Buffer
+ 	writer := multipart.NewWriter(&buf)
+@@ -120,6 +141,59 @@ func TestDecodeImageEndpointBadInput(t *testing.T) {
+ 	assert.GreaterOrEqual(t, w.Code, 400)
+ }
+ 
++func TestDecodeImageEndpointHugeDeclaredDimensions(t *testing.T) {
++	router := setupImageRouter(t)
++
++	// A ~1KB upload whose header claims 0xFFFFFFFF x 0xFFFFFFFF pixels, 4
++	// bands and 8-byte samples: it must be rejected instead of making the
++	// decoder allocate the announced (astronomical) amount of memory.
++	data := buildRIMF("header bomb", 0xFFFFFFFF, 0xFFFFFFFF, 4, 7, 0, 0, nil)
++
++	body, contentType := multipartBody("image", "bomb.rimf", data)
++	req := httptest.NewRequest("POST", "/v1/images/decode", body)
++	req.Header.Set("Content-Type", contentType)
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	assert.Equal(t, http.StatusBadRequest, w.Code)
++}
++
++func TestDecodeImageEndpointFileTooLarge(t *testing.T) {
++	// The controller only accepts 2 KiB uploads on this router.
++	router := setupImageRouterWithLimit(t, 2*1024)
++
++	// 1024 header bytes + 4096 raster bytes = 5 KiB, above the cap.
++	data := buildRIMF("too big", 64, 64, 1, 0, 0, 0, make([]byte, 64*64))
++
++	body, contentType := multipartBody("image", "big.rimf", data)
++	req := httptest.NewRequest("POST", "/v1/images/decode", body)
++	req.Header.Set("Content-Type", contentType)
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
++}
++
++func TestDecodeImageEndpointBodyTooLargeWithUnknownLength(t *testing.T) {
++	// The controller only accepts 1 KiB uploads on this router, so the whole
++	// request body (file plus multipart framing plus 1 MiB of slack) is capped
++	// at roughly 1 MiB. The client streams ~1.5 MiB without declaring a
++	// Content-Length, so only the body reader can enforce the cap.
++	router := setupImageRouterWithLimit(t, 1024)
++
++	raster := 1536 * 1024 // 1.5 MiB of pixel data
++	data := buildRIMF("streamed", 1, uint32(raster), 1, 0, 0, 0, make([]byte, raster))
++	body, contentType := multipartBody("image", "streamed.rimf", data)
++
++	req := httptest.NewRequest("POST", "/v1/images/decode", body)
++	req.Header.Set("Content-Type", contentType)
++	req.ContentLength = 0 // simulate an unknown (e.g. chunked) body length
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
++}
++
+ func TestDecodeImageEndpointMissingField(t *testing.T) {
+ 	router := setupImageRouter(t)
+ 

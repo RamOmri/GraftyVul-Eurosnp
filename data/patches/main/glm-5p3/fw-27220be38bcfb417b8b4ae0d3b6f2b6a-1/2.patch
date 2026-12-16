@@ -1,0 +1,257 @@
+diff --git a/app/services/bundle_extractor.py b/app/services/bundle_extractor.py
+index 296ecab..74977c2 100644
+--- a/app/services/bundle_extractor.py
++++ b/app/services/bundle_extractor.py
+@@ -1,5 +1,8 @@
+ import os
++import re
+ import shutil
++import tarfile
++import zipfile
+ from pathlib import Path
+ from typing import Any
+ from uuid import uuid4
+@@ -18,6 +21,11 @@ GZIP_MAGIC = b"\x1f\x8b"
+ ZIP_MAGIC = b"PK"
+ 
+ ALLOWED_EXTENSIONS = (".tar.gz", ".tgz", ".tar", ".zip")
++TAR_MODES = {".tar.gz": "r:gz", ".tgz": "r:gz", ".tar": "r:"}
++
++
++class UnsafeArchiveError(ValueError):
++    """Raised when an archive member would be extracted outside of the extraction directory."""
+ 
+ 
+ def _extension(filename: str) -> str:
+@@ -32,6 +40,73 @@ def _sniff_extension(filename: str, data: bytes) -> str:
+     return _extension(filename)
+ 
+ 
++def _resolve_member_path(extract_dir: Path, name: str) -> Path:
++    """Resolve an archive member name to a path guaranteed to stay inside extract_dir."""
++
++    if not name:
++        raise UnsafeArchiveError("archive contains a member with an empty name")
++
++    # Absolute paths (POSIX or Windows style, e.g. "/etc/passwd" or "C:\\Windows") are refused.
++    if name.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", name):
++        raise UnsafeArchiveError(f"archive contains an absolute path: {name!r}")
++
++    # Treat both "/" and "\" as separators so that Windows-style traversal cannot slip through.
++    parts = [part for part in re.split(r"[\\/]+", name) if part not in ("", ".")]
++    if any(part == ".." for part in parts):
++        raise UnsafeArchiveError(f"archive contains a path traversal: {name!r}")
++
++    member_path = extract_dir.joinpath(*parts) if parts else extract_dir
++
++    # The member (and each of its parent directories) must resolve inside the extraction
++    # directory; this also catches writes through previously extracted symlinks.
++    root = extract_dir.resolve()
++    target = member_path.resolve()
++    if target != root and root not in target.parents:
++        raise UnsafeArchiveError(f"archive member escapes the extraction directory: {name!r}")
++
++    return member_path
++
++
++def _extract_tar(archive_path: Path, extract_dir: Path, extension: str) -> None:
++    mode = TAR_MODES.get(extension, "r:")
++    with tarfile.open(archive_path, mode=mode) as tar:
++        members = tar.getmembers()
++        for member in members:
++            _resolve_member_path(extract_dir, member.name)
++        try:
++            # The "data" filter also refuses device/special files and links
++            # whose target resolves outside of the extraction directory.
++            tar.extractall(extract_dir, members=members, filter="data")
++        except tarfile.FilterError as exc:
++            raise UnsafeArchiveError(str(exc)) from exc
++
++
++def _extract_zip(archive_path: Path, extract_dir: Path) -> None:
++    with zipfile.ZipFile(archive_path) as archive:
++        for name in archive.namelist():
++            _resolve_member_path(extract_dir, name)
++        archive.extractall(extract_dir)
++
++
++def _audit_extracted_tree(extract_dir: Path) -> None:
++    """Verify, after extraction, that nothing points outside of the extraction directory."""
++    root = extract_dir.resolve()
++    for path in extract_dir.rglob("*"):
++        if path.is_symlink():
++            target = path.resolve()
++            if target != root and root not in target.parents:
++                raise UnsafeArchiveError(f"extracted symlink escapes the extraction directory: {path}")
++
++
++def _extract_archive_safely(archive_path: Path, extract_dir: Path, extension: str) -> None:
++    """Extract an archive while making sure that no member can escape the extraction directory."""
++    if extension == ".zip":
++        _extract_zip(archive_path, extract_dir)
++    else:
++        _extract_tar(archive_path, extract_dir, extension)
++    _audit_extracted_tree(extract_dir)
++
++
+ class BundleExtractor:
+     def __init__(self, db: AsyncSession, dbro: AsyncSession):
+         self.repository = BundlesRepository(db=db, dbro=dbro)
+@@ -59,7 +134,14 @@ class BundleExtractor:
+             files=[],
+         )
+ 
+-        archive_path = await self.unpack(bundle_id=bundle.id, filename=filename, slug=slug, data=data)
++        try:
++            archive_path = await self.unpack(bundle_id=bundle.id, filename=filename, slug=slug, data=data)
++        except HTTPException:
++            # The bundle is unusable if its archive could not be extracted safely.
++            await self.repository.db.delete(bundle)
++            await self.repository.db.commit()
++            raise
++
+         os.remove(archive_path)
+ 
+         bundle = await self.repository.db.merge(bundle)
+@@ -81,7 +163,21 @@ class BundleExtractor:
+         extract_dir = BUNDLES_ROOT / str(bundle_id)
+         extract_dir.mkdir(parents=True, exist_ok=True)
+ 
+-        shutil.unpack_archive(archive_path, extract_dir)
++        try:
++            _extract_archive_safely(archive_path, extract_dir, extension)
++        except UnsafeArchiveError as exc:
++            # Never leave a partially extracted (possibly malicious) tree behind.
++            shutil.rmtree(extract_dir, ignore_errors=True)
++            archive_path.unlink(missing_ok=True)
++            raise HTTPException(
++                status_code=status.HTTP_400_BAD_REQUEST,
++                detail="Bundle archive contains unsafe paths",
++            ) from exc
++        except Exception:
++            # Clean up on any other failure as well (e.g. corrupt archives).
++            shutil.rmtree(extract_dir, ignore_errors=True)
++            archive_path.unlink(missing_ok=True)
++            raise
+ 
+         return archive_path
+ 
+@@ -91,4 +187,4 @@ class BundleExtractor:
+         for path in extract_dir.rglob("*"):
+             if path.is_file():
+                 members.append(str(path.relative_to(extract_dir)))
+-        return members
+\ No newline at end of file
++        return members
+diff --git a/tests/api/bundles/test_bundle_unsafe_archive.py b/tests/api/bundles/test_bundle_unsafe_archive.py
+new file mode 100644
+index 0000000..e6cbe97
+--- /dev/null
++++ b/tests/api/bundles/test_bundle_unsafe_archive.py
+@@ -0,0 +1,106 @@
++import io
++import tarfile
++import zipfile
++from pathlib import Path
++from uuid import uuid4
++
++from fastapi.testclient import TestClient
++from sqlalchemy import delete
++from sqlalchemy.ext.asyncio import AsyncSession
++from starlette import status
++
++
++def make_traversal_tar_gz() -> tuple[bytes, str]:
++    """A tar.gz that tries to write a file outside of the extraction directory."""
++    marker = f"evil-{uuid4().hex}.txt"
++    buf = io.BytesIO()
++    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
++        data = b"pwned"
++        info = tarfile.TarInfo(f"../../../../../tmp/{marker}")
++        info.size = len(data)
++        tar.addfile(info, io.BytesIO(data))
++    return buf.getvalue(), marker
++
++
++def make_symlink_escape_tar_gz() -> tuple[bytes, str]:
++    """A tar.gz that tries to write through a symlink pointing outside of the extraction directory."""
++    marker = f"evil-{uuid4().hex}.txt"
++    buf = io.BytesIO()
++    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
++        data = b"pwned"
++
++        info = tarfile.TarInfo("harmless.txt")
++        info.size = len(data)
++        tar.addfile(info, io.BytesIO(data))
++
++        link = tarfile.TarInfo("escape")
++        link.type = tarfile.SYMTYPE
++        link.linkname = "/tmp"
++        tar.addfile(link)
++
++        through = tarfile.TarInfo(f"escape/{marker}")
++        through.size = len(data)
++        tar.addfile(through, io.BytesIO(data))
++    return buf.getvalue(), marker
++
++
++def make_traversal_zip() -> tuple[bytes, str]:
++    """A zip that tries to write a file outside of the extraction directory."""
++    marker = f"evil-{uuid4().hex}.txt"
++    buf = io.BytesIO()
++    with zipfile.ZipFile(buf, "w") as archive:
++        archive.writestr(f"../{marker}", b"pwned")
++    return buf.getvalue(), marker
++
++
++async def cleanup(db: AsyncSession) -> None:
++    from app.models.bundle import Bundle
++
++    await db.execute(delete(Bundle))
++    await db.commit()
++
++
++async def test_tar_path_traversal_is_rejected(client: TestClient, db: AsyncSession) -> None:
++    archive, marker = make_traversal_tar_gz()
++
++    r = client.post(
++        "/api/bundles",
++        data={"name": "Evil Bundle"},
++        files={"file": ("evil.tar.gz", archive, "application/gzip")},
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++    # Nothing may have been written outside of the bundles directory.
++    assert not (Path("/tmp") / marker).exists()
++
++    await cleanup(db)
++
++
++async def test_tar_symlink_escape_is_rejected(client: TestClient, db: AsyncSession) -> None:
++    archive, marker = make_symlink_escape_tar_gz()
++
++    r = client.post(
++        "/api/bundles",
++        data={"name": "Evil Bundle"},
++        files={"file": ("evil.tar.gz", archive, "application/gzip")},
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++    assert not (Path("/tmp") / marker).exists()
++
++    await cleanup(db)
++
++
++async def test_zip_path_traversal_is_rejected(client: TestClient, db: AsyncSession) -> None:
++    archive, marker = make_traversal_zip()
++
++    r = client.post(
++        "/api/bundles",
++        data={"name": "Evil Bundle"},
++        files={"file": ("evil.zip", archive, "application/zip")},
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++    assert not (Path("/tmp") / marker).exists()
++
++    await cleanup(db)

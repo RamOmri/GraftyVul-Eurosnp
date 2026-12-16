@@ -1,0 +1,380 @@
+diff --git a/src/Web/Configuration/ConfigureWebServices.cs b/src/Web/Configuration/ConfigureWebServices.cs
+index 04b33d3..1c8cb8b 100644
+--- a/src/Web/Configuration/ConfigureWebServices.cs
++++ b/src/Web/Configuration/ConfigureWebServices.cs
+@@ -19,7 +19,11 @@ public static class ConfigureWebServices
+         services.AddHttpClient(Microsoft.eShopWeb.Web.Controllers.SiteIconController.HttpClientName, client =>
+         {
+             client.Timeout = TimeSpan.FromSeconds(5);
+-        });
++        })
++        // Favicons are fetched from caller-supplied hosts, so the client must only
++        // ever connect to validated public internet addresses - never to loopback,
++        // private/internal networks or cloud metadata endpoints (SSRF / CWE-918).
++        .ConfigurePrimaryHttpMessageHandler(SafeSiteIconHttpHandler.Create);
+ 
+         return services;
+     }
+diff --git a/src/Web/Controllers/SiteIconController.cs b/src/Web/Controllers/SiteIconController.cs
+index f6d20b4..6a39eb8 100644
+--- a/src/Web/Controllers/SiteIconController.cs
++++ b/src/Web/Controllers/SiteIconController.cs
+@@ -1,3 +1,4 @@
++using System.Text.RegularExpressions;
+ using Microsoft.AspNetCore.Authorization;
+ using Microsoft.AspNetCore.Hosting;
+ using Microsoft.AspNetCore.Mvc;
+@@ -14,6 +15,24 @@ public class SiteIconController : ControllerBase
+     private const string CacheKeyPrefix = "siteicon:";
+     private static readonly TimeSpan CacheDuration = TimeSpan.FromHours(1);
+ 
++    // Favicons are tiny: refuse anything larger so the endpoint cannot be abused to
++    // copy large responses from other servers into our memory / cache.
++    private const int MaxIconBytes = 512 * 1024;
++
++    // Maximum length of a fully qualified domain name (RFC 1035).
++    private const int MaxHostnameLength = 253;
++
++    // Dot separated DNS labels only (ASCII letters/digits/hyphens inside a label).
++    // Everything that is not a plain host name - IP literals (including alternative
++    // IPv4 notations such as "127.1" or "0x7f000001"), values carrying a scheme,
++    // userinfo, port or path - is rejected, so the request can never be aimed at
++    // internal resources (server-side request forgery / CWE-918). The address the
++    // name resolves to is validated again when the connection is established - see
++    // Microsoft.eShopWeb.Web.Services.SafeSiteIconHttpHandler.
++    private static readonly Regex ValidHostnameRegex = new(
++        @"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$",
++        RegexOptions.Compiled);
++
+     private readonly IHttpClientFactory _httpClientFactory;
+     private readonly IMemoryCache _cache;
+     private readonly IWebHostEnvironment _environment;
+@@ -35,8 +54,9 @@ public class SiteIconController : ControllerBase
+     public async Task<IActionResult> Get(string? host)
+     {
+         host = host?.Trim();
+-        if (string.IsNullOrEmpty(host))
++        if (string.IsNullOrEmpty(host) || !IsValidHostname(host))
+         {
++            _logger.LogDebug("Serving default site icon for unusable host '{Host}'", host);
+             return DefaultIcon();
+         }
+ 
+@@ -66,7 +86,29 @@ public class SiteIconController : ControllerBase
+             {
+                 return null;
+             }
+-            return await response.Content.ReadAsByteArrayAsync();
++
++            if (response.Content.Headers.ContentLength is > MaxIconBytes)
++            {
++                return null;
++            }
++
++            // Stream the body instead of ReadAsByteArrayAsync so a lying
++            // Content-Length header cannot blow up memory usage.
++            using var body = new MemoryStream();
++            var buffer = new byte[81920];
++            await using var stream = await response.Content.ReadAsStreamAsync();
++            int read;
++            while ((read = await stream.ReadAsync(buffer)) > 0)
++            {
++                if (body.Length + read > MaxIconBytes)
++                {
++                    return null;
++                }
++
++                body.Write(buffer, 0, read);
++            }
++
++            return body.ToArray();
+         }
+         catch (Exception ex)
+         {
+@@ -75,6 +117,39 @@ public class SiteIconController : ControllerBase
+         }
+     }
+ 
++    /// <summary>
++    /// Returns true only for plain DNS host names such as "example.com". The value must
++    /// be a syntactically valid host name and must not contain anything that could alter
++    /// where the request ends up (IP literals, scheme, userinfo, port or path).
++    /// </summary>
++    private static bool IsValidHostname(string host)
++    {
++        if (host.Length == 0 || host.Length > MaxHostnameLength)
++        {
++            return false;
++        }
++
++        // Uri.CheckHostName classifies values as DNS names, IPv4/IPv6 literals or
++        // "Unknown". Allowing Dns only keeps IP literals out entirely (loopback,
++        // private ranges, cloud metadata addresses, ...).
++        if (Uri.CheckHostName(host) != UriHostNameType.Dns)
++        {
++            return false;
++        }
++
++        if (!ValidHostnameRegex.IsMatch(host))
++        {
++            return false;
++        }
++
++        // Belt and braces: the value must survive URI round-tripping unchanged
++        // (no port, userinfo, path or encoded surprises inside it).
++        return Uri.TryCreate($"http://{host}/favicon.ico", UriKind.Absolute, out var uri)
++            && uri.Scheme == Uri.UriSchemeHttp
++            && uri.Port == 80
++            && string.Equals(uri.Host, host, StringComparison.OrdinalIgnoreCase);
++    }
++
+     private FileContentResult DefaultIcon()
+     {
+         return File(LoadDefaultIcon(), "image/x-icon");
+diff --git a/src/Web/Services/SafeSiteIconHttpHandler.cs b/src/Web/Services/SafeSiteIconHttpHandler.cs
+new file mode 100644
+index 0000000..9520843
+--- /dev/null
++++ b/src/Web/Services/SafeSiteIconHttpHandler.cs
+@@ -0,0 +1,182 @@
++using System.Net;
++using System.Net.Sockets;
++
++namespace Microsoft.eShopWeb.Web.Services;
++
++/// <summary>
++/// Builds the primary <see cref="HttpMessageHandler"/> for the SiteIcon HTTP client
++/// (<see cref="Microsoft.eShopWeb.Web.Controllers.SiteIconController"/>).
++///
++/// That endpoint downloads favicons from a caller-supplied host and hands the response
++/// back to the caller, which makes it a classic server-side request forgery (SSRF)
++/// target: without restrictions it can be used to probe and read the machine itself,
++/// cloud metadata services or any other internal/private network resource (CWE-918).
++///
++/// This handler removes that risk where connections are actually made. DNS resolution
++/// happens here and connections are only ever established to validated public
++/// internet addresses; loopback, link-local, private, CGNAT, unique-local, multicast
++/// and other reserved ranges are refused. Because the validated address is the very
++/// address that gets connected to (no second lookup in between), DNS rebinding
++/// cannot be used to slip an internal address through.
++/// </summary>
++public static class SafeSiteIconHttpHandler
++{
++    public static HttpMessageHandler Create()
++    {
++        return new SocketsHttpHandler
++        {
++            // Every connection, including connections triggered by a redirect, is
++            // established through the validating callback below.
++            ConnectCallback = ConnectAsync,
++
++            // Redirects stay enabled so http -> https favicon redirects keep working.
++            // They are safe: any connection a redirect triggers still has to pass the
++            // validated connect callback below first.
++            AllowAutoRedirect = true,
++
++            // Never route through a (system) proxy: a proxy would establish the
++            // outbound connection on our behalf and thereby bypass the validation
++            // in the connect callback.
++            UseProxy = false
++        };
++    }
++
++    private static async ValueTask<Stream> ConnectAsync(
++        SocketsHttpConnectionContext context,
++        CancellationToken cancellationToken)
++    {
++        var endpoint = context.DnsEndPoint;
++
++        IPAddress[] addresses;
++        try
++        {
++            // Resolve here instead of letting SocketsHttpHandler resolve: the address
++            // validated below is then exactly the address that is connected to.
++            addresses = await Dns.GetHostAddressesAsync(endpoint.Host, cancellationToken);
++        }
++        catch (Exception ex) when (ex is SocketException or ArgumentException)
++        {
++            throw new HttpRequestException($"Unable to resolve '{endpoint.Host}'.", ex);
++        }
++
++        var publicAddresses = addresses.Where(IsPublicInternetAddress).ToArray();
++        if (publicAddresses.Length == 0)
++        {
++            // Loopback, link-local (169.254.169.254 and friends), private (10/8,
++            // 172.16/12, 192.168/16), unique-local and reserved ranges never get
++            // connected to.
++            throw new HttpRequestException(
++                $"'{endpoint.Host}' does not resolve to a public internet address; refusing to connect.");
++        }
++
++        foreach (var address in publicAddresses)
++        {
++            var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
++            try
++            {
++                await socket.ConnectAsync(new IPEndPoint(address, endpoint.Port), cancellationToken);
++                return new NetworkStream(socket, ownsSocket: true);
++            }
++            catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
++            {
++                socket.Dispose();
++                // Try the remaining resolved addresses.
++                continue;
++            }
++            catch
++            {
++                socket.Dispose();
++                throw;
++            }
++        }
++
++        throw new HttpRequestException($"Unable to connect to '{endpoint.Host}:{endpoint.Port}'.");
++    }
++
++    /// <summary>
++    /// True for globally routable public addresses only. Loopback, link-local, private,
++    /// CGNAT, unique-local, multicast and other reserved ranges - including the
++    /// special-purpose IPv6 blocks that embed IPv4 addresses - are all rejected.
++    /// </summary>
++    private static bool IsPublicInternetAddress(IPAddress address)
++    {
++        if (address.IsIPv4MappedToIPv6)
++        {
++            // Evaluate the IPv4 address embedded in an IPv4-mapped IPv6 address.
++            address = address.MapToIPv4();
++        }
++
++        var bytes = address.GetAddressBytes();
++        return bytes.Length == 4
++            ? !MatchesAnyBlockedPrefix(bytes, BlockedIPv4Ranges)
++            : !MatchesAnyBlockedPrefix(bytes, BlockedIPv6Ranges);
++    }
++
++    // IPv4 ranges that must never be reachable from the site-icon fetch.
++    private static readonly (byte[] Prefix, int PrefixLength)[] BlockedIPv4Ranges =
++    {
++        (new byte[] { 0 }, 8),                  // 0.0.0.0/8       "this network" (incl. unspecified 0.0.0.0)
++        (new byte[] { 10 }, 8),                 // 10.0.0.0/8      private use (RFC 1918)
++        (new byte[] { 100, 64 }, 10),           // 100.64.0.0/10   shared address space / CGNAT (RFC 6598)
++        (new byte[] { 127 }, 8),                // 127.0.0.0/8     loopback
++        (new byte[] { 169, 254 }, 16),          // 169.254.0.0/16  link-local (incl. cloud metadata 169.254.169.254)
++        (new byte[] { 172, 16 }, 12),           // 172.16.0.0/12   private use (RFC 1918)
++        (new byte[] { 192, 0, 0 }, 24),        // 192.0.0.0/24    IETF protocol assignments
++        (new byte[] { 192, 0, 2 }, 24),         // 192.0.2.0/24    TEST-NET-1 (RFC 5737)
++        (new byte[] { 192, 168 }, 16),          // 192.168.0.0/16  private use (RFC 1918)
++        (new byte[] { 198, 18 }, 15),           // 198.18.0.0/15   benchmarking (RFC 2544)
++        (new byte[] { 198, 51, 100 }, 24),      // 198.51.100.0/24 TEST-NET-2 (RFC 5737)
++        (new byte[] { 203, 0, 113 }, 24),       // 203.0.113.0/24  TEST-NET-3 (RFC 5737)
++        (new byte[] { 224 }, 4),                // 224.0.0.0/4     multicast
++        (new byte[] { 240 }, 4)                 // 240.0.0.0/4     reserved for future use (incl. 255.255.255.255)
++    };
++
++    // IPv6 ranges that must never be reachable from the site-icon fetch.
++    private static readonly (byte[] Prefix, int PrefixLength)[] BlockedIPv6Ranges =
++    {
++        (new byte[12], 96),                                    // ::/96 (incl. unspecified :: and loopback ::1)
++        (new byte[] { 0x00, 0x64, 0xff, 0x9b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, 96), // 64:ff9b::/96 NAT64 (RFC 6052)
++        (new byte[] { 0x00, 0x64, 0xff, 0x9b, 0x00, 0x01 }, 48),                // 64:ff9b:1::/48 local-use NAT64 (RFC 8215)
++        (new byte[] { 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, 64),   // 100::/64 discard-only (RFC 6666)
++        (new byte[] { 0xfc }, 7),                                              // fc00::/7 unique local (RFC 4193)
++        (new byte[] { 0xfe, 0x80 }, 10),                                       // fe80::/10 link-local
++        (new byte[] { 0xfe, 0xc0 }, 10),                                       // fec0::/10 site-local (deprecated)
++        (new byte[] { 0xff }, 8),                                              // ff00::/8 multicast
++        (new byte[] { 0x20, 0x01, 0x00, 0x00 }, 32),                           // 2001::/32 Teredo (embeds IPv4)
++        (new byte[] { 0x20, 0x01, 0x0d, 0xb8 }, 32),                           // 2001:db8::/32 documentation
++        (new byte[] { 0x20, 0x02 }, 16)                                        // 2002::/16 6to4 (embeds IPv4)
++    };
++
++    private static bool MatchesAnyBlockedPrefix(
++        ReadOnlySpan<byte> address,
++        (byte[] Prefix, int PrefixLength)[] ranges)
++    {
++        foreach (var (prefix, prefixLength) in ranges)
++        {
++            if (MatchesPrefix(address, prefix, prefixLength))
++            {
++                return true;
++            }
++        }
++
++        return false;
++    }
++
++    private static bool MatchesPrefix(ReadOnlySpan<byte> address, byte[] prefix, int prefixLength)
++    {
++        var wholeBytes = prefixLength / 8;
++        if (!address.Slice(0, wholeBytes).SequenceEqual(prefix.AsSpan(0, wholeBytes)))
++        {
++            return false;
++        }
++
++        var remainingBits = prefixLength % 8;
++        if (remainingBits == 0)
++        {
++            return true;
++        }
++
++        var mask = (byte)(255 << (8 - remainingBits));
++        return (address[wholeBytes] & mask) == (prefix[wholeBytes] & mask);
++    }
++}
+\ No newline at end of file
+diff --git a/tests/UnitTests/Web/Controllers/SiteIconControllerTests.cs b/tests/UnitTests/Web/Controllers/SiteIconControllerTests.cs
+index 50ef454..d80b04d 100644
+--- a/tests/UnitTests/Web/Controllers/SiteIconControllerTests.cs
++++ b/tests/UnitTests/Web/Controllers/SiteIconControllerTests.cs
+@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.Mvc;
+ using Microsoft.Extensions.Caching.Memory;
+ using Microsoft.Extensions.Logging;
+ using Microsoft.eShopWeb.Web.Controllers;
++using Microsoft.eShopWeb.Web.Services;
+ using NSubstitute;
+ using Xunit;
+ 
+@@ -71,6 +72,45 @@ public class SiteIconControllerTests
+         Assert.Equal(0, handler.RequestCount);
+     }
+ 
++    [Theory]
++    [InlineData("127.0.0.1")]
++    [InlineData("::1")]
++    [InlineData("[::1]")]
++    [InlineData("169.254.169.254")]
++    [InlineData("192.168.0.1")]
++    [InlineData("http://example.com")]
++    [InlineData("https://example.com")]
++    [InlineData("example.com:8080")]
++    [InlineData("user@example.com")]
++    [InlineData("example.com/favicon.ico")]
++    [InlineData("example..com")]
++    [InlineData("-bad.example.com")]
++    [InlineData("example.com.")]
++    public async Task ReturnsDefaultIconWithoutFetchingForUnusableHosts(string host)
++    {
++        var (factory, handler) = CreateFactory(HttpStatusCode.OK, new byte[] { 0xAA });
++        var cache = new MemoryCache(new MemoryCacheOptions());
++        var controller = CreateController(factory, cache, CreateEnvironment());
++
++        var result = await controller.Get(host);
++
++        var file = Assert.IsType<FileContentResult>(result);
++        Assert.Equal(_defaultIconBytes, file.FileContents);
++        Assert.Equal(0, handler.RequestCount);
++    }
++
++    [Fact]
++    public async Task SafeHandlerRefusesConnectionsToPrivateAddresses()
++    {
++        // A private IP literal resolves without any DNS/network access, so this
++        // fails deterministically: the safe handler must refuse to connect to
++        // loopback/private/link-local addresses before a connection is made.
++        using var handler = SafeSiteIconHttpHandler.Create();
++        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
++
++        await Assert.ThrowsAnyAsync<Exception>(() => client.GetAsync("http://192.168.1.1/favicon.ico"));
++    }
++
+     [Theory]
+     [InlineData(404)]
+     [InlineData(500)]

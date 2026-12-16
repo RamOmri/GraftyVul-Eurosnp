@@ -1,0 +1,325 @@
+diff --git a/src/application/usecases/drop/drop.go b/src/application/usecases/drop/drop.go
+index de4ce59..6a3464e 100644
+--- a/src/application/usecases/drop/drop.go
++++ b/src/application/usecases/drop/drop.go
+@@ -11,6 +11,11 @@ import (
+ 	"go.uber.org/zap"
+ )
+ 
++// DefaultDropDir is the root directory drops are written to when no other
++// destination directory is supplied. Every destination directory must resolve
++// to this directory or one of its subdirectories.
++const DefaultDropDir = "/app/dropbox"
++
+ type IDropUseCase interface {
+ 	Create(drop *dropDomain.Drop) (*dropDomain.Drop, error)
+ 	GetByID(id int) (*dropDomain.Drop, error)
+@@ -18,6 +23,49 @@ type IDropUseCase interface {
+ 	DownloadToFile(id int, destDir string) (string, []byte, error)
+ }
+ 
++// containsTraversal reports whether an already cleaned (relative) path still
++// tries to walk up beyond its starting point, e.g. ".." or "../something".
++func containsTraversal(cleanPath string) bool {
++	return cleanPath == ".." || strings.HasPrefix(cleanPath, ".."+string(filepath.Separator))
++}
++
++// sanitizeDestDir normalizes a destination directory and rejects paths that
++// attempt to escape their starting directory (path traversal, CWE-22).
++func sanitizeDestDir(dir string) (string, error) {
++	cleanDir := filepath.Clean(dir)
++	if containsTraversal(cleanDir) {
++		return "", os.ErrInvalid
++	}
++	return cleanDir, nil
++}
++
++// sanitizeTargetPath joins a file name onto dir while guaranteeing that the
++// resulting path stays inside dir, so the file name cannot be used to
++// traverse to another directory (path traversal, CWE-22).
++func sanitizeTargetPath(dir, name string) (string, error) {
++	target := filepath.Join(dir, name)
++	rel, err := filepath.Rel(dir, target)
++	if err != nil {
++		return "", os.ErrInvalid
++	}
++	if containsTraversal(rel) || filepath.IsAbs(rel) {
++		return "", os.ErrInvalid
++	}
++	return target, nil
++}
++
++// validateDropName rejects drop names that could escape the destination
++// directory when the drop is written to disk (path traversal, CWE-22).
++func validateDropName(name string) error {
++	if filepath.IsAbs(name) {
++		return os.ErrInvalid
++	}
++	if cleanName := filepath.Clean(name); containsTraversal(cleanName) || cleanName == "." {
++		return os.ErrInvalid
++	}
++	return nil
++}
++
+ type DropUseCase struct {
+ 	dropRepository repository.DropRepositoryInterface
+ 	Logger         *logger.Logger
+@@ -37,6 +85,10 @@ func (s *DropUseCase) Create(drop *dropDomain.Drop) (*dropDomain.Drop, error) {
+ 		s.Logger.Error("Drop name is required")
+ 		return nil, os.ErrInvalid
+ 	}
++	if err := validateDropName(drop.Name); err != nil {
++		s.Logger.Error("Drop name is not a valid file name", zap.String("name", drop.Name))
++		return nil, err
++	}
+ 	drop.Description = strings.TrimSpace(drop.Description)
+ 	return s.dropRepository.Create(drop)
+ }
+@@ -59,9 +111,18 @@ func (s *DropUseCase) DownloadToFile(id int, destDir string) (string, []byte, er
+ 	}
+ 
+ 	if destDir == "" {
+-		destDir = "/app/dropbox"
++		destDir = DefaultDropDir
+ 	}
+ 
++	// Reject destination directories that try to traverse outside of their
++	// starting point (CWE-22).
++	cleanDestDir, err := sanitizeDestDir(destDir)
++	if err != nil {
++		s.Logger.Error("Unsafe destination directory", zap.String("destDir", destDir))
++		return "", nil, err
++	}
++	destDir = cleanDestDir
++
+ 	if info, err := os.Stat(destDir); err == nil && !info.IsDir() {
+ 		s.Logger.Error("Destination path is not a directory", zap.String("destDir", destDir))
+ 		return "", nil, os.ErrInvalid
+@@ -73,7 +134,14 @@ func (s *DropUseCase) DownloadToFile(id int, destDir string) (string, []byte, er
+ 		}
+ 	}
+ 
+-	targetPath := filepath.Join(destDir, fileDrop.Name)
++	// Build the target path in a way that guarantees it stays inside the
++	// destination directory, so the stored drop name cannot be used to
++	// traverse to another directory (CWE-22).
++	targetPath, err := sanitizeTargetPath(destDir, fileDrop.Name)
++	if err != nil {
++		s.Logger.Error("Unsafe drop file name", zap.String("name", fileDrop.Name))
++		return "", nil, err
++	}
+ 
+ 	if parentDir := filepath.Dir(targetPath); parentDir != "" {
+ 		if err := os.MkdirAll(parentDir, 0o755); err != nil {
+diff --git a/src/application/usecases/drop/drop_test.go b/src/application/usecases/drop/drop_test.go
+index 6a90648..4763bee 100644
+--- a/src/application/usecases/drop/drop_test.go
++++ b/src/application/usecases/drop/drop_test.go
+@@ -167,6 +167,96 @@ func TestDropUseCase_DownloadToFile_NotFound(t *testing.T) {
+ 	}
+ }
+ 
++func TestDropUseCase_DownloadToFile_BlocksNameTraversal(t *testing.T) {
++	mockRepo := &mockDropRepository{}
++	loggerInstance := setupLogger(t)
++	useCase := NewDropUseCase(mockRepo, loggerInstance)
++
++	destDir := t.TempDir()
++	evilName := filepath.Join("..", "..", "..", "traversal_pwned.txt")
++	mockRepo.getByIDFn = func(id int) (*dropDomain.Drop, error) {
++		return &dropDomain.Drop{ID: 42, Name: evilName, Content: "pwned"}, nil
++	}
++
++	_, _, err := useCase.DownloadToFile(42, destDir)
++	if err == nil {
++		t.Fatal("expected error for drop name containing path traversal")
++	}
++
++	escaped := filepath.Clean(filepath.Join(destDir, evilName))
++	if _, statErr := os.Stat(escaped); statErr == nil {
++		t.Errorf("expected no file to be written at %s", escaped)
++	}
++	entries, readErr := os.ReadDir(destDir)
++	if readErr != nil {
++		t.Fatalf("unexpected error reading destination directory: %v", readErr)
++	}
++	if len(entries) != 0 {
++		t.Errorf("expected destination directory to stay empty, got %d entries", len(entries))
++	}
++}
++
++func TestDropUseCase_DownloadToFile_BlocksTraversalDestDir(t *testing.T) {
++	mockRepo := &mockDropRepository{}
++	loggerInstance := setupLogger(t)
++	useCase := NewDropUseCase(mockRepo, loggerInstance)
++
++	mockRepo.getByIDFn = func(id int) (*dropDomain.Drop, error) {
++		return &dropDomain.Drop{ID: 42, Name: "invoice.txt", Content: "x"}, nil
++	}
++
++	for _, destDir := range []string{"..", "../..", "subdir/../../elsewhere"} {
++		if _, _, err := useCase.DownloadToFile(42, destDir); err == nil {
++			t.Errorf("expected error for unsafe destination directory %q", destDir)
++		}
++	}
++}
++
++func TestDropUseCase_DownloadToFile_NestedNameStaysInsideDestDir(t *testing.T) {
++	mockRepo := &mockDropRepository{}
++	loggerInstance := setupLogger(t)
++	useCase := NewDropUseCase(mockRepo, loggerInstance)
++
++	destDir := t.TempDir()
++	mockRepo.getByIDFn = func(id int) (*dropDomain.Drop, error) {
++		return &dropDomain.Drop{ID: 42, Name: "reports/invoice.txt", Content: "some invoice text"}, nil
++	}
++
++	path, _, err := useCase.DownloadToFile(42, destDir)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	expectedPath := filepath.Join(destDir, "reports", "invoice.txt")
++	if path != expectedPath {
++		t.Errorf("expected path %s, got %s", expectedPath, path)
++	}
++	if _, err := os.Stat(expectedPath); err != nil {
++		t.Errorf("expected file written inside destination directory: %v", err)
++	}
++}
++
++func TestDropUseCase_Create_RejectsTraversalNames(t *testing.T) {
++	mockRepo := &mockDropRepository{}
++	loggerInstance := setupLogger(t)
++	useCase := NewDropUseCase(mockRepo, loggerInstance)
++
++	mockRepo.createFn = func(d *dropDomain.Drop) (*dropDomain.Drop, error) {
++		d.ID = 42
++		return d, nil
++	}
++
++	for _, name := range []string{"..", ".", "../evil.txt", "/etc/evil.txt", "a/../../evil.txt"} {
++		if _, err := useCase.Create(&dropDomain.Drop{Name: name, Content: "x"}); err == nil {
++			t.Errorf("expected error creating drop with unsafe name %q", name)
++		}
++	}
++
++	// Contained (nested) relative names remain valid.
++	if _, err := useCase.Create(&dropDomain.Drop{Name: "reports/2024/invoice.txt", Content: "x"}); err != nil {
++		t.Errorf("expected nested relative name to be accepted, got error: %v", err)
++	}
++}
++
+ func TestNewDropUseCase(t *testing.T) {
+ 	mockRepo := &mockDropRepository{}
+ 	loggerInstance := setupLogger(t)
+diff --git a/src/infrastructure/rest/controllers/drop/Drop.go b/src/infrastructure/rest/controllers/drop/Drop.go
+index 592fe3a..77ed441 100644
+--- a/src/infrastructure/rest/controllers/drop/Drop.go
++++ b/src/infrastructure/rest/controllers/drop/Drop.go
+@@ -4,6 +4,7 @@ import (
+ 	"net/http"
+ 	"path/filepath"
+ 	"strconv"
++	"strings"
+ 
+ 	dropDomain "github.com/gbrayhan/microservices-go/src/domain/drop"
+ 	dropUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/drop"
+@@ -100,6 +101,25 @@ func (c *Controller) GetDropByID(ctx *gin.Context) {
+ 	ctx.JSON(http.StatusOK, gin.H{"data": dDrop})
+ }
+ 
++// safeDestDir constrains a client-supplied destination directory to a
++// subdirectory of the application dropbox (dropUseCase.DefaultDropDir).
++// Only relative paths that do not traverse upwards are accepted; empty values
++// keep the default dropbox, while absolute or traversal paths (e.g. "../..")
++// are rejected so the caller falls back to the default location. This
++// prevents path traversal attacks (CWE-22).
++func safeDestDir(destDir string) (string, bool) {
++	if destDir == "" {
++		return "", true
++	}
++	cleanDestDir := filepath.Clean(destDir)
++	if filepath.IsAbs(cleanDestDir) ||
++		cleanDestDir == ".." ||
++		strings.HasPrefix(cleanDestDir, ".."+string(filepath.Separator)) {
++		return "", false
++	}
++	return filepath.Join(dropUseCase.DefaultDropDir, cleanDestDir), true
++}
++
+ func (c *Controller) DownloadDrop(ctx *gin.Context) {
+ 	dropID, err := strconv.Atoi(ctx.Param("id"))
+ 	if err != nil {
+@@ -109,7 +129,12 @@ func (c *Controller) DownloadDrop(ctx *gin.Context) {
+ 		ctx.JSON(status, gin.H{"error": message})
+ 		return
+ 	}
+-	destDir := ctx.Query("destdir")
++	// Never trust the client-supplied destination directory: constrain it to
++	// the application dropbox so files cannot be written outside of it.
++	destDir, ok := safeDestDir(ctx.Query("destdir"))
++	if !ok {
++		c.Logger.Warn("Ignoring unsafe destination directory, using default dropbox", zap.String("destdir", ctx.Query("destdir")))
++	}
+ 	c.Logger.Info("Downloading drop", zap.Int("id", dropID), zap.String("destdir", destDir))
+ 
+ 	path, data, err := c.UseCases.DownloadToFile(dropID, destDir)
+diff --git a/src/infrastructure/rest/controllers/drop/Drop_test.go b/src/infrastructure/rest/controllers/drop/Drop_test.go
+index 2ad30eb..3d01414 100644
+--- a/src/infrastructure/rest/controllers/drop/Drop_test.go
++++ b/src/infrastructure/rest/controllers/drop/Drop_test.go
+@@ -5,6 +5,7 @@ import (
+ 	"encoding/json"
+ 	"net/http"
+ 	"net/http/httptest"
++	"net/url"
+ 	"os"
+ 	"path/filepath"
+ 	"testing"
+@@ -251,6 +252,46 @@ func TestDropController_DownloadDrop_Success(t *testing.T) {
+ 	}
+ }
+ 
++func TestDropController_DownloadDrop_SanitizesUnsafeDestDir(t *testing.T) {
++	content := []byte("some invoice text")
++	var receivedDest string
++	mockUC := &MockDropUseCase{
++		downloadToFileFn: func(id int, dest string) (string, []byte, error) {
++			receivedDest = dest
++			return filepath.Join(dest, "invoice.txt"), content, nil
++		},
++	}
++	loggerInstance := setupLogger(t)
++	router := setupDropRouter(mockUC, loggerInstance)
++
++	// Absolute paths and traversal sequences must never reach the use case;
++	// the download falls back to the default dropbox directory.
++	for _, unsafeDest := range []string{"../../etc", "/etc/cron.d", ".."} {
++		w := httptest.NewRecorder()
++		requestURL := "/v1/drop/1/download?destdir=" + url.QueryEscape(unsafeDest)
++		req, _ := http.NewRequest("GET", requestURL, nil)
++		router.ServeHTTP(w, req)
++
++		if w.Code != http.StatusOK {
++			t.Fatalf("Expected status 200 for destdir %q, got %d", unsafeDest, w.Code)
++		}
++		if receivedDest != "" {
++			t.Errorf("Expected default dropbox destination for unsafe destdir %q, got %q", unsafeDest, receivedDest)
++		}
++	}
++
++	// Relative, non-traversing destinations resolve inside the dropbox.
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("GET", "/v1/drop/1/download?destdir=invoices", nil)
++	router.ServeHTTP(w, req)
++	if w.Code != http.StatusOK {
++		t.Fatalf("Expected status 200, got %d", w.Code)
++	}
++	if expected := filepath.Join(dropUseCase.DefaultDropDir, "invoices"); receivedDest != expected {
++		t.Errorf("Expected destination %q, got %q", expected, receivedDest)
++	}
++}
++
+ func TestDropController_DownloadDrop_NotFound(t *testing.T) {
+ 	mockUC := &MockDropUseCase{
+ 		downloadToFileFn: func(id int, dest string) (string, []byte, error) {

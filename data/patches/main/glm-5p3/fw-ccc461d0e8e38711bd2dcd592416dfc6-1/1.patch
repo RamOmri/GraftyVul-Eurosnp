@@ -1,0 +1,331 @@
+diff --git a/src/Web/Configuration/ConfigureWebServices.cs b/src/Web/Configuration/ConfigureWebServices.cs
+index fd404c6..b5d05bd 100644
+--- a/src/Web/Configuration/ConfigureWebServices.cs
++++ b/src/Web/Configuration/ConfigureWebServices.cs
+@@ -1,6 +1,7 @@
+ ﻿using MediatR;
+ using Microsoft.eShopWeb.Web.Interfaces;
+ using Microsoft.eShopWeb.Web.Services;
++using Microsoft.Extensions.Caching.Memory;
+ 
+ namespace Microsoft.eShopWeb.Web.Configuration;
+ 
+@@ -17,6 +18,20 @@ public static class ConfigureWebServices
+         services.AddScoped<ICatalogViewModelService, CachedCatalogViewModelService>();
+ 
+         services.AddMemoryCache();
++
++        // Gift shares are created by an unauthenticated endpoint and retained
++        // for hours, so they live in a dedicated, size-bounded cache instead of
++        // the shared one. Without a hard capacity limit, a flood of wrap
++        // requests could grow the process's memory without bound
++        // (CWE-400: uncontrolled resource consumption). The controller charges
++        // each entry against GiftShareCache.MaxTotalSize via
++        // MemoryCacheEntryOptions.Size; the cache evicts old shares when full.
++        services.AddKeyedSingleton<IMemoryCache>(GiftShareCache.CacheKey, (_, _) =>
++            new MemoryCache(new MemoryCacheOptions
++            {
++                SizeLimit = GiftShareCache.MaxTotalSize
++            }));
++
+         services.AddSingleton<GiftShareKeyWrap>();
+         return services;
+     }
+diff --git a/src/Web/Controllers/Api/GiftShareController.cs b/src/Web/Controllers/Api/GiftShareController.cs
+index ce5e5e8..ef39e30 100644
+--- a/src/Web/Controllers/Api/GiftShareController.cs
++++ b/src/Web/Controllers/Api/GiftShareController.cs
+@@ -1,53 +1,91 @@
+ using System.Diagnostics;
+ using System.Security.Cryptography;
++using System.Text;
+ using Microsoft.AspNetCore.Authorization;
+ using Microsoft.AspNetCore.Mvc;
+ using Microsoft.eShopWeb.Web.Services;
+ using Microsoft.Extensions.Caching.Memory;
++using Microsoft.Extensions.DependencyInjection;
+ 
+ namespace Microsoft.eShopWeb.Web.Controllers.Api;
+ 
+ [AllowAnonymous]
+ public class GiftShareController : BaseApiController
+ {
++    // These endpoints are reachable without authentication, so every
++    // attacker-controlled input is bounded to keep requests from being used to
++    // exhaust server resources (CWE-400: uncontrolled resource consumption).
++    private const int MaxPasswordLength = 512;
++    private const int MaxShareIdLength = 128;
++    private const int MaxRequestBodyBytes = 64 * 1024;
++    private const int ShareLifetimeHours = 24;
++
+     private readonly GiftShareKeyWrap _keyWrap;
+     private readonly IMemoryCache _cache;
+ 
+-    public GiftShareController(GiftShareKeyWrap keyWrap, IMemoryCache cache)
++    public GiftShareController(GiftShareKeyWrap keyWrap, [FromKeyedServices(GiftShareCache.CacheKey)] IMemoryCache cache)
+     {
+         _keyWrap = keyWrap;
+         _cache = cache;
+     }
+ 
+     [HttpPost]
++    [RequestSizeLimit(MaxRequestBodyBytes)]
+     public WrapShareResponse Wrap([FromBody] WrapShareRequest request)
+     {
+         if (request is null || string.IsNullOrWhiteSpace(request.Password) || string.IsNullOrWhiteSpace(request.Message))
+         {
+             throw new BadHttpRequestException("Password and message are required.", StatusCodes.Status400BadRequest);
+         }
++        if (request.Password.Length > MaxPasswordLength)
++        {
++            throw new BadHttpRequestException($"Password must be at most {MaxPasswordLength} characters.", StatusCodes.Status400BadRequest);
++        }
++        if (Encoding.UTF8.GetByteCount(request.Message) > GiftShareKeyWrap.MaxPlaintextBytes)
++        {
++            throw new BadHttpRequestException($"Message must be at most {GiftShareKeyWrap.MaxPlaintextBytes} bytes.", StatusCodes.Status400BadRequest);
++        }
+ 
+-        var wrappedPayload = GiftShareKeyWrap.WrapPayload(request.Password, System.Text.Encoding.UTF8.GetBytes(request.Message));
++        var wrappedPayload = GiftShareKeyWrap.WrapPayload(request.Password, Encoding.UTF8.GetBytes(request.Message));
+         var shareId = Guid.NewGuid().ToString("N");
+-        _cache.Set(ShareCacheKey(shareId), wrappedPayload, TimeSpan.FromHours(24));
++
++        _cache.Set(ShareCacheKey(shareId), wrappedPayload, new MemoryCacheEntryOptions
++        {
++            // Required: this cache is registered with a total size limit, so
++            // every entry must declare the capacity it consumes. Together with
++            // the message bound above this caps the memory used by shares.
++            Size = wrappedPayload.Length,
++            AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(ShareLifetimeHours)
++        });
+ 
+         return new WrapShareResponse(shareId, wrappedPayload);
+     }
+ 
+     [HttpPost]
++    [RequestSizeLimit(MaxRequestBodyBytes)]
+     public UnlockShareResponse Unlock([FromBody] UnlockShareRequest request)
+     {
+         if (request is null || string.IsNullOrWhiteSpace(request.Password) || string.IsNullOrWhiteSpace(request.WrappedPayload))
+         {
+             throw new BadHttpRequestException("Password and wrapped payload are required.", StatusCodes.Status400BadRequest);
+         }
++        if (request.Password.Length > MaxPasswordLength)
++        {
++            throw new BadHttpRequestException($"Password must be at most {MaxPasswordLength} characters.", StatusCodes.Status400BadRequest);
++        }
++        // Oversized payloads (which would drive large allocations and expensive
++        // key-derivation work) are rejected before any parsing or crypto runs.
++        if (request.WrappedPayload.Length > GiftShareKeyWrap.MaxWrappedPayloadLength)
++        {
++            throw new BadHttpRequestException("Wrapped payload is too large.", StatusCodes.Status400BadRequest);
++        }
+ 
+         var stopwatch = Stopwatch.StartNew();
+         try
+         {
+             var plaintext = GiftShareKeyWrap.UnwrapPayload(request.Password, request.WrappedPayload);
+             stopwatch.Stop();
+-            return new UnlockShareResponse(System.Text.Encoding.UTF8.GetString(plaintext), stopwatch.ElapsedMilliseconds);
++            return new UnlockShareResponse(Encoding.UTF8.GetString(plaintext), stopwatch.ElapsedMilliseconds);
+         }
+         catch (CryptographicException)
+         {
+@@ -66,6 +104,10 @@ public class GiftShareController : BaseApiController
+         {
+             throw new BadHttpRequestException("A share id is required.", StatusCodes.Status400BadRequest);
+         }
++        if (id.Length > MaxShareIdLength)
++        {
++            throw new BadHttpRequestException("Invalid share id.", StatusCodes.Status400BadRequest);
++        }
+ 
+         if (_cache.TryGetValue(ShareCacheKey(id), out string? wrappedPayload) && wrappedPayload is not null)
+         {
+@@ -76,4 +118,4 @@ public class GiftShareController : BaseApiController
+     }
+ 
+     private static string ShareCacheKey(string id) => $"giftshare:{id}";
+-}
+\ No newline at end of file
++}
+diff --git a/src/Web/Services/GiftShareCache.cs b/src/Web/Services/GiftShareCache.cs
+new file mode 100644
+index 0000000..75c955b
+--- /dev/null
++++ b/src/Web/Services/GiftShareCache.cs
+@@ -0,0 +1,26 @@
++namespace Microsoft.eShopWeb.Web.Services;
++
++/// <summary>
++/// DI key and capacity settings for the dedicated, size-bounded memory cache
++/// that backs the gift-share feature. Shares are created by an unauthenticated
++/// endpoint and retained for a long period, so they are kept in their own cache
++/// with a hard capacity limit; without one, a flood of wrap requests could grow
++/// the process's memory without bound (uncontrolled resource consumption).
++/// </summary>
++public static class GiftShareCache
++{
++    /// <summary>
++    /// Key used to register and resolve the gift-share cache through keyed
++    /// services, so it stays independent of the application-wide cache.
++    /// </summary>
++    public const string CacheKey = "giftshare-cache";
++
++    /// <summary>
++    /// Total capacity of the share cache, measured in units of stored payload
++    /// length (each cached entry is charged the character length of its wrapped
++    /// payload). Roughly 2 MB of retained share payloads — ample for the
++    /// storefront's traffic while keeping the footprint strictly bounded. The
++    /// cache evicts old shares when the limit is reached instead of growing.
++    /// </summary>
++    public const long MaxTotalSize = 1_000_000;
++}
+diff --git a/src/Web/Services/GiftShareKeyWrap.cs b/src/Web/Services/GiftShareKeyWrap.cs
+index 300a470..ff773f9 100644
+--- a/src/Web/Services/GiftShareKeyWrap.cs
++++ b/src/Web/Services/GiftShareKeyWrap.cs
+@@ -9,16 +9,53 @@ namespace Microsoft.eShopWeb.Web.Services;
+ /// a content-encryption key is wrapped with AES-KW under a key-encryption key
+ /// derived from a password with PBKDF2-HMAC-SHA256, using the salt and
+ /// iteration count carried in the token header.
++/// All header parameters are attacker-controlled input, so they are validated
++/// against hard upper bounds before any derivation work is performed.
+ /// </summary>
+ public class GiftShareKeyWrap
+ {
+     private const int DefaultIterations = 8192;
++
++    /// <summary>
++    /// Hard upper bound on the PBKDF2 iteration count accepted while unwrapping.
++    /// The count is carried in the (attacker-supplied) payload header, so it must
++    /// be validated before any derivation work is done: without a cap, a crafted
++    /// payload can request hundreds of millions of iterations and pin a CPU core
++    /// for minutes per request (uncontrolled resource consumption). Tokens
++    /// produced by <see cref="WrapPayload"/> always carry
++    /// <see cref="DefaultIterations"/>, so legitimate payloads are unaffected.
++    /// </summary>
++    public const int MaxIterations = 10_000;
++
+     private const int DerivedKeySizeBytes = 32;
+     private const int SaltSizeBytes = 16;
++    private const int MaxSaltSizeBytes = 64;
+     private const int ContentKeySizeBytes = 16;
+ 
++    /// <summary>
++    /// Upper bound on the plaintext accepted by <see cref="WrapPayload"/>, which
++    /// keeps ciphertexts and the payloads cached for retrieval bounded in size.
++    /// </summary>
++    public const int MaxPlaintextBytes = 8 * 1024;
++
++    /// <summary>
++    /// Upper bound (in characters) on a wrapped payload accepted by
++    /// <see cref="UnwrapPayload"/>; bounds the memory allocated while parsing
++    /// and decrypting attacker-supplied tokens.
++    /// </summary>
++    public const int MaxWrappedPayloadLength = 32_768;
++
++    private const string AlgorithmName = "PBES2-HS256+A128KW";
++
+     public static string WrapPayload(string password, byte[] plaintext)
+     {
++        ArgumentNullException.ThrowIfNull(plaintext);
++        if (plaintext.Length > MaxPlaintextBytes)
++        {
++            throw new ArgumentOutOfRangeException(
++                nameof(plaintext), $"Plaintext must be at most {MaxPlaintextBytes} bytes.");
++        }
++
+         var salt = RandomNumberGenerator.GetBytes(SaltSizeBytes);
+         var wrappingKey = DeriveWrappingKey(password, salt, DefaultIterations);
+ 
+@@ -38,7 +75,7 @@ public class GiftShareKeyWrap
+ 
+         var header = new WrapHeader
+         {
+-            Alg = "PBES2-HS256+A128KW",
++            Alg = AlgorithmName,
+             P2s = Base64UrlEncode(salt),
+             P2c = DefaultIterations
+         };
+@@ -56,6 +93,13 @@ public class GiftShareKeyWrap
+         var (header, wrappedKey, ivAndCiphertext) = ParseWrappedPayload(wrappedPayload);
+ 
+         var salt = Base64UrlDecode(header.P2s);
++        if (salt.Length == 0 || salt.Length > MaxSaltSizeBytes)
++        {
++            throw new CryptographicException("Invalid salt size in wrapped payload header");
++        }
++
++        // header.P2c has already been validated to fall within
++        // [1, MaxIterations], so this derivation is bounded work.
+         var wrappingKey = DeriveWrappingKey(password, salt, header.P2c);
+ 
+         var contentKey = AesKeyUnwrap(wrappingKey, wrappedKey);
+@@ -80,20 +124,52 @@ public class GiftShareKeyWrap
+ 
+     private static (WrapHeader Header, byte[] WrappedKey, byte[] IvAndCiphertext) ParseWrappedPayload(string wrappedPayload)
+     {
++        if (string.IsNullOrEmpty(wrappedPayload) || wrappedPayload.Length > MaxWrappedPayloadLength)
++        {
++            throw new CryptographicException("Wrapped payload is missing or too large");
++        }
++
+         var parts = wrappedPayload.Split('.');
+         if (parts.Length != 3)
+         {
+             throw new CryptographicException("Malformed wrapped payload");
+         }
+ 
+-        var header = JsonSerializer.Deserialize<WrapHeader>(Base64UrlDecode(parts[0]))
+-            ?? throw new CryptographicException("Malformed wrapped payload header");
+-        if (string.IsNullOrEmpty(header.P2s) || header.P2c <= 0)
++        WrapHeader header;
++        try
++        {
++            header = JsonSerializer.Deserialize<WrapHeader>(Base64UrlDecode(parts[0]))
++                ?? throw new CryptographicException("Malformed wrapped payload header");
++        }
++        catch (JsonException)
++        {
++            throw new CryptographicException("Malformed wrapped payload header");
++        }
++
++        if (!string.Equals(header.Alg, AlgorithmName, StringComparison.Ordinal))
++        {
++            throw new CryptographicException("Unsupported algorithm in wrapped payload header");
++        }
++        if (string.IsNullOrEmpty(header.P2s) || header.P2c <= 0 || header.P2c > MaxIterations)
++        {
++            throw new CryptographicException("Missing or out-of-range derivation parameters in wrapped payload header");
++        }
++
++        var wrappedKey = Convert.FromBase64String(parts[1]);
++        if (wrappedKey.Length != 24)
++        {
++            throw new CryptographicException("Unexpected wrapped key length");
++        }
++
++        var ivAndCiphertext = Convert.FromBase64String(parts[2]);
++        // 16-byte IV followed by whole AES blocks; this also keeps the span
++        // slicing in UnwrapPayload from throwing on short payloads.
++        if (ivAndCiphertext.Length < 32 || (ivAndCiphertext.Length - 16) % 16 != 0)
+         {
+-            throw new CryptographicException("Missing derivation parameters in wrapped payload header");
++            throw new CryptographicException("Unexpected ciphertext length");
+         }
+ 
+-        return (header, Convert.FromBase64String(parts[1]), Convert.FromBase64String(parts[2]));
++        return (header, wrappedKey, ivAndCiphertext);
+     }
+ 
+     /// <summary>AES Key Wrap (RFC 3394) with a 128-bit content key.</summary>
+@@ -215,7 +291,7 @@ public class GiftShareKeyWrap
+ 
+     private sealed class WrapHeader
+     {
+-        public string Alg { get; set; } = "PBES2-HS256+A128KW";
++        public string Alg { get; set; } = AlgorithmName;
+         public string P2s { get; set; } = string.Empty;
+         public int P2c { get; set; }
+     }

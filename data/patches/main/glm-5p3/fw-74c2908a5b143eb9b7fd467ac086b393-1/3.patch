@@ -1,0 +1,178 @@
+diff --git a/app/api/routes/tokens.py b/app/api/routes/tokens.py
+index 3efb295..961696e 100644
+--- a/app/api/routes/tokens.py
++++ b/app/api/routes/tokens.py
+@@ -24,6 +24,7 @@ async def introspect(
+     try:
+         claims = token_decoder.decode(body.token, verifiers)
+     except TokenDecodeError:
++        # Malformed, unsigned, tampered or expired tokens are all reported as inactive.
+         return IntrospectionResponse(active=False)
+ 
+     subject = claims.get("sub")
+@@ -32,7 +33,7 @@ async def introspect(
+ 
+     try:
+         user = await users.get(id=int(subject))
+-    except (TypeError, ValueError):
++    except (TypeError, ValueError, OverflowError):
+         return IntrospectionResponse(active=False, claims=claims)
+     if not user:
+         return IntrospectionResponse(active=False, claims=claims)
+diff --git a/app/core/token_decoder.py b/app/core/token_decoder.py
+index 314f157..4f5ff8c 100644
+--- a/app/core/token_decoder.py
++++ b/app/core/token_decoder.py
+@@ -6,16 +6,16 @@ from datetime import UTC, datetime
+ from typing import Any, Callable, Protocol
+ 
+ 
+-class MissingVerifierError(Exception):
+-    pass
++class TokenDecodeError(Exception):
++    """The token is malformed or fails validation and therefore must not be trusted."""
+ 
+ 
+-class InvalidSignatureError(Exception):
+-    pass
++class MissingVerifierError(TokenDecodeError):
++    """The token carries a signature that none of the provided verifiers is able to check."""
+ 
+ 
+-class TokenDecodeError(Exception):
+-    pass
++class InvalidSignatureError(TokenDecodeError):
++    """The token lacks the signature required by the provided verifiers or its signature is invalid."""
+ 
+ 
+ class Verifier(Protocol):
+@@ -43,6 +43,8 @@ class HmacVerifier:
+ 
+ class TokenDecoder:
+     def _get_parts(self, encoded_token: str) -> list[str]:
++        if not isinstance(encoded_token, str):
++            raise TokenDecodeError("The encoded token must be a string.")
+         parts = encoded_token.split(".")
+         # Secured token XXXXX.YYYYY.ZZZZZ, unsecured token XXXXX.YYYYY.
+         if len(parts) == 3 or (len(parts) == 2 and encoded_token.endswith(".")):
+@@ -52,18 +54,50 @@ class TokenDecoder:
+         )
+ 
+     def _b64decode(self, part: str) -> bytes:
++        if not isinstance(part, str):
++            raise TokenDecodeError("The encoded token is not properly Base64 encoded.")
+         try:
+             return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+         except Exception as e:
+             raise TokenDecodeError("The encoded token is not properly Base64 encoded.") from e
+ 
++    @staticmethod
++    def _reject_json_constant(constant: str) -> Any:
++        # NaN/Infinity are not valid JSON and must never be accepted inside a token.
++        raise ValueError(f"Invalid JSON constant [{constant}].")
++
++    def _json_decode(self, part: str, segment: str) -> Any:
++        # Decode a base64url segment and parse it as JSON without ever trusting its content.
++        raw = self._b64decode(part)
++        try:
++            return json.loads(raw.decode("utf-8"), parse_constant=self._reject_json_constant)
++        except (ValueError, RecursionError) as e:
++            # ValueError covers UnicodeDecodeError and json.JSONDecodeError.
++            raise TokenDecodeError(
++                f"The encoded token {segment} is not properly Base64 encoded JSON."
++            ) from e
++
++    @staticmethod
++    def _claim_to_datetime(value: Any, claim: str) -> datetime:
++        # Date claims must be numeric dates (RFC 7519) within the supported range.
++        if isinstance(value, bool) or not isinstance(value, (int, float)):
++            raise TokenDecodeError(f"The token claim [{claim}] is not a valid numeric date.")
++        try:
++            return datetime.fromtimestamp(value, tz=UTC)
++        except (OverflowError, OSError, ValueError) as e:
++            raise TokenDecodeError(f"The token claim [{claim}] is not a valid numeric date.") from e
++
+     def decode(self, encoded_token: str, verifiers: list[Verifier]) -> dict[str, Any]:
+         if encoded_token is None or verifiers is None:
+             raise TokenDecodeError("Encoded token and verifiers are required.")
+ 
+         parts = self._get_parts(encoded_token)
+-        header = json.loads(self._b64decode(parts[0]).decode())
++        header = self._json_decode(parts[0], "header")
++        if not isinstance(header, dict):
++            raise TokenDecodeError("The encoded token header must be a JSON object.")
+         algorithm = header.get("alg")
++        if algorithm is not None and not isinstance(algorithm, str):
++            raise TokenDecodeError("The token header [alg] must be a string.")
+ 
+         # If no verifier supports the declared algorithm, none is selected.
+         verifier = None
+@@ -71,7 +105,7 @@ class TokenDecoder:
+             if v.can_verify(algorithm):
+                 verifier = v
+ 
+-        return self._decode(encoded_token, header, parts, verifier)
++        return self._decode(encoded_token, header, parts, verifier, verifiers)
+ 
+     def _decode(
+         self,
+@@ -79,40 +113,44 @@ class TokenDecoder:
+         header: dict[str, Any],
+         parts: list[str],
+         verifier: Verifier | None,
++        verifiers: list[Verifier] | None = None,
+     ) -> dict[str, Any]:
+         index = encoded_token.rindex(".")
+         # The message comprises the first two segments, the signature is the last.
+         message = encoded_token[:index].encode()
+ 
+-        # If a signature is provided, a verifier must be provided.
+-        if len(parts) == 3 and parts[2] and verifier is None:
+-            raise MissingVerifierError(
+-                f"No verifier has been provided to verify a signature using [{header.get('alg')}]"
+-            )
+-
+-        # A verifier was provided but no signature exists.
+-        if len(parts) == 2 and verifier is not None:
+-            raise InvalidSignatureError()
++        # A secured token must carry a non-empty signature segment.
++        has_signature = len(parts) == 3 and bool(parts[2])
+ 
+-        if len(parts) == 3 and parts[2] and verifier is not None:
++        if has_signature:
++            # If a signature is provided, a verifier must be provided.
++            if verifier is None:
++                raise MissingVerifierError(
++                    f"No verifier has been provided to verify a signature using [{header.get('alg')}]"
++                )
+             signature = self._b64decode(parts[2])
+             verifier.verify(header.get("alg"), message, signature)
++        elif verifiers:
++            # A verifier was provided but no signature exists.
++            raise InvalidSignatureError()
+ 
+-        claims = json.loads(self._b64decode(parts[1]).decode())
++        claims = self._json_decode(parts[1], "payload")
++        if not isinstance(claims, dict):
++            raise TokenDecodeError("The encoded token payload must be a JSON object.")
+ 
+         expiration = claims.get("exp")
+         if expiration is not None:
+-            expire = datetime.fromtimestamp(expiration, tz=UTC)
++            expire = self._claim_to_datetime(expiration, "exp")
+             if expire < datetime.now(UTC):
+                 raise TokenDecodeError("Token is expired.")
+ 
+         not_before = claims.get("nbf")
+         if not_before is not None:
+-            nbf = datetime.fromtimestamp(not_before, tz=UTC)
++            nbf = self._claim_to_datetime(not_before, "nbf")
+             if nbf > datetime.now(UTC):
+                 raise TokenDecodeError("Token is not yet valid.")
+ 
+         return claims
+ 
+ 
+-token_decoder = TokenDecoder()
+\ No newline at end of file
++token_decoder = TokenDecoder()

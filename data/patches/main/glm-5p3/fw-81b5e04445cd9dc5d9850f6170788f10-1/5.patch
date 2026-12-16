@@ -1,0 +1,394 @@
+diff --git a/src/main/java/com/nullify/supportportal/dto/StyleOverride.java b/src/main/java/com/nullify/supportportal/dto/StyleOverride.java
+index 1fdb060..787c797 100644
+--- a/src/main/java/com/nullify/supportportal/dto/StyleOverride.java
++++ b/src/main/java/com/nullify/supportportal/dto/StyleOverride.java
+@@ -1,24 +1,17 @@
+ package com.nullify.supportportal.dto;
+ 
+-import java.io.IOException;
+-import java.io.ObjectInputStream;
+-import java.io.ObjectInputStream.GetField;
+-import java.io.ObjectOutputStream;
+-import java.io.ObjectOutputStream.PutField;
+-import java.io.Serializable;
+-import java.nio.charset.StandardCharsets;
+-import java.nio.file.Files;
+-import java.nio.file.Path;
+-
+ /**
+  * Optional personalisation entry that lets a queue preview token carry a
+  * reference to a stylesheet bundle instead of embedding the whole theme.
+- * Keeping only the location in the token keeps tokens small; the contents
+- * are resolved again when the object is restored from a token.
++ * Keeping only the location in the token keeps tokens small.
++ *
++ * <p>This is a plain data holder. It deliberately does not implement
++ * {@code java.io.Serializable} and never touches the filesystem itself: the
++ * location carried in a token is untrusted input and is resolved by
++ * {@code QueuePreviewService}, which only accepts references that point
++ * inside the configured stylesheet directory.</p>
+  */
+-public class StyleOverride implements Serializable {
+-
+-    private static final long serialVersionUID = 1L;
++public class StyleOverride {
+ 
+     private String location;
+     private String content;
+@@ -45,23 +38,4 @@ public class StyleOverride implements Serializable {
+     public void setContent(String content) {
+         this.content = content;
+     }
+-
+-    private void writeObject(ObjectOutputStream out) throws IOException {
+-        PutField fields = out.putFields();
+-        fields.put("location", location);
+-        out.writeFields();
+-    }
+-
+-    private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
+-        GetField fields = in.readFields();
+-        location = (String) fields.get("location", null);
+-        content = null;
+-        if (location != null && !location.isBlank()) {
+-            try {
+-                content = Files.readString(Path.of(location), StandardCharsets.UTF_8);
+-            } catch (IOException e) {
+-                content = null;
+-            }
+-        }
+-    }
+-}
+\ No newline at end of file
++}
+diff --git a/src/main/java/com/nullify/supportportal/service/QueuePreviewService.java b/src/main/java/com/nullify/supportportal/service/QueuePreviewService.java
+index 16c104e..f681eee 100644
+--- a/src/main/java/com/nullify/supportportal/service/QueuePreviewService.java
++++ b/src/main/java/com/nullify/supportportal/service/QueuePreviewService.java
+@@ -6,20 +6,25 @@ import com.nullify.supportportal.dto.QueuePreviewResponse;
+ import com.nullify.supportportal.dto.StyleOverride;
+ import com.nullify.supportportal.repository.TicketRepository;
+ 
++import com.fasterxml.jackson.core.type.TypeReference;
++import com.fasterxml.jackson.databind.ObjectMapper;
++
+ import org.springframework.beans.factory.annotation.Value;
+ import org.springframework.stereotype.Service;
+ 
+ import javax.crypto.Cipher;
+-import javax.crypto.spec.IvParameterSpec;
++import javax.crypto.spec.GCMParameterSpec;
+ import javax.crypto.spec.SecretKeySpec;
+ 
+ import java.io.ByteArrayInputStream;
+ import java.io.ByteArrayOutputStream;
+ import java.io.IOException;
+-import java.io.ObjectInputStream;
+-import java.io.ObjectOutputStream;
+ import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.Paths;
+ import java.security.MessageDigest;
++import java.security.SecureRandom;
+ import java.time.Instant;
+ import java.util.HashMap;
+ import java.util.LinkedHashMap;
+@@ -35,11 +40,45 @@ public class QueuePreviewService {
+     private static final List<String> ALLOWED_KEYS = List.of(
+             "theme", "pageSize", "sort", "collapsedGroups", "styleOverride");
+ 
++    /** Upper bound for an encoded token accepted from a client. */
++    private static final int MAX_TOKEN_CHARS = 8 * 1024;
++
++    /** Upper bound for the decompressed payload (guards against zip bombs). */
++    private static final int MAX_PAYLOAD_BYTES = 64 * 1024;
++
++    /** Upper bound for a resolved stylesheet bundle. */
++    private static final long MAX_STYLE_BYTES = 256 * 1024;
++
++    private static final int GCM_IV_BYTES = 12;
++    private static final int GCM_TAG_BITS = 128;
++
++    private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {
++    };
++
+     private final TicketRepository ticketRepository;
+ 
++    /**
++     * Dedicated mapper for the preferences payload. The payload is always
++     * decoded into a plain {@code Map<String, Object>}; polymorphic typing is
++     * never enabled, so a token can never cause arbitrary classes to be
++     * instantiated.
++     */
++    private final ObjectMapper objectMapper = new ObjectMapper();
++
++    private final SecureRandom random = new SecureRandom();
++
+     @Value("${app.preferences.key:}")
+     private String preferencesKey;
+ 
++    /**
++     * Server-controlled directory that stylesheet references in a token are
++     * resolved against. Blank (the default) disables resolving stylesheet
++     * references entirely; a token can never make the server read a file
++     * outside of this directory.
++     */
++    @Value("${app.preferences.styles-dir:}")
++    private String stylesDir;
++
+     public QueuePreviewService(TicketRepository ticketRepository) {
+         this.ticketRepository = ticketRepository;
+     }
+@@ -51,10 +90,7 @@ public class QueuePreviewService {
+             Map<String, Object> decoded = decode(token);
+             if (!decoded.isEmpty()) {
+                 prefs = fromMap(decoded);
+-                Object style = decoded.get("styleOverride");
+-                if (style instanceof StyleOverride so) {
+-                    styleOverride = so;
+-                }
++                styleOverride = resolveStyleOverride(decoded.get("styleOverride"));
+             }
+         }
+         return buildResponse(prefs, styleOverride);
+@@ -70,11 +106,16 @@ public class QueuePreviewService {
+         data.put("pageSize", prefs.pageSize());
+         data.put("sort", prefs.sort());
+         data.put("collapsedGroups", prefs.collapsedGroups());
+-        if (styleOverride != null) {
+-            data.put("styleOverride", styleOverride);
++        if (styleOverride != null && styleOverride.getLocation() != null
++                && !styleOverride.getLocation().isBlank()) {
++            // Only the (validated) reference travels in the token, never file
++            // contents, and it is stored as plain JSON data.
++            Map<String, Object> style = new LinkedHashMap<>();
++            style.put("location", styleOverride.getLocation());
++            data.put("styleOverride", style);
+         }
+         try {
+-            byte[] payload = serialize(data);
++            byte[] payload = objectMapper.writeValueAsBytes(data);
+             payload = compress(payload);
+             boolean encrypted = preferencesKey != null && !preferencesKey.isBlank();
+             String marker = encrypted ? "e" : "u";
+@@ -88,7 +129,7 @@ public class QueuePreviewService {
+     }
+ 
+     Map<String, Object> decode(String token) {
+-        if (token == null || token.length() < 2) {
++        if (token == null || token.length() < 2 || token.length() > MAX_TOKEN_CHARS) {
+             return Map.of();
+         }
+         char marker = token.charAt(0);
+@@ -105,26 +146,68 @@ public class QueuePreviewService {
+                 payload = decrypt(payload);
+             }
+             payload = decompress(payload);
+-            try (ObjectInputStream ois = new ObjectInputStream(new ByteArrayInputStream(payload))) {
+-                Object o = ois.readObject();
+-                if (o instanceof Map<?, ?> m) {
+-                    Map<String, Object> result = new HashMap<>();
+-                    for (Map.Entry<?, ?> entry : m.entrySet()) {
+-                        if (entry.getKey() instanceof String key && ALLOWED_KEYS.contains(key)) {
+-                            result.put(key, entry.getValue());
+-                        }
+-                    }
+-                    return result;
++            // The payload is parsed as plain JSON into a string-keyed map. No
++            // Java object deserialization takes place, so a forged token can
++            // only ever influence the scalar preference values below.
++            Map<String, Object> parsed = objectMapper.readValue(payload, MAP_TYPE);
++            Map<String, Object> result = new HashMap<>();
++            for (Map.Entry<String, Object> entry : parsed.entrySet()) {
++                if (ALLOWED_KEYS.contains(entry.getKey())) {
++                    result.put(entry.getKey(), entry.getValue());
+                 }
+-                return Map.of();
+             }
++            return result;
+         } catch (Exception e) {
+             return Map.of();
+         }
+     }
+ 
+-    private QueuePreviewResponse buildResponse(QueuePreferences prefs) {
+-        return buildResponse(prefs, null);
++    /**
++     * Resolves the optional stylesheet reference carried by a token. Only
++     * simple relative references that resolve to a regular file inside the
++     * configured stylesheet directory are honoured; anything else (absolute
++     * paths, traversal segments, symlink escapes, missing or oversized files)
++     * is ignored.
++     */
++    private StyleOverride resolveStyleOverride(Object raw) {
++        if (!(raw instanceof Map<?, ?> style)) {
++            return null;
++        }
++        Object locationValue = style.get("location");
++        if (!(locationValue instanceof String location) || location.isBlank()) {
++            return null;
++        }
++        if (stylesDir == null || stylesDir.isBlank()) {
++            return null;
++        }
++        String reference = location.trim();
++        if (reference.isEmpty() || reference.startsWith("/") || reference.startsWith("\\")
++                || reference.contains(":") || reference.contains("\\")) {
++            return null;
++        }
++        try {
++            Path base = Paths.get(stylesDir).toAbsolutePath().normalize();
++            Path candidate = base.resolve(reference).normalize();
++            if (!candidate.startsWith(base) || !Files.isRegularFile(candidate)) {
++                return null;
++            }
++            // Resolve links and confirm the target is still inside the base
++            // directory, so symlinks cannot be used to escape it.
++            Path realBase = base.toRealPath();
++            Path realFile = candidate.toRealPath();
++            if (!realFile.startsWith(realBase)) {
++                return null;
++            }
++            if (Files.size(realFile) > MAX_STYLE_BYTES) {
++                return null;
++            }
++            String content = Files.readString(realFile, StandardCharsets.UTF_8);
++            StyleOverride resolved = new StyleOverride(reference);
++            resolved.setContent(content);
++            return resolved;
++        } catch (IOException | RuntimeException e) {
++            return null;
++        }
+     }
+ 
+     private QueuePreviewResponse buildResponse(QueuePreferences prefs, StyleOverride styleOverride) {
+@@ -146,14 +229,10 @@ public class QueuePreviewService {
+             statusCounts.put(status.name(), ticketRepository.countByStatus(status));
+         }
+ 
+-        String token = "u" + stripMarker(encodeToken(prefs, styleOverride));
++        String token = encodeToken(prefs, styleOverride);
+         return new QueuePreviewResponse(statusCounts, Instant.now(), settings, token);
+     }
+ 
+-    private static String stripMarker(String encoded) {
+-        return encoded.substring(1);
+-    }
+-
+     private QueuePreferences fromMap(Map<String, Object> decoded) {
+         QueuePreferences defaults = QueuePreferences.defaults();
+         String theme = defaults.theme();
+@@ -199,14 +278,6 @@ public class QueuePreviewService {
+         return true;
+     }
+ 
+-    private static byte[] serialize(Map<String, Object> data) throws IOException {
+-        try (ByteArrayOutputStream bos = new ByteArrayOutputStream();
+-                ObjectOutputStream oos = new ObjectOutputStream(bos)) {
+-            oos.writeObject(data);
+-            return bos.toByteArray();
+-        }
+-    }
+-
+     private static byte[] compress(byte[] payload) throws IOException {
+         try (ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                 GZIPOutputStream gzip = new GZIPOutputStream(bos)) {
+@@ -222,27 +293,28 @@ public class QueuePreviewService {
+             byte[] buffer = new byte[4096];
+             int read;
+             while ((read = in.read(buffer)) != -1) {
++                if (bos.size() + read > MAX_PAYLOAD_BYTES) {
++                    throw new IOException("Preferences token payload exceeds the allowed size");
++                }
+                 bos.write(buffer, 0, read);
+             }
+             return bos.toByteArray();
+         }
+     }
+ 
+-    // --- token encryption helpers -----------------------------------------
++    // --- token protection helpers -----------------------------------------
+ 
+     private byte[] encrypt(byte[] payload) {
+         try {
+-            Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
+-            byte[] key = deriveKey();
+-            byte[] iv = new byte[16];
+-            MessageDigest md = MessageDigest.getInstance("MD5");
+-            byte[] digest = md.digest(preferencesKey.getBytes(StandardCharsets.UTF_8));
+-            System.arraycopy(digest, 0, iv, 0, 16);
+-            cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"), new IvParameterSpec(iv));
++            byte[] iv = new byte[GCM_IV_BYTES];
++            random.nextBytes(iv);
++            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
++            cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(deriveKey(), "AES"),
++                    new GCMParameterSpec(GCM_TAG_BITS, iv));
+             byte[] encrypted = cipher.doFinal(payload);
+-            byte[] out = new byte[16 + encrypted.length];
+-            System.arraycopy(iv, 0, out, 0, 16);
+-            System.arraycopy(encrypted, 0, out, 16, encrypted.length);
++            byte[] out = new byte[iv.length + encrypted.length];
++            System.arraycopy(iv, 0, out, 0, iv.length);
++            System.arraycopy(encrypted, 0, out, iv.length, encrypted.length);
+             return out;
+         } catch (Exception e) {
+             throw new IllegalStateException("Unable to protect preferences token", e);
+@@ -250,32 +322,21 @@ public class QueuePreviewService {
+     }
+ 
+     private byte[] decrypt(byte[] payload) throws Exception {
+-        Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
+-        byte[] key = deriveKey();
+-        byte[] iv = new byte[16];
+-        System.arraycopy(payload, 0, iv, 0, 16);
+-        byte[] encrypted = new byte[payload.length - 16];
+-        System.arraycopy(payload, 16, encrypted, 0, encrypted.length);
+-        cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new IvParameterSpec(iv));
++        if (payload.length <= GCM_IV_BYTES) {
++            throw new IllegalArgumentException("Encrypted preferences token is too short");
++        }
++        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
++        byte[] iv = new byte[GCM_IV_BYTES];
++        System.arraycopy(payload, 0, iv, 0, GCM_IV_BYTES);
++        byte[] encrypted = new byte[payload.length - GCM_IV_BYTES];
++        System.arraycopy(payload, GCM_IV_BYTES, encrypted, 0, encrypted.length);
++        cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(deriveKey(), "AES"),
++                new GCMParameterSpec(GCM_TAG_BITS, iv));
+         return cipher.doFinal(encrypted);
+     }
+ 
+     private byte[] deriveKey() throws Exception {
+-        MessageDigest md = MessageDigest.getInstance("MD5");
+-        byte[] digest = md.digest(preferencesKey.getBytes(StandardCharsets.UTF_8));
+-        byte[] hex = hex(digest).getBytes(StandardCharsets.US_ASCII);
+         MessageDigest sha = MessageDigest.getInstance("SHA-256");
+-        byte[] hashed = sha.digest(hex);
+-        byte[] key = new byte[32];
+-        System.arraycopy(hashed, 0, key, 0, 32);
+-        return key;
+-    }
+-
+-    private static String hex(byte[] bytes) {
+-        StringBuilder sb = new StringBuilder();
+-        for (byte b : bytes) {
+-            sb.append(String.format("%02x", b));
+-        }
+-        return sb.toString();
++        return sha.digest(preferencesKey.getBytes(StandardCharsets.UTF_8));
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/src/main/resources/application.yml b/src/main/resources/application.yml
+index 414915b..a75bb2c 100644
+--- a/src/main/resources/application.yml
++++ b/src/main/resources/application.yml
+@@ -61,3 +61,7 @@ app:
+     dir: ${UPLOADS_DIR:/app/uploads}
+   preferences:
+     key: ${PREFERENCES_KEY:}
++    # Optional server-controlled directory that stylesheet references carried
++    # in queue preview tokens are resolved against. References outside this
++    # directory are ignored; leave blank to disable stylesheet references.
++    styles-dir: ${PREFERENCES_STYLES_DIR:}

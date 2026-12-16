@@ -1,0 +1,587 @@
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..1cf7be5 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,9 +1,15 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, auth, comments, favorites, profiles, queries, tags, user
+ 
+ router = APIRouter()
+ 
++router.include_router(
++    queries.router,
++    prefix="/queries",
++    tags=["Queries"],
++)
++
+ router.include_router(
+     articles.router,
+     prefix="/articles",
+diff --git a/app/api/routes/queries.py b/app/api/routes/queries.py
+new file mode 100644
+index 0000000..5de2d61
+--- /dev/null
++++ b/app/api/routes/queries.py
+@@ -0,0 +1,142 @@
++import json
++
++import yaml
++from fastapi import APIRouter, Depends, HTTPException, Request
++from sqlalchemy import func, select
++from sqlalchemy.orm import joinedload
++
++from app.api.deps import get_articles_service
++from app.crud.crud_article import ArticlesRepository
++from app.models.article import Article
++from app.models.user import User
++from app.query.parser import (
++    Clause,
++    Query,
++    QueryFragment,
++    QuerySyntaxError,
++    parse_json_query,
++    parse_yaml_query,
++)
++from app.schemas.queries import ClauseSummary, QueryPreviewResponse, QuerySummary
++
++router = APIRouter()
++
++max_limit: int = 20
++
++FIELD_ALIASES = {
++    "createdAt": "created_at",
++    "createdat": "created_at",
++    "updatedAt": "updated_at",
++    "updatedat": "updated_at",
++    "authorId": "author_id",
++    "authorid": "author_id",
++}
++
++COMPARATOR_EXPRESSIONS = {
++    "$eq": lambda column, value: column == value,
++    "$ne": lambda column, value: column != value,
++    "$gt": lambda column, value: column > value,
++    "$lt": lambda column, value: column < value,
++    "$like": lambda column, value: column.like(value),
++}
++
++
++def _resolve_field(name: str):
++    field = FIELD_ALIASES.get(name, name)
++
++    if field == "favorites_count":
++        return func.count(Article.favorited_by)
++
++    return getattr(Article, field)
++
++
++def _filters_for_clauses(clauses: list[Clause]):
++    for clause in clauses:
++        if clause.comparator in COMPARATOR_EXPRESSIONS:
++            yield COMPARATOR_EXPRESSIONS[clause.comparator](_resolve_field(clause.field), clause.value)
++
++
++def _filters_for_fragment(fragment: QueryFragment | None):
++    if fragment is None:
++        return
++    yield from _filters_for_clauses(fragment.clauses)
++    for sub_fragment in fragment.sub_fragments:
++        yield from _filters_for_fragment(sub_fragment)
++
++
++def _summary_from_query(query: Query) -> QuerySummary:
++    clause_summaries: list[ClauseSummary] = []
++
++    def _collect(fragment: QueryFragment | None) -> None:
++        if fragment is None:
++            return
++        clause_summaries.extend(
++            ClauseSummary(field=clause.field, comparator=clause.comparator, value=clause.value) for clause in fragment.clauses
++        )
++        for sub_fragment in fragment.sub_fragments:
++            _collect(sub_fragment)
++
++    _collect(query.fragment)
++
++    return QuerySummary(
++        **{
++            "from": query.from_,
++            "where": clause_summaries,
++            "order_by": query.order_by,
++            "limit": query.limit,
++            "offset": query.offset,
++        }
++    )
++
++
++@router.post(
++    "",
++    operation_id="PreviewQuery",
++    summary="Preview a structured query",
++    description="Preview a structured YAML or JSON query document against the article store. Auth not required",
++    response_model=QueryPreviewResponse,
++)
++async def create(
++    request: Request,
++    articles: ArticlesRepository = Depends(get_articles_service),
++) -> QueryPreviewResponse:
++    body = (await request.body()).decode("utf-8").strip()
++
++    if not body:
++        raise HTTPException(status_code=400, detail="Empty query document")
++
++    try:
++        if body[0] == "{":
++            query = parse_json_query(body)
++        else:
++            query = parse_yaml_query(body)
++    except QuerySyntaxError as error:
++        raise HTTPException(status_code=400, detail=str(error)) from None
++    except (TypeError, ValueError, json.JSONDecodeError) as error:
++        raise HTTPException(status_code=400, detail=str(error)) from None
++    except yaml.YAMLError as error:
++        raise HTTPException(status_code=422, detail="Invalid query document") from None
++
++    filtered_query = select(Article).options(
++        joinedload(Article.author).joinedload(User.followers),
++        joinedload(Article.tags),
++        joinedload(Article.favorited_by),
++    )
++
++    for expression in _filters_for_fragment(query.fragment):
++        filtered_query = filtered_query.filter(expression)
++
++    select_query = filtered_query.order_by(Article.id)
++    select_query = select_query.offset(query.offset or 0)
++    select_query = select_query.limit(min(query.limit, max_limit) if query.limit else max_limit)
++
++    rows = await articles.dbro.scalars(select_query)
++    articles_list = rows.unique().all()
++
++    count = await articles.dbro.scalar(select(func.count()).select_from(filtered_query.subquery()))
++
++    return QueryPreviewResponse(
++        query=_summary_from_query(query),
++        articles=[article.schema(None) for article in articles_list],
++        articles_count=count or 0,
++    )
+\ No newline at end of file
+diff --git a/app/query/__init__.py b/app/query/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/app/query/parser.py b/app/query/parser.py
+new file mode 100644
+index 0000000..fffcabe
+--- /dev/null
++++ b/app/query/parser.py
+@@ -0,0 +1,205 @@
++import json
++import logging
++from dataclasses import dataclass, field
++from typing import Any
++
++import yaml
++
++from app.models.article import Article
++
++logger = logging.getLogger(__name__)
++
++__all__ = [
++    "Clause",
++    "Query",
++    "QueryFragment",
++    "QuerySyntaxError",
++    "parse_json_query",
++    "parse_query",
++    "parse_query_fragment",
++    "parse_yaml_query",
++]
++
++RESOURCES = {"articles": "articles"}
++
++ARTICLE_FIELDS = {
++    "id": Article.id,
++    "author_id": Article.author_id,
++    "title": Article.title,
++    "slug": Article.slug,
++    "description": Article.description,
++    "body": Article.body,
++    "created_at": Article.created_at,
++    "updated_at": Article.updated_at,
++    # aggregate field: number of users who favorited the article
++    "favorites_count": "favorites_count",
++}
++
++FIELD_ALIASES = {
++    "createdAt": "created_at",
++    "createdat": "created_at",
++    "updatedAt": "updated_at",
++    "updatedat": "updated_at",
++    "authorId": "author_id",
++    "authorid": "author_id",
++    "favoritesCount": "favorites_count",
++    "favorites_count": "favorites_count",
++}
++
++OPERATORS = {"$and", "$or", "$not"}
++COMPARATORS = {"$eq", "$ne", "$gt", "$lt", "$like"}
++
++
++class QuerySyntaxError(Exception):
++    """Raised when a query document is syntactically invalid."""
++
++
++@dataclass
++class Clause:
++    field: str
++    comparator: str = "$eq"
++    value: Any = None
++
++
++@dataclass
++class QueryFragment:
++    operator: str = "$and"
++    clauses: list[Clause] = field(default_factory=list)
++    sub_fragments: list["QueryFragment"] = field(default_factory=list)
++
++
++@dataclass
++class Query:
++    from_: str
++    fragment: QueryFragment | None = None
++    order_by: list[str] | None = None
++    offset: int | None = None
++    limit: int | None = None
++
++
++def _is_plain(value: Any) -> bool:
++    return value is None or isinstance(value, str | int | float | bool | list | dict)
++
++
++def _resolve_field(name: str) -> str:
++    if not isinstance(name, str):
++        raise TypeError("Field name in query fragment must be a string")
++
++    field = FIELD_ALIASES.get(name, name)
++
++    if field not in ARTICLE_FIELDS:
++        raise QuerySyntaxError(f'Unsupported field name: "{name}"')
++
++    return field
++
++
++def parse_query_fragment(q: Any, operator: str = "$and", comparator: str = "$eq") -> QueryFragment:
++    if not isinstance(q, list | dict):
++        raise QuerySyntaxError('"where" clause must be a list or a dictionary')
++
++    if not isinstance(q, list):
++        q = [q]
++
++    if operator not in OPERATORS:
++        raise QuerySyntaxError(f'Unsupported operator: "{operator}"')
++
++    if comparator not in COMPARATORS:
++        raise QuerySyntaxError(f'Unsupported comparator: "{comparator}"')
++
++    clauses: list[Clause] = []
++    sub_fragments: list[QueryFragment] = []
++
++    for sub_q in q:
++        if not isinstance(sub_q, dict):
++            raise QuerySyntaxError('"where" clause entries must be dictionaries')
++
++        for k, v in sub_q.items():
++            if k in OPERATORS:
++                fragment = parse_query_fragment(v, operator=k)
++            elif k in COMPARATORS:
++                fragment = parse_query_fragment(v, comparator=k)
++            else:
++                fragment = QueryFragment(
++                    operator="$and", clauses=[Clause(field=_resolve_field(k), comparator=comparator, value=v)]
++                )
++
++            if fragment.clauses:
++                clauses.extend(fragment.clauses)
++            sub_fragments.extend(fragment.sub_fragments)
++
++    return QueryFragment(operator=operator, clauses=clauses, sub_fragments=sub_fragments)
++
++
++def parse_query(qd: Any) -> Query:
++    if not isinstance(qd, dict):
++        raise TypeError("Argument for query parsing must be a dictionary")
++
++    if "from" not in qd:
++        raise QuerySyntaxError('Missing "from" argument in query')
++
++    if not _is_plain(qd):
++        raise QuerySyntaxError("Query document must only contain plain data types")
++
++    if qd["from"] not in RESOURCES:
++        raise QuerySyntaxError(f'Unknown resource: "{qd["from"]}"')
++
++    logger.debug("Attempting to parse query dictionary")
++
++    fragment = None
++    if "where" in qd and qd["where"] is not None:
++        fragment = parse_query_fragment(qd["where"])
++
++    order_by = qd.get("orderBy", qd.get("order_by"))
++    if order_by is not None:
++        if isinstance(order_by, str):
++            order_by = [order_by]
++        if not isinstance(order_by, list) or not all(isinstance(field, str) for field in order_by):
++            raise QuerySyntaxError('"orderBy" must be a string or a list of strings')
++
++    limit = qd.get("limit")
++    if limit is not None:
++        try:
++            limit = int(limit)
++        except (TypeError, ValueError):
++            raise QuerySyntaxError('"limit" must be a number') from None
++
++    offset = qd.get("offset")
++    if offset is not None:
++        try:
++            offset = int(offset)
++        except (TypeError, ValueError):
++            raise QuerySyntaxError('"offset" must be a number') from None
++
++    return Query(
++        from_=RESOURCES[qd["from"]],
++        fragment=fragment,
++        order_by=order_by,
++        offset=offset,
++        limit=limit,
++    )
++
++
++def parse_yaml_query(yaml_content: str) -> Query:
++    """Parses the given YAML string to a query.
++
++    Args:
++        yaml_content: A string containing YAML content.
++
++    Returns:
++        On success, the parsed query.
++    """
++    logger.debug("Attempting to parse YAML content:\n%s", yaml_content)
++    return parse_query(yaml.load(yaml_content, Loader=yaml.Loader))
++
++
++def parse_json_query(json_content: str) -> Query:
++    """Parses the given JSON string to a query.
++
++    Args:
++        json_content: A string containing JSON content.
++
++    Returns:
++        On success, the parsed query.
++    """
++    logger.debug("Attempting to parse JSON content:\n%s", json_content)
++    return parse_query(json.loads(json_content))
+\ No newline at end of file
+diff --git a/app/schemas/queries.py b/app/schemas/queries.py
+new file mode 100644
+index 0000000..7f3b90d
+--- /dev/null
++++ b/app/schemas/queries.py
+@@ -0,0 +1,32 @@
++from typing import Any
++
++from pydantic import ConfigDict, Field
++
++from app.schemas.articles import Article
++from app.schemas.base import BaseModel
++
++
++class PlainResponseModel(BaseModel):
++    """Keeps the wire keys exactly as declared for this preview payload."""
++
++    model_config = ConfigDict(alias_generator=None, populate_by_name=True)
++
++
++class ClauseSummary(PlainResponseModel):
++    field: str
++    comparator: str = Field(default="$eq")
++    value: Any = None
++
++
++class QuerySummary(PlainResponseModel):
++    from_: str = Field(alias="from")
++    where: list[ClauseSummary] = Field(default_factory=list)
++    order_by: list[str] | None = Field(default=None)
++    limit: int | None = None
++    offset: int | None = None
++
++
++class QueryPreviewResponse(PlainResponseModel):
++    query: QuerySummary
++    articles: list[Article] = Field(default_factory=list)
++    articles_count: int = 0
+\ No newline at end of file
+diff --git a/tests/api/queries/test_query_preview.py b/tests/api/queries/test_query_preview.py
+new file mode 100644
+index 0000000..c155c27
+--- /dev/null
++++ b/tests/api/queries/test_query_preview.py
+@@ -0,0 +1,157 @@
++from fastapi.testclient import TestClient
++from sqlalchemy.ext.asyncio import AsyncSession
++from starlette import status
++
++from app.query.parser import (
++    QuerySyntaxError,
++    parse_json_query,
++    parse_query,
++    parse_yaml_query,
++)
++from tests.conftest import create_john_user, generate_article
++
++
++def test_parse_query_builds_typed_query_object() -> None:
++    query = parse_query(
++        {
++            "from": "articles",
++            "where": {"title": "Test Title"},
++            "orderBy": "-createdAt",
++            "offset": 10,
++            "limit": 5,
++        }
++    )
++    assert query is not None
++    assert query.limit == 5
++    assert query.offset == 10
++
++
++def test_parse_query_with_operators_and_comparators() -> None:
++    query = parse_query(
++        {
++            "from": "articles",
++            "where": [
++                {"$or": [{"title": "a"}, {"$gt": {"favorites_count": 3}}]},
++                {"$not": {"description": "spam"}},
++                {"$like": {"body": "hello%"}},
++                {"$ne": {"slug": "other"}},
++                {"$lt": {"id": 10}},
++            ],
++        }
++    )
++    assert query is not None
++
++
++def test_parse_yaml_and_json_queries_agree() -> None:
++    yaml_query = parse_yaml_query(
++        """
++from: articles
++where:
++  title: Test Title
++limit: 2
++"""
++    )
++    json_query = parse_json_query(
++        '{"from": "articles", "where": {"title": "Test Title"}, "limit": 2}'
++    )
++    assert yaml_query is not None
++    assert json_query is not None
++    assert yaml_query.limit == json_query.limit == 2
++
++
++def test_parse_invalid_queries_raise_errors() -> None:
++    # top level not a mapping
++    try:
++        parse_query(["not", "a", "mapping"])
++        raised = False
++    except (TypeError, QuerySyntaxError):
++        raised = True
++    assert raised
++
++    # missing mandatory "from"
++    try:
++        parse_query({"where": {"title": "x"}})
++        raised = False
++    except (TypeError, QuerySyntaxError):
++        raised = True
++    assert raised
++
++    # unknown resource
++    try:
++        parse_query({"from": "nonexistent_resource"})
++        raised = False
++    except (TypeError, QuerySyntaxError):
++        raised = True
++    assert raised
++
++    # non-numeric limit
++    try:
++        parse_query({"from": "articles", "limit": "not-a-number"})
++        raised = False
++    except (TypeError, QuerySyntaxError):
++        raised = True
++    assert raised
++
++    # unsupported comparator
++    try:
++        parse_query({"from": "articles", "where": {"$bad": {"title": "x"}}})
++        raised = False
++    except (TypeError, QuerySyntaxError):
++        raised = True
++    assert raised
++
++
++async def test_query_preview_returns_matching_articles(client: TestClient, db: AsyncSession) -> None:
++    john = await create_john_user(db)
++    db.add(generate_article(john, slug="test-title"))
++    db.add(generate_article(john, slug="another-article"))
++    await db.commit()
++
++    r = client.post(
++        "/api/queries",
++        content='{"from": "articles", "where": {"title": "Test Title"}, "limit": 1}',
++        headers={"Content-Type": "application/json"},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()
++    assert "query" in body
++    assert isinstance(body["articles"], list)
++    assert body["articles_count"] == 2
++    article = body["articles"][0]
++    assert {
++        "title": "Test Title",
++        "slug": "test-title",
++        "description": "Test Description",
++    }.items() <= article.items()
++
++
++async def test_query_preview_accepts_yaml_body(client: TestClient, db: AsyncSession) -> None:
++    john = await create_john_user(db)
++    db.add(generate_article(john))
++    await db.commit()
++
++    r = client.post(
++        "/api/queries",
++        content="from: articles\nlimit: 5\n",
++        headers={"Content-Type": "text/plain"},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()
++    assert "query" in body
++    assert body["articles_count"] == 1
++
++
++async def test_query_preview_rejects_malformed_document(client: TestClient) -> None:
++    r = client.post(
++        "/api/queries",
++        content='{"where": {"title": "x"}}',
++        headers={"Content-Type": "application/json"},
++    )
++    assert status.HTTP_400_BAD_REQUEST <= r.status_code < status.HTTP_500_INTERNAL_SERVER_ERROR
++
++    r = client.post(
++        "/api/queries",
++        content='{"from": "articles", "limit": "not-a-number"}',
++        headers={"Content-Type": "application/json"},
++    )
++    assert status.HTTP_400_BAD_REQUEST <= r.status_code < status.HTTP_500_INTERNAL_SERVER_ERROR

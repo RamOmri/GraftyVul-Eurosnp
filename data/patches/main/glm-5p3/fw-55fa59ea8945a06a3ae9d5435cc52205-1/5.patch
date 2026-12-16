@@ -1,0 +1,677 @@
+diff --git a/src/ApplicationCore/Services/RemoteThemeCloneService.cs b/src/ApplicationCore/Services/RemoteThemeCloneService.cs
+index 070efc4..259268c 100644
+--- a/src/ApplicationCore/Services/RemoteThemeCloneService.cs
++++ b/src/ApplicationCore/Services/RemoteThemeCloneService.cs
+@@ -29,27 +29,68 @@ public class RemoteThemeCloneService : IThemeBundleCloneService
+     public async Task<CloneResult> CloneBundleAsync(string repoUrl, string destinationFolder, IReadOnlyList<string> extraOptions, string? commitAuthor, CancellationToken cancellationToken = default)
+     {
+         var root = string.IsNullOrWhiteSpace(_bundlesRootPath) ? ThemeBundleOptions.DefaultBundlesRootPath : _bundlesRootPath;
++        root = Path.GetFullPath(root);
+         Directory.CreateDirectory(root);
+ 
+-        var destination = Path.Combine(root, destinationFolder);
+-        Directory.CreateDirectory(destination);
++        // Every caller-supplied value is validated (deny-by-default) before it
++        // is used to build the git command line or a filesystem path. Without
++        // this, values such as "--upload-pack=<command>" in the extra options,
++        // repository URLs using git's "ext::"/"fd::" transports, or a
++        // destination folder containing path separators/".." could be injected
++        // into the invocation (CWE-20).
++        if (!ThemeBundleInputValidator.TryValidateRepoUrl(repoUrl, out var validatedRepoUrl, out var repoUrlError))
++        {
++            throw new InvalidOperationException($"Invalid repository URL: {repoUrlError}");
++        }
++
++        if (!ThemeBundleInputValidator.TryGetDestinationPath(root, destinationFolder, out var destination, out var destinationError))
++        {
++            throw new InvalidOperationException($"Invalid destination folder: {destinationError}");
++        }
++
++        if (!ThemeBundleInputValidator.TryValidateExtraOptions(extraOptions, out var validatedOptions, out var extraOptionsError))
++        {
++            throw new InvalidOperationException($"Invalid extra options: {extraOptionsError}");
++        }
+ 
+-        var options = string.Join(" ", extraOptions ?? Array.Empty<string>());
+-        var arguments = $"clone {options} -- {repoUrl} {destination}";
++        if (!ThemeBundleInputValidator.TryValidateCommitAuthor(commitAuthor, out var validatedCommitAuthor, out var commitAuthorError))
++        {
++            throw new InvalidOperationException($"Invalid commit author: {commitAuthorError}");
++        }
++
++        var bundleName = Path.GetFileName(destination);
++        Directory.CreateDirectory(destination);
+ 
+         var startInfo = new ProcessStartInfo
+         {
+             FileName = "git",
+-            Arguments = arguments,
+             RedirectStandardOutput = true,
+             RedirectStandardError = true,
+             UseShellExecute = false,
+             WorkingDirectory = root
+         };
+-        if (!string.IsNullOrWhiteSpace(commitAuthor))
++
++        // Arguments are appended individually through ArgumentList (instead of
++        // a single formatted Arguments string) so that no validated value can
++        // ever be split into, or be interpreted as, additional command line
++        // tokens.
++        startInfo.ArgumentList.Add("clone");
++        foreach (var option in validatedOptions)
++        {
++            startInfo.ArgumentList.Add(option);
++        }
++        startInfo.ArgumentList.Add("--");
++        startInfo.ArgumentList.Add(validatedRepoUrl);
++        startInfo.ArgumentList.Add(destination);
++
++        // Never allow git to prompt for credentials interactively; a request
++        // that needs authentication simply fails.
++        startInfo.Environment["GIT_TERMINAL_PROMPT"] = "0";
++
++        if (!string.IsNullOrWhiteSpace(validatedCommitAuthor))
+         {
+-            startInfo.Environment["GIT_AUTHOR_NAME"] = commitAuthor;
+-            startInfo.Environment["GIT_COMMITTER_NAME"] = commitAuthor;
++            startInfo.Environment["GIT_AUTHOR_NAME"] = validatedCommitAuthor;
++            startInfo.Environment["GIT_COMMITTER_NAME"] = validatedCommitAuthor;
+         }
+ 
+         using var process = Process.Start(startInfo)!;
+@@ -74,16 +115,16 @@ public class RemoteThemeCloneService : IThemeBundleCloneService
+ 
+         var manifest = new
+         {
+-            bundleName = destinationFolder,
+-            repoUrl,
+-            commitAuthor,
++            bundleName,
++            repoUrl = validatedRepoUrl,
++            commitAuthor = validatedCommitAuthor,
+             fileCount = files.Count,
+             files
+         };
+         var manifestJson = JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true });
+         await File.WriteAllTextAsync(Path.Combine(destination, "bundle.json"), manifestJson, cancellationToken);
+ 
+-        return new CloneResult(destinationFolder, destination, files.Count, files, output);
++        return new CloneResult(bundleName, destination, files.Count, files, output);
+     }
+ 
+     private static IEnumerable<string> EnumerateFiles(string destination)
+@@ -93,4 +134,4 @@ public class RemoteThemeCloneService : IThemeBundleCloneService
+             yield return Path.GetRelativePath(destination, file);
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/src/ApplicationCore/Themes/ThemeBundleInputValidator.cs b/src/ApplicationCore/Themes/ThemeBundleInputValidator.cs
+new file mode 100644
+index 0000000..d54953e
+--- /dev/null
++++ b/src/ApplicationCore/Themes/ThemeBundleInputValidator.cs
+@@ -0,0 +1,476 @@
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Text.RegularExpressions;
++
++namespace Microsoft.eShopWeb.ApplicationCore.Themes;
++
++/// <summary>
++/// Strict, deny-by-default validation of every value that is used to build a
++/// "git clone" invocation or a theme bundle destination path.
++///
++/// Improper input validation (CWE-20) of these values allowed command and
++/// argument injection (for example "--upload-pack=&lt;command&gt;" or "--exec"
++/// in the extra options, or repository URLs using git's "ext::"/"fd::"
++/// transports) as well as path traversal through the destination folder.
++/// Only values that are explicitly allowed are accepted:
++///   - repository URLs must be http(s) URLs, or existing absolute local paths;
++///   - destination folders must be a single safe path segment that resolves
++///     inside the configured theme bundles root;
++///   - extra options must match an allow-list of harmless "git clone" options
++///     with validated values;
++///   - commit authors must be short, control-character free strings.
++/// </summary>
++public static class ThemeBundleInputValidator
++{
++    public const int MaxExtraOptionCount = 32;
++
++    private const int MaxRepoUrlLength = 2048;
++    private const int MaxDestinationFolderLength = 128;
++    private const int MaxCommitAuthorLength = 256;
++    private const int MaxOptionLength = 128;
++    private const int MaxOptionValueLength = 128;
++
++    // A single, simple path segment: no separators, no traversal markers, no
++    // drive/device names, no whitespace and no control characters.
++    private static readonly Regex SafeFolderNameRegex =
++        new("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
++
++    // A shallow-history depth is a plain number.
++    private static readonly Regex DepthRegex =
++        new("^[0-9]{1,7}$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
++
++    // Branch (ref) names and remote names: alphanumerics plus a small set of
++    // characters that are safe in git refnames. A leading "-" is never allowed,
++    // so a value can never be mistaken for another git option.
++    private static readonly Regex RefNameRegex =
++        new("^[A-Za-z0-9][A-Za-z0-9._/+-]{0,127}$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
++
++    private static readonly Regex RemoteNameRegex =
++        new("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
++
++    // "git clone" options that take no value and are safe to pass through.
++    private static readonly HashSet<string> AllowedFlags = new(StringComparer.Ordinal)
++    {
++        "--single-branch", "--no-single-branch",
++        "--no-tags", "--tags",
++        "--no-checkout", "--checkout",
++        "--progress", "--no-progress",
++        "--quiet", "-q", "--verbose", "-v",
++        "--sparse", "--dissociate"
++    };
++
++    // "git clone" options that take a value, each with a predicate deciding
++    // whether the value is acceptable. Everything else - in particular
++    // "--upload-pack"/"-u", "--exec", "--template", "--separate-git-dir",
++    // "--reference", "--recurse-submodules" and arbitrary "--config" values -
++    // is rejected, because those can be used to run commands, fetch from
++    // untrusted URLs or write outside of the bundles root.
++    private static readonly Dictionary<string, Func<string, bool>> AllowedValueOptions = new(StringComparer.Ordinal)
++    {
++        ["--depth"] = value => DepthRegex.IsMatch(value),
++        ["--branch"] = IsSafeRefName,
++        ["-b"] = IsSafeRefName,
++        ["--origin"] = value => RemoteNameRegex.IsMatch(value),
++        ["-o"] = value => RemoteNameRegex.IsMatch(value),
++        ["--config"] = IsAllowedConfigAssignment,
++        ["-c"] = IsAllowedConfigAssignment
++    };
++
++    // Only a couple of harmless line-ending settings may be configured, and
++    // only with a value from a fixed set.
++    private static readonly HashSet<string> AllowedConfigKeys = new(StringComparer.OrdinalIgnoreCase)
++    {
++        "core.autocrlf",
++        "core.eol"
++    };
++
++    private static readonly HashSet<string> AllowedConfigValues = new(StringComparer.OrdinalIgnoreCase)
++    {
++        "true", "false", "input", "lf", "crlf", "native"
++    };
++
++    // Reserved Windows device names must never be used as folder names.
++    private static readonly HashSet<string> ReservedDeviceNames = new(StringComparer.OrdinalIgnoreCase)
++    {
++        "con", "prn", "aux", "nul",
++        "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
++        "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"
++    };
++
++    /// <summary>
++    /// Repository locations may only be plain http/https URLs or existing
++    /// absolute local paths. This blocks transports that execute commands
++    /// (git's "ext::"/"fd::" helpers), the ssh transport, URLs that git could
++    /// interpret as options and relative paths outside of the caller's control.
++    /// </summary>
++    public static bool TryValidateRepoUrl(string? repoUrl, out string validatedRepoUrl, out string? error)
++    {
++        validatedRepoUrl = string.Empty;
++        error = null;
++
++        if (string.IsNullOrWhiteSpace(repoUrl))
++        {
++            error = "RepoUrl is required.";
++            return false;
++        }
++
++        var url = repoUrl.Trim();
++
++        if (url.Length == 0 || url.Length > MaxRepoUrlLength)
++        {
++            error = $"RepoUrl must be between 1 and {MaxRepoUrlLength} characters long.";
++            return false;
++        }
++
++        if (ContainsControlCharacters(url))
++        {
++            error = "RepoUrl must not contain control characters.";
++            return false;
++        }
++
++        // A leading dash would let the value be parsed as a git option.
++        if (url.StartsWith("-", StringComparison.Ordinal))
++        {
++            error = "RepoUrl must not begin with '-'.";
++            return false;
++        }
++
++        if (Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
++            !uri.Scheme.Equals(Uri.UriSchemeFile, StringComparison.OrdinalIgnoreCase))
++        {
++            if (!uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
++                !uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
++            {
++                error = "RepoUrl must use the http or https protocol.";
++                return false;
++            }
++
++            if (ContainsWhitespace(url))
++            {
++                error = "RepoUrl must not contain whitespace.";
++                return false;
++            }
++
++            if (string.IsNullOrWhiteSpace(uri.Host))
++            {
++                error = "RepoUrl must contain a host name.";
++                return false;
++            }
++
++            validatedRepoUrl = url;
++            return true;
++        }
++
++        // Everything that is not an http(s) URL has to be an existing absolute
++        // local path.
++        if (!Path.IsPathRooted(url))
++        {
++            error = "RepoUrl must be an http(s) URL or an absolute local path.";
++            return false;
++        }
++
++        if (!Directory.Exists(url) && !File.Exists(url))
++        {
++            error = "The local repository path does not exist.";
++            return false;
++        }
++
++        validatedRepoUrl = Path.GetFullPath(url);
++        return true;
++    }
++
++    /// <summary>
++    /// Destination folders must be a single safe path segment. Path separators
++    /// and parent-directory markers are still mangled into underscores (keeping
++    /// the historical behaviour for benign names), but the resulting name is
++    /// then strictly validated so that traversal, absolute paths, drive
++    /// relative paths and reserved device names are all rejected.
++    /// </summary>
++    public static bool TryValidateDestinationFolder(string? destinationFolder, out string validatedDestinationFolder, out string? error)
++    {
++        validatedDestinationFolder = string.Empty;
++        error = null;
++
++        if (string.IsNullOrWhiteSpace(destinationFolder))
++        {
++            error = "DestinationFolder is required.";
++            return false;
++        }
++
++        var folder = destinationFolder
++            .Replace('/', '_')
++            .Replace('\\', '_')
++            .Replace("..", "_");
++
++        if (folder.Length == 0 || folder.Length > MaxDestinationFolderLength)
++        {
++            error = $"DestinationFolder must be between 1 and {MaxDestinationFolderLength} characters long.";
++            return false;
++        }
++
++        if (!SafeFolderNameRegex.IsMatch(folder))
++        {
++            error = "DestinationFolder may only contain letters, digits, '.', '_' and '-' and must start with a letter or digit.";
++            return false;
++        }
++
++        if (folder.EndsWith(".", StringComparison.Ordinal))
++        {
++            error = "DestinationFolder must not end with '.'.";
++            return false;
++        }
++
++        if (ReservedDeviceNames.Contains(folder))
++        {
++            error = "DestinationFolder must not be a reserved device name.";
++            return false;
++        }
++
++        validatedDestinationFolder = folder;
++        return true;
++    }
++
++    /// <summary>
++    /// Validates the destination folder and resolves it against the bundles
++    /// root, making sure the resulting path is really located inside that root.
++    /// </summary>
++    public static bool TryGetDestinationPath(string bundlesRoot, string? destinationFolder, out string destinationPath, out string? error)
++    {
++        destinationPath = string.Empty;
++        error = null;
++
++        if (!TryValidateDestinationFolder(destinationFolder, out var folder, out error))
++        {
++            return false;
++        }
++
++        var rootFullPath = Path.GetFullPath(bundlesRoot);
++        var candidateFullPath = Path.GetFullPath(Path.Combine(rootFullPath, folder));
++
++        // Defense in depth: even though the folder name is a single safe
++        // segment, verify that the resolved path cannot escape the root.
++        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
++        var rootPrefix = rootFullPath.EndsWith(Path.DirectorySeparatorChar) || rootFullPath.EndsWith(Path.AltDirectorySeparatorChar)
++            ? rootFullPath
++            : rootFullPath + Path.DirectorySeparatorChar;
++
++        if (!candidateFullPath.StartsWith(rootPrefix, comparison) || candidateFullPath.Length <= rootPrefix.Length)
++        {
++            error = "DestinationFolder must resolve to a folder inside the theme bundles root.";
++            return false;
++        }
++
++        destinationPath = candidateFullPath;
++        return true;
++    }
++
++    /// <summary>
++    /// Extra options must be well-known, harmless "git clone" options. Anything
++    /// that is not explicitly allowed (option names as well as their values) is
++    /// rejected, which removes the possibility of injecting arbitrary
++    /// arguments or commands into the git invocation.
++    /// </summary>
++    public static bool TryValidateExtraOptions(IReadOnlyList<string>? extraOptions, out IReadOnlyList<string> validatedOptions, out string? error)
++    {
++        validatedOptions = Array.Empty<string>();
++        error = null;
++
++        if (extraOptions == null || extraOptions.Count == 0)
++        {
++            return true;
++        }
++
++        if (extraOptions.Count > MaxExtraOptionCount)
++        {
++            error = $"At most {MaxExtraOptionCount} extra options are allowed.";
++            return false;
++        }
++
++        var parsed = new List<string>(extraOptions.Count);
++
++        for (var index = 0; index < extraOptions.Count;)
++        {
++            var token = extraOptions[index];
++
++            if (string.IsNullOrWhiteSpace(token))
++            {
++                error = "ExtraOptions must not contain empty values.";
++                return false;
++            }
++
++            if (token.Length > MaxOptionLength || ContainsControlCharacters(token) || ContainsWhitespace(token))
++            {
++                error = "ExtraOptions contains an invalid value.";
++                return false;
++            }
++
++            if (AllowedFlags.Contains(token))
++            {
++                parsed.Add(token);
++                index++;
++                continue;
++            }
++
++            string name;
++            string? inlineValue = null;
++            if (token.StartsWith("--", StringComparison.Ordinal))
++            {
++                var separatorIndex = token.IndexOf('=');
++                if (separatorIndex < 0)
++                {
++                    name = token;
++                }
++                else
++                {
++                    name = token[..separatorIndex];
++                    inlineValue = token[(separatorIndex + 1)..];
++                }
++            }
++            else if (token.Length == 2 && token[0] == '-')
++            {
++                name = token;
++            }
++            else
++            {
++                error = $"Git option '{token}' is not allowed.";
++                return false;
++            }
++
++            if (!AllowedValueOptions.TryGetValue(name, out var isAllowedValue))
++            {
++                error = $"Git option '{name}' is not allowed.";
++                return false;
++            }
++
++            string value;
++            if (inlineValue != null)
++            {
++                value = inlineValue;
++                index++;
++            }
++            else
++            {
++                if (index + 1 >= extraOptions.Count)
++                {
++                    error = $"Git option '{name}' requires a value.";
++                    return false;
++                }
++
++                value = extraOptions[index + 1]!;
++                index += 2;
++            }
++
++            if (string.IsNullOrEmpty(value) ||
++                value.Length > MaxOptionValueLength ||
++                ContainsControlCharacters(value) ||
++                ContainsWhitespace(value) ||
++                !isAllowedValue(value))
++            {
++                error = $"Git option '{name}' has a value that is not allowed.";
++                return false;
++            }
++
++            parsed.Add(name);
++            parsed.Add(value);
++        }
++
++        validatedOptions = parsed;
++        return true;
++    }
++
++    /// <summary>
++    /// The optional commit author is placed in the git child process
++    /// environment, so it must be a short, single-line value.
++    /// </summary>
++    public static bool TryValidateCommitAuthor(string? commitAuthor, out string? validatedCommitAuthor, out string? error)
++    {
++        validatedCommitAuthor = null;
++        error = null;
++
++        if (string.IsNullOrWhiteSpace(commitAuthor))
++        {
++            return true;
++        }
++
++        var author = commitAuthor.Trim();
++
++        if (author.Length == 0)
++        {
++            return true;
++        }
++
++        if (author.Length > MaxCommitAuthorLength)
++        {
++            error = $"CommitAuthor must not be longer than {MaxCommitAuthorLength} characters.";
++            return false;
++        }
++
++        if (ContainsControlCharacters(author) || ContainsLineBreaks(author))
++        {
++            error = "CommitAuthor must not contain line breaks or control characters.";
++            return false;
++        }
++
++        validatedCommitAuthor = author;
++        return true;
++    }
++
++    private static bool IsSafeRefName(string value)
++    {
++        return RefNameRegex.IsMatch(value)
++            && !value.Contains("..", StringComparison.Ordinal)
++            && !value.Contains("//", StringComparison.Ordinal)
++            && !value.EndsWith(".", StringComparison.Ordinal)
++            && !value.EndsWith("/", StringComparison.Ordinal)
++            && !value.EndsWith(".lock", StringComparison.OrdinalIgnoreCase);
++    }
++
++    private static bool IsAllowedConfigAssignment(string assignment)
++    {
++        var separatorIndex = assignment.IndexOf('=');
++        if (separatorIndex <= 0 || separatorIndex == assignment.Length - 1)
++        {
++            return false;
++        }
++
++        var key = assignment[..separatorIndex];
++        var value = assignment[(separatorIndex + 1)..];
++
++        return key.Length <= 64
++            && value.Length <= 64
++            && AllowedConfigKeys.Contains(key)
++            && AllowedConfigValues.Contains(value);
++    }
++
++    private static bool ContainsControlCharacters(string value)
++    {
++        foreach (var character in value)
++        {
++            if (char.IsControl(character))
++            {
++                return true;
++            }
++        }
++
++        return false;
++    }
++
++    private static bool ContainsWhitespace(string value)
++    {
++        foreach (var character in value)
++        {
++            if (char.IsWhiteSpace(character))
++            {
++                return true;
++            }
++        }
++
++        return false;
++    }
++
++    private static bool ContainsLineBreaks(string value)
++    {
++        return value.IndexOfAny(new[] { '\r', '\n', '\u0085', '\u2028', '\u2029' }) >= 0;
++    }
++}
+diff --git a/src/Web/Controllers/ThemeImportController.cs b/src/Web/Controllers/ThemeImportController.cs
+index 86db677..38f0779 100644
+--- a/src/Web/Controllers/ThemeImportController.cs
++++ b/src/Web/Controllers/ThemeImportController.cs
+@@ -1,6 +1,7 @@
+ using Microsoft.AspNetCore.Authorization;
+ using Microsoft.AspNetCore.Mvc;
+ using Microsoft.eShopWeb.ApplicationCore.Interfaces;
++using Microsoft.eShopWeb.ApplicationCore.Themes;
+ 
+ namespace Microsoft.eShopWeb.Web.Controllers;
+ 
+@@ -47,18 +48,59 @@ public class ThemeImportController : ControllerBase
+             });
+         }
+ 
+-        var destinationFolder = request.DestinationFolder
+-            .Replace('/', '_')
+-            .Replace('\\', '_')
+-            .Replace("..", "_");
++        // All remaining inputs are validated with a strict, deny-by-default
++        // policy before they reach the clone service (CWE-20: improper input
++        // validation). Unvalidated values could otherwise be injected into the
++        // git command line (for example "--upload-pack=<command>" in the extra
++        // options, or repository URLs using git's "ext::" transport) or escape
++        // the theme bundles root through the destination folder.
++        if (!ThemeBundleInputValidator.TryValidateRepoUrl(request.RepoUrl, out var repoUrl, out var repoUrlError))
++        {
++            return BadRequest(new ProblemDetails
++            {
++                Status = 400,
++                Title = "Invalid repository URL",
++                Detail = repoUrlError
++            });
++        }
++
++        if (!ThemeBundleInputValidator.TryValidateDestinationFolder(request.DestinationFolder, out var destinationFolder, out var destinationFolderError))
++        {
++            return BadRequest(new ProblemDetails
++            {
++                Status = 400,
++                Title = "Invalid destination folder",
++                Detail = destinationFolderError
++            });
++        }
++
++        if (!ThemeBundleInputValidator.TryValidateExtraOptions(request.ExtraOptions, out var extraOptions, out var extraOptionsError))
++        {
++            return BadRequest(new ProblemDetails
++            {
++                Status = 400,
++                Title = "Invalid extra options",
++                Detail = extraOptionsError
++            });
++        }
++
++        if (!ThemeBundleInputValidator.TryValidateCommitAuthor(request.CommitAuthor, out var commitAuthor, out var commitAuthorError))
++        {
++            return BadRequest(new ProblemDetails
++            {
++                Status = 400,
++                Title = "Invalid commit author",
++                Detail = commitAuthorError
++            });
++        }
+ 
+         try
+         {
+             var result = await _themeBundleService.CloneBundleAsync(
+-                request.RepoUrl,
++                repoUrl,
+                 destinationFolder,
+-                request.ExtraOptions ?? new List<string>(),
+-                request.CommitAuthor);
++                extraOptions,
++                commitAuthor);
+ 
+             return Ok(result);
+         }
+@@ -72,4 +114,4 @@ public class ThemeImportController : ControllerBase
+             });
+         }
+     }
+-}
+\ No newline at end of file
++}

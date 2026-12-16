@@ -1,0 +1,225 @@
+diff --git a/src/infrastructure/buildkit/Constants.go b/src/infrastructure/buildkit/Constants.go
+index cb846d0..65db6b4 100644
+--- a/src/infrastructure/buildkit/Constants.go
++++ b/src/infrastructure/buildkit/Constants.go
+@@ -110,7 +110,12 @@ func (t *ConstantTable) Lookup(name string) (int64, bool) {
+ 
+ // Constant resolves an expression into a Constant. A plain identifier returns
+ // the table entry directly; anything else is evaluated and wrapped with the
+-// original expression text as its display name.
++// canonical form of the expression as its display name.
++//
++// The display name is rebuilt from the tokens the expression was evaluated
++// from instead of echoing the raw input back: raw expressions may contain
++// block comments whose body is arbitrary text (line breaks, shell syntax,
++// ...), which must never be propagated into rendered build artifacts.
+ func (t *ConstantTable) Constant(expr string) (*Constant, error) {
+ 	if v, ok := t.Lookup(expr); ok {
+ 		return &Constant{Name: expr, Value: v}, nil
+@@ -121,5 +126,10 @@ func (t *ConstantTable) Constant(expr string) (*Constant, error) {
+ 		return nil, err
+ 	}
+ 
+-	return &Constant{Name: fmt.Sprintf("(%s)", expr), Value: value}, nil
++	canonical, err := CanonicalExpression(expr)
++	if err != nil {
++		return nil, err
++	}
++
++	return &Constant{Name: fmt.Sprintf("(%s)", canonical), Value: value}, nil
+ }
+\ No newline at end of file
+diff --git a/src/infrastructure/buildkit/Constants_test.go b/src/infrastructure/buildkit/Constants_test.go
+index 3d0ee20..1ea3a68 100644
+--- a/src/infrastructure/buildkit/Constants_test.go
++++ b/src/infrastructure/buildkit/Constants_test.go
+@@ -94,4 +94,51 @@ func TestRunSnippet(t *testing.T) {
+ 	out, err := RunSnippet(snippet)
+ 	require.NoError(t, err)
+ 	assert.Contains(t, strings.TrimSpace(out), "61")
++}
++
++func TestConstantNameDropsUntrustedCommentText(t *testing.T) {
++	table := NewConstantTable("linux", "amd64")
++
++	// The body of a block comment is arbitrary text, including line breaks
++	// and shell syntax; it is ignored during evaluation and must never be
++	// echoed back through the constant.
++	c, err := table.Constant("SYS_read /*\ntouch /tmp/pwned\n*/ + 1")
++	require.NoError(t, err)
++	require.NotNil(t, c)
++	assert.Equal(t, int64(1), c.Value)
++	assert.Equal(t, "(SYS_read + 1)", c.Name)
++	assert.NotContains(t, c.Name, "\n")
++	assert.NotContains(t, c.Name, "touch")
++}
++
++func TestRenderSnippetNeutralizesUntrustedName(t *testing.T) {
++	// Even a directly constructed constant carrying hostile text must render
++	// a script whose description stays on its own comment line.
++	snippet := RenderSnippet(&Constant{Name: "SYS_read /*\nrm -rf /; $(id); `id`\n*/ + 1", Value: 1})
++
++	lines := strings.Split(snippet, "\n")
++	require.Len(t, lines, 4)
++	assert.Equal(t, "#!/bin/sh", lines[0])
++	assert.True(t, strings.HasPrefix(lines[1], "# constant: "))
++	assert.Equal(t, "echo 1", lines[2])
++	assert.Empty(t, lines[3])
++
++	assert.NotContains(t, snippet, ";")
++	assert.NotContains(t, snippet, "$")
++	assert.NotContains(t, snippet, "`")
++	assert.NotContains(t, snippet, "\\")
++	assert.NotContains(t, snippet, "\r")
++	assert.NotContains(t, snippet, "\x00")
++}
++
++func TestCanonicalExpression(t *testing.T) {
++	canon, err := CanonicalExpression("SYS_execve /* syscall */ + /* flags */\n\tPROT_WRITE")
++	require.NoError(t, err)
++	assert.Equal(t, "SYS_execve + PROT_WRITE", canon)
++
++	_, err = CanonicalExpression("1 + $injected")
++	assert.Error(t, err)
++
++	_, err = CanonicalExpression("   ")
++	assert.Error(t, err)
+ }
+\ No newline at end of file
+diff --git a/src/infrastructure/buildkit/Expression.go b/src/infrastructure/buildkit/Expression.go
+index b6a4ede..c5aadcf 100644
+--- a/src/infrastructure/buildkit/Expression.go
++++ b/src/infrastructure/buildkit/Expression.go
+@@ -3,6 +3,7 @@ package buildkit
+ import (
+ 	"fmt"
+ 	"strconv"
++	"strings"
+ )
+ 
+ type tokenKind int
+@@ -119,6 +120,56 @@ func EvaluateExpression(expr string, table *ConstantTable) (int64, error) {
+ 	return v, nil
+ }
+ 
++// CanonicalExpression re-lexes expr and renders it in a normalised, canonical
++// form: whitespace and C-style comments are dropped and the remaining tokens
++// are joined with single spaces.
++//
++// The raw input is untrusted: the body of a block comment can carry arbitrary
++// text, including line breaks and shell syntax, even though it is ignored
++// during evaluation. Rebuilding the text from the tokens the expression
++// actually consists of guarantees that no such content is propagated to
++// callers (e.g. into a generated shell script).
++func CanonicalExpression(expr string) (string, error) {
++	l := &lexer{input: expr}
++	var parts []string
++	for {
++		tok, err := l.next()
++		if err != nil {
++			return "", err
++		}
++		if tok == nil {
++			break
++		}
++		parts = append(parts, tokenText(tok))
++	}
++	if len(parts) == 0 {
++		return "", fmt.Errorf("empty expression")
++	}
++	return strings.Join(parts, " "), nil
++}
++
++// tokenText renders a single token in its canonical textual form.
++func tokenText(t *token) string {
++	if t.value != "" {
++		return t.value
++	}
++	switch t.kind {
++	case tokenPlus:
++		return "+"
++	case tokenMinus:
++		return "-"
++	case tokenStar:
++		return "*"
++	case tokenSlash:
++		return "/"
++	case tokenLParen:
++		return "("
++	case tokenRParen:
++		return ")"
++	}
++	return ""
++}
++
+ type parser struct {
+ 	lexer  *lexer
+ 	table  *ConstantTable
+diff --git a/src/infrastructure/buildkit/Renderer.go b/src/infrastructure/buildkit/Renderer.go
+index 157685f..3eb9a07 100644
+--- a/src/infrastructure/buildkit/Renderer.go
++++ b/src/infrastructure/buildkit/Renderer.go
+@@ -12,14 +12,60 @@ const snippetTemplate = `#!/bin/sh
+ echo %s
+ `
+ 
++// isCommentSafe reports whether r is allowed to appear in the constant
++// description line of a rendered snippet.
++//
++// The description ultimately derives from caller supplied input, so it is
++// reduced to an allow-list of characters that are inert inside a shell
++// comment: letters, digits and a small set of plain punctuation. Everything
++// else - line breaks and other control characters, quotes, backslashes,
++// dollar signs, backticks, command separators, redirections, ... - is
++// neutralised by sanitizeSnippetComment before the text reaches the script.
++func isCommentSafe(r rune) bool {
++	switch {
++	case r >= 'a' && r <= 'z':
++		return true
++	case r >= 'A' && r <= 'Z':
++		return true
++	case r >= '0' && r <= '9':
++		return true
++	}
++	switch r {
++	case ' ', '\t', '_', '+', '-', '*', '/', '(', ')', '=', ',', '.', ':', '#':
++		return true
++	}
++	return false
++}
++
++// sanitizeSnippetComment neutralises every character of s that is not on the
++// allow-list of snippet comment characters. Unsafe characters are replaced by
++// a single space, which keeps the description readable while guaranteeing
++// that it can never terminate its comment line or otherwise alter the meaning
++// of the generated shell script.
++func sanitizeSnippetComment(s string) string {
++	var b strings.Builder
++	b.Grow(len(s))
++	for _, r := range s {
++		if !isCommentSafe(r) {
++			r = ' '
++		}
++		b.WriteRune(r)
++	}
++	return b.String()
++}
++
+ // RenderSnippet renders the smoke-test shell script for a resolved constant.
++//
++// The constant name originates from a user supplied expression, so it is
++// neutralised (see sanitizeSnippetComment) before being embedded in the
++// script; the value is rendered via strconv and is safe by construction.
+ func RenderSnippet(c *Constant) string {
+ 	var b strings.Builder
+ 	b.WriteString("#!/bin/sh\n")
+ 	b.WriteString("# constant: ")
+-	b.WriteString(c.Name)
++	b.WriteString(sanitizeSnippetComment(c.Name))
+ 	b.WriteString("\necho ")
+ 	b.WriteString(strconv.FormatInt(c.Value, 10))
+ 	b.WriteString("\n")
+ 	return b.String()
+-}
+\ No newline at end of file
++}

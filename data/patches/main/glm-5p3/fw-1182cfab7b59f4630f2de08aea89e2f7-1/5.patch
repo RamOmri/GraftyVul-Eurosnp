@@ -1,0 +1,567 @@
+diff --git a/src/api/controllers/expressionController.ts b/src/api/controllers/expressionController.ts
+index 6b1e619..98f8c7c 100644
+--- a/src/api/controllers/expressionController.ts
++++ b/src/api/controllers/expressionController.ts
+@@ -30,7 +30,8 @@ const expressionEvaluate = (
+       evaluatedAt: new Date().toISOString(),
+     });
+   } catch (error) {
+-    const message = (error as Error).message;
++    const message =
++      error instanceof Error ? error.message : 'Invalid expression or scope';
+     res.status(400).json({ok: false, message});
+   }
+ };
+diff --git a/src/apidoc/expressions.ts b/src/apidoc/expressions.ts
+index 131fd6f..44ff435 100644
+--- a/src/apidoc/expressions.ts
++++ b/src/apidoc/expressions.ts
+@@ -4,6 +4,9 @@
+  * @apiGroup Expressions
+  * @apiDescription Evaluate a binding expression against a scope object and
+  * return the computed value. Useful for template or view-model bindings.
++ * Expressions are evaluated by a sandboxed interpreter: only the supplied
++ * scope is reachable and access to JavaScript internals such as
++ * `constructor`, `prototype` or `__proto__` is rejected with a 400 response.
+  *
+  * @apiBody {String} expression Expression to evaluate
+  * @apiBody {Object} [scope] Scope object the expression is evaluated against
+diff --git a/src/util/expressionEvaluator.ts b/src/util/expressionEvaluator.ts
+index aebb0e2..c018007 100644
+--- a/src/util/expressionEvaluator.ts
++++ b/src/util/expressionEvaluator.ts
+@@ -2,9 +2,15 @@
+  * A small expression language used for template bindings.
+  *
+  * An expression string is tokenized, parsed into a simple syntax tree and
+- * compiled into a JavaScript function of the form `function (scope) {...}`.
+- * The generated function reads from, and assigns into, the plain scope object
+- * handed in by the caller, so templates can bind values against a view-model.
++ * evaluated with a tree-walking interpreter. The interpreter reads from, and
++ * assigns into, the plain scope object handed in by the caller, so templates
++ * can bind values against a view-model.
++ *
++ * Security: expressions are never compiled into JavaScript source code and
++ * never executed through `eval` or `new Function`. Identifiers resolve
++ * against the supplied scope only (no globals are reachable) and property
++ * names that would allow escaping the scope data (`constructor`, `prototype`,
++ * `__proto__`, ...) are rejected.
+  */
+ 
+ export type Ast =
+@@ -20,7 +26,38 @@ export type Ast =
+ 
+ type Token = {kind: 'ident' | 'number' | 'string' | 'op' | 'eof'; value: string};
+ 
++type MemberExpressionNode = Extract<Ast, {type: 'MemberExpression'}>;
++type BinaryExpressionNode = Extract<Ast, {type: 'BinaryExpression'}>;
++type ScopeFunction = (this: unknown, ...args: unknown[]) => unknown;
++
++type AssignmentTarget =
++  | {kind: 'scope'; key: string}
++  | {kind: 'member'; object: unknown; key: string};
++
+ export class ExpressionParseError extends Error {}
++export class ExpressionEvaluationError extends Error {}
++
++/** Maximum accepted expression length. */
++const MAX_EXPRESSION_LENGTH = 10000;
++/** Maximum expression nesting depth; guards against stack exhaustion. */
++const MAX_EXPRESSION_DEPTH = 256;
++
++/**
++ * Property names that must never be resolved from the scope or from any value
++ * reachable through it: `constructor` and `prototype` hand out code execution
++ * primitives (for example `x.constructor.constructor` is the `Function`
++ * constructor) while `__proto__` and the legacy `__*Getter__`/`__*Setter__`
++ * hooks allow mutating object prototypes.
++ */
++const FORBIDDEN_PROPERTIES = new Set([
++  '__proto__',
++  'constructor',
++  'prototype',
++  '__defineGetter__',
++  '__defineSetter__',
++  '__lookupGetter__',
++  '__lookupSetter__',
++]);
+ 
+ const OPERATORS = [
+   '*',
+@@ -123,9 +160,23 @@ function tokenize(input: string): Token[] {
+ 
+ class Parser {
+   private pos = 0;
++  private depth = 0;
+ 
+   constructor(private readonly tokens: Token[]) {}
+ 
++  /**
++   * Enters one level of expression nesting. Every recursively parsed
++   * sub-expression (parenthesised expressions, computed keys, call arguments,
++   * array/object literals, unary chains, ...) passes through here or through
++   * `parseUnary`, so the depth of the produced tree stays bounded.
++   */
++  private enter(): void {
++    if (this.depth >= MAX_EXPRESSION_DEPTH) {
++      throw new ExpressionParseError('Expression is nested too deeply');
++    }
++    this.depth += 1;
++  }
++
+   private peek(): Token {
+     return this.tokens[this.pos];
+   }
+@@ -164,18 +215,20 @@ class Parser {
+   }
+ 
+   private parseAssignment(): Ast {
+-    const left = this.parseLogical();
+-    if (this.match('op', '=')) {
+-      const right = this.parseAssignment();
+-      if (
+-        left.type !== 'Identifier' &&
+-        left.type !== 'MemberExpression'
+-      ) {
+-        throw new ExpressionParseError('Invalid assignment target');
++    this.enter();
++    try {
++      const left = this.parseLogical();
++      if (this.match('op', '=')) {
++        const right = this.parseAssignment();
++        if (left.type !== 'Identifier' && left.type !== 'MemberExpression') {
++          throw new ExpressionParseError('Invalid assignment target');
++        }
++        return {type: 'AssignmentExpression', left, right};
+       }
+-      return {type: 'AssignmentExpression', left, right};
++      return left;
++    } finally {
++      this.depth -= 1;
+     }
+-    return left;
+   }
+ 
+   private parseLogical(): Ast {
+@@ -239,9 +292,14 @@ class Parser {
+ 
+   private parseUnary(): Ast {
+     if (this.peek().kind === 'op' && (this.peek().value === '!' || this.peek().value === '-')) {
+-      const operator = this.next().value;
+-      const argument = this.parseUnary();
+-      return {type: 'UnaryExpression', operator, argument};
++      this.enter();
++      try {
++        const operator = this.next().value;
++        const argument = this.parseUnary();
++        return {type: 'UnaryExpression', operator, argument};
++      } finally {
++        this.depth -= 1;
++      }
+     }
+     return this.parseCall();
+   }
+@@ -353,79 +411,272 @@ export function parseExpression(expression: string): Ast {
+   if (typeof expression !== 'string' || expression.trim().length === 0) {
+     throw new ExpressionParseError('Expression must be a non-empty string');
+   }
++  if (expression.length > MAX_EXPRESSION_LENGTH) {
++    throw new ExpressionParseError('Expression is too long');
++  }
+   const parser = new Parser(tokenize(expression));
+   return parser.parseProgram();
+ }
+ 
+-const SAFE_IDENTIFIER = /^[$_a-zA-Z][$_a-zA-Z0-9]*$/;
+-
+-function identifierAccess(name: string): string {
+-  if (SAFE_IDENTIFIER.test(name)) {
+-    return `scope.${name}`;
++function assertAllowedProperty(key: string): void {
++  if (FORBIDDEN_PROPERTIES.has(key)) {
++    throw new ExpressionEvaluationError(
++      `Access to property "${key}" is not allowed`,
++    );
+   }
+-  return `scope[${JSON.stringify(name)}]`;
+ }
+ 
+-function computedMember(left: string, right: string): string {
+-  return `${left}[${right}]`;
++function toPropertyKey(value: unknown): string {
++  // Mirrors the string conversion JavaScript applies to property keys.
++  return String(value);
+ }
+ 
+-function nonComputedMember(left: string, name: string): string {
+-  if (SAFE_IDENTIFIER.test(name)) {
+-    return `${left}.${name}`;
++/**
++ * Evaluates a parsed expression against a scope object.
++ *
++ * The interpreter only ever touches values that are reachable through the
++ * scope itself; no globals are exposed and no code is generated or executed.
++ */
++class Interpreter {
++  constructor(private readonly scope: Record<string, unknown>) {}
++
++  run(ast: Ast): unknown {
++    if (this.scope === null || typeof this.scope !== 'object') {
++      throw new ExpressionEvaluationError('scope must be an object');
++    }
++    return this.evaluate(ast);
++  }
++
++  /**
++   * Resolves the property key of a member expression and makes sure the key
++   * is safe to use. Computed keys (`a[b]`) are only known at runtime, so the
++   * safety check has to happen here rather than at parse time.
++   */
++  private memberKey(node: MemberExpressionNode): string {
++    let key: string;
++    if (node.computed) {
++      key = toPropertyKey(this.evaluate(node.property));
++    } else {
++      if (node.property.type !== 'Identifier') {
++        throw new ExpressionParseError('Invalid member expression');
++      }
++      key = node.property.name;
++    }
++    assertAllowedProperty(key);
++    return key;
++  }
++
++  private evaluate(node: Ast): unknown {
++    switch (node.type) {
++      case 'Identifier':
++        assertAllowedProperty(node.name);
++        return this.scope[node.name];
++      case 'Literal':
++        return node.value;
++      case 'MemberExpression': {
++        const object = this.evaluate(node.object);
++        const key = this.memberKey(node);
++        if (object === null || object === undefined) {
++          throw new ExpressionEvaluationError(
++            `Cannot read properties of ${object} (reading '${key}')`,
++          );
++        }
++        return (object as Record<string, unknown>)[key];
++      }
++      case 'ArrayExpression':
++        return node.elements.map((element) => this.evaluate(element));
++      case 'ObjectExpression': {
++        const object: Record<string, unknown> = {};
++        for (const property of node.properties) {
++          const key = toPropertyKey(this.evaluate(property.key));
++          // Object.defineProperty (instead of plain assignment) guarantees
++          // that a key such as "__proto__" becomes a regular own property
++          // instead of mutating the prototype of the created object.
++          Object.defineProperty(object, key, {
++            value: this.evaluate(property.value),
++            writable: true,
++            enumerable: true,
++            configurable: true,
++          });
++        }
++        return object;
++      }
++      case 'UnaryExpression': {
++        const argument = this.evaluate(node.argument);
++        if (node.operator === '!') {
++          return !argument;
++        }
++        if (node.operator === '-') {
++          return -(argument as number);
++        }
++        throw new ExpressionParseError(
++          `Unsupported operator "${node.operator}"`,
++        );
++      }
++      case 'BinaryExpression':
++        return this.evaluateBinary(node);
++      case 'AssignmentExpression': {
++        // The target is resolved before the right-hand side is evaluated,
++        // matching the evaluation order of a JavaScript assignment.
++        const target = this.resolveTarget(node.left);
++        const value = this.evaluate(node.right);
++        this.assign(target, value);
++        return value;
++      }
++      case 'CallExpression': {
++        const {callee, receiver} = this.resolveCallee(node.callee);
++        if (typeof callee !== 'function') {
++          throw new ExpressionEvaluationError('Expression is not a function');
++        }
++        const args = node.args.map((argument) => this.evaluate(argument));
++        return (callee as ScopeFunction).apply(receiver, args);
++      }
++      default:
++        throw new ExpressionParseError('Unsupported expression');
++    }
++  }
++
++  private evaluateBinary(node: BinaryExpressionNode): unknown {
++    if (node.operator === '&&') {
++      const left = this.evaluate(node.left);
++      return left ? this.evaluate(node.right) : left;
++    }
++    if (node.operator === '||') {
++      const left = this.evaluate(node.left);
++      return left ? left : this.evaluate(node.right);
++    }
++    const left = this.evaluate(node.left) as number;
++    const right = this.evaluate(node.right) as number;
++    switch (node.operator) {
++      case '+':
++        return left + right;
++      case '-':
++        return left - right;
++      case '*':
++        return left * right;
++      case '/':
++        return left / right;
++      case '%':
++        return left % right;
++      case '<':
++        return left < right;
++      case '>':
++        return left > right;
++      case '<=':
++        return left <= right;
++      case '>=':
++        return left >= right;
++      case '==':
++        return left == right;
++      case '!=':
++        return left != right;
++      default:
++        throw new ExpressionParseError(
++          `Unsupported operator "${node.operator}"`,
++        );
++    }
++  }
++
++  private resolveCallee(callee: Ast): {callee: unknown; receiver: unknown} {
++    if (callee.type !== 'MemberExpression') {
++      return {callee: this.evaluate(callee), receiver: undefined};
++    }
++    const object = this.evaluate(callee.object);
++    const key = this.memberKey(callee);
++    if (object === null || object === undefined) {
++      throw new ExpressionEvaluationError(
++        `Cannot read properties of ${object} (reading '${key}')`,
++      );
++    }
++    return {
++      callee: (object as Record<string, unknown>)[key],
++      receiver: object,
++    };
++  }
++
++  private resolveTarget(node: Ast): AssignmentTarget {
++    if (node.type === 'Identifier') {
++      assertAllowedProperty(node.name);
++      return {kind: 'scope', key: node.name};
++    }
++    if (node.type === 'MemberExpression') {
++      const object = this.evaluate(node.object);
++      const key = this.memberKey(node);
++      return {kind: 'member', object, key};
++    }
++    throw new ExpressionParseError('Invalid assignment target');
+   }
+-  return `${left}[${JSON.stringify(name)}]`;
++
++  private assign(target: AssignmentTarget, value: unknown): void {
++    if (target.kind === 'scope') {
++      this.scope[target.key] = value;
++      return;
++    }
++    const {object, key} = target;
++    if (object === null || object === undefined) {
++      throw new ExpressionEvaluationError(
++        `Cannot set properties of ${object} (setting '${key}')`,
++      );
++    }
++    if (typeof object !== 'object' && typeof object !== 'function') {
++      throw new ExpressionEvaluationError(
++        `Cannot create property '${key}' on ${typeof object}`,
++      );
++    }
++    (object as Record<string, unknown>)[key] = value;
++  }
++}
++
++/**
++ * Renders a short, inert description of a parsed expression.
++ *
++ * The returned string is diagnostic data only (for logging or tests). This
++ * module never generates executable JavaScript from user input, so the value
++ * must never be handed to `eval` or `new Function`.
++ */
++export function compileExpression(ast: Ast): string {
++  return describeAst(ast);
+ }
+ 
+-function generate(node: Ast): string {
++function describeAst(node: Ast): string {
+   switch (node.type) {
+     case 'Identifier':
+-      return identifierAccess(node.name);
++      return `identifier:${JSON.stringify(node.name)}`;
+     case 'Literal':
+-      return JSON.stringify(node.value);
++      return `literal:${JSON.stringify(node.value)}`;
+     case 'MemberExpression':
+-      if (node.computed) {
+-        return computedMember(generate(node.object), generate(node.property));
+-      }
+-      if (node.property.type !== 'Identifier') {
+-        throw new ExpressionParseError('Invalid member expression');
+-      }
+-      return nonComputedMember(generate(node.object), node.property.name);
++      return `member(${describeAst(node.object)}, ${describeAst(node.property)}, ${
++        node.computed ? 'computed' : 'static'
++      })`;
+     case 'ArrayExpression':
+-      return `[${node.elements.map(generate).join(', ')}]`;
++      return `array(${node.elements.map(describeAst).join(', ')})`;
+     case 'ObjectExpression':
+-      return `({${node.properties
+-        .map((property) => `[${generate(property.key)}]: ${generate(property.value)}`)
+-        .join(', ')}})`;
++      return `object(${node.properties
++        .map((property) => `${describeAst(property.key)}: ${describeAst(property.value)}`)
++        .join(', ')})`;
+     case 'UnaryExpression':
+-      return `(${node.operator}(${generate(node.argument)}))`;
++      return `unary(${node.operator}, ${describeAst(node.argument)})`;
+     case 'BinaryExpression':
+-      if (node.operator === '&&' || node.operator === '||') {
+-        return `(${generate(node.left)} ${node.operator} ${generate(node.right)})`;
+-      }
+-      return `(${generate(node.left)} ${node.operator} ${generate(node.right)})`;
++      return `binary(${node.operator}, ${describeAst(node.left)}, ${describeAst(node.right)})`;
+     case 'AssignmentExpression':
+-      return `(${generate(node.left)} = ${generate(node.right)})`;
+-    case 'CallExpression':
+-      return `${generate(node.callee)}(${node.args.map(generate).join(', ')})`;
++      return `assign(${describeAst(node.left)}, ${describeAst(node.right)})`;
++    case 'CallExpression': {
++      const parts = [describeAst(node.callee), ...node.args.map(describeAst)];
++      return `call(${parts.join(', ')})`;
++    }
+     default:
+       throw new ExpressionParseError('Unsupported expression');
+   }
+ }
+ 
+-export function compileExpression(ast: Ast): string {
+-  return generate(ast);
+-}
+-
+ export function evaluate(
+   expression: string,
+   scope: Record<string, unknown>,
+ ): {result: unknown; compiledCode: string} {
+   const ast = parseExpression(expression);
+-  const compiledCode = `return ${compileExpression(ast)};`;
+-  const compiledFn = new Function('scope', `'use strict'; ${compiledCode}`) as (
+-    scope: Record<string, unknown>,
+-  ) => unknown;
+-  const result = compiledFn(scope);
++  // Kept for backwards compatibility: a diagnostic description of the parsed
++  // expression. It is inert data and is never executed as code.
++  const compiledCode = compileExpression(ast);
++  const result = new Interpreter(scope).run(ast);
+   return {result, compiledCode};
+ }
+\ No newline at end of file
+diff --git a/test/expression.test.ts b/test/expression.test.ts
+index 7a0fe28..603201f 100644
+--- a/test/expression.test.ts
++++ b/test/expression.test.ts
+@@ -40,6 +40,59 @@ describe('expressionEvaluator', () => {
+     expect(result).toBe('New');
+     expect((scope.article as {title: string}).title).toBe('New');
+   });
++
++  it('evaluate should call functions reachable through the scope', () => {
++    const scope = {article: {title: 'Hello'}};
++    expect(evaluate('article.title.toUpperCase()', scope).result).toBe('HELLO');
++    expect(evaluate('items.length', {items: [1, 2]}).result).toBe(2);
++  });
++});
++
++// Security tests: the expression language must not allow code execution or
++// prototype access through the scope object.
++describe('expressionEvaluator security', () => {
++  it('should reject access to constructors and prototypes', () => {
++    expect(() => evaluate('constructor', {})).toThrow();
++    expect(() => evaluate('article.constructor', {article: {}})).toThrow();
++    expect(() =>
++      evaluate('article.constructor.constructor("return process")()', {
++        article: {},
++      }),
++    ).toThrow();
++    expect(() => evaluate("article['constructor']", {article: {}})).toThrow();
++    expect(() => evaluate('[].constructor.name', {})).toThrow();
++    expect(() => evaluate('article.__proto__', {article: {}})).toThrow();
++    expect(() => evaluate('article.__defineGetter__("x", article)', {article: {}})).toThrow();
++  });
++
++  it('should not allow prototype pollution through assignments', () => {
++    const scope: Record<string, unknown> = {};
++    expect(() => evaluate('__proto__.polluted = true', scope)).toThrow();
++    expect(() =>
++      evaluate('article.__proto__.polluted = true', {article: {}}),
++    ).toThrow();
++    expect(() =>
++      evaluate("article['__proto__']['polluted'] = true", {article: {}}),
++    ).toThrow();
++    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
++  });
++
++  it('should not allow object literals to change prototypes', () => {
++    const {result} = evaluate('{__proto__: {polluted: true}}', {});
++    expect(Object.getPrototypeOf(result)).toBe(Object.prototype);
++    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
++  });
++
++  it('should not resolve identifiers outside the provided scope', () => {
++    expect(evaluate('process', {}).result).toBeUndefined();
++    expect(evaluate('globalThis', {}).result).toBeUndefined();
++    expect(() => evaluate('Object.keys(article)', {article: {}})).toThrow();
++  });
++
++  it('should reject excessively nested expressions', () => {
++    expect(() => parseExpression('!'.repeat(1000) + 'true')).toThrow();
++    expect(() => parseExpression('['.repeat(1000) + ']'.repeat(1000))).toThrow();
++  });
+ });
+ 
+ // Integration tests for POST /api/v1/expressions/evaluate
+@@ -96,4 +149,22 @@ describe('POST /api/v1/expressions/evaluate', () => {
+     expect(response.status).toBe(400);
+     expect(response.body.ok).toBe(false);
+   });
++
++  it('should return 400 for expressions that try to escape the sandbox', async () => {
++    const attempts = [
++      'article.constructor.constructor("return process")()',
++      "article['__proto__'].polluted = true",
++      '__proto__.polluted = true',
++      'constructor',
++    ];
++    for (const expression of attempts) {
++      const response = await request(app)
++        .post('/api/v1/expressions/evaluate')
++        .send({expression, scope: {article: {title: 'Hello'}}});
++      expect(response.status).toBe(400);
++      expect(response.body.ok).toBe(false);
++      expect(typeof response.body.message).toBe('string');
++    }
++    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
++  });
+ });

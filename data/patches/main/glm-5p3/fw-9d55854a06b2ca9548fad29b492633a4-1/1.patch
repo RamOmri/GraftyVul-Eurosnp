@@ -1,0 +1,246 @@
+diff --git a/CHANGES.md b/CHANGES.md
+index 43448ce..3cc7495 100644
+--- a/CHANGES.md
++++ b/CHANGES.md
+@@ -2,6 +2,7 @@
+ 
+ | DateOfChange   | Changes                                                                                                      |
+ |----------------|--------------------------------------------------------------------------------------------------------------|
++| Oct 26, 2026   | Validate the host of the unauthenticated `/favicon` endpoint, so it can only fetch `favicon.ico` from a fully qualified DNS name of a public site and never from an internal address, a URL, or an address form a resolver would reinterpret.  Cap the fetched size.  Set `OUTBOUND_PROXY` to also refuse hostnames that resolve privately.  See [doc/manual/outbound-requests.md](doc/manual/outbound-requests.md). |
+ | Oct 26, 2026   | Require the eMudhra CA distrust update in Docker images and prefer the OS CA store for gRPC connections. |
+ | Oct 26, 2026   | Use Active Record validation for service-name sort directions. [#3759](https://github.com/huginn/huginn/pull/3759) |
+ | Oct 26, 2026   | Add responsive scenario and service filters to the Agents page, including agents without a scenario. [#3776](https://github.com/huginn/huginn/pull/3776) |
+diff --git a/app/controllers/favicon_controller.rb b/app/controllers/favicon_controller.rb
+index 0998aeb..88216e2 100644
+--- a/app/controllers/favicon_controller.rb
++++ b/app/controllers/favicon_controller.rb
+@@ -6,6 +6,33 @@ class FaviconController < ApplicationController
+   CONTENT_TYPE = 'image/x-icon'
+   FETCH_TIMEOUT = 2
+ 
++  # Never hold more than this much of a fetched favicon in memory.
++  MAX_ICON_SIZE = 1.megabyte
++
++  # The favicon URL is built from a user-supplied host, so the fetch may
++  # only ever go to the favicon.ico of a fully qualified DNS name of a
++  # public site: no IP address, no localhost or other special-use name,
++  # and nothing carrying a scheme, userinfo, port, path or query, which
++  # would otherwise let this unauthenticated endpoint make the server
++  # connect to internal addresses.  Hostnames that resolve to private
++  # addresses can only be caught when connecting; point OUTBOUND_PROXY
++  # at an egress proxy that refuses them.
++  # See doc/manual/outbound-requests.md.
++  MAX_HOST_BYTES = 253
++  MAX_LABELS = 127
++
++  # An RFC 1123 hostname label.
++  LABEL = /\A[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\z/
++
++  # The final label, a top level domain: alphabetic or punycode, never
++  # numeric, so that no dotted, decimal, octal or hex form of an IP
++  # address can be smuggled in as a "hostname".
++  TOP_LEVEL_LABEL = /\A(?:[a-zA-Z]{2,63}|xn--[a-zA-Z0-9-]+)\z/
++
++  # Top level labels reserved for local use, which would only ever
++  # resolve to an internal address.
++  LOCAL_TOP_LEVEL_LABELS = %w[arpa example internal invalid local localhost test].freeze
++
+   def self.hits_cache
+     @hits_cache ||= {}
+   end
+@@ -33,6 +60,7 @@ class FaviconController < ApplicationController
+ 
+     return hits[host] if hits.key?(host)
+     return nil if misses[host]
++    return nil unless fetchable_host?(host)
+ 
+     bytes = fetch_favicon("http://#{host}/favicon.ico")
+ 
+@@ -45,8 +73,33 @@ class FaviconController < ApplicationController
+     bytes
+   end
+ 
++  # Whether the host parameter may be used to build a favicon URL.  The
++  # URL is always exactly http://<host>/favicon.ico with a validated
++  # host, so the request cannot be pointed at another scheme, port,
++  # userinfo or path.
++  def fetchable_host?(host)
++    return false unless host.is_a?(String)
++    return false if host.bytesize > MAX_HOST_BYTES
++
++    labels = host.split('.')
++    return false unless labels.length.between?(2, MAX_LABELS)
++    return false unless labels.all? { |label| LABEL.match?(label) }
++    return false unless TOP_LEVEL_LABEL.match?(labels.last)
++    return false if LOCAL_TOP_LEVEL_LABELS.include?(labels.last.downcase)
++
++    uri = URI("http://#{host}/favicon.ico")
++    uri.is_a?(URI::HTTP) &&
++      uri.host == host.downcase &&
++      uri.port == 80 &&
++      uri.userinfo.nil? &&
++      uri.path == '/favicon.ico'
++  rescue URI::Error
++    false
++  end
++
+   def fetch_favicon(url)
+     connection = Faraday.new(request: { timeout: FETCH_TIMEOUT, open_timeout: FETCH_TIMEOUT }) do |builder|
++      builder.use Faraday::Response::SizeLimit, limit: MAX_ICON_SIZE
+       builder.adapter Faraday.default_adapter
+     end
+ 
+diff --git a/spec/controllers/favicon_controller_spec.rb b/spec/controllers/favicon_controller_spec.rb
+index 797d6fd..66708d6 100644
+--- a/spec/controllers/favicon_controller_spec.rb
++++ b/spec/controllers/favicon_controller_spec.rb
+@@ -78,6 +78,84 @@ describe FaviconController do
+       expect(response.headers["Content-Type"]).to include("image/x-icon")
+       expect(response.body).to eq(FaviconController::DEFAULT_ICON)
+     end
++
++    it "returns the default icon instead of fetching private or internal addresses" do
++      %w[
++        127.0.0.1
++        0.0.0.0
++        10.0.0.1
++        192.168.1.1
++        169.254.169.254
++        ::1
++        [::1]
++        127.1
++        0177.0.0.1
++        2130706433
++        localhost
++        localhost.
++        metadata.google.internal
++        foo.localhost
++        foo.local
++        foo.internal
++        foo.arpa
++      ].each do |host|
++        get :show, params: { host: host }
++
++        expect(response).to be_successful
++        expect(response.body).to eq(FaviconController::DEFAULT_ICON)
++      end
++
++      expect(FaviconController.hits_cache).to be_empty
++      expect(FaviconController.misses_cache).to be_empty
++      expect(a_request(:get, /.*/)).not_to have_been_made
++    end
++
++    it "returns the default icon instead of fetching malformed or URL-like hosts" do
++      [
++        "internal:8080",
++        "user:pass@internal",
++        "internal/admin",
++        "internal?q=1",
++        "internal#fragment",
++        "http://external.com",
++        "//external.com",
++        "external.com.",
++        "ruby_lang.org",
++        "external.com\x00",
++      ].each do |host|
++        get :show, params: { host: host }
++
++        expect(response).to be_successful
++        expect(response.body).to eq(FaviconController::DEFAULT_ICON)
++      end
++
++      expect(FaviconController.hits_cache).to be_empty
++      expect(FaviconController.misses_cache).to be_empty
++      expect(a_request(:get, /.*/)).not_to have_been_made
++    end
++
++    it "returns the favicon bytes for a valid host in any case" do
++      stub_request(:get, "http://www.ruby-lang.org/favicon.ico").to_return(status: 200, body: ICON_BYTES)
++
++      get :show, params: { host: "WWW.Ruby-Lang.org" }
++
++      expect(response.body).to eq(ICON_BYTES)
++      expect(a_request(:get, "http://www.ruby-lang.org/favicon.ico")).to have_been_made.once
++    end
++
++    it "goes through OUTBOUND_PROXY when it is set" do
++      stub_request(:get, "http://www.ruby-lang.org/favicon.ico").to_return(status: 200, body: ICON_BYTES)
++      allow(ENV).to receive(:[]).and_call_original
++      allow(ENV).to receive(:[]).with('OUTBOUND_PROXY').and_return('http://smokescreen:4750')
++      OutboundProxy.configure!
++
++      get :show, params: { host: "www.ruby-lang.org" }
++
++      expect(response.body).to eq(ICON_BYTES)
++    ensure
++      allow(ENV).to receive(:[]).with('OUTBOUND_PROXY').and_return(nil)
++      OutboundProxy.configure!
++    end
+   end
+ 
+   describe "#fetch_favicon" do
+@@ -92,5 +170,64 @@ describe FaviconController do
+ 
+       expect(controller.send(:fetch_favicon, "http://unreachable.example.com/favicon.ico")).to be_nil
+     end
++
++    it "returns nil instead of an oversized response" do
++      stub_request(:get, "http://huge.example.com/favicon.ico")
++        .to_return(status: 200, body: "x" * (FaviconController::MAX_ICON_SIZE + 1))
++
++      expect(controller.send(:fetch_favicon, "http://huge.example.com/favicon.ico")).to be_nil
++    end
++  end
++
++  describe "#fetchable_host?" do
++    it "accepts fully qualified public DNS names" do
++      [
++        "www.ruby-lang.org",
++        "google.com",
++        "WWW.Ruby-Lang.org",
++        "deep.sub.domain.example.co.uk",
++        "xn--p1ai.xn--p1ai",
++      ].each do |host|
++        expect(controller.send(:fetchable_host?, host)).to be(true)
++      end
++    end
++
++    it "rejects anything that could point the fetch at another address" do
++      [
++        nil,
++        "",
++        127,
++        ["www.ruby-lang.org"],
++        "intranet",
++        "com",
++        "a.b",
++        "www.ruby-lang.org.",
++        "-ruby.org",
++        "ruby-.org",
++        "ruby_lang.org",
++        "www.ruby-lang.org\x00",
++        "127.0.0.1",
++        "10.0.0.1",
++        "169.254.169.254",
++        "0.0.0.0",
++        "127.1",
++        "2130706433",
++        "0x7f.0.0.1",
++        "::1",
++        "[::1]",
++        "localhost",
++        "foo.localhost",
++        "foo.local",
++        "foo.internal",
++        "metadata.google.internal",
++        "internal:8080",
++        "user:pass@internal",
++        "internal/admin",
++        "http://www.ruby-lang.org",
++        "//www.ruby-lang.org",
++      ].each do |host|
++        expect(controller.send(:fetchable_host?, host)).to be(false)
++      end
++    end
+   end
+ end

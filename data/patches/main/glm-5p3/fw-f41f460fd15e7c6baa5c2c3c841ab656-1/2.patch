@@ -1,0 +1,197 @@
+diff --git a/app/services/agent_filter/processor.rb b/app/services/agent_filter/processor.rb
+index 157571e..1221809 100644
+--- a/app/services/agent_filter/processor.rb
++++ b/app/services/agent_filter/processor.rb
+@@ -8,6 +8,14 @@
+ #
+ # Supported operators are =, !=, <, >, <=, >= and like. The like value is the
+ # pattern itself, so callers can use the SQL wildcards % and _.
++#
++# Predicates may only reference the agent attributes listed in
++# VISIBLE_AGENT_FIELDS and, for related records, the tables listed in
++# JOINED_TABLES together with the columns listed in VISIBLE_COLUMNS_BY_TABLE.
++# A predicate that references anything else, for example a table Agent has no
++# association with or a column holding credentials, matches no records instead
++# of being turned into a query, so filters can never be used to reach or probe
++# for records that are not available to the owner of the agents.
+ module AgentFilter
+   class Processor
+     PREDICATE_PATTERN = /\A([a-zA-Z0-9_\.]+)\s+(=|!=|<=|>=|<|>|like)\s+(.+?)\z/i
+@@ -26,6 +34,30 @@ module AgentFilter
+       service_id keep_events_for propagate_immediately drop_pending_events
+     ].freeze
+ 
++    # Columns of the related tables in JOINED_TABLES that may be used in a
++    # filter. Related record predicates are restricted to these tables and
++    # columns, so they can never reference other tables or columns that hold
++    # data the owner of the agents has no business filtering on, such as
++    # other users' records or credential columns (tokens, secrets, digests,
++    # encrypted passwords, ...).
++    VISIBLE_COLUMNS_BY_TABLE = {
++      "users" => %w[id username email created_at updated_at],
++      "services" => %w[id provider name global created_at updated_at],
++      "scenarios" => %w[id name description public created_at updated_at]
++    }.freeze
++
++    # Filter operators mapped to the SQL operators they may become. Unknown
++    # operators are never interpolated into a query.
++    SQL_OPERATORS = {
++      "=" => "=",
++      "!=" => "<>",
++      "<" => "<",
++      ">" => ">",
++      "<=" => "<=",
++      ">=" => ">=",
++      "like" => "LIKE"
++    }.freeze
++
+     attr_reader :relation
+ 
+     def initialize(relation)
+@@ -62,23 +94,26 @@ module AgentFilter
+       relation = @relation
+ 
+       predicates.each do |(column, operator, value)|
++        sql_operator = SQL_OPERATORS[operator]
++        return @relation.none if sql_operator.nil?
++
+         if column.include?(".")
+           table, name = column.split(".", 2)
+           association = JOINED_TABLES[table]
+-
+-          if association
+-            relation = relation.joins(association)
+-          else
+-            # Tables without a direct association are still useful as global
+-            # lookups, so narrow the relation with a correlated subquery.
+-            relation = relation.where(
+-              "EXISTS (SELECT 1 FROM #{table} WHERE #{table}.#{name} #{sql_operator(operator)} ?)",
+-              *sql_value(operator, value)
+-            )
+-            next
+-          end
+-
+-          relation = relation.where("#{table}.#{name} #{sql_operator(operator)} ?", *sql_value(operator, value))
++          visible_columns = VISIBLE_COLUMNS_BY_TABLE[table]
++
++          # Only tables Agent is associated with may be filtered, and only
++          # through the columns visible for that table. Predicates naming
++          # anything else match nothing instead of querying it, so unrelated
++          # tables and sensitive columns are never referenced in a query.
++          return @relation.none if association.nil?
++          return @relation.none if visible_columns.nil? || !visible_columns.include?(name)
++
++          relation = relation.joins(association)
++          relation = relation.where(
++            "#{quote_table_name(table)}.#{quote_column_name(name)} #{sql_operator} ?",
++            *sql_value(operator, value)
++          )
+         else
+           return @relation.none unless column_visible?(column)
+ 
+@@ -95,17 +130,16 @@ module AgentFilter
+       VISIBLE_AGENT_FIELDS.include?(column)
+     end
+ 
+-    def sql_operator(operator)
+-      case operator
+-      when "=" then "="
+-      when "!=" then "<>"
+-      when "like" then "LIKE"
+-      else operator
+-      end
++    def quote_table_name(table)
++      relation.klass.connection.quote_table_name(table)
++    end
++
++    def quote_column_name(column)
++      relation.klass.connection.quote_column_name(column)
+     end
+ 
+     def sql_value(_operator, value)
+       [value]
+     end
+   end
+-end
+\ No newline at end of file
++end
+diff --git a/spec/controllers/agent_filters_controller_spec.rb b/spec/controllers/agent_filters_controller_spec.rb
+index c569a34..6cf4b7e 100644
+--- a/spec/controllers/agent_filters_controller_spec.rb
++++ b/spec/controllers/agent_filters_controller_spec.rb
+@@ -68,6 +68,42 @@ describe AgentFiltersController do
+       )
+     end
+ 
++    it "filters on related scenario records" do
++      get :index, params: { filter: "scenarios.name = Bob's weather alert Scenario" }, format: :json
++
++      expect(response).to have_http_status(:ok)
++      json = JSON.parse(response.body)
++      expect(json["agents"].map { |a| a["id"] }).to match_array(
++        users(:bob).agents.select { |a| a.scenarios.map(&:name).include?("Bob's weather alert Scenario") }.map(&:id)
++      )
++    end
++
++    it "returns no agents for filters over tables that are not related to agents" do
++      get :index, params: { filter: "events.user_id = #{users(:jane).id}" }, format: :json
++
++      expect(response).to have_http_status(:ok)
++      json = JSON.parse(response.body)
++      expect(json["agents"]).to be_empty
++    end
++
++    it "returns no agents for filters over sensitive columns of related records" do
++      users(:bob).update_column(:secret_digest, 'a-digest')
++
++      get :index, params: { filter: "users.secret_digest = a-digest" }, format: :json
++
++      expect(response).to have_http_status(:ok)
++      json = JSON.parse(response.body)
++      expect(json["agents"]).to be_empty
++    end
++
++    it "returns no agents for filters over service credentials" do
++      get :index, params: { filter: "services.token like %1234token%" }, format: :json
++
++      expect(response).to have_http_status(:ok)
++      json = JSON.parse(response.body)
++      expect(json["agents"]).to be_empty
++    end
++
+     it "supports the page parameter" do
+       get :index, params: { page: 1 }, format: :json
+ 
+diff --git a/spec/services/agent_filter/processor_spec.rb b/spec/services/agent_filter/processor_spec.rb
+index 0b20a78..6c77234 100644
+--- a/spec/services/agent_filter/processor_spec.rb
++++ b/spec/services/agent_filter/processor_spec.rb
+@@ -33,6 +33,28 @@ describe AgentFilter::Processor do
+       )
+     end
+ 
++    it "joins scenarios when filtering over scenarios" do
++      result = processor.parse_and_apply("scenarios.name = Bob's weather alert Scenario")
++      expect(result.map(&:id)).to match_array(
++        user.agents.select { |a| a.scenarios.map(&:name).include?("Bob's weather alert Scenario") }.map(&:id)
++      )
++    end
++
++    it "matches nothing when a predicate names a table without an association" do
++      result = processor.parse_and_apply("events.user_id = #{user.id}")
++
++      expect(result).to be_a_kind_of(ActiveRecord::Relation)
++      expect(result).to be_empty
++    end
++
++    it "matches nothing when a predicate names a related column that is not visible" do
++      user.update_column(:secret_digest, 'a-digest')
++
++      expect(processor.parse_and_apply("users.secret_digest = a-digest")).to be_empty
++      expect(processor.parse_and_apply("services.token like %1234token%")).to be_empty
++      expect(processor.parse_and_apply("Users.secret_digest = a-digest")).to be_empty
++    end
++
+     it "applies multiple predicates as a conjunction" do
+       result = processor.parse_and_apply("name = SF Weather, disabled = false")
+       expect(result.map(&:id)).to eq([agents(:bob_weather_agent).id])

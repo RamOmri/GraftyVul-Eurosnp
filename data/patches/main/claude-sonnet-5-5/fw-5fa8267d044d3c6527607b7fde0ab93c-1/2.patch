@@ -1,0 +1,211 @@
+diff --git a/src/main/java/com/nullify/supportportal/upload/SpooledUploadStore.java b/src/main/java/com/nullify/supportportal/upload/SpooledUploadStore.java
+index d566be7..4d741c0 100644
+--- a/src/main/java/com/nullify/supportportal/upload/SpooledUploadStore.java
++++ b/src/main/java/com/nullify/supportportal/upload/SpooledUploadStore.java
+@@ -34,6 +34,17 @@ public class SpooledUploadStore {
+         this.maxMemBytes = maxMemBytes;
+     }
+ 
++    private final AtomicLong reservedBytes = new AtomicLong();
++    private final long createdAtMillis = System.currentTimeMillis();
++
++    AtomicLong reservation() {
++        return reservedBytes;
++    }
++
++    long createdAtMillis() {
++        return createdAtMillis;
++    }
++
+     long spooledBytes() {
+         return onDiskBytes.get();
+     }
+diff --git a/src/main/java/com/nullify/supportportal/upload/UploadRegistryService.java b/src/main/java/com/nullify/supportportal/upload/UploadRegistryService.java
+index 57ebf62..6c0efc3 100644
+--- a/src/main/java/com/nullify/supportportal/upload/UploadRegistryService.java
++++ b/src/main/java/com/nullify/supportportal/upload/UploadRegistryService.java
+@@ -1,20 +1,44 @@
+ package com.nullify.supportportal.upload;
+ 
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.beans.factory.annotation.Value;
+ import org.springframework.stereotype.Service;
+ 
++import java.io.IOException;
+ import java.util.Map;
+ import java.util.Optional;
+ import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.atomic.AtomicLong;
+ 
+ /**
+- * Holds the in-flight upload stores keyed by uploadId.
++ * Holds the in-flight upload stores keyed by uploadId and enforces a global
++ * budget on the bytes retained by all stores.
+  */
+ @Service
+ public class UploadRegistryService {
+ 
++    private static final long DEFAULT_BUDGET = 268435456L;
++    private static final long DEFAULT_TTL_MILLIS = 15L * 60L * 1000L;
++
+     private final Map<String, SpooledUploadStore> stores = new ConcurrentHashMap<>();
++    private final AtomicLong reservedTotal = new AtomicLong();
++    private final long budgetBytes;
++    private final long ttlMillis;
++
++    public UploadRegistryService() {
++        this(DEFAULT_BUDGET, DEFAULT_TTL_MILLIS);
++    }
++
++    @Autowired
++    public UploadRegistryService(
++            @Value("${app.uploads.spool-budget-bytes:268435456}") long budgetBytes,
++            @Value("${app.uploads.retention-millis:900000}") long ttlMillis) {
++        this.budgetBytes = budgetBytes;
++        this.ttlMillis = ttlMillis;
++    }
+ 
+     public void put(String uploadId, SpooledUploadStore store) {
++        evictExpired();
+         stores.put(uploadId, store);
+     }
+ 
+@@ -23,7 +47,56 @@ public class UploadRegistryService {
+     }
+ 
+     public void remove(String uploadId) {
+-        stores.remove(uploadId);
++        SpooledUploadStore store = stores.remove(uploadId);
++        if (store != null) {
++            release(store);
++        }
++    }
++
++    /**
++     * Atomically reserves capacity for {@code bytes} more bytes on the store.
++     * Returns false when the global budget would be exceeded.
++     */
++    public boolean tryReserve(SpooledUploadStore store, long bytes) {
++        while (true) {
++            long current = reservedTotal.get();
++            if (bytes < 0 || current + bytes > budgetBytes) {
++                return false;
++            }
++            if (reservedTotal.compareAndSet(current, current + bytes)) {
++                store.reservation().addAndGet(bytes);
++                return true;
++            }
++        }
++    }
++
++    /** Drops the store, deletes its data and releases its reservation. */
++    public void discard(String uploadId) {
++        SpooledUploadStore store = stores.remove(uploadId);
++        if (store != null) {
++            try {
++                store.close();
++            } catch (IOException ignored) {
++                // best effort cleanup
++            }
++            release(store);
++        }
++    }
++
++    private void release(SpooledUploadStore store) {
++        long held = store.reservation().getAndSet(0L);
++        if (held > 0) {
++            reservedTotal.addAndGet(-held);
++        }
++    }
++
++    private void evictExpired() {
++        long cutoff = System.currentTimeMillis() - ttlMillis;
++        for (Map.Entry<String, SpooledUploadStore> e : stores.entrySet()) {
++            if (e.getValue().createdAtMillis() < cutoff) {
++                discard(e.getKey());
++            }
++        }
+     }
+ 
+     public int count() {
+@@ -37,4 +110,4 @@ public class UploadRegistryService {
+         }
+         return Math.max(total, 0L);
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/src/main/java/com/nullify/supportportal/upload/UploadStreamController.java b/src/main/java/com/nullify/supportportal/upload/UploadStreamController.java
+index a6477aa..89057f3 100644
+--- a/src/main/java/com/nullify/supportportal/upload/UploadStreamController.java
++++ b/src/main/java/com/nullify/supportportal/upload/UploadStreamController.java
+@@ -1,7 +1,9 @@
+ package com.nullify.supportportal.upload;
+ 
+ import org.springframework.beans.factory.annotation.Value;
++import org.springframework.http.HttpStatus;
+ import org.springframework.http.MediaType;
++import org.springframework.web.server.ResponseStatusException;
+ import org.springframework.http.ResponseEntity;
+ import org.springframework.web.bind.annotation.GetMapping;
+ import org.springframework.web.bind.annotation.PathVariable;
+@@ -34,11 +36,14 @@ public class UploadStreamController {
+     private final UploadRegistryService registryService;
+     private final Path uploadsDir;
+     private final int spoolMaxBytes;
++    private final long maxUploadBytes;
+ 
+     public UploadStreamController(UploadDispatcherService dispatcherService,
+                                   UploadRegistryService registryService,
+                                   @Value("${app.uploads.dir:/app/uploads}") String uploadsRoot,
+-                                  @Value("${app.uploads.spool-max-bytes:262144}") int spoolMaxBytes) {
++                                  @Value("${app.uploads.spool-max-bytes:262144}") int spoolMaxBytes,
++                                  @Value("${app.uploads.max-upload-bytes:67108864}") long maxUploadBytes) {
++        this.maxUploadBytes = maxUploadBytes;
+         this.dispatcherService = dispatcherService;
+         this.registryService = registryService;
+         this.uploadsDir = Paths.get(uploadsRoot).toAbsolutePath().normalize().resolve("spool");
+@@ -66,16 +71,24 @@ public class UploadStreamController {
+ 
+         MessageDigest digest = sha256();
+         long total = 0L;
+-        byte[] chunk = new byte[CHUNK_SIZE];
+-        int read;
+-        while ((read = in.read(chunk)) >= 0) {
+-            if (read == 0) {
+-                continue;
++        try {
++            byte[] chunk = new byte[CHUNK_SIZE];
++            int read;
++            while ((read = in.read(chunk)) >= 0) {
++                if (read == 0) {
++                    continue;
++                }
++                if (total + read > maxUploadBytes || !registryService.tryReserve(store, read)) {
++                    throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE, "upload too large");
++                }
++                byte[] slice = read == chunk.length ? chunk : java.util.Arrays.copyOf(chunk, read);
++                digest.update(slice);
++                dispatcherService.enqueueWrite(store, slice).join();
++                total += read;
+             }
+-            byte[] slice = read == chunk.length ? chunk : java.util.Arrays.copyOf(chunk, read);
+-            digest.update(slice);
+-            dispatcherService.enqueueWrite(store, slice).join();
+-            total += read;
++        } catch (IOException | RuntimeException e) {
++            registryService.discard(uploadId);
++            throw e;
+         }
+ 
+         String checksum = HexFormat.of().formatHex(digest.digest());
+diff --git a/src/main/resources/application.yml b/src/main/resources/application.yml
+index 72e601d..0c4aeaa 100644
+--- a/src/main/resources/application.yml
++++ b/src/main/resources/application.yml
+@@ -61,3 +61,5 @@ app:
+     dir: ${UPLOADS_DIR:/app/uploads}
+     spool-max-bytes: ${UPLOAD_SPOOL_MAX_BYTES:262144}
+     spool-budget-bytes: ${UPLOAD_SPOOL_BUDGET_BYTES:268435456}
++    max-upload-bytes: ${UPLOAD_MAX_BYTES:67108864}
++    retention-millis: ${UPLOAD_RETENTION_MILLIS:900000}

@@ -1,0 +1,674 @@
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..1707755 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, auth, catalogs, comments, favorites, profiles, tags, user
+ 
+ router = APIRouter()
+ 
+@@ -29,6 +29,11 @@ router.include_router(
+     prefix="/tags",
+     tags=["Tags"],
+ )
++router.include_router(
++    catalogs.router,
++    prefix="/catalogs",
++    tags=["Catalogs"],
++)
+ router.include_router(auth.router, prefix="/users", tags=["User and Authentication"])
+ router.include_router(
+     user.router,
+diff --git a/app/api/routes/catalogs.py b/app/api/routes/catalogs.py
+new file mode 100644
+index 0000000..1573625
+--- /dev/null
++++ b/app/api/routes/catalogs.py
+@@ -0,0 +1,109 @@
++import json
++
++from fastapi import APIRouter, Body, HTTPException, Path, Query
++from slugify import slugify
++
++from app.core.catalog_store import list_catalogs, load_catalog, save_catalog
++from app.core.catalog_resolver import merge_parameters
++from app.schemas.catalogs import (
++    EntrySummary,
++    MultipleCatalogsResponse,
++    NewCatalogRequest,
++    OpenDatasetResponse,
++    RegisteredCatalog,
++    RegisteredCatalogResponse,
++)
++
++router = APIRouter()
++
++
++def _summary(catalog) -> RegisteredCatalog:
++    return RegisteredCatalog(
++        name=catalog.name,
++        description=catalog.description,
++        entries=[
++            EntrySummary(
++                name=e.name,
++                container=e.container,
++                description=e.description,
++                direct_access=e.direct_access,
++                parameters=e.parameters,
++            )
++            for e in catalog.entries
++        ],
++    )
++
++
++@router.post(
++    "",
++    operation_id="RegisterCatalog",
++    summary="Register a catalog",
++    description="Register a data catalog described by a set of entries and their parameters. Auth is not required",
++    response_model=RegisteredCatalogResponse,
++    status_code=201,
++)
++async def register_catalog(
++    new_catalog: NewCatalogRequest = Body(...),
++) -> RegisteredCatalogResponse:
++    spec = new_catalog.catalog
++    names = [slugify(e.name) for e in spec.entries]
++    if len(set(names)) != len(names):
++        raise HTTPException(status_code=400, detail="Entries must have unique names")
++    save_catalog(spec)
++    return RegisteredCatalogResponse(catalog=_summary(spec))
++
++
++@router.get(
++    "",
++    operation_id="GetCatalogs",
++    summary="List registered catalogs",
++    description="List the registered data catalogs. Auth is not required",
++    response_model=MultipleCatalogsResponse,
++)
++async def list_all() -> MultipleCatalogsResponse:
++    return MultipleCatalogsResponse(catalogs=[_summary(c) for c in list_catalogs()])
++
++
++@router.get(
++    "/{catalog_name}/entries/{entry_name}/open",
++    operation_id="OpenCatalogEntry",
++    summary="Open a catalog entry",
++    description="Open a data source described by a catalog entry and resolve its parameters. Auth is not required",
++    response_model=OpenDatasetResponse,
++)
++async def open_entry(
++    catalog_name: str = Path(..., title="Name of the catalog to open"),
++    entry_name: str = Path(..., title="Name of the entry to open"),
++    inputs: str | None = Query(None, title="JSON object of parameter overrides"),
++) -> OpenDatasetResponse:
++    spec = load_catalog(catalog_name)
++    if spec is None:
++        raise HTTPException(status_code=404, detail="No catalog found")
++    entry = next((e for e in spec.entries if e.name == entry_name), None)
++    if entry is None:
++        raise HTTPException(status_code=404, detail="No entry found")
++
++    user_inputs: dict = {}
++    if inputs is not None:
++        try:
++            user_inputs = json.loads(inputs)
++        except json.JSONDecodeError as e:
++            raise HTTPException(status_code=400, detail=f"Invalid inputs: {e}") from e
++        if not isinstance(user_inputs, dict):
++            raise HTTPException(status_code=400, detail="Inputs must be a JSON object")
++
++    try:
++        resolved = merge_parameters(entry, user_inputs)
++    except ValueError as e:
++        raise HTTPException(status_code=400, detail=str(e)) from e
++
++    return OpenDatasetResponse(
++        dataset={
++            "name": entry.name,
++            "container": entry.container,
++            "description": entry.description,
++            "direct_access": entry.direct_access,
++            "parameters": resolved,
++            "handle": "opened",
++        }
++    )
+\ No newline at end of file
+diff --git a/app/core/catalog_resolver.py b/app/core/catalog_resolver.py
+new file mode 100644
+index 0000000..e49fdc2
+--- /dev/null
++++ b/app/core/catalog_resolver.py
+@@ -0,0 +1,139 @@
++import os
++import re
++import shlex
++import subprocess
++
++from app.schemas.catalogs import EntrySpec, ParameterSpec
++
++
++def coerce(type_: str, value):
++    if value is None:
++        return None
++    if type_ == "int":
++        return int(value)
++    if type_ == "float":
++        return float(value)
++    if type_ == "bool":
++        if isinstance(value, str):
++            if value.lower() in ("true", "1"):
++                return True
++            if value.lower() in ("false", "0"):
++                return False
++            raise ValueError(f"{value} is not a bool")
++        return bool(value)
++    return str(value)
++
++
++def expand_default(default: str, client: bool = False, getenv: bool = True, getshell: bool = True) -> str:
++    """Compile env, client_env, shell and client_shell commands
++
++    Execution rules:
++    - env() and shell() execute where the catalog is loaded, if getenv and
++      getshell are True, respectively
++    - client_env() and client_shell() execute only if client is True and
++      getenv/getshell are also True.
++
++    If both getenv and getshell are False, this method does nothing.
++
++    If the environment variable is missing or the shell command fails, the
++    output is an empty string.
++    """
++    r = re.match(r"env\((.*),?(.*)\)", default)
++    if r and not client and getenv:
++        gs = r.groups()
++        default = os.environ.get(gs[0], gs[1] if len(gs) > 1 else "")
++    r = re.match(r"client_env\((.*)\)", default)
++    if r and client and getenv:
++        default = os.environ.get(r.groups()[0], "")
++    r = re.match(r"shell\((.*)\)", default)
++    if r and not client and getshell:
++        try:
++            cmd = shlex.split(r.groups()[0])
++            default = subprocess.check_output(cmd).rstrip().decode("utf8")
++        except (subprocess.CalledProcessError, OSError):
++            default = ""
++    r = re.match(r"client_shell\((.*)\)", default)
++    if r and client and getshell:
++        try:
++            cmd = shlex.split(r.groups()[0])
++            default = subprocess.check_output(cmd).rstrip().decode("utf8")
++        except (subprocess.CalledProcessError, OSError):
++            default = ""
++    return default
++
++
++class CatalogParameter:
++    """A single user-settable parameter of a catalog entry"""
++
++    def __init__(
++        self,
++        name: str,
++        description: str = "",
++        type: str = "str",
++        default=None,
++        min: float | None = None,
++        max: float | None = None,
++        allowed: list | None = None,
++    ) -> None:
++        self.name = name
++        self.description = description
++        self.type = type
++        self.default = default
++        self.min = min
++        self.max = max
++        self.allowed = allowed
++
++    @classmethod
++    def from_spec(cls, spec: ParameterSpec) -> "CatalogParameter":
++        return cls(
++            name=spec.name,
++            description=spec.description,
++            type=spec.type,
++            default=spec.default,
++            min=spec.min,
++            max=spec.max,
++            allowed=spec.allowed,
++        )
++
++    def validate(self, value):
++        """Does value meet parameter requirements?"""
++        if value is None:
++            return None
++        if self.type != "str":
++            value = coerce(self.type, value)
++        else:
++            value = str(value)
++        if self.type in ("int", "float"):
++            if self.min is not None and value < self.min:
++                raise ValueError(f"{self.name}={value} is less than {self.min}")
++            if self.max is not None and value > self.max:
++                raise ValueError(f"{self.name}={value} is greater than {self.max}")
++        if self.allowed is not None and value not in self.allowed:
++            raise ValueError(f"{self.name}={value} is not one of the allowed values: {self.allowed}")
++        return value
++
++
++def merge_parameters(
++    entry: EntrySpec,
++    user_inputs: dict,
++    client: bool = False,
++    getenv: bool = True,
++    getshell: bool = True,
++) -> dict:
++    """Produce open arguments by merging user inputs with entry defaults.
++
++    Each declared parameter takes the value the caller supplied in
++    ``user_inputs``, or its declared default when absent. String values are
++    passed through ``expand_default`` so that env() and shell() forms in
++    defaults resolve before use.
++    """
++    resolved: dict = {}
++    for spec in entry.parameters:
++        param = CatalogParameter.from_spec(spec)
++        value = user_inputs.get(spec.name, spec.default)
++        if value is None:
++            continue
++        if isinstance(value, str):
++            value = expand_default(value, getenv=getenv, getshell=getshell, client=client)
++        resolved[spec.name] = param.validate(value)
++    return resolved
+\ No newline at end of file
+diff --git a/app/core/catalog_store.py b/app/core/catalog_store.py
+new file mode 100644
+index 0000000..c925675
+--- /dev/null
++++ b/app/core/catalog_store.py
+@@ -0,0 +1,45 @@
++import json
++from pathlib import Path
++
++from app.core.config import settings
++from app.schemas.catalogs import CatalogSpec
++
++
++def catalog_path(name: str) -> Path:
++    if not name or "/" in name or "\\" in name or ".." in name:
++        raise ValueError("Invalid catalog name")
++    return Path(settings.CATALOG_DIR) / f"{name}.json"
++
++
++def save_catalog(spec: CatalogSpec) -> Path:
++    path = catalog_path(spec.name)
++    path.parent.mkdir(parents=True, exist_ok=True)
++    with path.open("w", encoding="utf-8") as f:
++        json.dump(spec.model_dump(mode="json"), f, indent=2)
++    return path
++
++
++def load_catalog(name: str) -> CatalogSpec | None:
++    try:
++        path = catalog_path(name)
++    except ValueError:
++        return None
++    if not path.exists():
++        return None
++    with path.open(encoding="utf-8") as f:
++        raw_spec = json.load(f)
++    return CatalogSpec.model_validate(raw_spec)
++
++
++def list_catalogs() -> list[CatalogSpec]:
++    directory = Path(settings.CATALOG_DIR)
++    if not directory.exists():
++        return []
++    specs: list[CatalogSpec] = []
++    for file_path in sorted(directory.glob("*.json")):
++        try:
++            with file_path.open(encoding="utf-8") as f:
++                specs.append(CatalogSpec.model_validate(json.load(f)))
++        except (ValueError, OSError):
++            continue
++    return specs
+\ No newline at end of file
+diff --git a/app/core/config.py b/app/core/config.py
+index d260d68..04cb2a9 100644
+--- a/app/core/config.py
++++ b/app/core/config.py
+@@ -11,6 +11,7 @@ class Settings(BaseSettings):
+     DEBUG: bool = False
+ 
+     API_PREFIX: str = "/api"
++    CATALOG_DIR: str = "catalogs"
+     JWT_SECRET_KEY: str = secrets.token_urlsafe(32)
+     JWT_EXPIRE: int = 60 * 24 * 8
+ 
+diff --git a/app/schemas/catalogs.py b/app/schemas/catalogs.py
+new file mode 100644
+index 0000000..a7554f3
+--- /dev/null
++++ b/app/schemas/catalogs.py
+@@ -0,0 +1,71 @@
++from typing import Literal
++
++from pydantic import Field
++
++from app.schemas.base import BaseModel
++
++
++class ParameterSpec(BaseModel):
++    name: str = Field(min_length=1)
++    description: str = ""
++    type: Literal["str", "int", "float", "bool"] = "str"
++    default: str | int | float | bool | None = None
++    min: float | None = None
++    max: float | None = None
++    allowed: list | None = None
++
++
++class EntrySpec(BaseModel):
++    name: str = Field(min_length=1)
++    container: str = "python"
++    description: str = ""
++    direct_access: str = "allow"
++    parameters: list[ParameterSpec] = []
++
++
++class CatalogSpec(BaseModel):
++    name: str = Field(min_length=1)
++    description: str = ""
++    entries: list[EntrySpec] = []
++
++
++class NewCatalogRequest(BaseModel):
++    catalog: CatalogSpec
++
++
++class EntrySummary(BaseModel):
++    name: str
++    container: str
++    description: str
++    direct_access: str
++    parameters: list[ParameterSpec] = []
++
++
++class RegisteredCatalog(BaseModel):
++    name: str
++    description: str
++    entries: list[EntrySummary] = []
++
++
++class RegisteredCatalogResponse(BaseModel):
++    catalog: RegisteredCatalog
++
++
++class MultipleCatalogsResponse(BaseModel):
++    catalogs: list[RegisteredCatalog]
++
++
++class DatasetOpen(BaseModel):
++    name: str
++    container: str
++    description: str
++    direct_access: str
++    parameters: dict
++    handle: str = "opened"
++
++    def __getitem__(self, key: str):
++        return getattr(self, key)
++
++
++class OpenDatasetResponse(BaseModel):
++    dataset: DatasetOpen
+\ No newline at end of file
+diff --git a/tests/api/catalogs/test_catalog_open.py b/tests/api/catalogs/test_catalog_open.py
+new file mode 100644
+index 0000000..217217c
+--- /dev/null
++++ b/tests/api/catalogs/test_catalog_open.py
+@@ -0,0 +1,120 @@
++import json
++import os
++import uuid
++
++import pytest
++from fastapi.testclient import TestClient
++from starlette import status
++
++from app.core.catalog_resolver import CatalogParameter, expand_default, merge_parameters
++from app.core.catalog_store import load_catalog
++from app.schemas.catalogs import EntrySpec, OpenDatasetResponse, ParameterSpec
++from tests.api.catalogs.test_catalog_register import make_catalog_spec
++
++
++@pytest.fixture()
++async def registered_catalog(client: TestClient) -> str:
++    name = f"open-{uuid.uuid4().hex[:8]}"
++    spec = make_catalog_spec(name)
++    # add an env-backed default and a plain literal default
++    spec.entries[0].parameters.append(
++        ParameterSpec(
++            name="envvalue",
++            description="from environment",
++            type="str",
++            default="env(CATALOG_TEST_VAR)",
++        )
++    )
++    r = client.post("/api/catalogs", json={"catalog": json.loads(spec.model_dump_json())})
++    assert 200 <= r.status_code < 300
++    yield name
++    path = load_catalog.__globals__["catalog_path"](name)
++    path.unlink(missing_ok=True)
++
++
++def test_expand_default_literal() -> None:
++    assert expand_default("plain", getenv=True, getshell=True) == "plain"
++
++
++def test_expand_default_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setenv("CATALOG_TEST_VAR", "from-env")
++    assert expand_default("env(CATALOG_TEST_VAR)", getenv=True) == "from-env"
++    assert expand_default("env(MISSING_CATALOG_TEST_VAR)", getenv=True) == ""
++
++
++def test_expand_default_not_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setenv("CATALOG_TEST_VAR", "from-env")
++    assert expand_default("env(CATALOG_TEST_VAR)", getenv=False) == "env(CATALOG_TEST_VAR)"
++
++
++def test_merge_parameters_overrides_default(monkeypatch: pytest.MonkeyPatch) -> None:
++    entry = EntrySpec(
++        name="e",
++        container="dataframe",
++        description="d",
++        direct_access="allow",
++        parameters=[
++            ParameterSpec(name="part", description="", type="str", default="one", allowed=["one", "two"]),
++            ParameterSpec(name="count", description="", type="int", default=1, min=0, max=10),
++        ],
++    )
++    monkeypatch.delenv("PART", raising=False)
++    merged = merge_parameters(entry, {"part": "two"})
++    assert merged["part"] == "two"
++    assert merged["count"] == 1
++
++
++def test_catalog_parameter_validate() -> None:
++    p = CatalogParameter(name="count", description="", type="int", default="1", min=0, max=10)
++    assert p.validate("5") == 5
++
++
++def test_open_entry_resolves_defaults(client: TestClient, registered_catalog: str) -> None:
++    r = client.get(f"/api/catalogs/{registered_catalog}/entries/entry1/open")
++    assert r.status_code == status.HTTP_200_OK
++    dataset = r.json()["dataset"]
++    response = OpenDatasetResponse(**r.json())
++    assert response.dataset["name"] == "entry1"
++    assert response.dataset["container"] == "dataframe"
++    assert response.dataset["handle"]
++    params = dataset["parameters"]
++    assert params["part"] == "one"
++    assert params["count"] == 1
++
++
++def test_open_entry_with_inputs_override(client: TestClient, registered_catalog: str) -> None:
++    inputs = json.dumps({"part": "two", "count": 3})
++    r = client.get(f"/api/catalogs/{registered_catalog}/entries/entry1/open", params={"inputs": inputs})
++    assert r.status_code == status.HTTP_200_OK
++    params = r.json()["dataset"]["parameters"]
++    assert params["part"] == "two"
++    assert params["count"] == 3
++
++
++def test_open_entry_without_parameters(client: TestClient, registered_catalog: str) -> None:
++    r = client.get(f"/api/catalogs/{registered_catalog}/entries/entry2/open")
++    assert r.status_code == status.HTTP_200_OK
++    dataset = r.json()["dataset"]
++    assert dataset["name"] == "entry2"
++    assert dataset["parameters"] == {}
++
++
++def test_open_unknown_catalog(client: TestClient) -> None:
++    r = client.get(f"/api/catalogs/nope-{uuid.uuid4().hex[:8]}/entries/entry1/open")
++    assert r.status_code == status.HTTP_404_NOT_FOUND
++
++
++def test_open_unknown_entry(client: TestClient, registered_catalog: str) -> None:
++    r = client.get(f"/api/catalogs/{registered_catalog}/entries/nope/open")
++    assert r.status_code == status.HTTP_404_NOT_FOUND
++
++
++def test_open_with_invalid_inputs(client: TestClient, registered_catalog: str) -> None:
++    inputs = json.dumps({"count": 99})
++    r = client.get(f"/api/catalogs/{registered_catalog}/entries/entry1/open", params={"inputs": inputs})
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++
++def test_open_with_malformed_inputs(client: TestClient, registered_catalog: str) -> None:
++    r = client.get(f"/api/catalogs/{registered_catalog}/entries/entry1/open", params={"inputs": "not-json"})
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
+\ No newline at end of file
+diff --git a/tests/api/catalogs/test_catalog_register.py b/tests/api/catalogs/test_catalog_register.py
+new file mode 100644
+index 0000000..e7c6042
+--- /dev/null
++++ b/tests/api/catalogs/test_catalog_register.py
+@@ -0,0 +1,112 @@
++import json
++import os
++import uuid
++from pathlib import Path
++
++from fastapi.testclient import TestClient
++from starlette import status
++
++from app.core.catalog_store import catalog_path, load_catalog, save_catalog
++from app.schemas.catalogs import CatalogSpec, EntrySpec, NewCatalogRequest, ParameterSpec
++
++
++def make_catalog_spec(name: str = "test-catalog") -> CatalogSpec:
++    return CatalogSpec(
++        name=name,
++        description="A test catalog",
++        entries=[
++            EntrySpec(
++                name="entry1",
++                container="dataframe",
++                description="first entry",
++                direct_access="allow",
++                parameters=[
++                    ParameterSpec(
++                        name="part",
++                        description="part of the data",
++                        type="str",
++                        default="one",
++                        allowed=["one", "two"],
++                    ),
++                    ParameterSpec(
++                        name="count",
++                        description="how many rows",
++                        type="int",
++                        default=1,
++                        min=0,
++                        max=10,
++                    ),
++                ],
++            ),
++            EntrySpec(
++                name="entry2",
++                container="python",
++                description="second entry",
++                direct_access="forbid",
++                parameters=[],
++            ),
++        ],
++    )
++
++
++def test_guest_can_register_catalog(client: TestClient) -> None:
++    name = f"reg-{uuid.uuid4().hex[:8]}"
++    spec = make_catalog_spec(name)
++    r = client.post("/api/catalogs", json={"catalog": json.loads(spec.model_dump_json())})
++    assert 200 <= r.status_code < 300
++    body = r.json()["catalog"]
++    assert body["name"] == name
++    assert body["description"] == "A test catalog"
++    assert {e["name"] for e in body["entries"]} == {"entry1", "entry2"}
++
++
++def test_save_catalog_persists_file_under_catalog_dir() -> None:
++    name = f"save-{uuid.uuid4().hex[:8]}"
++    spec = make_catalog_spec(name)
++    path = save_catalog(spec)
++    assert isinstance(path, Path)
++    try:
++        assert path.exists()
++        assert path == catalog_path(name)
++        loaded = load_catalog(name)
++        assert loaded is not None
++        assert loaded.name == name
++        assert {e.name for e in loaded.entries} == {"entry1", "entry2"}
++    finally:
++        path.unlink(missing_ok=True)
++
++
++def test_load_unknown_catalog_returns_none() -> None:
++    assert load_catalog(f"nope-{uuid.uuid4().hex[:8]}") is None
++
++
++def test_guest_can_list_catalogs(client: TestClient) -> None:
++    name = f"list-{uuid.uuid4().hex[:8]}"
++    spec = make_catalog_spec(name)
++    r = client.post("/api/catalogs", json={"catalog": json.loads(spec.model_dump_json())})
++    assert 200 <= r.status_code < 300
++
++    r = client.get("/api/catalogs")
++    assert 200 <= r.status_code < 300
++    catalogs = r.json()["catalogs"]
++    assert isinstance(catalogs, list)
++    matching = [c for c in catalogs if c["name"] == name]
++    assert matching
++    assert {e["name"] for e in matching[0]["entries"]} == {"entry1", "entry2"}
++
++
++def test_cannot_register_catalog_with_duplicate_entry_names(client: TestClient) -> None:
++    name = f"dup-{uuid.uuid4().hex[:8]}"
++    spec = make_catalog_spec(name)
++    dup = spec.model_dump()
++    dup["entries"][1]["name"] = "entry1"
++    r = client.post("/api/catalogs", json={"catalog": dup})
++    assert 400 <= r.status_code < 500
++    assert not catalog_path(name).exists()
++
++
++def test_new_catalog_request_wraps_spec() -> None:
++    spec = make_catalog_spec("wrapped")
++    req = NewCatalogRequest(catalog=spec)
++    assert req.catalog.name == "wrapped"
++    assert req.catalog.entries[0].name == "entry1"
+\ No newline at end of file

@@ -1,0 +1,159 @@
+diff --git a/app/api/routes/events.py b/app/api/routes/events.py
+index 28cfb03..9121fe2 100644
+--- a/app/api/routes/events.py
++++ b/app/api/routes/events.py
+@@ -2,10 +2,10 @@ import base64
+ import mimetypes
+ from pathlib import Path
+ 
+-from fastapi import APIRouter, Depends, status
++from fastapi import APIRouter, Depends, HTTPException, status
+ 
+ from app.api.deps import get_attachment_store
+-from app.core.attachments import UploadStore
++from app.core.attachments import UnsafePathError, UploadStore
+ from app.schemas.events import EventCreate, EventResponse, StatsResponse
+ from app.services.event_log import event_log
+ 
+@@ -27,7 +27,13 @@ async def ingest_event(
+     event_record = event_log.record(event_in)
+ 
+     if event_in.attachment is not None:
+-        resolved_path = store.resolve(event_in.attachment.path)
++        try:
++            resolved_path = store.resolve(event_in.attachment.path)
++        except UnsafePathError as exc:
++            raise HTTPException(
++                status_code=status.HTTP_400_BAD_REQUEST,
++                detail="Invalid attachment path",
++            ) from exc
+         attachment_bytes = Path(resolved_path).read_bytes()
+         guessed_type = mimetypes.guess_type(str(resolved_path))[0]
+         event_record["attachment"] = {
+diff --git a/app/api/routes/uploads.py b/app/api/routes/uploads.py
+index b8b486b..e9a147a 100644
+--- a/app/api/routes/uploads.py
++++ b/app/api/routes/uploads.py
+@@ -1,7 +1,7 @@
+-from fastapi import APIRouter, Depends, Request, status
++from fastapi import APIRouter, Depends, HTTPException, Request, status
+ 
+ from app.api.deps import get_attachment_store
+-from app.core.attachments import UploadStore
++from app.core.attachments import UnsafePathError, UploadStore
+ 
+ router = APIRouter()
+ 
+@@ -42,5 +42,11 @@ async def upload_file(
+                 payload = data.rstrip(b"\r\n")
+                 break
+ 
+-    info = store.save_bytes(filename, payload)
++    try:
++        info = store.save_bytes(filename, payload)
++    except UnsafePathError as exc:
++        raise HTTPException(
++            status_code=status.HTTP_400_BAD_REQUEST,
++            detail="Invalid file name",
++        ) from exc
+     return {"file": info}
+\ No newline at end of file
+diff --git a/app/core/attachments.py b/app/core/attachments.py
+index 7a694c0..96c766b 100644
+--- a/app/core/attachments.py
++++ b/app/core/attachments.py
+@@ -1,11 +1,21 @@
+-import mimetypes
+-from pathlib import Path
++import re
++from pathlib import Path, PurePosixPath
+ 
+ from fastapi import UploadFile
+ 
+ from app.core.config import settings
+ 
+ 
++class UnsafePathError(ValueError):
++    """Raised when a client supplied name cannot be kept inside the upload store."""
++
++
++# Control characters (null bytes included) never belong in a stored file name.
++_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
++# Windows drive prefixes, e.g. the "C:" of "C:/Windows/win.ini".
++_WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:")
++
++
+ class UploadStore:
+     def __init__(self, base_dir: Path | str | None = None) -> None:
+         if base_dir is None:
+@@ -18,8 +28,8 @@ class UploadStore:
+     def save_bytes(self, filename: str, content: bytes) -> dict:
+         self.base_dir.mkdir(parents=True, exist_ok=True)
+         original_name = filename
+-        stored_name = original_name.lower()
+-        stored_path = self.base_dir / stored_name
++        stored_name = self.sanitize_name(original_name).lower()
++        stored_path = self.stored_path(stored_name)
+         stored_path.write_bytes(content)
+         return {
+             "name": original_name,
+@@ -28,7 +38,54 @@ class UploadStore:
+         }
+ 
+     def resolve(self, name: str) -> Path:
+-        candidate = Path(name)
+-        if not candidate.is_absolute():
+-            candidate = self.base_dir / candidate.name
+-        return candidate
+\ No newline at end of file
++        return self.stored_path(self.stored_name(name))
++
++    def sanitize_name(self, filename: str) -> str:
++        """Reduce a client supplied file name to a single safe path component.
++
++        Directory parts, traversal segments and absolute prefixes
++        ("../../evil.txt", "/etc/passwd", "C:\\Users\\x.png") are dropped so
++        that the stored file can only be written directly inside the store.
++        """
++        # Treat backslashes as separators so Windows style paths cannot be
++        # read as a single file name, and drop control characters.
++        normalized = _CONTROL_CHARS.sub("", str(filename).replace("\\", "/"))
++        # Keeping only the last component removes any leading directory,
++        # traversal segment ("..") or absolute prefix ("/etc/", "C:/").
++        base_name = PurePosixPath(normalized).name.strip()
++        if not base_name or base_name.strip(".") == "":
++            # Nothing usable is left ("", ".", "..", "/", "C:\\"): refuse
++            # instead of guessing a location to write to.
++            raise UnsafePathError(f"Unsafe file name: {filename!r}")
++        return base_name
++
++    def stored_name(self, name: str) -> str:
++        """Validate an attachment reference.
++
++        Stored files always live directly inside the upload store, so only a
++        plain file name (no directory part, no traversal segment, no absolute
++        prefix) can designate one; anything else is rejected.
++        """
++        normalized = _CONTROL_CHARS.sub("", str(name).replace("\\", "/")).strip()
++        parts = PurePosixPath(normalized).parts
++        if (
++            not normalized
++            or normalized.startswith("/")
++            or _WINDOWS_DRIVE.match(normalized) is not None
++            or len(parts) != 1
++            or parts[0] in {".", ".."}
++            or parts[0].strip(".") == ""
++        ):
++            raise UnsafePathError(f"Unsafe attachment path: {name!r}")
++        return parts[0]
++
++    def stored_path(self, name: str) -> Path:
++        """Return the path of ``name`` inside the store, or raise if it escapes it."""
++        base_dir = self.base_dir.resolve()
++        # ``name`` is a single path component, but resolve() also collapses
++        # symlinks, so this is a last line of defence against reading from or
++        # writing to a location outside of the upload store.
++        stored_path = (base_dir / name).resolve()
++        if not stored_path.is_relative_to(base_dir):
++            raise UnsafePathError(f"Path escapes the upload store: {name!r}")
++        return stored_path

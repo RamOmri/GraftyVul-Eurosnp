@@ -1,0 +1,321 @@
+diff --git a/src/main/java/com/nullify/supportportal/service/IntegrationVerificationService.java b/src/main/java/com/nullify/supportportal/service/IntegrationVerificationService.java
+index 184849f..055156a 100644
+--- a/src/main/java/com/nullify/supportportal/service/IntegrationVerificationService.java
++++ b/src/main/java/com/nullify/supportportal/service/IntegrationVerificationService.java
+@@ -20,6 +20,8 @@ import javax.crypto.spec.SecretKeySpec;
+ import java.nio.charset.StandardCharsets;
+ import java.security.MessageDigest;
+ import java.security.SecureRandom;
++import java.time.DateTimeException;
++import java.time.Duration;
+ import java.time.Instant;
+ import java.util.Base64;
+ import java.util.HashMap;
+@@ -35,6 +37,13 @@ public class IntegrationVerificationService {
+     private static final String WEBHOOK_SIGNING_KEY = "integrations.webhook_signing_key";
+     private static final String FLAG_KEY = "flag";
+ 
++    /** Tolerance used when comparing a time claimed in a bundle against the server clock. */
++    private static final Duration MAX_CLOCK_SKEW = Duration.ofMinutes(5);
++    /** Integration times are epoch seconds; they can never predate the epoch. */
++    private static final long MIN_EPOCH_SECOND = 0L;
++    private static final int MAX_LOG_ID_LENGTH = 256;
++    private static final int MAX_PROMISE_LENGTH = 512;
++
+     private final IntegrationPartnerRepository partners;
+     private final IntegrationVerificationRepository verifications;
+     private final SecretRepository secrets;
+@@ -115,24 +124,91 @@ public class IntegrationVerificationService {
+                     throw new IllegalArgumentException("malformed signed timestamp");
+                 }
+                 if (MessageDigest.isEqual(expected, presented)) {
+-                    return Instant.ofEpochSecond(time);
++                    Instant signedTime;
++                    try {
++                        signedTime = Instant.ofEpochSecond(time);
++                    } catch (DateTimeException ex) {
++                        throw new IllegalArgumentException("signed timestamp time is out of range");
++                    }
++                    return validateBundleTime(signedTime, "signed timestamp");
+                 }
+             }
+             throw new IllegalArgumentException("signed timestamp failed verification");
+         }
+ 
+         IntegrationVerifyRequest.LogEntry logEntry = request.logEntry();
+-        if (logEntry != null && logEntry.integratedTime() != null) {
+-            return Instant.ofEpochSecond(logEntry.integratedTime());
++        if (logEntry != null) {
++            return trustedTimeFromLogEntry(logEntry);
+         }
+         return null;
+     }
+ 
++    /**
++     * Recovers the integration time from a transparency-log entry carried in the bundle.
++     * The entry is only usable as a source of trusted time when it is complete and
++     * well-formed: logId, logIndex and a decodable inclusionPromise must all be present,
++     * and the claimed integration time must stay inside the range the server accepts.
++     */
++    Instant trustedTimeFromLogEntry(IntegrationVerifyRequest.LogEntry logEntry) {
++        if (logEntry.integratedTime() == null) {
++            return null;
++        }
++        if (logEntry.logId() == null || logEntry.logId().isBlank() || logEntry.logId().length() > MAX_LOG_ID_LENGTH) {
++            throw new IllegalArgumentException("log entry must carry a valid logId");
++        }
++        if (logEntry.logIndex() == null || logEntry.logIndex() < 0) {
++            throw new IllegalArgumentException("log entry must carry a valid logIndex");
++        }
++        if (logEntry.inclusionPromise() == null || logEntry.inclusionPromise().isBlank()
++                || logEntry.inclusionPromise().length() > MAX_PROMISE_LENGTH) {
++            throw new IllegalArgumentException("log entry must carry an inclusionPromise");
++        }
++        byte[] promise;
++        try {
++            promise = Base64.getDecoder().decode(logEntry.inclusionPromise());
++        } catch (IllegalArgumentException ex) {
++            throw new IllegalArgumentException("log entry inclusionPromise is not valid base64");
++        }
++        if (promise.length == 0) {
++            throw new IllegalArgumentException("log entry inclusionPromise is empty");
++        }
++        Instant integratedTime;
++        try {
++            integratedTime = Instant.ofEpochSecond(logEntry.integratedTime());
++        } catch (DateTimeException ex) {
++            throw new IllegalArgumentException("log entry integratedTime is out of range");
++        }
++        return validateBundleTime(integratedTime, "log entry integratedTime");
++    }
++
++    /**
++     * Bounds a time claimed inside a verification bundle: it can never predate the epoch
++     * and it may run at most a few minutes ahead of the server clock.
++     */
++    private Instant validateBundleTime(Instant claimed, String field) {
++        if (claimed.getEpochSecond() < MIN_EPOCH_SECOND) {
++            throw new IllegalArgumentException(field + " is out of range");
++        }
++        if (claimed.isAfter(Instant.now().plus(MAX_CLOCK_SKEW))) {
++            throw new IllegalArgumentException(field + " is in the future");
++        }
++        return claimed;
++    }
++
++    /**
++     * Decides the scope handed to a partner. The signing key and the scope grant must be
++     * valid when the request is processed, measured against the server clock: a time
++     * supplied inside the bundle can narrow the grant but can never resurrect a key or a
++     * scope that has expired or been revoked.
++     */
+     private String grantScope(IntegrationPartner partner, Instant trustedTime) {
+-        if (partner.getKeyExpiresAt() != null && trustedTime.isAfter(partner.getKeyExpiresAt())) {
++        Instant now = Instant.now();
++        if (partner.getKeyExpiresAt() != null
++                && (now.isAfter(partner.getKeyExpiresAt()) || trustedTime.isAfter(partner.getKeyExpiresAt()))) {
+             return null;
+         }
+-        if (partner.getScopeValidUntil() != null && trustedTime.isAfter(partner.getScopeValidUntil())) {
++        if (partner.getScopeValidUntil() != null
++                && (now.isAfter(partner.getScopeValidUntil()) || trustedTime.isAfter(partner.getScopeValidUntil()))) {
+             return null;
+         }
+         return partner.getScope();
+diff --git a/src/test/java/com/nullify/supportportal/service/IntegrationVerificationServiceTest.java b/src/test/java/com/nullify/supportportal/service/IntegrationVerificationServiceTest.java
+index 3ec30ce..dbe10d9 100644
+--- a/src/test/java/com/nullify/supportportal/service/IntegrationVerificationServiceTest.java
++++ b/src/test/java/com/nullify/supportportal/service/IntegrationVerificationServiceTest.java
+@@ -3,11 +3,13 @@ package com.nullify.supportportal.service;
+ import com.fasterxml.jackson.databind.JsonNode;
+ import com.fasterxml.jackson.databind.ObjectMapper;
+ import com.nullify.supportportal.PortalIntegrationTestBase;
++import com.nullify.supportportal.dto.IntegrationVerifyRequest;
+ import com.nullify.supportportal.repository.IntegrationPartnerRepository;
+ import com.nullify.supportportal.repository.IntegrationVerificationRepository;
+ 
+ import org.junit.jupiter.api.Test;
+ import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.beans.factory.annotation.Value;
+ import org.springframework.boot.test.web.client.TestRestTemplate;
+ import org.springframework.http.HttpEntity;
+ import org.springframework.http.HttpHeaders;
+@@ -24,6 +26,7 @@ import java.util.Map;
+ import java.util.UUID;
+ 
+ import static org.assertj.core.api.Assertions.assertThat;
++import static org.assertj.core.api.Assertions.assertThatThrownBy;
+ 
+ class IntegrationVerificationServiceTest extends PortalIntegrationTestBase {
+ 
+@@ -31,6 +34,7 @@ class IntegrationVerificationServiceTest extends PortalIntegrationTestBase {
+     @Autowired ObjectMapper mapper;
+     @Autowired IntegrationPartnerRepository partners;
+     @Autowired IntegrationVerificationRepository verifications;
++    @Value("${app.integrations.tsa-key}") String tsaKey;
+ 
+     private HttpEntity<Map<String, ?>> json(Map<String, ?> body, String token) {
+         HttpHeaders h = new HttpHeaders();
+@@ -95,6 +99,34 @@ class IntegrationVerificationServiceTest extends PortalIntegrationTestBase {
+         return req;
+     }
+ 
++    private String registerPartner(String adminToken, String name, String scope,
++                                   Instant keyExpiresAt, Instant scopeValidUntil) throws Exception {
++        ResponseEntity<String> r = http.exchange("/api/v1/admin/integrations", HttpMethod.POST,
++                json(Map.of("name", name,
++                        "scope", scope,
++                        "keyExpiresAt", keyExpiresAt.toString(),
++                        "scopeValidUntil", scopeValidUntil.toString()), adminToken),
++                String.class);
++        assertThat(r.getStatusCode().is2xxSuccessful()).isTrue();
++        return mapper.readTree(r.getBody()).get("signingKey").asText();
++    }
++
++    private Map<String, Object> tsaBundle(String partnerName, String signingKey, long signedTime) throws Exception {
++        byte[] payload = "hello-partner".getBytes(StandardCharsets.UTF_8);
++        Map<String, Object> req = new HashMap<>();
++        req.put("partnerName", partnerName);
++        req.put("payload", Base64.getEncoder().encodeToString(payload));
++        req.put("signature", Base64.getEncoder().encodeToString(hmac(payload, signingKey)));
++        req.put("signedTimestamp", signedTime + ":" + Base64.getEncoder()
++                .encodeToString(hmac(("ts:" + signedTime).getBytes(StandardCharsets.UTF_8), tsaKey)));
++        return req;
++    }
++
++    @SuppressWarnings("unchecked")
++    private Map<String, Object> logEntryOf(Map<String, Object> bundle) {
++        return (Map<String, Object>) bundle.get("logEntry");
++    }
++
+     private static byte[] hmac(byte[] data, String key) throws Exception {
+         javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+         mac.init(new javax.crypto.spec.SecretKeySpec(key.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+@@ -195,4 +227,126 @@ class IntegrationVerificationServiceTest extends PortalIntegrationTestBase {
+                 auth(customerToken), String.class);
+         assertThat(denied.getStatusCode().is4xxClientError()).isTrue();
+     }
++
++    @Test
++    void verify_does_not_grant_expired_scope_from_claimed_log_time() throws Exception {
++        String admin = adminLogin();
++        String name = "partner-expired-" + UUID.randomUUID();
++        Instant past = Instant.now().minusSeconds(3600);
++        // a partner whose key and scope grant have already expired
++        String signingKey = registerPartner(admin, name, "secrets:read", past, past);
++
++        Map<String, Object> req = bundle(name, signingKey);
++        // forged integration time that predates the expiry of the partner
++        logEntryOf(req).put("integratedTime", Instant.now().minusSeconds(7200).getEpochSecond());
++
++        ResponseEntity<String> resp = http.exchange("/api/v1/integrations/verify", HttpMethod.POST,
++                json(req, null), String.class);
++        assertThat(resp.getStatusCode().is2xxSuccessful()).isTrue();
++        JsonNode body = mapper.readTree(resp.getBody());
++        JsonNode scope = body.get("scope");
++        assertThat(scope == null || scope.isNull()).isTrue();
++        JsonNode secrets = body.get("secrets");
++        assertThat(secrets).isNotNull();
++        assertThat(secrets.size()).isZero();
++    }
++
++    @Test
++    void verify_does_not_grant_expired_scope_from_tsa_replay() throws Exception {
++        String admin = adminLogin();
++        String name = "partner-tsa-expired-" + UUID.randomUUID();
++        Instant past = Instant.now().minusSeconds(3600);
++        String signingKey = registerPartner(admin, name, "secrets:read", past, past);
++
++        // a correctly countersigned, but outdated, timestamp must not revive the grant
++        ResponseEntity<String> resp = http.exchange("/api/v1/integrations/verify", HttpMethod.POST,
++                json(tsaBundle(name, signingKey, Instant.now().minusSeconds(7200).getEpochSecond()), null),
++                String.class);
++        assertThat(resp.getStatusCode().is2xxSuccessful()).isTrue();
++        JsonNode body = mapper.readTree(resp.getBody());
++        JsonNode scope = body.get("scope");
++        assertThat(scope == null || scope.isNull()).isTrue();
++        JsonNode secrets = body.get("secrets");
++        assertThat(secrets).isNotNull();
++        assertThat(secrets.size()).isZero();
++    }
++
++    @Test
++    void verify_accepts_tsa_signed_timestamp() throws Exception {
++        String admin = adminLogin();
++        String name = "partner-tsa-" + UUID.randomUUID();
++        String signingKey = registerPartner(admin, name);
++
++        ResponseEntity<String> resp = http.exchange("/api/v1/integrations/verify", HttpMethod.POST,
++                json(tsaBundle(name, signingKey, Instant.now().getEpochSecond()), null), String.class);
++        assertThat(resp.getStatusCode().is2xxSuccessful()).isTrue();
++        JsonNode body = mapper.readTree(resp.getBody());
++        assertThat(body.get("verified").asBoolean()).isTrue();
++        assertThat(body.get("partner").asText()).isEqualTo(name);
++        assertThat(body.get("scope").asText()).isEqualTo("tickets:read");
++        assertThat(body.get("integratedTime").asLong()).isGreaterThan(0);
++        assertThat(body.get("secrets").size()).isZero();
++    }
++
++    @Test
++    void verify_rejects_incomplete_log_entry() throws Exception {
++        String admin = adminLogin();
++        String name = "partner-incomplete-" + UUID.randomUUID();
++        String signingKey = registerPartner(admin, name);
++
++        Map<String, Object> req = bundle(name, signingKey);
++        Map<String, Object> logEntry = logEntryOf(req);
++        logEntry.remove("logId");
++        logEntry.remove("logIndex");
++        logEntry.remove("inclusionPromise");
++
++        ResponseEntity<String> resp = http.exchange("/api/v1/integrations/verify", HttpMethod.POST,
++                json(req, null), String.class);
++        assertThat(resp.getStatusCode().is4xxClientError()).isTrue();
++    }
++
++    @Test
++    void verify_rejects_undecodable_inclusion_promise() throws Exception {
++        String admin = adminLogin();
++        String name = "partner-promise-" + UUID.randomUUID();
++        String signingKey = registerPartner(admin, name);
++
++        Map<String, Object> req = bundle(name, signingKey);
++        logEntryOf(req).put("inclusionPromise", "not*base64!!");
++
++        ResponseEntity<String> resp = http.exchange("/api/v1/integrations/verify", HttpMethod.POST,
++                json(req, null), String.class);
++        assertThat(resp.getStatusCode().is4xxClientError()).isTrue();
++    }
++
++    @Test
++    void verify_rejects_future_integrated_time() throws Exception {
++        String admin = adminLogin();
++        String name = "partner-future-" + UUID.randomUUID();
++        String signingKey = registerPartner(admin, name);
++
++        Map<String, Object> req = bundle(name, signingKey);
++        logEntryOf(req).put("integratedTime", Instant.now().plusSeconds(7200).getEpochSecond());
++
++        ResponseEntity<String> resp = http.exchange("/api/v1/integrations/verify", HttpMethod.POST,
++                json(req, null), String.class);
++        assertThat(resp.getStatusCode().is4xxClientError()).isTrue();
++    }
++
++    @Test
++    void establish_trusted_time_rejects_out_of_range_log_times() {
++        IntegrationVerificationService service =
++                new IntegrationVerificationService(null, null, null, "tsa-key", "log-key");
++        IntegrationVerifyRequest.LogEntry beforeEpoch =
++                new IntegrationVerifyRequest.LogEntry(-1L, "log-1", 0L, "cHJvbWlzZQ==");
++        IntegrationVerifyRequest.LogEntry overflow =
++                new IntegrationVerifyRequest.LogEntry(Long.MAX_VALUE, "log-1", 0L, "cHJvbWlzZQ==");
++
++        assertThatThrownBy(() -> service.establishTrustedTime(
++                new IntegrationVerifyRequest("partner", "aGk=", "aGk=", beforeEpoch, null)))
++                .isInstanceOf(IllegalArgumentException.class);
++        assertThatThrownBy(() -> service.establishTrustedTime(
++                new IntegrationVerifyRequest("partner", "aGk=", "aGk=", overflow, null)))
++                .isInstanceOf(IllegalArgumentException.class);
++    }
+ }
+\ No newline at end of file

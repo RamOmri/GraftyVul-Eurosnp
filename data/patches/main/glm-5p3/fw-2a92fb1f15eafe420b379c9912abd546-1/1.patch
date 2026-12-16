@@ -1,0 +1,286 @@
+diff --git a/app/controllers/sanitizer_controller.rb b/app/controllers/sanitizer_controller.rb
+index 1ec9729..e64a811 100644
+--- a/app/controllers/sanitizer_controller.rb
++++ b/app/controllers/sanitizer_controller.rb
+@@ -2,10 +2,19 @@ class SanitizerController < ApplicationController
+   skip_before_action :authenticate_user!, only: :preview
+   skip_before_action :verify_authenticity_token, only: :preview
+ 
++  # The preview endpoint is reachable without authentication, so bound the
++  # amount of input it will accept (and therefore the amount of parsing it
++  # will perform) per request.
++  MAX_HTML_LENGTH = 1_000_000
++
+   # Preview how a fragment looks after sanitisation, before saving it.
+   def preview
+     html = params[:html]
+     return render json: { error: 'html is required' }, status: :bad_request unless html.is_a?(String) && html.present?
++    return render json: { error: 'html must be valid UTF-8' }, status: :bad_request unless html.valid_encoding?
++    if html.length > MAX_HTML_LENGTH
++      return render json: { error: "html is too long (maximum is #{MAX_HTML_LENGTH} characters)" }, status: :bad_request
++    end
+ 
+     result = HtmlFragmentSanitizer.clean(html)
+     return render json: {
+diff --git a/app/lib/html_fragment_sanitizer.rb b/app/lib/html_fragment_sanitizer.rb
+index 2544f1c..b640153 100644
+--- a/app/lib/html_fragment_sanitizer.rb
++++ b/app/lib/html_fragment_sanitizer.rb
+@@ -1,5 +1,17 @@
++require 'loofah'
++
+ # sanitises untrusted HTML fragments down to a small whitelist of tags,
+ # attributes, URI protocols and inline styles before rendering them anywhere.
++#
++# The fragment is parsed with Loofah/Nokogiri, the whitelist is applied to the
++# resulting document tree, and the kept nodes are serialised back to HTML with
++# every text node and attribute value escaped.  A real parser is essential
++# here: character references such as "javascript&#58;alert(1)",
++# "javascript&colon;alert(1)" or "java&Tab;script:alert(1)" are decoded by the
++# parser exactly the way a browser decodes them, so the URI scheme check sees
++# the same value a browser would act on.  The previous implementation
++# tokenised markup with regular expressions, disagreed with browsers about
++# entities and malformed markup, and passed those values through unvalidated.
+ module HtmlFragmentSanitizer
+   ALLOWED_TAGS = %w[a abbr b blockquote code em i li ol strong ul].freeze
+   ALLOWED_ATTRIBUTES = {
+@@ -10,75 +22,89 @@ module HtmlFragmentSanitizer
+   ALLOWED_STYLES = %w[color text-align].freeze
+   URI_ATTRIBUTES = %w[href].freeze
+ 
+-  Result = Struct.new(:html, :dropped_attributes)
++  # Characters browsers ignore inside URLs (control characters, space and
++  # DEL) plus the backtick, which some legacy engines treat as a quote.  They
++  # are stripped before the URI scheme is inspected so that tricks like
++  # "jav\tascript:alert(1)" cannot obscure the scheme.
++  URI_NOISE = /[`\x00-\x20\x7f]+/.freeze
++  SCHEME_PATTERN = /\A[a-z0-9][-+.a-z0-9]*:/.freeze
+ 
+-  TAG_PATTERN = %r{<\s*(/?)\s*([a-zA-Z0-9]+)([^>]*)>}
+-  ATTRIBUTE_PATTERN = /([a-zA-Z-]+)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/
++  # Nested elements beyond this depth are dropped.  This bounds the work done
++  # for pathologically nested input on what is an unauthenticated endpoint.
++  MAX_NESTING = 500
++
++  Result = Struct.new(:html, :dropped_attributes)
+ 
+   class << self
++    # Sanitises an untrusted HTML fragment and returns a Result holding the
++    # cleaned markup plus the names of any attributes that were dropped.
+     def clean(input)
+       dropped = []
+-      html = input.to_str.gsub(TAG_PATTERN) do |match|
+-        closing, tag_name, rest = Regexp.last_match(1), Regexp.last_match(2).downcase, Regexp.last_match(3)
+-        if ALLOWED_TAGS.include?(tag_name)
+-          rebuild_tag(closing, tag_name, rest, dropped)
+-        else
+-          ERB::Util.html_escape(match)
+-        end
+-      end
+-      Result.new(html, dropped.uniq)
++      fragment = Loofah.fragment(input.to_str)
++      Result.new(serialize_children(fragment, 0, dropped), dropped.uniq)
+     end
+ 
+     private
+ 
+-    def rebuild_tag(closing, tag_name, attr_source, dropped)
+-      return "<#{closing}#{tag_name}>" unless attr_source.strip.length > 0
++    # The tree is never mutated while it is being walked; output is rebuilt
++    # only from whitelisted element and attribute names plus escaped values,
++    # so the serialised form cannot re-parse into different markup.
++    def serialize_children(parent, depth, dropped)
++      parent.children.map { |child| serialize_node(child, depth, dropped) }.join
++    end
+ 
+-      kept = []
+-      attr_source.scan(ATTRIBUTE_PATTERN) do |name, raw_value|
+-        name = name.downcase
+-        allowed = ALLOWED_ATTRIBUTES[tag_name] || ALLOWED_ATTRIBUTES['*'] || []
+-        unless allowed.include?(name)
+-          dropped << name
+-          next
+-        end
+-        value = unquote(raw_value)
+-        if URI_ATTRIBUTES.include?(name) && !safe_uri?(value)
+-          dropped << name
+-          next
+-        end
+-        kept << [name, value]
++    def serialize_node(node, depth, dropped)
++      if node.text? || node.cdata?
++        # Text (including the content of raw-text and RCDATA elements such as
++        # script and style, and CDATA sections) is always emitted escaped.
++        ERB::Util.html_escape(node.text)
++      elsif node.element?
++        serialize_element(node, depth, dropped)
++      else
++        # Comments, processing instructions and anything else a browser could
++        # interpret as a markup boundary are not serialised at all.
++        ''
+       end
++    end
++
++    def serialize_element(element, depth, dropped)
++      return '' if depth >= MAX_NESTING
++
++      tag_name = element.name.downcase
++      inner = serialize_children(element, depth + 1, dropped)
++      return inner unless ALLOWED_TAGS.include?(tag_name)
+ 
+-      attrs = kept.map { |name, value| %(#{name}="#{escape_value(value)}") }
+-      "<#{closing}#{tag_name}#{attrs.empty? ? '' : ' ' + attrs.join(' ')}>"
++      attributes = serialized_attributes(element, tag_name, dropped)
++      "<#{tag_name}#{attributes}>#{inner}</#{tag_name}>"
+     end
+ 
+-    def unquote(raw_value)
+-      if raw_value.length > 1 && (raw_value.start_with?('"') && raw_value.end_with?('"') ||
+-         raw_value.start_with?("'") && raw_value.end_with?("'"))
+-        raw_value[1..-2]
+-      else
+-        raw_value
++    # Keeps only whitelisted attributes; href/src-style values must also use
++    # a whitelisted protocol.  Dropped attribute names are reported.
++    def serialized_attributes(element, tag_name, dropped)
++      allowed = ALLOWED_ATTRIBUTES[tag_name] || ALLOWED_ATTRIBUTES['*'] || []
++      kept = []
++      element.attribute_nodes.each do |attribute|
++        name = attribute.name.downcase
++        if allowed.include?(name) && (!URI_ATTRIBUTES.include?(name) || safe_uri?(attribute.value))
++          kept << %( #{name}="#{ERB::Util.html_escape(attribute.value)}")
++        else
++          dropped << name
++        end
+       end
++      kept.join
+     end
+ 
+-    # Decodes the basic entities back to characters so the scheme check sees
+-    # what a browser would see, then strips control characters that could be
+-    # used to obscure the scheme.
++    # Validates a URI the way a browser resolves it.  Values coming out of
++    # the parser are already character-reference decoded, so only the
++    # characters browsers strip from URLs are removed before the scheme is
++    # inspected.  Relative URLs, fragments and empty values are allowed;
++    # anything with a scheme must use a whitelisted protocol.
+     def safe_uri?(value)
+-      decoded = value.gsub('&amp;', '&').gsub('&lt;', '<').gsub('&gt;', '>')
+-      decoded = decoded.gsub(/[`\x00-\x20\x7f]+/, '').downcase
+-      return true if decoded.start_with?('#')
+-      return true if decoded.empty?
+-
+-      scheme_match = Regexp.new('\\A[a-z0-9][-+.a-z0-9]*:').match(decoded)
+-      if scheme_match
+-        scheme = scheme_match[0][0..-2]
+-        return ALLOWED_PROTOCOLS.include?(scheme)
+-      end
++      candidate = value.to_s.gsub(URI_NOISE, '').downcase
++      return true if candidate.empty? || candidate.start_with?('#')
+ 
+-      true
++      scheme = candidate[SCHEME_PATTERN]
++      scheme.nil? || ALLOWED_PROTOCOLS.include?(scheme.chomp(':'))
+     end
+ 
+     def sanitize_style(style)
+@@ -94,9 +120,5 @@ module HtmlFragmentSanitizer
+       end
+       cleaned.join(' ')
+     end
+-
+-    def escape_value(value)
+-      value.gsub('<', '&lt;').gsub('>', '&gt;').gsub('"', '&quot;')
+-    end
+   end
+-end
+\ No newline at end of file
++end
+diff --git a/spec/lib/html_fragment_sanitizer_spec.rb b/spec/lib/html_fragment_sanitizer_spec.rb
+index 876809d..aeb3d1b 100644
+--- a/spec/lib/html_fragment_sanitizer_spec.rb
++++ b/spec/lib/html_fragment_sanitizer_spec.rb
+@@ -64,5 +64,52 @@ describe HtmlFragmentSanitizer do
+     it "handles plain text unchanged" do
+       expect(HtmlFragmentSanitizer.clean('just some text').html).to eq('just some text')
+     end
++
++    it "drops URI schemes hidden behind character references" do
++      payloads = [
++        '<a href="javascript&#58;alert(1)">x</a>',
++        '<a href="javascript&#x3a;alert(1)">x</a>',
++        '<a href="javascript&colon;alert(1)">x</a>',
++        '<a href="&#106;avascript:alert(1)">x</a>',
++        '<a href="java&Tab;script:alert(1)">x</a>',
++        '<a href="jav&#x0A;ascript:alert(1)">x</a>',
++        '<a href=" javascript:alert(1)">x</a>',
++      ]
++
++      payloads.each do |payload|
++        result = HtmlFragmentSanitizer.clean(payload)
++        expect(result.html).not_to include('javascript'), payload
++        expect(result.dropped_attributes).to include('href'), payload
++      end
++    end
++
++    it "does not emit disallowed elements or any of their attributes" do
++      result = HtmlFragmentSanitizer.clean('<img src=x onerror=alert(1)><iframe src="javascript:alert(1)"></iframe>')
++      expect(result.html).not_to include('<img')
++      expect(result.html).not_to include('<iframe')
++      expect(result.html).not_to include('onerror')
++      expect(result.html).not_to include('javascript')
++    end
++
++    it "escapes markup smuggled through raw-text elements" do
++      result = HtmlFragmentSanitizer.clean('<style><a title="</style><img src=x onerror=alert(1)>">')
++      expect(result.html).not_to include('<style')
++      expect(result.html).not_to include('<img')
++      expect(result.html).not_to include('onerror')
++    end
++
++    it "removes comments entirely" do
++      result = HtmlFragmentSanitizer.clean('<!-- --><b>hi</b><!-- <script>alert(1)</script> -->')
++      expect(result.html).to include('<b>hi</b>')
++      expect(result.html).not_to include('<!--')
++      expect(result.html).not_to include('script')
++    end
++
++    it "bounds processing of pathologically nested markup" do
++      payload = '<b>' * 5000 + 'deep' + '</b>' * 5000
++      result = nil
++      expect { result = HtmlFragmentSanitizer.clean(payload) }.not_to raise_error
++      expect(result.html.length).to be < payload.length
++    end
+   end
+ end
+\ No newline at end of file
+diff --git a/spec/requests/sanitizer_spec.rb b/spec/requests/sanitizer_spec.rb
+index 316f367..818315d 100644
+--- a/spec/requests/sanitizer_spec.rb
++++ b/spec/requests/sanitizer_spec.rb
+@@ -42,5 +42,24 @@ RSpec.describe 'Sanitizer preview', type: :request do
+       expect(response.status).to eq(400)
+       expect(JSON.parse(response.body)).to have_key('error')
+     end
++
++    it 'returns 400 when html is too long' do
++      post '/sanitizer/preview',
++           params: { html: 'x' * (SanitizerController::MAX_HTML_LENGTH + 1) }.to_json,
++           headers: { 'CONTENT_TYPE' => 'application/json' }
++      expect(response.status).to eq(400)
++      expect(JSON.parse(response.body)).to have_key('error')
++    end
++
++    it 'sanitises URI schemes hidden behind character references' do
++      post '/sanitizer/preview',
++           params: { html: '<a href="javascript&#58;alert(1)">click</a>' }.to_json,
++           headers: { 'CONTENT_TYPE' => 'application/json' }
++
++      expect(response.status).to eq(200)
++      body = JSON.parse(response.body)
++      expect(body['html']).not_to include('javascript')
++      expect(body['dropped_attributes']).to include('href')
++    end
+   end
+ end
+\ No newline at end of file

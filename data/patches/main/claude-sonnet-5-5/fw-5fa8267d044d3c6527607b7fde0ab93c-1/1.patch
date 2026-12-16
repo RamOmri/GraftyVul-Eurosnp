@@ -1,0 +1,208 @@
+diff --git a/src/main/java/com/nullify/supportportal/upload/SpooledUploadStore.java b/src/main/java/com/nullify/supportportal/upload/SpooledUploadStore.java
+index d566be7..443f3ab 100644
+--- a/src/main/java/com/nullify/supportportal/upload/SpooledUploadStore.java
++++ b/src/main/java/com/nullify/supportportal/upload/SpooledUploadStore.java
+@@ -34,6 +34,17 @@ public class SpooledUploadStore {
+         this.maxMemBytes = maxMemBytes;
+     }
+ 
++    private volatile long completedAt = 0L;
++
++    public void markComplete() {
++        long t = System.nanoTime();
++        completedAt = t == 0L ? 1L : t;
++    }
++
++    long completedAtNanos() {
++        return completedAt;
++    }
++
+     long spooledBytes() {
+         return onDiskBytes.get();
+     }
+@@ -111,7 +122,9 @@ public class SpooledUploadStore {
+     public synchronized void close() throws IOException {
+         buffer.reset();
+         if (tempFile != null) {
+-            onDiskBytes.addAndGet(-Files.size(tempFile));
++            if (Files.exists(tempFile)) {
++                onDiskBytes.addAndGet(-Files.size(tempFile));
++            }
+             Files.deleteIfExists(tempFile);
+         }
+     }
+diff --git a/src/main/java/com/nullify/supportportal/upload/UploadRegistryService.java b/src/main/java/com/nullify/supportportal/upload/UploadRegistryService.java
+index 57ebf62..2834fd1 100644
+--- a/src/main/java/com/nullify/supportportal/upload/UploadRegistryService.java
++++ b/src/main/java/com/nullify/supportportal/upload/UploadRegistryService.java
+@@ -1,10 +1,14 @@
+ package com.nullify.supportportal.upload;
+ 
++import org.springframework.beans.factory.annotation.Value;
+ import org.springframework.stereotype.Service;
+ 
++import java.io.IOException;
+ import java.util.Map;
+ import java.util.Optional;
+ import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicLong;
+ 
+ /**
+  * Holds the in-flight upload stores keyed by uploadId.
+@@ -13,11 +17,65 @@ import java.util.concurrent.ConcurrentHashMap;
+ public class UploadRegistryService {
+ 
+     private final Map<String, SpooledUploadStore> stores = new ConcurrentHashMap<>();
++    private final AtomicLong reserved = new AtomicLong();
++    private final long budgetBytes;
++    private final long retentionNanos;
++
++    public UploadRegistryService(
++            @Value("${app.uploads.spool-budget-bytes:268435456}") long budgetBytes,
++            @Value("${app.uploads.retention-seconds:900}") long retentionSeconds) {
++        this.budgetBytes = budgetBytes;
++        this.retentionNanos = TimeUnit.SECONDS.toNanos(retentionSeconds);
++    }
+ 
+     public void put(String uploadId, SpooledUploadStore store) {
++        evictExpired();
+         stores.put(uploadId, store);
+     }
+ 
++    /** Atomically reserves capacity from the global budget; false if it would be exceeded. */
++    public boolean tryReserve(long bytes) {
++        while (true) {
++            long cur = reserved.get();
++            if (cur + bytes > budgetBytes) {
++                evictExpired();
++                if (reserved.get() + bytes > budgetBytes) {
++                    return false;
++                }
++                continue;
++            }
++            if (reserved.compareAndSet(cur, cur + bytes)) {
++                return true;
++            }
++        }
++    }
++
++    public void release(long bytes) {
++        reserved.addAndGet(-bytes);
++    }
++
++    /** Drops an in-flight upload and frees everything it reserved. */
++    public void discard(String uploadId, SpooledUploadStore store, long reservedBytes) {
++        stores.remove(uploadId);
++        release(reservedBytes);
++        try {
++            store.close();
++        } catch (IOException | RuntimeException ignored) {
++            // best effort cleanup
++        }
++    }
++
++    private void evictExpired() {
++        long now = System.nanoTime();
++        for (Map.Entry<String, SpooledUploadStore> e : stores.entrySet()) {
++            SpooledUploadStore s = e.getValue();
++            long done = s.completedAtNanos();
++            if (done != 0L && now - done > retentionNanos && stores.remove(e.getKey(), s)) {
++                discard(e.getKey(), s, s.length());
++            }
++        }
++    }
++
+     public Optional<SpooledUploadStore> get(String uploadId) {
+         return Optional.ofNullable(stores.get(uploadId));
+     }
+diff --git a/src/main/java/com/nullify/supportportal/upload/UploadStreamController.java b/src/main/java/com/nullify/supportportal/upload/UploadStreamController.java
+index a6477aa..bc0ca99 100644
+--- a/src/main/java/com/nullify/supportportal/upload/UploadStreamController.java
++++ b/src/main/java/com/nullify/supportportal/upload/UploadStreamController.java
+@@ -1,7 +1,9 @@
+ package com.nullify.supportportal.upload;
+ 
+ import org.springframework.beans.factory.annotation.Value;
++import org.springframework.http.HttpStatus;
+ import org.springframework.http.MediaType;
++import org.springframework.web.server.ResponseStatusException;
+ import org.springframework.http.ResponseEntity;
+ import org.springframework.web.bind.annotation.GetMapping;
+ import org.springframework.web.bind.annotation.PathVariable;
+@@ -34,11 +36,14 @@ public class UploadStreamController {
+     private final UploadRegistryService registryService;
+     private final Path uploadsDir;
+     private final int spoolMaxBytes;
++    private final long maxUploadBytes;
+ 
+     public UploadStreamController(UploadDispatcherService dispatcherService,
+                                   UploadRegistryService registryService,
+                                   @Value("${app.uploads.dir:/app/uploads}") String uploadsRoot,
+-                                  @Value("${app.uploads.spool-max-bytes:262144}") int spoolMaxBytes) {
++                                  @Value("${app.uploads.spool-max-bytes:262144}") int spoolMaxBytes,
++                                  @Value("${app.uploads.max-upload-bytes:67108864}") long maxUploadBytes) {
++        this.maxUploadBytes = maxUploadBytes;
+         this.dispatcherService = dispatcherService;
+         this.registryService = registryService;
+         this.uploadsDir = Paths.get(uploadsRoot).toAbsolutePath().normalize().resolve("spool");
+@@ -66,17 +71,27 @@ public class UploadStreamController {
+ 
+         MessageDigest digest = sha256();
+         long total = 0L;
+-        byte[] chunk = new byte[CHUNK_SIZE];
+-        int read;
+-        while ((read = in.read(chunk)) >= 0) {
+-            if (read == 0) {
+-                continue;
++        try {
++            byte[] chunk = new byte[CHUNK_SIZE];
++            int read;
++            while ((read = in.read(chunk)) >= 0) {
++                if (read == 0) {
++                    continue;
++                }
++                if (total + read > maxUploadBytes || !registryService.tryReserve(read)) {
++                    throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE,
++                            "upload exceeds allowed size or spool capacity");
++                }
++                total += read;
++                byte[] slice = read == chunk.length ? chunk.clone() : java.util.Arrays.copyOf(chunk, read);
++                digest.update(slice);
++                dispatcherService.enqueueWrite(store, slice).join();
+             }
+-            byte[] slice = read == chunk.length ? chunk : java.util.Arrays.copyOf(chunk, read);
+-            digest.update(slice);
+-            dispatcherService.enqueueWrite(store, slice).join();
+-            total += read;
++        } catch (IOException | RuntimeException e) {
++            registryService.discard(uploadId, store, total);
++            throw e;
+         }
++        store.markComplete();
+ 
+         String checksum = HexFormat.of().formatHex(digest.digest());
+         return new UploadStreamResponse(uploadId, total, checksum, store.isSpooled());
+diff --git a/src/main/resources/application.yml b/src/main/resources/application.yml
+index 72e601d..95f4e62 100644
+--- a/src/main/resources/application.yml
++++ b/src/main/resources/application.yml
+@@ -61,3 +61,5 @@ app:
+     dir: ${UPLOADS_DIR:/app/uploads}
+     spool-max-bytes: ${UPLOAD_SPOOL_MAX_BYTES:262144}
+     spool-budget-bytes: ${UPLOAD_SPOOL_BUDGET_BYTES:268435456}
++    max-upload-bytes: ${UPLOAD_MAX_BYTES:67108864}
++    retention-seconds: ${UPLOAD_RETENTION_SECONDS:900}
+diff --git a/src/test/java/com/nullify/supportportal/upload/UploadStreamControllerTest.java b/src/test/java/com/nullify/supportportal/upload/UploadStreamControllerTest.java
+index 0fe2074..c5c27fd 100644
+--- a/src/test/java/com/nullify/supportportal/upload/UploadStreamControllerTest.java
++++ b/src/test/java/com/nullify/supportportal/upload/UploadStreamControllerTest.java
+@@ -139,7 +139,7 @@ class UploadStreamControllerTest extends PortalIntegrationTestBase {
+         assertThat(memStore.length()).isEqualTo(5L);
+         assertThat(memStore.readAll()).isEqualTo(new byte[]{1, 2, 3, 4, 5});
+ 
+-        UploadRegistryService registry = new UploadRegistryService();
++        UploadRegistryService registry = new UploadRegistryService(268435456L, 900L);
+         registry.put("mem-1", memStore);
+         assertThat(registry.get("mem-1")).contains(memStore);
+         registry.remove("mem-1");

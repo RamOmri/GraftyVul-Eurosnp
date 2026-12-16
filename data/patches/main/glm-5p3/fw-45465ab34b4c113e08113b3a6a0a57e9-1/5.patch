@@ -1,0 +1,156 @@
+diff --git a/src/infrastructure/rest/controllers/rule/Rule_test.go b/src/infrastructure/rest/controllers/rule/Rule_test.go
+index aea517a..82c1fcf 100644
+--- a/src/infrastructure/rest/controllers/rule/Rule_test.go
++++ b/src/infrastructure/rest/controllers/rule/Rule_test.go
+@@ -89,6 +89,20 @@ func TestEvalRulePolicyErrors(t *testing.T) {
+ 	assert.NotContains(t, resp, "result")
+ }
+ 
++func TestEvalRuleCannotEscapeSandbox(t *testing.T) {
++	// submitted rules must not be able to walk the scope chain into
++	// host-level scopes or reach host helpers such as file access
++	w, resp := performEval(t, map[string]any{
++		"source": `env.Parent.readFile("/etc/passwd")`,
++		"data":   map[string]any{},
++	})
++	assert.Equal(t, http.StatusBadRequest, w.Code)
++	errsRaw, ok := resp["errors"].([]any)
++	require.True(t, ok, "expected errors to be a list")
++	assert.NotEmpty(t, errsRaw)
++	assert.NotContains(t, resp, "result")
++}
++
+ func TestEvalRuleReachableWithoutAuth(t *testing.T) {
+ 	// the endpoint is registered without AuthJWTMiddleware; no token needed
+ 	w, _ := performEval(t, map[string]any{
+diff --git a/src/infrastructure/sandbox/eval.go b/src/infrastructure/sandbox/eval.go
+index 8642985..b36d0d1 100644
+--- a/src/infrastructure/sandbox/eval.go
++++ b/src/infrastructure/sandbox/eval.go
+@@ -4,16 +4,11 @@ import (
+ 	"fmt"
+ 	"go/ast"
+ 	"go/token"
+-	"os"
+ 	"reflect"
+ 	"strconv"
+ 	"strings"
+ )
+ 
+-func readFileAll(path string) ([]byte, error) {
+-	return os.ReadFile(path)
+-}
+-
+ // Value is a lexical scope for rule evaluation. Fields are the names bound
+ // in this scope; Parent is the enclosing scope reached by lookups that miss.
+ type Value struct {
+@@ -30,27 +25,23 @@ func (v *Value) lookup(name string) (any, bool) {
+ 	return nil, false
+ }
+ 
+-// NewRootScope builds the host-level scope. Helpers registered here are
+-// maintenance hooks intended for the service's own bootstrap code.
++// NewRootScope builds the host-level scope. It is reserved for the
++// service's own bootstrap code and is never linked into the scopes used
++// to evaluate submitted rules: rule programs must not be able to reach
++// host-level state or helpers.
+ func NewRootScope() *Value {
+-	readFile := func(path string) (string, error) {
+-		b, err := readFileAll(path)
+-		if err != nil {
+-			return "", err
+-		}
+-		return string(b), nil
+-	}
+ 	return &Value{
+ 		Fields: map[string]any{
+-			"version":  "1.0.0",
+-			"readFile": readFile,
++			"version": "1.0.0",
+ 		},
+ 		Parent: nil,
+ 	}
+ }
+ 
+ // NewUserScope builds the per-request scope submitted rule data is bound
+-// into. Its Parent chain terminates at the root scope.
++// into. The scope is fully isolated: it deliberately has no parent, so a
++// rule program can only reference the submitted data and the builtins
++// registered here, never host-level scopes or helpers.
+ func NewUserScope(data map[string]any) *Value {
+ 	fields := map[string]any{
+ 		"len":   func(v any) int { return lengthOf(v) },
+@@ -60,13 +51,9 @@ func NewUserScope(data map[string]any) *Value {
+ 	for k, v := range data {
+ 		fields[k] = v
+ 	}
+-	return &Value{Fields: fields, Parent: rootScope()}
++	return &Value{Fields: fields, Parent: nil}
+ }
+ 
+-var root = NewRootScope()
+-
+-func rootScope() *Value { return root }
+-
+ func lengthOf(v any) int {
+ 	rv := reflect.ValueOf(v)
+ 	switch rv.Kind() {
+@@ -417,9 +404,14 @@ func indexVal(x, i any) (any, error) {
+ func selectField(x any, name string) (any, error) {
+ 	switch v := x.(type) {
+ 	case *Value:
++		// Scope objects are opaque to rule programs: only the names bound
++		// in the scope are reachable. Exposing the scope structure itself
++		// (for example a "Parent" field) would let a submitted rule walk
++		// into enclosing host scopes and reach privileged helpers.
+ 		if val, ok := v.Fields[name]; ok {
+ 			return val, nil
+ 		}
++		return nil, fmt.Errorf("unknown field %q", name)
+ 	case string:
+ 		switch name {
+ 		case "ToLower":
+diff --git a/src/infrastructure/sandbox/eval_test.go b/src/infrastructure/sandbox/eval_test.go
+index f5e00ef..5fcf94f 100644
+--- a/src/infrastructure/sandbox/eval_test.go
++++ b/src/infrastructure/sandbox/eval_test.go
+@@ -30,7 +30,7 @@ func TestNewUserScope(t *testing.T) {
+ 	assert.Equal(t, "Aspirin", user.Fields["name"])
+ 	_ = root
+ 
+-	// chain resolves: user scope should reach the root scope through Parent
++	// user scopes are fully isolated: the chain never reaches a host scope
+ 	chain := user
+ 	depth := 0
+ 	for chain.Parent != nil && depth < 10 {
+@@ -100,3 +100,30 @@ func TestEvalUnknownIdentifier(t *testing.T) {
+ 	_, err := Eval(mustParse(t, "missing + 1"), scope)
+ 	assert.Error(t, err)
+ }
++
++func TestUserScopeIsolation(t *testing.T) {
++	scope := NewUserScope(map[string]any{"name": "Aspirin"})
++	// user scopes must be self-contained: they never chain into host scopes
++	assert.Nil(t, scope.Parent)
++
++	// the controller binds the scope itself under "env"
++	scope.Fields["env"] = scope
++
++	result, err := Eval(mustParse(t, `env.name`), scope)
++	require.NoError(t, err)
++	assert.Equal(t, "Aspirin", result)
++
++	// scope internals such as Parent must not be selectable from a rule
++	_, err = Eval(mustParse(t, `env.Parent`), scope)
++	assert.Error(t, err)
++
++	_, err = Eval(mustParse(t, `env.Fields`), scope)
++	assert.Error(t, err)
++}
++
++func TestRootScopeExposesNoHostHooks(t *testing.T) {
++	root := NewRootScope()
++	assert.Nil(t, root.Parent)
++	_, ok := root.Fields["readFile"]
++	assert.False(t, ok, "root scope must not register file access helpers")
++}

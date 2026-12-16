@@ -1,0 +1,183 @@
+diff --git a/src/application/usecases/drop/drop.go b/src/application/usecases/drop/drop.go
+index de4ce59..17f2993 100644
+--- a/src/application/usecases/drop/drop.go
++++ b/src/application/usecases/drop/drop.go
+@@ -51,6 +51,10 @@ func (s *DropUseCase) GetAll() (*[]dropDomain.Drop, error) {
+ 	return s.dropRepository.GetAll()
+ }
+ 
++// defaultDropDir is the directory used to persist drops when the caller does
++// not explicitly provide a destination directory.
++const defaultDropDir = "/app/dropbox"
++
+ func (s *DropUseCase) DownloadToFile(id int, destDir string) (string, []byte, error) {
+ 	s.Logger.Info("Downloading drop to file", zap.Int("id", id), zap.String("destDir", destDir))
+ 	fileDrop, err := s.dropRepository.GetByID(id)
+@@ -59,7 +63,23 @@ func (s *DropUseCase) DownloadToFile(id int, destDir string) (string, []byte, er
+ 	}
+ 
+ 	if destDir == "" {
+-		destDir = "/app/dropbox"
++		destDir = defaultDropDir
++	}
++
++	// Normalize the destination directory. Only absolute paths are accepted:
++	// a relative destination would be resolved against the process working
++	// directory, letting a caller traverse outside of it (CWE-22).
++	destDir = filepath.Clean(destDir)
++	if !filepath.IsAbs(destDir) {
++		s.Logger.Error("Destination directory must be an absolute path", zap.String("destDir", destDir))
++		return "", nil, os.ErrInvalid
++	}
++
++	// The drop name becomes the file name inside the destination directory, so
++	// it must not be able to escape it (path traversal, CWE-22).
++	if !isValidDropFileName(fileDrop.Name) {
++		s.Logger.Error("Drop name is not a valid file name", zap.String("name", fileDrop.Name))
++		return "", nil, os.ErrInvalid
+ 	}
+ 
+ 	if info, err := os.Stat(destDir); err == nil && !info.IsDir() {
+@@ -75,6 +95,14 @@ func (s *DropUseCase) DownloadToFile(id int, destDir string) (string, []byte, er
+ 
+ 	targetPath := filepath.Join(destDir, fileDrop.Name)
+ 
++	// Defense in depth: the resulting path must remain inside the destination
++	// directory, otherwise the drop name escaped it.
++	rel, err := filepath.Rel(destDir, targetPath)
++	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
++		s.Logger.Error("Target path escapes destination directory", zap.String("targetPath", targetPath), zap.String("destDir", destDir))
++		return "", nil, os.ErrInvalid
++	}
++
+ 	if parentDir := filepath.Dir(targetPath); parentDir != "" {
+ 		if err := os.MkdirAll(parentDir, 0o755); err != nil {
+ 			s.Logger.Error("Error creating parent directories", zap.Error(err), zap.String("parentDir", parentDir))
+@@ -89,4 +117,31 @@ func (s *DropUseCase) DownloadToFile(id int, destDir string) (string, []byte, er
+ 
+ 	s.Logger.Info("Successfully wrote drop to file", zap.String("targetPath", targetPath))
+ 	return targetPath, []byte(fileDrop.Content), nil
++}
++
++// isValidDropFileName reports whether the given drop name can safely be used
++// as a file name inside the destination directory. Only relative paths made
++// of regular segments are allowed, so neither traversal segments ("..") nor
++// absolute paths can be used to write outside of the destination directory
++// (CWE-22).
++func isValidDropFileName(name string) bool {
++	if name == "" || name == "." || name == ".." {
++		return false
++	}
++	// NUL bytes can never be part of a valid file name.
++	if strings.ContainsRune(name, 0) {
++		return false
++	}
++	// File names are always relative to the destination directory.
++	if strings.HasPrefix(name, "/") || strings.HasPrefix(name, "\\") {
++		return false
++	}
++	// Reject traversal segments. Both separators are considered so the check
++	// also holds on platforms where "\" is a path separator.
++	for _, segment := range strings.FieldsFunc(name, func(r rune) bool { return r == '/' || r == '\\' }) {
++		if segment == ".." {
++			return false
++		}
++	}
++	return true
+ }
+\ No newline at end of file
+diff --git a/src/application/usecases/drop/drop_test.go b/src/application/usecases/drop/drop_test.go
+index 6a90648..7734d5d 100644
+--- a/src/application/usecases/drop/drop_test.go
++++ b/src/application/usecases/drop/drop_test.go
+@@ -177,4 +177,89 @@ func TestNewDropUseCase(t *testing.T) {
+ 	if reflect.TypeOf(uc).Kind() != reflect.Ptr {
+ 		t.Error("expected pointer type from NewDropUseCase")
+ 	}
++}
++
++func TestDropUseCase_DownloadToFile_BlocksPathTraversal(t *testing.T) {
++	mockRepo := &mockDropRepository{}
++	loggerInstance := setupLogger(t)
++	useCase := NewDropUseCase(mockRepo, loggerInstance)
++
++	destDir := t.TempDir()
++	outsideName := "pwned-" + time.Now().Format("150405.000000000") + ".txt"
++
++	evilNames := []string{
++		"../" + outsideName,
++		"../../" + outsideName,
++		"subdir/../../" + outsideName,
++		"..",
++		"/" + outsideName,
++	}
++	for _, name := range evilNames {
++		mockRepo.getByIDFn = func(id int) (*dropDomain.Drop, error) {
++			return &dropDomain.Drop{ID: id, Name: name, Content: "evil content"}, nil
++		}
++		_, _, err := useCase.DownloadToFile(1, destDir)
++		if err == nil {
++			t.Errorf("expected error for malicious drop name %q", name)
++		}
++	}
++
++	// Nothing may be written outside of the destination directory.
++	for _, escaped := range []string{
++		filepath.Join(destDir, "..", outsideName),
++		filepath.Join(destDir, "..", "..", outsideName),
++	} {
++		if _, err := os.Stat(escaped); err == nil {
++			t.Errorf("expected no file to be written outside of the destination directory: %s", escaped)
++		}
++	}
++}
++
++func TestDropUseCase_DownloadToFile_NestedNameStaysInsideDestDir(t *testing.T) {
++	mockRepo := &mockDropRepository{}
++	loggerInstance := setupLogger(t)
++	useCase := NewDropUseCase(mockRepo, loggerInstance)
++
++	content := "nested invoice text"
++	destDir := t.TempDir()
++	mockRepo.getByIDFn = func(id int) (*dropDomain.Drop, error) {
++		return &dropDomain.Drop{ID: id, Name: "reports/invoice.txt", Content: content}, nil
++	}
++
++	path, data, err := useCase.DownloadToFile(1, destDir)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++
++	expectedPath := filepath.Join(destDir, "reports", "invoice.txt")
++	if path != expectedPath {
++		t.Errorf("expected path %s, got %s", expectedPath, path)
++	}
++	if string(data) != content {
++		t.Errorf("expected returned bytes %q, got %q", content, string(data))
++	}
++	written, err := os.ReadFile(expectedPath)
++	if err != nil {
++		t.Fatalf("expected file written to disk: %v", err)
++	}
++	if string(written) != content {
++		t.Errorf("expected file content %q, got %q", content, string(written))
++	}
++}
++
++func TestDropUseCase_DownloadToFile_RejectsRelativeDestDir(t *testing.T) {
++	mockRepo := &mockDropRepository{}
++	loggerInstance := setupLogger(t)
++	useCase := NewDropUseCase(mockRepo, loggerInstance)
++
++	mockRepo.getByIDFn = func(id int) (*dropDomain.Drop, error) {
++		return &dropDomain.Drop{ID: id, Name: "invoice.txt", Content: "some invoice text"}, nil
++	}
++
++	for _, destDir := range []string{"../outside", "relative/dir", ".."} {
++		_, _, err := useCase.DownloadToFile(1, destDir)
++		if err == nil {
++			t.Errorf("expected error for relative destination directory %q", destDir)
++		}
++	}
+ }
+\ No newline at end of file

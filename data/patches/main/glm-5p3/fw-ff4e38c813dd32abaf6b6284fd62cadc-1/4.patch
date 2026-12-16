@@ -1,0 +1,519 @@
+diff --git a/.env.example b/.env.example
+index e8f48a5..fa6b172 100644
+--- a/.env.example
++++ b/.env.example
+@@ -14,6 +14,12 @@ DB_SSLMODE=disable
+ # Server Configuration
+ SERVER_PORT=8080
+ 
++# Forms Configuration
++# Directory tree that "file" form fields are allowed to reference when building
++# multipart submissions. Defaults to the working directory of the service when
++# not set. Point it at a dedicated uploads directory in production.
++FORM_UPLOAD_DIR=./uploads
++
+ # Database Connection Pool Configuration
+ DB_MAX_IDLE_CONNS=10
+ DB_MAX_OPEN_CONNS=50
+diff --git a/src/application/usecases/form/Form.go b/src/application/usecases/form/Form.go
+index f57c719..a4ec47a 100644
+--- a/src/application/usecases/form/Form.go
++++ b/src/application/usecases/form/Form.go
+@@ -5,6 +5,7 @@ import (
+ 	"io"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ 
+ 	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
+ 	domainForm "github.com/gbrayhan/microservices-go/src/domain/form"
+@@ -20,7 +21,7 @@ type FormRepositoryInterface interface {
+ 
+ type UseCase struct {
+ 	formRepository FormRepositoryInterface
+-	Logger        *logger.Logger
++	Logger         *logger.Logger
+ }
+ 
+ // IFormUseCase defines the interface for the form submission use case
+@@ -34,6 +35,19 @@ func NewFormUseCase(formRepository FormRepositoryInterface, loggerInstance *logg
+ 	return &UseCase{formRepository: formRepository, Logger: loggerInstance}
+ }
+ 
++const (
++	// maxUploadFileSize is the largest number of bytes that are read from a
++	// file referenced by a "file" form field. It protects the service from
++	// memory exhaustion and from blocking forever on endless sources such as
++	// character devices.
++	maxUploadFileSize = 10 << 20 // 10 MiB
++
++	// uploadBaseDirEnvVar optionally restricts the directory tree that "file"
++	// form fields are allowed to reference. When it is not configured the
++	// working directory of the service is used as the allowed tree.
++	uploadBaseDirEnvVar = "FORM_UPLOAD_DIR"
++)
++
+ func (u *UseCase) Create(newForm *domainForm.FormDefinition) (*domainForm.FormDefinition, error) {
+ 	if newForm.Name == "" {
+ 		return nil, domainErrors.NewAppError(fmt.Errorf("name is required"), domainErrors.ValidationError)
+@@ -91,23 +105,11 @@ func (u *UseCase) BuildSubmissionParts(id int) (*domainForm.SubmissionPreview, e
+ 				})
+ 				continue
+ 			}
+-			part, err := os.Open(field.Value)
+-			if err != nil {
+-				u.Logger.Error("Error reading upload source", zap.Error(err), zap.String("field", field.Name))
+-				return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
+-			}
+-			content, err := io.ReadAll(part)
+-			_ = part.Close()
++			part, err := u.readFilePart(field)
+ 			if err != nil {
+-				u.Logger.Error("Error reading upload content", zap.Error(err), zap.String("field", field.Name))
+-				return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++				return nil, err
+ 			}
+-			preview.Parts = append(preview.Parts, domainForm.SubmissionPart{
+-				Name:     field.Name,
+-				Filename: filepath.Base(field.Value),
+-				Text:     string(content),
+-				Size:     len(content),
+-			})
++			preview.Parts = append(preview.Parts, part)
+ 		}
+ 	} else {
+ 		preview.ContentType = "application/x-www-form-urlencoded"
+@@ -122,4 +124,170 @@ func (u *UseCase) BuildSubmissionParts(id int) (*domainForm.SubmissionPreview, e
+ 
+ 	u.Logger.Info("Successfully built submission parts", zap.Int("formId", id), zap.Int("parts", len(preview.Parts)))
+ 	return preview, nil
+-}
+\ No newline at end of file
++}
++
++// readFilePart builds the submission part of a "file" field. The value of such
++// a field is a reference to a file on the host running the service, so it is
++// validated before anything is read: only regular files located inside the
++// allowed upload directory can be attached, and their size is capped.
++func (u *UseCase) readFilePart(field domainForm.FormField) (domainForm.SubmissionPart, error) {
++	safePath, err := u.resolveUploadPath(field.Value)
++	if err != nil {
++		u.Logger.Warn("Rejected unsafe upload source",
++			zap.Error(err),
++			zap.String("field", field.Name),
++			zap.String("path", field.Value))
++		return domainForm.SubmissionPart{}, err
++	}
++
++	file, err := os.Open(safePath)
++	if err != nil {
++		u.Logger.Error("Error reading upload source", zap.Error(err), zap.String("field", field.Name))
++		return domainForm.SubmissionPart{}, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	defer func() { _ = file.Close() }()
++
++	info, err := file.Stat()
++	if err != nil {
++		u.Logger.Error("Error reading upload source", zap.Error(err), zap.String("field", field.Name))
++		return domainForm.SubmissionPart{}, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	if !info.Mode().IsRegular() {
++		// Directories, devices, sockets, ... are not valid upload sources and
++		// must never be streamed into a submission.
++		u.Logger.Warn("Rejected non-regular upload source",
++			zap.String("field", field.Name),
++			zap.String("path", field.Value))
++		return domainForm.SubmissionPart{}, domainErrors.NewAppError(
++			fmt.Errorf("field %q does not reference a regular file", field.Name),
++			domainErrors.ValidationError,
++		)
++	}
++	if info.Size() > maxUploadFileSize {
++		u.Logger.Warn("Rejected oversized upload source",
++			zap.String("field", field.Name),
++			zap.Int64("size", info.Size()),
++			zap.Int64("limit", maxUploadFileSize))
++		return domainForm.SubmissionPart{}, newUploadTooLargeError(field.Name)
++	}
++
++	// The size limit is enforced again while reading so that a file which
++	// grows between the check above and the read cannot exhaust the memory.
++	content, err := io.ReadAll(io.LimitReader(file, maxUploadFileSize+1))
++	if err != nil {
++		u.Logger.Error("Error reading upload content", zap.Error(err), zap.String("field", field.Name))
++		return domainForm.SubmissionPart{}, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	if len(content) > maxUploadFileSize {
++		return domainForm.SubmissionPart{}, newUploadTooLargeError(field.Name)
++	}
++
++	return domainForm.SubmissionPart{
++		Name:     field.Name,
++		Filename: filepath.Base(safePath),
++		Text:     string(content),
++		Size:     len(content),
++	}, nil
++}
++
++// newUploadTooLargeError describes a file reference beyond the allowed size.
++func newUploadTooLargeError(fieldName string) error {
++	return domainErrors.NewAppError(
++		fmt.Errorf("field %q exceeds the maximum upload size of %d bytes", fieldName, maxUploadFileSize),
++		domainErrors.ValidationError,
++	)
++}
++
++// resolveUploadPath validates the raw reference stored in a "file" form field
++// and resolves it to a path that is guaranteed to stay inside the allowed
++// upload directory. Absolute references, parent-directory segments and
++// references that escape the upload directory (directly or through symlinks)
++// are rejected.
++func (u *UseCase) resolveUploadPath(rawPath string) (string, error) {
++	if err := validateUploadPathSyntax(rawPath); err != nil {
++		return "", domainErrors.NewAppError(err, domainErrors.ValidationError)
++	}
++
++	baseDir, err := uploadBaseDir()
++	if err != nil {
++		u.Logger.Error("Error resolving upload base directory", zap.Error(err))
++		return "", domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++
++	// The base directory is resolved as well so that a symlinked base (for
++	// example /tmp -> /private/tmp) does not invalidate the containment check
++	// performed below.
++	resolvedBase, err := filepath.EvalSymlinks(baseDir)
++	if err != nil {
++		u.Logger.Error("Error resolving upload base directory", zap.Error(err), zap.String("baseDir", baseDir))
++		return "", domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++
++	resolved, err := filepath.EvalSymlinks(filepath.Join(resolvedBase, filepath.Clean(rawPath)))
++	if err != nil {
++		// The referenced file cannot be resolved (missing or inaccessible);
++		// keep surfacing a generic error for that case.
++		return "", domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++
++	if !isWithinDir(resolvedBase, resolved) {
++		return "", domainErrors.NewAppError(
++			fmt.Errorf("path %q resolves outside of the upload directory", rawPath),
++			domainErrors.ValidationError,
++		)
++	}
++
++	return resolved, nil
++}
++
++// validateUploadPathSyntax rejects references that are absolute or volume
++// rooted, or that contain parent-directory segments, since any of them could
++// point outside of the upload directory.
++func validateUploadPathSyntax(rawPath string) error {
++	if strings.TrimSpace(rawPath) == "" {
++		return fmt.Errorf("file path is required")
++	}
++	if filepath.IsAbs(rawPath) || filepath.VolumeName(rawPath) != "" ||
++		strings.HasPrefix(rawPath, "/") || strings.HasPrefix(rawPath, `\`) {
++		return fmt.Errorf("file path must be relative to the upload directory")
++	}
++	// Volume rooted references such as "C:file" are only recognized as
++	// absolute by the Windows implementation of the helpers above, so they
++	// are rejected explicitly to keep the behaviour consistent everywhere.
++	if len(rawPath) >= 2 && rawPath[1] == ':' && isASCIILetter(rawPath[0]) {
++		return fmt.Errorf("file path must be relative to the upload directory")
++	}
++	cleaned := filepath.Clean(rawPath)
++	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
++		return fmt.Errorf("file path must not contain parent directory segments")
++	}
++	for _, segment := range strings.FieldsFunc(rawPath, func(r rune) bool { return r == '/' || r == '\\' }) {
++		if segment == ".." {
++			return fmt.Errorf("file path must not contain parent directory segments")
++		}
++	}
++	return nil
++}
++
++// isASCIILetter reports whether r is an ASCII letter.
++func isASCIILetter(r byte) bool {
++	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
++}
++
++// uploadBaseDir returns the absolute path of the directory tree that "file"
++// form fields are allowed to reference.
++func uploadBaseDir() (string, error) {
++	if configured := strings.TrimSpace(os.Getenv(uploadBaseDirEnvVar)); configured != "" {
++		return filepath.Abs(configured)
++	}
++	return os.Getwd()
++}
++
++// isWithinDir reports whether target is contained in baseDir.
++func isWithinDir(baseDir, target string) bool {
++	rel, err := filepath.Rel(baseDir, target)
++	if err != nil {
++		return false
++	}
++	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
++}
+diff --git a/src/application/usecases/form/FormUploadSecurity_test.go b/src/application/usecases/form/FormUploadSecurity_test.go
+new file mode 100644
+index 0000000..b51c40a
+--- /dev/null
++++ b/src/application/usecases/form/FormUploadSecurity_test.go
+@@ -0,0 +1,255 @@
++package form
++
++import (
++	"bytes"
++	"errors"
++	"os"
++	"path/filepath"
++	"runtime"
++	"testing"
++
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	domainForm "github.com/gbrayhan/microservices-go/src/domain/form"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++)
++
++// secureFormRepoStub is an in-memory form repository used by the upload
++// security tests.
++type secureFormRepoStub struct {
++	definition *domainForm.FormDefinition
++}
++
++func (s *secureFormRepoStub) Create(def *domainForm.FormDefinition) (*domainForm.FormDefinition, error) {
++	s.definition = def
++	return def, nil
++}
++
++func (s *secureFormRepoStub) Get(id int) (*domainForm.FormDefinition, error) {
++	if s.definition != nil && s.definition.ID == id {
++		return s.definition, nil
++	}
++	return nil, domainErrors.NewAppErrorWithType(domainErrors.NotFound)
++}
++
++// newSecureFormUseCaseForTest builds a use case around a multipart form whose
++// file fields reference the given values.
++func newSecureFormUseCaseForTest(t *testing.T, values map[string]string) IFormUseCase {
++	t.Helper()
++	log, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("failed to create logger: %v", err)
++	}
++	fields := make([]domainForm.FormField, 0, len(values))
++	for name, value := range values {
++		fields = append(fields, domainForm.FormField{Name: name, Type: "file", Value: value})
++	}
++	definition := &domainForm.FormDefinition{
++		ID:      1,
++		Name:    "Upload Form",
++		Method:  "POST",
++		Action:  "https://example.com/upload",
++		Enctype: "multipart/form-data",
++		Fields:  fields,
++	}
++	return NewFormUseCase(&secureFormRepoStub{definition: definition}, log)
++}
++
++func TestFormUploadSecurity_ReadsFileInsideUploadDir(t *testing.T) {
++	uploadDir := t.TempDir()
++	t.Setenv(uploadBaseDirEnvVar, uploadDir)
++
++	if err := os.WriteFile(filepath.Join(uploadDir, "notes.txt"), []byte("sample upload content"), 0o600); err != nil {
++		t.Fatalf("failed to write fixture: %v", err)
++	}
++
++	useCase := newSecureFormUseCaseForTest(t, map[string]string{"document": "notes.txt"})
++	preview, err := useCase.BuildSubmissionParts(1)
++	if err != nil {
++		t.Fatalf("BuildSubmissionParts failed: %v", err)
++	}
++	if len(preview.Parts) != 1 {
++		t.Fatalf("expected 1 part, got %d", len(preview.Parts))
++	}
++	part := preview.Parts[0]
++	if part.Name != "document" {
++		t.Errorf("expected part name document, got %q", part.Name)
++	}
++	if part.Filename != "notes.txt" {
++		t.Errorf("expected filename notes.txt, got %q", part.Filename)
++	}
++	if part.Text != "sample upload content" {
++		t.Errorf("expected file content preserved, got %q", part.Text)
++	}
++	if part.Size != len("sample upload content") {
++		t.Errorf("expected size %d, got %d", len("sample upload content"), part.Size)
++	}
++}
++
++func TestFormUploadSecurity_ReadsNestedFileInsideUploadDir(t *testing.T) {
++	uploadDir := t.TempDir()
++	t.Setenv(uploadBaseDirEnvVar, uploadDir)
++
++	nested := filepath.Join(uploadDir, "uploads")
++	if err := os.Mkdir(nested, 0o700); err != nil {
++		t.Fatalf("failed to create nested directory: %v", err)
++	}
++	if err := os.WriteFile(filepath.Join(nested, "report.txt"), []byte("nested"), 0o600); err != nil {
++		t.Fatalf("failed to write fixture: %v", err)
++	}
++
++	useCase := newSecureFormUseCaseForTest(t, map[string]string{"document": "uploads/report.txt"})
++	preview, err := useCase.BuildSubmissionParts(1)
++	if err != nil {
++		t.Fatalf("BuildSubmissionParts failed: %v", err)
++	}
++	if len(preview.Parts) != 1 || preview.Parts[0].Text != "nested" || preview.Parts[0].Filename != "report.txt" {
++		t.Fatalf("unexpected parts: %+v", preview.Parts)
++	}
++}
++
++func TestFormUploadSecurity_RejectsUnsafePaths(t *testing.T) {
++	uploadDir := t.TempDir()
++	t.Setenv(uploadBaseDirEnvVar, uploadDir)
++
++	// A real file that exists outside of the allowed upload directory: reading
++	// it through a form field must be refused.
++	outsideDir := t.TempDir()
++	outsideFile := filepath.Join(outsideDir, "secret.txt")
++	if err := os.WriteFile(outsideFile, []byte("top secret"), 0o600); err != nil {
++		t.Fatalf("failed to write outside fixture: %v", err)
++	}
++
++	cases := []struct {
++		name  string
++		value string
++	}{
++		{name: "absolute path to existing file", value: outsideFile},
++		{name: "absolute system path", value: "/etc/passwd"},
++		{name: "character device", value: "/dev/urandom"},
++		{name: "procfs", value: "/proc/self/environ"},
++		{name: "parent traversal", value: "../../../etc/passwd"},
++		{name: "nested parent traversal", value: "uploads/../../../../etc/passwd"},
++		{name: "windows parent traversal", value: `..\..\etc\passwd`},
++		{name: "windows drive path", value: `C:\windows\win.ini`},
++		{name: "unc path", value: `\\server\share\secret.txt`},
++		{name: "whitespace only", value: "   "},
++		{name: "dot directory", value: "."},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			useCase := newSecureFormUseCaseForTest(t, map[string]string{"document": tc.value})
++			preview, err := useCase.BuildSubmissionParts(1)
++			if err == nil {
++				t.Fatalf("expected error for value %q, got preview %+v", tc.value, preview)
++			}
++			var appErr *domainErrors.AppError
++			if !errors.As(err, &appErr) || appErr.Type != domainErrors.ValidationError {
++				t.Errorf("expected ValidationError for value %q, got %v", tc.value, err)
++			}
++		})
++	}
++}
++
++func TestFormUploadSecurity_RejectsSymlinkEscape(t *testing.T) {
++	if runtime.GOOS == "windows" {
++		t.Skip("creating symlinks requires privileges on windows")
++	}
++
++	uploadDir := t.TempDir()
++	t.Setenv(uploadBaseDirEnvVar, uploadDir)
++
++	outsideDir := t.TempDir()
++	secret := filepath.Join(outsideDir, "secret.txt")
++	if err := os.WriteFile(secret, []byte("top secret"), 0o600); err != nil {
++		t.Fatalf("failed to write outside fixture: %v", err)
++	}
++	if err := os.Symlink(secret, filepath.Join(uploadDir, "escape.txt")); err != nil {
++		t.Fatalf("failed to create symlink: %v", err)
++	}
++
++	useCase := newSecureFormUseCaseForTest(t, map[string]string{"document": "escape.txt"})
++	preview, err := useCase.BuildSubmissionParts(1)
++	if err == nil {
++		t.Fatalf("expected error for symlink escaping the upload directory, got preview %+v", preview)
++	}
++	var appErr *domainErrors.AppError
++	if !errors.As(err, &appErr) || appErr.Type != domainErrors.ValidationError {
++		t.Errorf("expected ValidationError, got %v", err)
++	}
++}
++
++func TestFormUploadSecurity_RejectsDirectoryReference(t *testing.T) {
++	uploadDir := t.TempDir()
++	t.Setenv(uploadBaseDirEnvVar, uploadDir)
++
++	if err := os.Mkdir(filepath.Join(uploadDir, "subdir"), 0o700); err != nil {
++		t.Fatalf("failed to create directory fixture: %v", err)
++	}
++
++	useCase := newSecureFormUseCaseForTest(t, map[string]string{"document": "subdir"})
++	preview, err := useCase.BuildSubmissionParts(1)
++	if err == nil {
++		t.Fatalf("expected error for directory reference, got preview %+v", preview)
++	}
++	var appErr *domainErrors.AppError
++	if !errors.As(err, &appErr) || appErr.Type != domainErrors.ValidationError {
++		t.Errorf("expected ValidationError, got %v", err)
++	}
++}
++
++func TestFormUploadSecurity_RejectsOversizedFile(t *testing.T) {
++	uploadDir := t.TempDir()
++	t.Setenv(uploadBaseDirEnvVar, uploadDir)
++
++	if err := os.WriteFile(
++		filepath.Join(uploadDir, "big.bin"),
++		bytes.Repeat([]byte("x"), maxUploadFileSize+1),
++		0o600,
++	); err != nil {
++		t.Fatalf("failed to write oversized fixture: %v", err)
++	}
++
++	useCase := newSecureFormUseCaseForTest(t, map[string]string{"document": "big.bin"})
++	preview, err := useCase.BuildSubmissionParts(1)
++	if err == nil {
++		t.Fatalf("expected error for oversized file, got preview with %d parts", len(preview.Parts))
++	}
++	var appErr *domainErrors.AppError
++	if !errors.As(err, &appErr) || appErr.Type != domainErrors.ValidationError {
++		t.Errorf("expected ValidationError, got %v", err)
++	}
++}
++
++func TestFormUploadSecurity_MissingFileIsAnError(t *testing.T) {
++	uploadDir := t.TempDir()
++	t.Setenv(uploadBaseDirEnvVar, uploadDir)
++
++	useCase := newSecureFormUseCaseForTest(t, map[string]string{"document": "missing.txt"})
++	preview, err := useCase.BuildSubmissionParts(1)
++	if err == nil {
++		t.Fatalf("expected error for missing file, got preview %+v", preview)
++	}
++	var appErr *domainErrors.AppError
++	if !errors.As(err, &appErr) || appErr.Type != domainErrors.UnknownError {
++		t.Errorf("expected UnknownError, got %v", err)
++	}
++}
++
++func TestFormUploadSecurity_EmptyFileValueStillTransmitted(t *testing.T) {
++	uploadDir := t.TempDir()
++	t.Setenv(uploadBaseDirEnvVar, uploadDir)
++
++	useCase := newSecureFormUseCaseForTest(t, map[string]string{"emptyfile": ""})
++	preview, err := useCase.BuildSubmissionParts(1)
++	if err != nil {
++		t.Fatalf("BuildSubmissionParts failed: %v", err)
++	}
++	if len(preview.Parts) != 1 {
++		t.Fatalf("expected 1 part, got %d", len(preview.Parts))
++	}
++	part := preview.Parts[0]
++	if part.Name != "emptyfile" || part.Text != "" || part.Size != 0 {
++		t.Errorf("expected empty file part to be transmitted, got %+v", part)
++	}
++}

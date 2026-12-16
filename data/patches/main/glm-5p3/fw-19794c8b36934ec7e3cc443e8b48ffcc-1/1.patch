@@ -1,0 +1,507 @@
+diff --git a/src/infrastructure/rest/controllers/provision/Provision.go b/src/infrastructure/rest/controllers/provision/Provision.go
+index 7b86542..386aa6d 100644
+--- a/src/infrastructure/rest/controllers/provision/Provision.go
++++ b/src/infrastructure/rest/controllers/provision/Provision.go
+@@ -4,9 +4,11 @@ import (
+ 	"bytes"
+ 	"crypto/rand"
+ 	"encoding/hex"
++	"errors"
+ 	"io"
+ 	"net/http"
+ 	"os"
++	"strings"
+ 	"sync"
+ 
+ 	"github.com/gin-gonic/gin"
+@@ -15,6 +17,14 @@ import (
+ 	"go.uber.org/zap"
+ )
+ 
++// maxUploadBodySize bounds a config upload request: the project file itself
++// plus headroom for the multipart envelope around it.
++const maxUploadBodySize = utils.MaxConfigSize + 64*1024
++
++// maxStoredConfigs bounds how many uploaded configurations are kept awaiting
++// a run, so repeated uploads cannot grow the in-memory store without limit.
++const maxStoredConfigs = 1000
++
+ // configStore holds uploaded project configurations until they are run
+ var configStore sync.Map
+ 
+@@ -53,13 +63,59 @@ type IProvisionController interface {
+ 	RunConfig(c *gin.Context)
+ }
+ 
++// storeConfig keeps an uploaded configuration if the store is not full.
++func storeConfig(id string, cfg *utils.ProvisionConfig) bool {
++	stored := 0
++	full := false
++	configStore.Range(func(_, _ any) bool {
++		stored++
++		if stored >= maxStoredConfigs {
++			full = true
++			return false
++		}
++		return true
++	})
++	if full {
++		return false
++	}
++	configStore.Store(id, cfg)
++	return true
++}
++
++// isTooLarge reports whether err came from the request size limit.
++func isTooLarge(err error) bool {
++	var maxBytesErr *http.MaxBytesError
++	if errors.As(err, &maxBytesErr) {
++		return true
++	}
++	// Some standard library paths wrap the reader error without %w, so also
++	// fall back to the well-known message.
++	return strings.Contains(err.Error(), "request body too large")
++}
++
+ // UploadConfig reads an operator-supplied project file
+ func (pc *ProvisionController) UploadConfig(c *gin.Context) {
++	// The uploaded project file is untrusted input: bound the request before
++	// the multipart form is parsed so oversized uploads are rejected cheaply.
++	if c.Request.ContentLength > maxUploadBodySize {
++		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "project file exceeds the maximum allowed size"})
++		return
++	}
++	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxUploadBodySize)
++
+ 	fileHeader, err := c.FormFile("file")
+ 	if err != nil {
++		if isTooLarge(err) {
++			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "project file exceeds the maximum allowed size"})
++			return
++		}
+ 		c.JSON(http.StatusBadRequest, gin.H{"error": "file field is required"})
+ 		return
+ 	}
++	if fileHeader.Size > utils.MaxConfigSize {
++		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "project file exceeds the maximum allowed size"})
++		return
++	}
+ 	f, err := fileHeader.Open()
+ 	if err != nil {
+ 		c.JSON(http.StatusBadRequest, gin.H{"error": "could not read uploaded file"})
+@@ -73,6 +129,9 @@ func (pc *ProvisionController) UploadConfig(c *gin.Context) {
+ 	}
+ 	fileBytes := buf.Bytes()
+ 
++	// The parsing layer only accepts a single, strictly-shaped document and
++	// validates every value, so the stored object can never carry a step that
++	// executes programs or writes outside the workspace.
+ 	config, err := utils.LoadProvisionConfig(fileBytes)
+ 	if err != nil {
+ 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+@@ -80,7 +139,11 @@ func (pc *ProvisionController) UploadConfig(c *gin.Context) {
+ 	}
+ 
+ 	id := newConfigID()
+-	configStore.Store(id, config)
++	if !storeConfig(id, config) {
++		pc.logger.Error("configuration store is full", zap.String("name", config.Name))
++		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "too many pending configurations"})
++		return
++	}
+ 
+ 	pc.logger.Info("project configuration uploaded",
+ 		zap.String("name", config.Name), zap.String("id", id))
+@@ -117,7 +180,12 @@ func (pc *ProvisionController) RunConfig(c *gin.Context) {
+ 
+ 	kits := make([]gin.H, 0, len(cfg.Participants))
+ 	for _, participant := range cfg.Participants {
+-		kitPath := utils.KitPath(cfg, participant)
++		kitPath, err := utils.KitPathChecked(cfg, participant)
++		if err != nil {
++			pc.logger.Error("provisioning failed", zap.String("id", id), zap.Error(err))
++			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
++			return
++		}
+ 		if err := os.MkdirAll(kitPath, 0o755); err != nil {
+ 			c.JSON(http.StatusInternalServerError, gin.H{"error": "could not create kit folders"})
+ 			return
+@@ -137,4 +205,4 @@ func (pc *ProvisionController) RunConfig(c *gin.Context) {
+ 		"results": results,
+ 		"kits":    kits,
+ 	})
+-}
+\ No newline at end of file
++}
+diff --git a/src/infrastructure/utils/provision.go b/src/infrastructure/utils/provision.go
+index 25c2431..6e55cd2 100644
+--- a/src/infrastructure/utils/provision.go
++++ b/src/infrastructure/utils/provision.go
+@@ -1,13 +1,16 @@
+ package utils
+ 
+ import (
++	"bytes"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
++	"io"
+ 	"os"
+-	"os/exec"
+ 	"path/filepath"
+ 	"sort"
+ 	"strings"
++	"unicode"
+ 
+ 	"gopkg.in/yaml.v3"
+ )
+@@ -23,11 +26,11 @@ type Builder struct {
+ 
+ // ProvisionConfig is the parsed project configuration file
+ type ProvisionConfig struct {
+-	SchemaVersion int          `yaml:"schema_version"`
+-	Name          string       `yaml:"name"`
+-	Description   string       `yaml:"description"`
++	SchemaVersion int           `yaml:"schema_version"`
++	Name          string        `yaml:"name"`
++	Description   string        `yaml:"description"`
+ 	Participants  []Participant `yaml:"participants"`
+-	Builders      []Builder    `yaml:"builders"`
++	Builders      []Builder     `yaml:"builders"`
+ }
+ 
+ // BuilderResult is the outcome of a single builder run
+@@ -37,32 +40,143 @@ type BuilderResult struct {
+ 	Output string `json:"output"`
+ }
+ 
+-// WorkspaceRoot is the folder provisioning writes kits into
+-const WorkspaceRoot = "workspace"
++// Limits applied to untrusted project files.
++const (
++	// WorkspaceRoot is the folder provisioning writes kits into
++	WorkspaceRoot = "workspace"
+ 
+-// Registry maps builder paths to their implementation
++	// MaxConfigSize bounds the size of an uploaded project file (1 MiB).
++	MaxConfigSize = 1 << 20
++	// MaxBuilders bounds the number of builder steps in a project file.
++	MaxBuilders = 64
++	// MaxParticipants bounds the number of participants in a project file.
++	MaxParticipants = 512
++	// MaxNameLength bounds project, participant and variable names.
++	MaxNameLength = 128
++	// MaxDescriptionLength bounds the project description.
++	MaxDescriptionLength = 2048
++)
++
++// Registry maps the permitted builder paths to their implementation. Only
++// builders that operate inside WorkspaceRoot are registered, so an uploaded
++// project file can never select arbitrary program execution through the
++// deserialized configuration.
+ var Registry = map[string]func(args map[string]any) (string, error){
+ 	"workspace.directory": workspaceDirectory,
+ 	"env.template":        envTemplate,
+ 	"archive.manifest":    archiveManifest,
+-	"system.shell":        systemShell,
+ }
+ 
+-// LoadProvisionConfig parses a project file into a ProvisionConfig
++// disallowedBuilders lists builder paths from legacy project files that are
++// rejected outright because they execute content supplied by the file itself.
++var disallowedBuilders = map[string]bool{
++	"system.shell": true,
++}
++
++// LoadProvisionConfig parses a project file into a ProvisionConfig.
++//
++// Project files arrive over HTTP, so they are untrusted data. The document is
++// decoded strictly (a single document, no unknown fields, bounded size) and
++// every value is validated against the safety rules below before the object
++// is returned. Nothing derived from the file may execute programs or touch
++// paths outside WorkspaceRoot.
+ func LoadProvisionConfig(data []byte) (*ProvisionConfig, error) {
++	if len(data) > MaxConfigSize {
++		return nil, fmt.Errorf("project file exceeds the maximum size of %d bytes", MaxConfigSize)
++	}
++
+ 	var project ProvisionConfig
+-	if err := yaml.Unmarshal(data, &project); err != nil {
++	dec := yaml.NewDecoder(bytes.NewReader(data))
++	dec.KnownFields(true)
++	if err := dec.Decode(&project); err != nil {
+ 		return nil, fmt.Errorf("could not parse project file: %w", err)
+ 	}
+-	if project.SchemaVersion != 1 {
+-		return nil, fmt.Errorf("unsupported schema version %d, expected 1", project.SchemaVersion)
++
++	// A project file must carry exactly one YAML document; trailing
++	// documents are not silently ignored.
++	var extra yaml.Node
++	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
++		if err == nil {
++			return nil, fmt.Errorf("project file must contain a single YAML document")
++		}
++		return nil, fmt.Errorf("could not parse project file: %w", err)
+ 	}
+-	if project.Name == "" {
+-		return nil, fmt.Errorf("project name is required")
++
++	if err := project.Validate(); err != nil {
++		return nil, err
+ 	}
+ 	return &project, nil
+ }
+ 
++// Validate enforces the provisioning safety rules on a parsed configuration.
++// It must be applied to every configuration that originates from untrusted
++// input before the configuration is stored or its builders are executed.
++func (p *ProvisionConfig) Validate() error {
++	if p.SchemaVersion != 1 {
++		return fmt.Errorf("unsupported schema version %d, expected 1", p.SchemaVersion)
++	}
++	if p.Name == "" {
++		return fmt.Errorf("project name is required")
++	}
++	if len(p.Name) > MaxNameLength {
++		return fmt.Errorf("project name must be at most %d characters", MaxNameLength)
++	}
++	if !validPathSegment(p.Name) {
++		return fmt.Errorf("project name must be a plain folder name without separators")
++	}
++	if len(p.Description) > MaxDescriptionLength {
++		return fmt.Errorf("description must be at most %d characters", MaxDescriptionLength)
++	}
++	if len(p.Participants) > MaxParticipants {
++		return fmt.Errorf("project declares too many participants (max %d)", MaxParticipants)
++	}
++	for _, participant := range p.Participants {
++		if !validPathSegment(string(participant)) {
++			return fmt.Errorf("participant names must be plain folder names without separators")
++		}
++	}
++	if len(p.Builders) > MaxBuilders {
++		return fmt.Errorf("project declares too many builders (max %d)", MaxBuilders)
++	}
++	for _, b := range p.Builders {
++		if b.Path == "" {
++			return fmt.Errorf("builder path is required")
++		}
++		if disallowedBuilders[b.Path] {
++			return fmt.Errorf("builder %s is not permitted", b.Path)
++		}
++		if _, ok := Registry[b.Path]; !ok {
++			return fmt.Errorf("unknown builder %s", b.Path)
++		}
++		if err := validateBuilderArgs(b); err != nil {
++			return fmt.Errorf("builder %s: %w", b.Path, err)
++		}
++	}
++	return nil
++}
++
++// validateBuilderArgs checks the arguments of a permitted builder step.
++// Every argument that names a path must resolve inside the workspace.
++func validateBuilderArgs(b Builder) error {
++	switch b.Path {
++	case "workspace.directory":
++		if folder := argString(b.Args, "folder"); folder != "" && !validRelativePath(folder) {
++			return fmt.Errorf("folder must be a relative path inside the workspace")
++		}
++	case "env.template":
++		if file := argString(b.Args, "file"); file != "" && !validRelativePath(file) {
++			return fmt.Errorf("file must be a relative path inside the workspace")
++		}
++		vars, _ := b.Args["vars"].(map[string]any)
++		for name := range vars {
++			if !validEnvVarName(name) {
++				return fmt.Errorf("variable names must not contain equals signs, line breaks or control characters")
++			}
++		}
++	}
++	return nil
++}
++
+ // RunBuilders executes every declared builder in order
+ func RunBuilders(p *ProvisionConfig) ([]BuilderResult, error) {
+ 	results := make([]BuilderResult, 0, len(p.Builders))
+@@ -91,6 +205,23 @@ func KitPath(p *ProvisionConfig, participant Participant) string {
+ 	return filepath.Join(ProjectWorkspace(p), string(participant))
+ }
+ 
++// KitPathChecked returns the per-participant startup kit folder, refusing
++// project or participant names that would place the folder outside the
++// project workspace.
++func KitPathChecked(p *ProvisionConfig, participant Participant) (string, error) {
++	if !validPathSegment(p.Name) {
++		return "", fmt.Errorf("project name must be a plain folder name without separators")
++	}
++	if !validPathSegment(string(participant)) {
++		return "", fmt.Errorf("participant name must be a plain folder name without separators")
++	}
++	path := KitPath(p, participant)
++	if err := ensureWithinWorkspace(path); err != nil {
++		return "", err
++	}
++	return path, nil
++}
++
+ func argString(args map[string]any, key string) string {
+ 	if v, ok := args[key]; ok {
+ 		if s, ok := v.(string); ok {
+@@ -100,17 +231,107 @@ func argString(args map[string]any, key string) string {
+ 	return ""
+ }
+ 
++// isPathSeparator reports whether r separates path components in a value
++// taken from a project file. Both separators are recognized on every
++// platform, so Windows-style paths cannot smuggle through on POSIX hosts.
++func isPathSeparator(r rune) bool {
++	return r == '/' || r == '\\'
++}
++
++// validPathSegment reports whether value is safe to use as a single folder
++// name under the workspace.
++func validPathSegment(value string) bool {
++	if value == "" || value == "." || value == ".." {
++		return false
++	}
++	if len(value) > MaxNameLength {
++		return false
++	}
++	if strings.ContainsAny(value, "/\\") || strings.ContainsRune(value, 0) {
++		return false
++	}
++	return !strings.ContainsFunc(value, unicode.IsControl)
++}
++
++// validRelativePath reports whether value is a relative path that stays
++// inside the workspace when resolved under WorkspaceRoot.
++func validRelativePath(value string) bool {
++	if value == "" || value == "." || value == ".." {
++		return false
++	}
++	if filepath.IsAbs(value) {
++		return false
++	}
++	if strings.ContainsRune(value, 0) {
++		return false
++	}
++	if strings.ContainsFunc(value, unicode.IsControl) {
++		return false
++	}
++	for _, seg := range strings.FieldsFunc(value, isPathSeparator) {
++		if seg == "." || seg == ".." {
++			return false
++		}
++	}
++	return true
++}
++
++// validEnvVarName reports whether a project-file supplied variable name can
++// be written to an environment template without forging extra entries.
++func validEnvVarName(name string) bool {
++	if name == "" || len(name) > MaxNameLength {
++		return false
++	}
++	if strings.ContainsAny(name, "=\r\n") || strings.ContainsRune(name, 0) {
++		return false
++	}
++	return !strings.ContainsFunc(name, unicode.IsControl)
++}
++
++// workspaceResolve resolves a project-file path under WorkspaceRoot and
++// guarantees the result cannot point outside the workspace.
++func workspaceResolve(relative string) (string, error) {
++	if !validRelativePath(relative) {
++		return "", fmt.Errorf("path %q must be a relative path inside the workspace", relative)
++	}
++	joined := filepath.Join(WorkspaceRoot, relative)
++	if err := ensureWithinWorkspace(joined); err != nil {
++		return "", err
++	}
++	return joined, nil
++}
++
++// ensureWithinWorkspace verifies a resolved path stays inside WorkspaceRoot.
++func ensureWithinWorkspace(path string) error {
++	root, err := filepath.Abs(WorkspaceRoot)
++	if err != nil {
++		return fmt.Errorf("could not resolve the workspace root: %w", err)
++	}
++	abs, err := filepath.Abs(path)
++	if err != nil {
++		return fmt.Errorf("could not resolve the path: %w", err)
++	}
++	if abs != root && !strings.HasPrefix(abs, root+string(filepath.Separator)) {
++		return fmt.Errorf("path %q escapes the workspace", path)
++	}
++	return nil
++}
++
+ // workspaceDirectory creates the workspace folder for the project
+ func workspaceDirectory(args map[string]any) (string, error) {
+ 	folder := argString(args, "folder")
+-	root := WorkspaceRoot
++	target := WorkspaceRoot
+ 	if folder != "" {
+-		root = filepath.Join(root, folder)
++		var err error
++		target, err = workspaceResolve(folder)
++		if err != nil {
++			return "", err
++		}
+ 	}
+-	if err := os.MkdirAll(root, 0o755); err != nil {
++	if err := os.MkdirAll(target, 0o755); err != nil {
+ 		return "", err
+ 	}
+-	return fmt.Sprintf("created directory %s", root), nil
++	return fmt.Sprintf("created directory %s", target), nil
+ }
+ 
+ // envTemplate renders environment variables to a file in the workspace
+@@ -119,9 +340,16 @@ func envTemplate(args map[string]any) (string, error) {
+ 	if file == "" {
+ 		return "", fmt.Errorf("env.template requires a file argument")
+ 	}
++	target, err := workspaceResolve(file)
++	if err != nil {
++		return "", err
++	}
+ 	vars, _ := args["vars"].(map[string]any)
+ 	keys := make([]string, 0, len(vars))
+ 	for k := range vars {
++		if !validEnvVarName(k) {
++			return "", fmt.Errorf("env var %q is not a valid name", k)
++		}
+ 		keys = append(keys, k)
+ 	}
+ 	sort.Strings(keys)
+@@ -132,7 +360,6 @@ func envTemplate(args map[string]any) (string, error) {
+ 	if err := os.MkdirAll(WorkspaceRoot, 0o755); err != nil {
+ 		return "", err
+ 	}
+-	target := filepath.Join(WorkspaceRoot, file)
+ 	if err := os.WriteFile(target, []byte(sb.String()), 0o644); err != nil {
+ 		return "", err
+ 	}
+@@ -156,17 +383,3 @@ func archiveManifest(args map[string]any) (string, error) {
+ 	}
+ 	return fmt.Sprintf("wrote %s", target), nil
+ }
+-
+-// systemShell runs a setup script declared by the project file
+-func systemShell(args map[string]any) (string, error) {
+-	command := argString(args, "command")
+-	if command == "" {
+-		return "", fmt.Errorf("system.shell requires a command argument")
+-	}
+-	cmd := exec.Command("/bin/sh", "-c", command)
+-	out, err := cmd.CombinedOutput()
+-	if err != nil {
+-		return strings.TrimSpace(string(out)), fmt.Errorf("command failed: %w", err)
+-	}
+-	return strings.TrimSpace(string(out)), nil
+-}
+\ No newline at end of file

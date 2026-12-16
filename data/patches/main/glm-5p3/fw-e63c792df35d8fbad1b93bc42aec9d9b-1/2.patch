@@ -1,0 +1,246 @@
+diff --git a/src/middlewares.ts b/src/middlewares.ts
+index cef9091..6108198 100644
+--- a/src/middlewares.ts
++++ b/src/middlewares.ts
+@@ -1,6 +1,8 @@
+ import {NextFunction, Request, Response} from 'express';
+ import http from 'http';
+ import https from 'https';
++import tls from 'tls';
++import {isIP, type Socket} from 'net';
+ 
+ import {ErrorResponse} from './types/LocalTypes';
+ import CustomError from './classes/CustomError';
+@@ -35,15 +37,16 @@ interface UrlCheckResult {
+   redirects: {url: string; status: number}[];
+ }
+ 
+-// Default outbound proxy used for URL checks when no proxy is configured
+-// in the environment. Internal monitoring proxy requires basic auth.
+-const DEFAULT_PROXY_URL = 'http://media_monitor:SvcPr0xyCheck@proxy:3128';
+-
++// The outbound proxy used for URL checks is configured exclusively
++// through the environment (HTTP_PROXY / HTTPS_PROXY). Proxy URLs may
++// carry basic auth credentials, so they must never be hard-coded in the
++// source code, and the credentials must only ever be shared with the
++// proxy itself - never with the destination servers being checked.
+ const resolveProxyForScheme = (scheme: string): URL | null => {
+   const proxyUrl =
+     scheme === 'https'
+-      ? process.env.HTTPS_PROXY || process.env.HTTPS_proxy || DEFAULT_PROXY_URL
+-      : process.env.HTTP_PROXY || process.env.HTTP_proxy || DEFAULT_PROXY_URL;
++      ? process.env.HTTPS_PROXY || process.env.HTTPS_proxy || ''
++      : process.env.HTTP_PROXY || process.env.HTTP_proxy || '';
+   if (!proxyUrl) {
+     return null;
+   }
+@@ -63,34 +66,169 @@ const getProxyCredentials = (
+   };
+ };
+ 
++// Value of the Proxy-Authorization header used to authenticate with the
++// outbound proxy. It is only ever attached to a request that is made
++// *to the proxy*, so the credentials cannot leak to the destination
++// server - neither on the initial request nor on any redirect hop.
++const buildProxyAuthorization = (proxyUrl: URL): string | undefined => {
++  const {username, password} = getProxyCredentials(proxyUrl);
++  if (!username || !password) {
++    return undefined;
++  }
++  return 'Basic ' + Buffer.from(`${username}:${password}`).toString('base64');
++};
++
++// Loopback targets are always fetched directly: local services must
++// never be routed through an outbound proxy.
++const isLoopbackHost = (hostname: string): boolean => {
++  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
++  return (
++    host === 'localhost' ||
++    host.endsWith('.localhost') ||
++    host === '::1' ||
++    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
++  );
++};
++
+ const tlsAgent = new https.Agent({rejectUnauthorized: false});
+ 
++const targetPort = (target: URL): number => {
++  if (target.port) {
++    return Number(target.port);
++  }
++  return target.protocol === 'https:' ? 443 : 80;
++};
++
++const proxyPort = (proxyUrl: URL): number => {
++  return proxyUrl.port ? Number(proxyUrl.port) : 80;
++};
++
++// Opens a CONNECT tunnel through the proxy. Proxy credentials are only
++// used on this request, which goes to the proxy itself.
++const connectThroughProxy = (
++  proxyUrl: URL,
++  target: URL,
++  proxyAuthorization: string | undefined,
++): Promise<Socket> => {
++  return new Promise((resolve, reject) => {
++    const transport = proxyUrl.protocol === 'https:' ? https : http;
++    const req = transport.request({
++      host: proxyUrl.hostname,
++      port: proxyPort(proxyUrl),
++      method: 'CONNECT',
++      path: `${target.hostname}:${targetPort(target)}`,
++      headers: proxyAuthorization
++        ? {'Proxy-Authorization': proxyAuthorization}
++        : {},
++    });
++    req.once('connect', (res, socket) => {
++      if (res.statusCode === 200) {
++        resolve(socket as Socket);
++        return;
++      }
++      socket.destroy();
++      reject(new Error(`Proxy refused CONNECT: ${res.statusCode}`));
++    });
++    req.once('error', reject);
++    req.end();
++  });
++};
++
+ const performHop = (
+   target: URL,
+-  headers: Record<string, string>,
++  proxyUrl: URL | null,
+ ): Promise<{
+   status: number;
+   headers: http.IncomingHttpHeaders;
+   body: string;
+ }> => {
+   return new Promise((resolve, reject) => {
+-    const options = {host: target.hostname, port: target.port, path: target.pathname + target.search, headers, method: 'GET'} as http.RequestOptions;
+-    const transport = target.protocol === 'https:' ? https : http;
+-    if (transport === https) {
+-      (options as https.RequestOptions).agent = tlsAgent;
+-    }
+-    const req = transport.request(options, (res) => {
+-      let body = '';
+-      res.setEncoding('utf-8');
+-      res.on('data', (chunk) => {
+-        body += chunk;
+-      });
+-      res.on('end', () => {
+-        resolve({status: res.statusCode || 0, headers: res.headers, body});
++    // Headers sent to the destination server. Proxy credentials are
++    // deliberately never part of them.
++    const headers: Record<string, string> = {};
++    const isHttps = target.protocol === 'https:';
++    const transport = isHttps ? https : http;
++    const port = targetPort(target);
++    const path = target.pathname + target.search;
++
++    const sendRequest = (options: http.RequestOptions) => {
++      const req = transport.request(options, (res) => {
++        let body = '';
++        res.setEncoding('utf-8');
++        res.on('data', (chunk) => {
++          body += chunk;
++        });
++        res.on('end', () => {
++          resolve({status: res.statusCode || 0, headers: res.headers, body});
++        });
+       });
+-    });
+-    req.on('error', reject);
+-    req.end();
++      req.once('error', reject);
++      req.end();
++    };
++
++    if (!proxyUrl) {
++      // No proxy configured: connect straight to the destination without
++      // any proxy credentials in the request.
++      const options = {
++        host: target.hostname,
++        port,
++        path,
++        headers,
++        method: 'GET',
++      } as http.RequestOptions;
++      if (isHttps) {
++        (options as https.RequestOptions).agent = tlsAgent;
++      }
++      sendRequest(options);
++      return;
++    }
++
++    const proxyAuthorization = buildProxyAuthorization(proxyUrl);
++
++    if (!isHttps) {
++      // Plain HTTP through a proxy: the request line uses the
++      // absolute-form URI. Proxy-Authorization is a hop-by-hop header
++      // that is consumed by the proxy and never forwarded to the
++      // destination server.
++      sendRequest({
++        host: proxyUrl.hostname,
++        port: proxyPort(proxyUrl),
++        path: target.toString(),
++        headers: {
++          ...headers,
++          Host: target.host,
++          ...(proxyAuthorization
++            ? {'Proxy-Authorization': proxyAuthorization}
++            : {}),
++        },
++        method: 'GET',
++      } as http.RequestOptions);
++      return;
++    }
++
++    // HTTPS through a proxy: authenticate only with the proxy while
++    // opening the CONNECT tunnel, then send the TLS request through the
++    // tunnel. The destination server never sees the proxy credentials.
++    connectThroughProxy(proxyUrl, target, proxyAuthorization)
++      .then((socket) => {
++        const tlsOptions: tls.ConnectionOptions = {
++          socket,
++          rejectUnauthorized: false,
++        };
++        const hostname = target.hostname.replace(/^\[|\]$/g, '');
++        if (!isIP(hostname)) {
++          tlsOptions.servername = hostname;
++        }
++        sendRequest({
++          host: target.hostname,
++          port,
++          path,
++          headers,
++          method: 'GET',
++          createConnection: () => tls.connect(tlsOptions),
++        } as https.RequestOptions);
++      })
++      .catch(reject);
+   });
+ };
+ 
+@@ -103,18 +241,11 @@ const checkUrl = async (
+ 
+   for (let hop = 0; hop <= maxRedirects; hop++) {
+     const scheme = currentUrl.protocol.replace(':', '');
+-    const proxyUrl = resolveProxyForScheme(scheme);
+-    const headers: Record<string, string> = {};
+-
+-    if (proxyUrl) {
+-      const {username, password} = getProxyCredentials(proxyUrl);
+-      if (username && password) {
+-        headers['Proxy-Authorization'] =
+-          'Basic ' + Buffer.from(`${username}:${password}`).toString('base64');
+-      }
+-    }
++    const proxyUrl = isLoopbackHost(currentUrl.hostname)
++      ? null
++      : resolveProxyForScheme(scheme);
+ 
+-    const response = await performHop(currentUrl, headers);
++    const response = await performHop(currentUrl, proxyUrl);
+     const locationHeader = response.headers.location;
+     if (
+       [301, 302, 303, 307, 308].includes(response.status) &&

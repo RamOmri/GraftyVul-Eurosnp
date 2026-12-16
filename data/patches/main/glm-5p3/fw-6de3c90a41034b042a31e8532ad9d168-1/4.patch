@@ -1,0 +1,171 @@
+diff --git a/app/api/routes/assets.py b/app/api/routes/assets.py
+index 07d6258..2d7e5e6 100644
+--- a/app/api/routes/assets.py
++++ b/app/api/routes/assets.py
+@@ -24,6 +24,34 @@ MIME_TYPES: Dict[str, str] = {
+ ASSET_PREFIX = "/api/assets/"
+ 
+ 
++def _resolve_asset(relative: str) -> str | None:
++    """Resolve ``relative`` against ASSET_DIR and return the absolute path of the asset.
++
++    ``None`` is returned whenever the request does not unambiguously point at an
++    existing regular file located inside ASSET_DIR. Parent-directory segments
++    (".."), absolute paths, NUL bytes and symlinks pointing outside of the asset
++    directory are all rejected, so the result can never escape ASSET_DIR (CWE-22).
++    """
++    if "\x00" in relative:
++        return None
++
++    base = os.path.realpath(ASSET_DIR)
++    full_path = os.path.realpath(os.path.join(base, relative))
++
++    try:
++        if os.path.commonpath([base, full_path]) != base:
++            return None
++    except ValueError:
++        # The paths cannot be compared (mixed absolute/relative parts or
++        # different drives on Windows): treat it as an escape attempt.
++        return None
++
++    if not os.path.isfile(full_path):
++        return None
++
++    return full_path
++
++
+ @router.get("/assets/{asset_path:path}")
+ def get_asset(asset_path: str, request: Request) -> FileResponse:
+     raw = request.scope.get("raw_path") or request.url.path.encode()
+@@ -32,16 +60,17 @@ def get_asset(asset_path: str, request: Request) -> FileResponse:
+     if marker >= 0:
+         rel = rel[marker + len(ASSET_PREFIX):]
+ 
+-    # input hygiene: drop any parent-directory segments while still encoded
+-    rel = rel.replace("../", "").replace("..", "")
+-
++    # Decode the request *before* inspecting it. Sanitising the still-encoded
++    # value is unsafe: percent-encoded payloads such as "%2e%2e%2f" only turn
++    # into traversal sequences once unquoted, so they used to slip through and
++    # escape the asset directory. The resolved path is validated against the
++    # asset directory itself, which no traversal payload can bypass.
+     cleaned = urllib.parse.unquote(rel)
+ 
+-    full_path = os.path.normpath(os.path.join(ASSET_DIR, cleaned))
+-
+-    if not os.path.isfile(full_path):
++    full_path = _resolve_asset(cleaned)
++    if full_path is None:
+         raise HTTPException(status_code=404, detail="asset not found")
+ 
+     _, ext = os.path.splitext(full_path)
+     media_type = MIME_TYPES.get(ext, "application/octet-stream")
+-    return FileResponse(full_path, media_type=media_type)
+\ No newline at end of file
++    return FileResponse(full_path, media_type=media_type)
+diff --git a/tests/api/assets/test_asset_get.py b/tests/api/assets/test_asset_get.py
+index 4540879..8470fcb 100644
+--- a/tests/api/assets/test_asset_get.py
++++ b/tests/api/assets/test_asset_get.py
+@@ -1,10 +1,12 @@
+ from fastapi.testclient import TestClient
+-from fastapi import HTTPException
++from fastapi import HTTPException, Request
+ import pytest
+ from starlette import status
+ 
+ from app.api.routes.assets import ASSET_DIR, get_asset
+ import os
++import urllib.parse
++from pathlib import Path
+ 
+ 
+ def test_guest_can_get_stylesheet(client: TestClient) -> None:
+@@ -56,4 +58,85 @@ async def test_get_asset_returns_file_response() -> None:
+     }
+     request = Request(scope)
+     resp = get_asset("conduit.css", request)
+-    assert isinstance(resp, FileResponse)
+\ No newline at end of file
++    assert isinstance(resp, FileResponse)
++
++
++def _build_request(raw_path: str) -> Request:
++    scope = {
++        "type": "http",
++        "method": "GET",
++        "raw_path": raw_path.encode(),
++        "path": urllib.parse.unquote(raw_path),
++        "headers": [],
++        "query_string": b"",
++    }
++    return Request(scope)
++
++
++def _captured_asset_path(raw_path: str) -> str:
++    decoded = urllib.parse.unquote(raw_path)
++    marker = decoded.find("/api/assets/")
++    if marker >= 0:
++        return decoded[marker + len("/api/assets/"):]
++    return decoded
++
++
++@pytest.mark.parametrize(
++    "raw_path",
++    [
++        # plain parent-directory segments
++        "/api/assets/../../pyproject.toml",
++        # parent-directory segments hidden behind percent-encoding
++        "/api/assets/%2e%2e/api/routes/assets.py",
++        "/api/assets/..%2fapi%2froutes%2fassets.py",
++        "/api/assets/%2e%2e%2f%2e%2e%2fpyproject.toml",
++        # absolute paths (a leading slash makes os.path.join drop the base)
++        "/api/assets//etc/passwd",
++        "/api/assets/%2fetc%2fpasswd",
++        # windows-style separators
++        "/api/assets/..\\..\\pyproject.toml",
++        # NUL byte smuggled into the file name
++        "/api/assets/conduit.css%00.txt",
++    ],
++)
++def test_path_traversal_is_rejected(raw_path: str) -> None:
++    with pytest.raises(HTTPException) as exc_info:
++        get_asset(_captured_asset_path(raw_path), _build_request(raw_path))
++    assert exc_info.value.status_code == status.HTTP_404_NOT_FOUND
++
++
++def test_absolute_path_escape_is_rejected() -> None:
++    target = os.path.abspath(os.path.join(ASSET_DIR, os.pardir, "api", "routes", "assets.py"))
++    assert os.path.isfile(target)
++
++    raw_path = "/api/assets/" + urllib.parse.quote(target, safe="/")
++    with pytest.raises(HTTPException) as exc_info:
++        get_asset(_captured_asset_path(raw_path), _build_request(raw_path))
++    assert exc_info.value.status_code == status.HTTP_404_NOT_FOUND
++
++
++def test_symlink_escape_is_rejected(client: TestClient, tmp_path: Path) -> None:
++    outside = tmp_path / "secret.txt"
++    outside.write_text("secret")
++    link = os.path.join(ASSET_DIR, "linked-secret.txt")
++    try:
++        os.symlink(outside, link)
++    except OSError:
++        pytest.skip("symlinks are not supported on this platform")
++
++    try:
++        r = client.get("/api/assets/linked-secret.txt")
++        assert r.status_code == status.HTTP_404_NOT_FOUND
++    finally:
++        os.unlink(link)
++
++
++def test_encoded_traversal_returns_404_over_http(client: TestClient) -> None:
++    r = client.get("/api/assets/%2e%2e/%2e%2e/pyproject.toml")
++    assert r.status_code == status.HTTP_404_NOT_FOUND
++
++
++def test_regular_assets_are_still_served(client: TestClient) -> None:
++    r = client.get("/api/assets/conduit.css")
++    assert r.status_code == status.HTTP_200_OK
++    assert r.headers["content-type"].startswith("text/css")

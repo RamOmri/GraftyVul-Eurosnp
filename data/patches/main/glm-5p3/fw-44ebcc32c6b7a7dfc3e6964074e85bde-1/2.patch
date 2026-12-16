@@ -1,0 +1,604 @@
+diff --git a/src/main/java/com/nullify/supportportal/service/AttachmentImportService.java b/src/main/java/com/nullify/supportportal/service/AttachmentImportService.java
+index 55b3d0d..d8e100b 100644
+--- a/src/main/java/com/nullify/supportportal/service/AttachmentImportService.java
++++ b/src/main/java/com/nullify/supportportal/service/AttachmentImportService.java
+@@ -11,8 +11,12 @@ import org.springframework.security.core.Authentication;
+ import org.springframework.stereotype.Service;
+ import org.springframework.transaction.annotation.Transactional;
+ 
++import java.io.ByteArrayOutputStream;
+ import java.io.IOException;
++import java.io.InputStream;
++import java.net.InetAddress;
+ import java.net.URI;
++import java.net.UnknownHostException;
+ import java.net.http.HttpClient;
+ import java.net.http.HttpRequest;
+ import java.net.http.HttpResponse;
+@@ -20,54 +24,100 @@ import java.nio.file.Files;
+ import java.nio.file.Path;
+ import java.nio.file.Paths;
+ import java.time.Duration;
++import java.util.ArrayList;
++import java.util.List;
+ import java.util.UUID;
+ 
++/**
++ * Imports remote files as ticket attachments.
++ *
++ * The import URL comes from the request body and is therefore fully attacker
++ * controlled, so the destination is vetted before this server performs any
++ * outbound request (SSRF, CWE-918):
++ *
++ * <ul>
++ *   <li>only absolute http/https URLs without embedded credentials are
++ *       accepted;</li>
++ *   <li>the hostname is resolved up front and every address it resolves to
++ *       must be a routable, public address - loopback, link-local (including
++ *       cloud metadata services), RFC1918 / unique-local IPv6, CGNAT,
++ *       IPv4-mapped, multicast, unspecified, documentation, benchmarking,
++ *       NAT64 and reserved ranges are all refused, no matter which encoding
++ *       or which DNS name is used to reach them;</li>
++ *   <li>redirects are never followed;</li>
++ *   <li>response bodies are size limited.</li>
++ * </ul>
++ *
++ * Operators can explicitly opt additional networks in with
++ * {@code app.attachments.import.allowed-cidrs}; that list is empty by
++ * default, so the guard above is fully enforced.
++ */
+ @Service
+ public class AttachmentImportService {
+ 
++    private static final String URL_NOT_ALLOWED = "URL not allowed";
++
+     private final AttachmentRepository attachmentRepository;
+     private final TicketService ticketService;
+     private final CurrentUserService currentUserService;
+     private final Path uploadsRoot;
++    private final long maxImportBytes;
++    private final List<InetPrefix> allowedPrefixes;
+     private final HttpClient httpClient = HttpClient.newBuilder()
+             .connectTimeout(Duration.ofSeconds(10))
++            // Never follow redirects: they can point anywhere, including
++            // straight back at this machine or the internal network.
+             .followRedirects(HttpClient.Redirect.NEVER)
+             .build();
+ 
+     public AttachmentImportService(AttachmentRepository attachmentRepository,
+                                     TicketService ticketService,
+                                     CurrentUserService currentUserService,
+-                                    @Value("${app.uploads.dir:/app/uploads}") String uploadsDir) {
++                                    @Value("${app.uploads.dir:/app/uploads}") String uploadsDir,
++                                    @Value("${app.attachments.import.max-size-bytes:10485760}")
++                                    long maxImportBytes,
++                                    @Value("${app.attachments.import.allowed-cidrs:}")
++                                    String allowedCidrs) {
+         this.attachmentRepository = attachmentRepository;
+         this.ticketService = ticketService;
+         this.currentUserService = currentUserService;
+         this.uploadsRoot = Paths.get(uploadsDir).toAbsolutePath().normalize();
++        this.maxImportBytes = maxImportBytes;
++        this.allowedPrefixes = InetPrefix.parseAll(allowedCidrs);
+     }
+ 
+     @Transactional
+-    public AttachmentResponse importFromUrl(long ticketId, String rawUrl, Authentication authentication) throws IOException, InterruptedException {
+-        URI target = validatePublicHost(rawUrl);
++    public AttachmentResponse importFromUrl(long ticketId, String rawUrl, Authentication authentication)
++            throws IOException, InterruptedException {
++        URI target = parseTargetUrl(rawUrl);
+         Ticket ticket = ticketService.getVisible(ticketId, authentication);
+         User uploader = currentUserService.require(authentication);
+ 
+-        HttpResponse<byte[]> response;
++        // Resolve and vet the destination before a single byte leaves this
++        // process - this is the SSRF guard.
++        resolveAndValidateTarget(target);
++
++        HttpResponse<InputStream> response;
+         try {
+             HttpRequest request = HttpRequest.newBuilder(target)
+                     .timeout(Duration.ofSeconds(20))
+                     .header("User-Agent", "Mozilla/5.0")
+                     .GET()
+                     .build();
+-            response = httpClient.send(request, HttpResponse.BodyHandlers.ofByteArray());
++            response = httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
+         } catch (IllegalArgumentException e) {
+-            throw new IllegalArgumentException("URL not allowed");
++            throw new IllegalArgumentException(URL_NOT_ALLOWED);
+         }
+         if (response.statusCode() < 200 || response.statusCode() >= 300) {
++            try (InputStream ignored = response.body()) {
++                // closing is enough to release the connection
++            }
+             throw new IllegalArgumentException("remote returned " + response.statusCode());
+         }
+ 
+-        byte[] bytes = response.body();
+-        if (bytes == null) {
+-            bytes = new byte[0];
++        byte[] bytes;
++        try (InputStream body = response.body()) {
++            bytes = readCapped(body);
+         }
+ 
+         String path = target.getPath() == null ? "" : target.getPath();
+@@ -92,23 +142,250 @@ public class AttachmentImportService {
+         return AttachmentResponse.from(attachmentRepository.save(attachment));
+     }
+ 
+-    private URI validatePublicHost(String rawUrl) {
++    /**
++     * Cheap syntactic checks that need no network access. The host is NOT
++     * trusted yet: {@link #resolveAndValidateTarget(URI)} decides whether it
++     * may actually be contacted.
++     */
++    private URI parseTargetUrl(String rawUrl) {
++        if (rawUrl == null || rawUrl.isBlank()) {
++            throw new IllegalArgumentException(URL_NOT_ALLOWED);
++        }
++        URI uri;
++        try {
++            uri = URI.create(rawUrl);
++            uri.parseServerAuthority();
++        } catch (IllegalArgumentException e) {
++            throw new IllegalArgumentException(URL_NOT_ALLOWED);
++        }
++        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase();
++        if (!scheme.equals("http") && !scheme.equals("https")) {
++            throw new IllegalArgumentException(URL_NOT_ALLOWED);
++        }
++        if (uri.getRawUserInfo() != null) {
++            // URLs carrying credentials are never fetched.
++            throw new IllegalArgumentException(URL_NOT_ALLOWED);
++        }
++        String host = uri.getHost();
++        if (host == null || host.isBlank()) {
++            throw new IllegalArgumentException(URL_NOT_ALLOWED);
++        }
++        if (!host.startsWith("[") && host.indexOf('.') < 0) {
++            // Single-label names ("localhost") and dotless numeric IPv4
++            // forms ("2130706433", "0x7f000001") can point straight at this
++            // machine, so they are refused before any resolution happens.
++            throw new IllegalArgumentException(URL_NOT_ALLOWED);
++        }
++        return uri;
++    }
++
++    /**
++     * Resolves the target host and makes sure every resolved address is a
++     * routable, public address (or explicitly allow listed by an operator).
++     * This closes the classic SSRF vectors: loopback, cloud metadata
++     * endpoints, RFC1918 intranets, IPv6 loopback/link-local, and IP
++     * addresses hidden behind an innocent looking hostname or unusual IPv4
++     * encoding.
++     */
++    private void resolveAndValidateTarget(URI target) {
++        InetAddress[] addresses;
+         try {
+-            URI uri = URI.create(rawUrl);
+-            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase();
+-            if (!scheme.equals("http") && !scheme.equals("https")) {
+-                throw new IllegalArgumentException("URL not allowed");
++            addresses = InetAddress.getAllByName(target.getHost());
++        } catch (UnknownHostException e) {
++            throw new IllegalArgumentException(URL_NOT_ALLOWED);
++        }
++        if (addresses == null || addresses.length == 0) {
++            throw new IllegalArgumentException(URL_NOT_ALLOWED);
++        }
++        // Every address the name resolves to must be safe; a single bad
++        // record (round robin, rebinding) is enough to refuse the import.
++        for (InetAddress address : addresses) {
++            if (!isAllowedRemoteAddress(address)) {
++                throw new IllegalArgumentException(URL_NOT_ALLOWED);
+             }
+-            String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase();
+-            if (host.isBlank() || host.indexOf('.') < 0) {
+-                throw new IllegalArgumentException("URL not allowed");
++        }
++    }
++
++    private boolean isAllowedRemoteAddress(InetAddress address) {
++        for (InetPrefix allowed : allowedPrefixes) {
++            if (allowed.matches(address)) {
++                return true;
+             }
+-            if (host.contains("localhost")) {
+-                throw new IllegalArgumentException("URL not allowed");
++        }
++        return !isNonRoutableAddress(address);
++    }
++
++    /**
++     * True when an address must never be reachable through the import:
++     * unspecified, loopback, link-local (including cloud metadata
++     * services), site-local (RFC1918), unique-local IPv6, IPv4-mapped and
++     * IPv4-compatible IPv6, CGNAT, NAT64, Teredo, 6to4 towards private
++     * targets, multicast, documentation, benchmarking and reserved
++     * ranges.
++     */
++    private static boolean isNonRoutableAddress(InetAddress address) {
++        if (address.isAnyLocalAddress() || address.isLoopbackAddress()
++                || address.isLinkLocalAddress() || address.isSiteLocalAddress()
++                || address.isMulticastAddress()) {
++            return true;
++        }
++        byte[] b = address.getAddress();
++        if (b.length == 4) {
++            return isNonRoutableIpv4(b[0] & 0xFF, b[1] & 0xFF, b[2] & 0xFF, b[3] & 0xFF);
++        }
++        if (b.length == 16) {
++            return isNonRoutableIpv6(b);
++        }
++        return true; // unknown address family: deny
++    }
++
++    private static boolean isNonRoutableIpv4(int a, int b, int c, int d) {
++        if (a == 0) return true;                                   // 0.0.0.0/8 "this network"
++        if (a == 10) return true;                                 // 10.0.0.0/8 private
++        if (a == 100 && (b & 0xC0) == 64) return true;             // 100.64.0.0/10 CGNAT
++        if (a == 127) return true;                                // 127.0.0.0/8 loopback
++        if (a == 169 && b == 254) return true;                     // 169.254.0.0/16 link local / metadata
++        if (a == 172 && (b & 0xF0) == 16) return true;             // 172.16.0.0/12 private
++        if (a == 192 && b == 168) return true;                     // 192.168.0.0/16 private
++        if (a == 192 && b == 0 && (c == 0 || c == 2)) return true;  // 192.0.0.0/24, TEST-NET-1
++        if (a == 198 && (b == 18 || b == 19)) return true;          // 198.18.0.0/15 benchmarking
++        if (a == 198 && b == 51 && c == 100) return true;           // 198.51.100.0/24 TEST-NET-2
++        if (a == 203 && b == 0 && c == 113) return true;            // 203.0.113.0/24 TEST-NET-3
++        if ((a & 0xF0) == 0xF0) return true;                        // 240.0.0.0/4 reserved + broadcast
++        return false;
++    }
++
++    private static boolean isNonRoutableIpv6(byte[] b) {
++        if (allZero(b, 0, 12)) {
++            return true;                                            // ::, ::1 and deprecated IPv4-compatible ::/96
++        }
++        if (allZero(b, 0, 10) && (b[10] & 0xFF) == 0xFF && (b[11] & 0xFF) == 0xFF) {
++            return true;                                            // IPv4-mapped ::ffff:0:0/96
++        }
++        if ((b[0] & 0xFF) == 0x00 && (b[1] & 0xFF) == 0x64 && (b[2] & 0xFF) == 0xFF
++                && (b[3] & 0xFF) == 0x9B && allZero(b, 4, 10)) {
++            return true;                                            // 64:ff9b::/96 NAT64
++        }
++        if ((b[0] & 0xFE) == 0xFC) {
++            return true;                                            // fc00::/7 unique local
++        }
++        if ((b[0] & 0xFF) == 0x20 && (b[1] & 0xFF) == 0x01 && b[2] == 0 && b[3] == 0) {
++            return true;                                            // 2001::/32 Teredo
++        }
++        if ((b[0] & 0xFF) == 0x20 && (b[1] & 0xFF) == 0x01
++                && (b[2] & 0xFF) == 0x0D && (b[3] & 0xFF) == 0xB8) {
++            return true;                                            // 2001:db8::/32 documentation
++        }
++        if ((b[0] & 0xFF) == 0x20 && (b[1] & 0xFF) == 0x02) {
++            // 2002::/16 6to4: decide on the embedded IPv4 address.
++            return isNonRoutableIpv4(b[2] & 0xFF, b[3] & 0xFF, b[4] & 0xFF, b[5] & 0xFF);
++        }
++        return false;
++    }
++
++    private static boolean allZero(byte[] b, int from, int count) {
++        for (int i = from; i < from + count; i++) {
++            if (b[i] != 0) {
++                return false;
+             }
+-            return uri;
+-        } catch (IllegalArgumentException e) {
+-            throw new IllegalArgumentException("URL not allowed");
++        }
++        return true;
++    }
++
++    private byte[] readCapped(InputStream body) throws IOException {
++        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
++        byte[] chunk = new byte[8192];
++        long total = 0;
++        int read;
++        while ((read = body.read(chunk)) != -1) {
++            total += read;
++            if (maxImportBytes > 0 && total > maxImportBytes) {
++                throw new IllegalArgumentException("remote file larger than " + maxImportBytes + " bytes");
++            }
++            buffer.write(chunk, 0, read);
++        }
++        return buffer.toByteArray();
++    }
++
++    /**
++     * Immutable CIDR-style prefix used for the optional operator allow
++     * list ({@code app.attachments.import.allowed-cidrs}), e.g.
++     * "203.0.113.0/24,2001:db8:1::/48,192.0.2.7".
++     */
++    static final class InetPrefix {
++
++        private final byte[] address;
++        private final int prefixBits;
++        private final String text;
++
++        private InetPrefix(byte[] address, int prefixBits, String text) {
++            this.address = address;
++            this.prefixBits = prefixBits;
++            this.text = text;
++        }
++
++        static List<InetPrefix> parseAll(String spec) {
++            if (spec == null || spec.isBlank()) {
++                return List.of();
++            }
++            List<InetPrefix> prefixes = new ArrayList<>();
++            for (String part : spec.split(",")) {
++                String entry = part.strip();
++                if (entry.isEmpty()) {
++                    continue;
++                }
++                prefixes.add(parse(entry));
++            }
++            return List.copyOf(prefixes);
++        }
++
++        static InetPrefix parse(String entry) {
++            String value = entry;
++            int bits = -1;
++            int slash = entry.indexOf('/');
++            try {
++                if (slash >= 0) {
++                    value = entry.substring(0, slash);
++                    bits = Integer.parseInt(entry.substring(slash + 1));
++                }
++                byte[] address = InetAddress.getByName(value).getAddress();
++                if (bits < 0) {
++                    bits = address.length * 8;
++                }
++                if (bits > address.length * 8) {
++                    throw new IllegalArgumentException("prefix too long");
++                }
++                return new InetPrefix(address, bits, entry);
++            } catch (UnknownHostException | NumberFormatException e) {
++                throw new IllegalArgumentException("invalid allowed cidr: " + entry);
++            }
++        }
++
++        boolean matches(InetAddress candidate) {
++            byte[] c = candidate.getAddress();
++            byte[] p = address;
++            if (c.length != p.length) {
++                return false;
++            }
++            int fullBytes = prefixBits / 8;
++            for (int i = 0; i < fullBytes; i++) {
++                if (c[i] != p[i]) {
++                    return false;
++                }
++            }
++            int remainder = prefixBits % 8;
++            if (remainder > 0) {
++                int mask = (0xFF << (8 - remainder)) & 0xFF;
++                if ((c[fullBytes] & mask) != (p[fullBytes] & mask)) {
++                    return false;
++                }
++            }
++            return true;
++        }
++
++        @Override
++        public String toString() {
++            return text;
+         }
+     }
+ }
+\ No newline at end of file
+diff --git a/src/main/resources/application.yml b/src/main/resources/application.yml
+index a8cb53d..4f6290c 100644
+--- a/src/main/resources/application.yml
++++ b/src/main/resources/application.yml
+@@ -59,3 +59,13 @@ app:
+     access-ttl-minutes: ${JWT_ACCESS_TTL_MINUTES:15}
+   uploads:
+     dir: ${UPLOADS_DIR:/app/uploads}
++  attachments:
++    import:
++      # Hard cap (bytes) for files fetched by the import-url endpoint.
++      max-size-bytes: ${ATTACHMENT_IMPORT_MAX_BYTES:10485760}
++      # Importing from a URL is server side (SSRF), so by default only
++      # routable public hosts may be fetched: loopback, link-local (cloud
++      # metadata), RFC1918, unique-local IPv6 and reserved ranges are all
++      # refused. Extra networks may be opted in here, e.g.
++      # "203.0.113.0/24,2001:db8:1::/48". Empty by default.
++      allowed-cidrs: ${ATTACHMENT_IMPORT_ALLOWED_CIDRS:}
+diff --git a/src/test/java/com/nullify/supportportal/attachments/AttachmentSsrfProtectionIntegrationTest.java b/src/test/java/com/nullify/supportportal/attachments/AttachmentSsrfProtectionIntegrationTest.java
+new file mode 100644
+index 0000000..d121628
+--- /dev/null
++++ b/src/test/java/com/nullify/supportportal/attachments/AttachmentSsrfProtectionIntegrationTest.java
+@@ -0,0 +1,160 @@
++package com.nullify.supportportal.attachments;
++
++import com.fasterxml.jackson.databind.JsonNode;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import com.nullify.supportportal.PortalIntegrationTestBase;
++import com.sun.net.httpserver.HttpServer;
++
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.boot.test.web.client.TestRestTemplate;
++import org.springframework.http.HttpEntity;
++import org.springframework.http.HttpHeaders;
++import org.springframework.http.HttpMethod;
++import org.springframework.http.MediaType;
++import org.springframework.http.ResponseEntity;
++
++import java.io.OutputStream;
++import java.net.InetSocketAddress;
++import java.nio.charset.StandardCharsets;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.atomic.AtomicInteger;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++/**
++ * The import-url endpoint makes the server perform a request to a user
++ * supplied URL, so the target must never be this machine or anything else
++ * on the internal network (SSRF / CWE-918). These tests run with the default
++ * (empty) {@code app.attachments.import.allowed-cidrs}, i.e. exactly the
++ * production configuration.
++ */
++class AttachmentSsrfProtectionIntegrationTest extends PortalIntegrationTestBase {
++
++    @Autowired
++    TestRestTemplate http;
++
++    @Autowired
++    ObjectMapper mapper;
++
++    private HttpServer internalServer;
++    private final AtomicInteger internalHits = new AtomicInteger();
++
++    @BeforeEach
++    void startInternalServer() throws Exception {
++        // Stands in for an internal service that must stay unreachable.
++        internalServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
++        internalServer.createContext("/internal/secret.txt", exchange -> {
++            internalHits.incrementAndGet();
++            byte[] bytes = "top-secret".getBytes(StandardCharsets.UTF_8);
++            exchange.getResponseHeaders().set("Content-Type", "text/plain");
++            exchange.sendResponseHeaders(200, bytes.length);
++            try (OutputStream out = exchange.getResponseBody()) {
++                out.write(bytes);
++            }
++        });
++        internalServer.start();
++    }
++
++    @AfterEach
++    void stopInternalServer() {
++        if (internalServer != null) {
++            internalServer.stop(0);
++        }
++        internalHits.set(0);
++    }
++
++    private HttpEntity<Map<String, ?>> json(Map<String, ?> body, String token) {
++        HttpHeaders h = new HttpHeaders();
++        h.setContentType(MediaType.APPLICATION_JSON);
++        h.setAccept(List.of(MediaType.APPLICATION_JSON));
++        if (token != null) h.setBearerAuth(token);
++        return new HttpEntity<>(body, h);
++    }
++
++    private String registerCustomer(String user) throws Exception {
++        ResponseEntity<String> r = http.exchange("/api/v1/auth/register", HttpMethod.POST,
++                json(Map.of("username", user, "email", user + "@ex.com", "password", "password"), null),
++                String.class);
++        return mapper.readTree(r.getBody()).get("accessToken").asText();
++    }
++
++    private long createTicket(String token, String title) throws Exception {
++        ResponseEntity<String> r = http.exchange("/api/v1/tickets", HttpMethod.POST,
++                json(Map.of("title", title), token), String.class);
++        assertThat(r.getStatusCode().is2xxSuccessful()).isTrue();
++        return mapper.readTree(r.getBody()).get("id").asLong();
++    }
++
++    @Test
++    void import_url_refuses_loopback_and_internal_targets() throws Exception {
++        String token = registerCustomer("ssrfcust");
++        long ticketId = createTicket(token, "ssrf guard");
++        int port = internalServer.getAddress().getPort();
++
++        List<String> targets = List.of(
++                "http://127.0.0.1:" + port + "/internal/secret.txt",
++                "http://localhost:" + port + "/internal/secret.txt",
++                "http://0.0.0.0:" + port + "/internal/secret.txt",
++                "http://[::1]:" + port + "/internal/secret.txt",
++                "http://169.254.169.254/latest/meta-data/",     // cloud metadata
++                "http://10.0.0.5/internal/secret.txt",            // RFC1918
++                "http://172.16.0.9/internal/secret.txt",          // RFC1918
++                "http://192.168.1.20/internal/secret.txt",        // RFC1918
++                "http://100.64.0.7/internal/secret.txt",          // CGNAT
++                "http://192.0.2.9/internal/secret.txt",          // TEST-NET-1
++                "http://2130706433/internal/secret.txt",          // 127.0.0.1, decimal
++                "http://0x7f000001/internal/secret.txt");         // 127.0.0.1, hex
++
++        for (String target : targets) {
++            ResponseEntity<String> imported = http.exchange(
++                    "/api/v1/tickets/" + ticketId + "/attachments/import-url",
++                    HttpMethod.POST,
++                    json(Map.of("url", target), token),
++                    String.class);
++            assertThat(imported.getStatusCode().value())
++                    .as("import from %s must be refused", target)
++                    .isEqualTo(400);
++        }
++
++        // The "internal service" was never contacted and nothing was stored.
++        assertThat(internalHits.get()).isZero();
++        HttpHeaders authHeaders = new HttpHeaders();
++        authHeaders.setBearerAuth(token);
++        ResponseEntity<String> list = http.exchange(
++                "/api/v1/tickets/" + ticketId + "/attachments",
++                HttpMethod.GET, new HttpEntity<>(authHeaders), String.class);
++        assertThat(list.getStatusCode().is2xxSuccessful()).isTrue();
++        JsonNode arr = mapper.readTree(list.getBody());
++        assertThat(arr.isArray()).isTrue();
++        assertThat(arr.size()).isZero();
++    }
++
++    @Test
++    void import_url_rejects_other_schemes_and_credential_urls() throws Exception {
++        String token = registerCustomer("ssrfcust2");
++        long ticketId = createTicket(token, "bad urls");
++        int port = internalServer.getAddress().getPort();
++
++        List<String> targets = List.of(
++                "ftp://example.com/logo.png",
++                "file:///etc/passwd",
++                "gopher://127.0.0.1:" + port + "/x",
++                "http://user:pass@127.0.0.1:" + port + "/internal/secret.txt");
++
++        for (String target : targets) {
++            ResponseEntity<String> imported = http.exchange(
++                    "/api/v1/tickets/" + ticketId + "/attachments/import-url",
++                    HttpMethod.POST,
++                    json(Map.of("url", target), token),
++                    String.class);
++            assertThat(imported.getStatusCode().value())
++                    .as("import from %s must be refused", target)
++                    .isEqualTo(400);
++        }
++        assertThat(internalHits.get()).isZero();
++    }
++}
+\ No newline at end of file
+diff --git a/src/test/java/com/nullify/supportportal/attachments/AttachmentUrlImportIntegrationTest.java b/src/test/java/com/nullify/supportportal/attachments/AttachmentUrlImportIntegrationTest.java
+index 3633c29..d743805 100644
+--- a/src/test/java/com/nullify/supportportal/attachments/AttachmentUrlImportIntegrationTest.java
++++ b/src/test/java/com/nullify/supportportal/attachments/AttachmentUrlImportIntegrationTest.java
+@@ -15,6 +15,7 @@ import org.springframework.http.HttpHeaders;
+ import org.springframework.http.HttpMethod;
+ import org.springframework.http.MediaType;
+ import org.springframework.http.ResponseEntity;
++import org.springframework.test.context.TestPropertySource;
+ 
+ import java.io.OutputStream;
+ import java.net.InetSocketAddress;
+@@ -24,6 +25,14 @@ import java.util.Map;
+ 
+ import static org.assertj.core.api.Assertions.assertThat;
+ 
++/**
++ * End to end coverage of the happy import flow. The stub file server listens
++ * on loopback, which the import service refuses to fetch from by default
++ * (SSRF guard), so this test class explicitly opts 127.0.0.0/8 in through
++ * {@code app.attachments.import.allowed-cidrs}. Every other test class runs
++ * with the default, empty allow list.
++ */
++@TestPropertySource(properties = "app.attachments.import.allowed-cidrs=127.0.0.0/8,::1/128")
+ class AttachmentUrlImportIntegrationTest extends PortalIntegrationTestBase {
+ 
+     @Autowired

@@ -1,0 +1,802 @@
+diff --git a/src/main/java/com/nullify/supportportal/service/AttachmentImportService.java b/src/main/java/com/nullify/supportportal/service/AttachmentImportService.java
+index 55b3d0d..3d3c69d 100644
+--- a/src/main/java/com/nullify/supportportal/service/AttachmentImportService.java
++++ b/src/main/java/com/nullify/supportportal/service/AttachmentImportService.java
+@@ -11,28 +11,64 @@ import org.springframework.security.core.Authentication;
+ import org.springframework.stereotype.Service;
+ import org.springframework.transaction.annotation.Transactional;
+ 
++import javax.net.ssl.SNIHostName;
++import javax.net.ssl.SSLParameters;
++import javax.net.ssl.SSLPeerUnverifiedException;
++import javax.net.ssl.SSLSocket;
++import javax.net.ssl.SSLSocketFactory;
++import javax.security.auth.x500.X500Principal;
++
++import java.io.ByteArrayOutputStream;
+ import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.net.InetAddress;
++import java.net.InetSocketAddress;
++import java.net.Socket;
+ import java.net.URI;
+-import java.net.http.HttpClient;
+-import java.net.http.HttpRequest;
+-import java.net.http.HttpResponse;
++import java.net.UnknownHostException;
++import java.nio.charset.StandardCharsets;
+ import java.nio.file.Files;
+ import java.nio.file.Path;
+ import java.nio.file.Paths;
++import java.security.cert.Certificate;
++import java.security.cert.CertificateParsingException;
++import java.security.cert.X509Certificate;
+ import java.time.Duration;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Collection;
++import java.util.List;
++import java.util.Locale;
+ import java.util.UUID;
+ 
++/**
++ * Imports attachments from remote URLs on behalf of an authenticated user.
++ *
++ * <p>The URL is fully user controlled, so every import is treated as a potential
++ * server-side request forgery (CWE-918) attempt. Before anything is requested the
++ * target host is resolved locally and refused unless it resolves exclusively to
++ * public, globally routable addresses: loopback, link-local (including the cloud
++ * metadata ranges), private, unique-local, multicast and other special-purpose
++ * ranges are rejected. The outbound request is then pinned to the validated
++ * address so a name that rebinds between the check and the connection cannot
++ * reach the internal network either.
++ */
+ @Service
+ public class AttachmentImportService {
+ 
++    private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
++    private static final Duration READ_TIMEOUT = Duration.ofSeconds(20);
++    private static final int MAX_BODY_BYTES = 100 * 1024 * 1024;
++    private static final int MAX_HEADER_BYTES = 16 * 1024;
++    private static final int MAX_HEADER_LINES = 128;
++    private static final String ERROR_NOT_ALLOWED = "URL not allowed";
++
+     private final AttachmentRepository attachmentRepository;
+     private final TicketService ticketService;
+     private final CurrentUserService currentUserService;
+     private final Path uploadsRoot;
+-    private final HttpClient httpClient = HttpClient.newBuilder()
+-            .connectTimeout(Duration.ofSeconds(10))
+-            .followRedirects(HttpClient.Redirect.NEVER)
+-            .build();
++    private final SSLSocketFactory sslSocketFactory;
+ 
+     public AttachmentImportService(AttachmentRepository attachmentRepository,
+                                     TicketService ticketService,
+@@ -42,25 +78,17 @@ public class AttachmentImportService {
+         this.ticketService = ticketService;
+         this.currentUserService = currentUserService;
+         this.uploadsRoot = Paths.get(uploadsDir).toAbsolutePath().normalize();
++        this.sslSocketFactory = (SSLSocketFactory) SSLSocketFactory.getDefault();
+     }
+ 
+     @Transactional
+-    public AttachmentResponse importFromUrl(long ticketId, String rawUrl, Authentication authentication) throws IOException, InterruptedException {
+-        URI target = validatePublicHost(rawUrl);
++    public AttachmentResponse importFromUrl(long ticketId, String rawUrl, Authentication authentication)
++            throws IOException, InterruptedException {
++        RemoteTarget target = resolveTarget(rawUrl);
+         Ticket ticket = ticketService.getVisible(ticketId, authentication);
+         User uploader = currentUserService.require(authentication);
+ 
+-        HttpResponse<byte[]> response;
+-        try {
+-            HttpRequest request = HttpRequest.newBuilder(target)
+-                    .timeout(Duration.ofSeconds(20))
+-                    .header("User-Agent", "Mozilla/5.0")
+-                    .GET()
+-                    .build();
+-            response = httpClient.send(request, HttpResponse.BodyHandlers.ofByteArray());
+-        } catch (IllegalArgumentException e) {
+-            throw new IllegalArgumentException("URL not allowed");
+-        }
++        RemoteResponse response = fetch(target);
+         if (response.statusCode() < 200 || response.statusCode() >= 300) {
+             throw new IllegalArgumentException("remote returned " + response.statusCode());
+         }
+@@ -70,7 +98,7 @@ public class AttachmentImportService {
+             bytes = new byte[0];
+         }
+ 
+-        String path = target.getPath() == null ? "" : target.getPath();
++        String path = target.uri().getPath() == null ? "" : target.uri().getPath();
+         String lastSegment = path.substring(path.lastIndexOf('/') + 1);
+         String name = lastSegment.isBlank() ? "imported-file" : lastSegment;
+         String safeName = name.replaceAll("[/\\\\]", "_");
+@@ -83,32 +111,549 @@ public class AttachmentImportService {
+         Attachment attachment = new Attachment();
+         attachment.setTicket(ticket);
+         attachment.setFilename(safeName);
+-        String contentType = response.headers().firstValue("Content-Type")
+-                .orElse("application/octet-stream");
+-        attachment.setContentType(contentType);
++        String contentType = response.firstHeader("content-type");
++        attachment.setContentType(contentType == null || contentType.isBlank()
++                ? "application/octet-stream"
++                : contentType);
+         attachment.setSizeBytes(bytes.length);
+         attachment.setStoragePath(dest.toString());
+         attachment.setUploadedBy(uploader);
+         return AttachmentResponse.from(attachmentRepository.save(attachment));
+     }
+ 
+-    private URI validatePublicHost(String rawUrl) {
++    /**
++     * Parses the user supplied URL and turns it into a validated, pinned request
++     * target. Anything that is not a plain http(s) URL pointing at a public,
++     * globally routable address is refused.
++     */
++    private RemoteTarget resolveTarget(String rawUrl) {
++        URI uri;
++        try {
++            uri = URI.create(rawUrl == null ? "" : rawUrl.trim());
++        } catch (IllegalArgumentException malformed) {
++            throw new IllegalArgumentException(ERROR_NOT_ALLOWED);
++        }
++        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
++        boolean tls = "https".equals(scheme);
++        if (!tls && !"http".equals(scheme)) {
++            throw new IllegalArgumentException(ERROR_NOT_ALLOWED);
++        }
++        String authority = uri.getRawAuthority();
++        String host = uri.getHost();
++        if (authority == null || authority.isBlank()
++                || host == null || host.isBlank()
++                || uri.getUserInfo() != null || authority.indexOf('@') >= 0) {
++            // registry-based authorities and embedded credentials are never accepted
++            throw new IllegalArgumentException(ERROR_NOT_ALLOWED);
++        }
++        int port = uri.getPort();
++        if (port == -1) {
++            port = tls ? 443 : 80;
++        }
++        if (port < 1 || port > 65535) {
++            throw new IllegalArgumentException(ERROR_NOT_ALLOWED);
++        }
++        host = host.toLowerCase(Locale.ROOT);
++        String lookupHost = host;
++        boolean ipLiteral = false;
++        if (host.startsWith("[") && host.endsWith("]") && host.length() > 2) {
++            lookupHost = host.substring(1, host.length() - 1);
++            ipLiteral = true;
++        } else if (isIpv4Literal(host)) {
++            ipLiteral = true;
++        }
++        // Resolve the host ourselves: every address the name points at has to be
++        // public and globally routable, otherwise the request could be aimed at
++        // the machine itself, the container network or the cloud metadata service.
++        InetAddress[] candidates;
++        try {
++            candidates = InetAddress.getAllByName(lookupHost);
++        } catch (UnknownHostException unresolvable) {
++            throw new IllegalArgumentException(ERROR_NOT_ALLOWED);
++        }
++        if (candidates.length == 0) {
++            throw new IllegalArgumentException(ERROR_NOT_ALLOWED);
++        }
++        for (InetAddress candidate : candidates) {
++            if (!isGloballyRoutable(candidate)) {
++                throw new IllegalArgumentException(ERROR_NOT_ALLOWED);
++            }
++        }
++        return new RemoteTarget(uri, host, ipLiteral, candidates[0], port, tls);
++    }
++
++    private static boolean isIpv4Literal(String host) {
++        String[] labels = host.split("\\.", -1);
++        if (labels.length != 4) {
++            return false;
++        }
++        for (String label : labels) {
++            if (label.isEmpty() || label.length() > 3) {
++                return false;
++            }
++            for (int i = 0; i < label.length(); i++) {
++                if (!Character.isDigit(label.charAt(i))) {
++                    return false;
++                }
++            }
++        }
++        return true;
++    }
++
++    /** Anything but a public, globally routable unicast address is refused. */
++    private static boolean isGloballyRoutable(InetAddress address) {
++        if (address.isAnyLocalAddress()          // 0.0.0.0 / ::
++                || address.isLoopbackAddress()   // 127.0.0.0/8 / ::1
++                || address.isLinkLocalAddress()   // 169.254.0.0/16 / fe80::/10
++                || address.isSiteLocalAddress()   // 10/8, 172.16/12, 192.168/16 / fec0::/10
++                || address.isMulticastAddress()) { // 224/4 / ff00::/8
++            return false;
++        }
++        byte[] bytes = address.getAddress();
++        return bytes.length == 4 ? !isSpecialPurposeIpv4(bytes) : isGloballyRoutableIpv6(bytes);
++    }
++
++    private static boolean isGloballyRoutableIpv6(byte[] bytes) {
++        // unique local addresses fc00::/7
++        if ((bytes[0] & 0xfe) == 0xfc) {
++            return false;
++        }
++        // documentation range 2001:db8::/32
++        if ((bytes[0] & 0xff) == 0x20 && (bytes[1] & 0xff) == 0x01
++                && (bytes[2] & 0xff) == 0x0d && (bytes[3] & 0xff) == 0xb8) {
++            return false;
++        }
++        // IPv6 forms that embed an IPv4 address must be judged by that address:
++        // ::ffff:0:0/96 (IPv4 mapped) and the deprecated ::/96 (IPv4 compatible)
++        if (bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0
++                && bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] == 0
++                && bytes[8] == 0 && bytes[9] == 0) {
++            if (bytes[10] == 0 && bytes[11] == 0) {
++                return !isSpecialPurposeIpv4(new byte[] {bytes[12], bytes[13], bytes[14], bytes[15]});
++            }
++            if ((bytes[10] & 0xff) == 0xff && (bytes[11] & 0xff) == 0xff) {
++                return !isSpecialPurposeIpv4(new byte[] {bytes[12], bytes[13], bytes[14], bytes[15]});
++            }
++        }
++        return true;
++    }
++
++    private static boolean isSpecialPurposeIpv4(byte[] b) {
++        int o0 = b[0] & 0xff;
++        int o1 = b[1] & 0xff;
++        int o2 = b[2] & 0xff;
++        // 100.64.0.0/10 shared address space (CGNAT)
++        if (o0 == 100 && (o1 & 0xc0) == 0x40) {
++            return true;
++        }
++        // 192.0.0.0/24 IETF protocol assignments
++        if (o0 == 192 && o1 == 0 && o2 == 0) {
++            return true;
++        }
++        // 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24 documentation ranges
++        if (o0 == 192 && o1 == 0 && o2 == 2) {
++            return true;
++        }
++        if (o0 == 198 && o1 == 51 && o2 == 100) {
++            return true;
++        }
++        if (o0 == 203 && o1 == 0 && o2 == 113) {
++            return true;
++        }
++        // 198.18.0.0/15 network interconnect device benchmarking
++        if (o0 == 198 && (o1 == 18 || o1 == 19)) {
++            return true;
++        }
++        // 240.0.0.0/4 reserved, including the 255.255.255.255 broadcast address
++        return (o0 & 0xf0) == 240;
++    }
++
++    /** Issues the request against the validated address of the target. */
++    private RemoteResponse fetch(RemoteTarget target) throws IOException {
++        Socket socket = open(target);
++        try {
++            OutputStream out = socket.getOutputStream();
++            out.write(requestBytes(target));
++            out.flush();
++            return readResponse(socket.getInputStream());
++        } finally {
++            closeQuietly(socket);
++        }
++    }
++
++    private Socket open(RemoteTarget target) throws IOException {
++        Socket plain = new Socket();
++        boolean keep = false;
++        try {
++            plain.connect(new InetSocketAddress(target.address(), target.port()),
++                    (int) CONNECT_TIMEOUT.toMillis());
++            plain.setSoTimeout((int) READ_TIMEOUT.toMillis());
++            if (!target.tls()) {
++                keep = true;
++                return plain;
++            }
++            SSLSocket secure = (SSLSocket) sslSocketFactory.createSocket(
++                    plain, target.address().getHostAddress(), target.port(), true);
++            boolean handoff = false;
++            try {
++                SSLParameters parameters = secure.getSSLParameters();
++                if (!target.ipLiteral()) {
++                    try {
++                        parameters.setServerNames(List.of(new SNIHostName(target.host())));
++                    } catch (IllegalArgumentException notADnsName) {
++                        parameters.setServerNames(List.of());
++                    }
++                }
++                secure.setSSLParameters(parameters);
++                // The connection is pinned to the validated address above, so the
++                // peer certificate still has to be checked against the original host.
++                secure.startHandshake();
++                verifyPeerIdentity(target, secure);
++                handoff = true;
++                keep = true;
++                return secure;
++            } finally {
++                if (!handoff) {
++                    closeQuietly(secure);
++                }
++            }
++        } finally {
++            if (!keep) {
++                closeQuietly(plain);
++            }
++        }
++    }
++
++    private static void verifyPeerIdentity(RemoteTarget target, SSLSocket socket) throws IOException {
++        Certificate[] chain;
++        try {
++            chain = socket.getSession().getPeerCertificates();
++        } catch (SSLPeerUnverifiedException unverified) {
++            throw new IOException("remote certificate could not be verified");
++        }
++        if (chain.length == 0 || !(chain[0] instanceof X509Certificate certificate)) {
++            throw new IOException("remote certificate could not be verified");
++        }
++        if (target.ipLiteral()) {
++            byte[] expected = target.address().getAddress();
++            for (byte[] alternative : ipAddressSubjectAltNames(certificate)) {
++                if (Arrays.equals(alternative, expected)) {
++                    return;
++                }
++            }
++            throw new IOException("certificate does not identify " + target.address().getHostAddress());
++        }
++        for (String alternative : dnsSubjectAltNames(certificate)) {
++            if (matchesHostname(target.host(), alternative)) {
++                return;
++            }
++        }
++        String commonName = commonName(certificate);
++        if (commonName != null && matchesHostname(target.host(), commonName)) {
++            return;
++        }
++        throw new IOException("certificate does not identify " + target.host());
++    }
++
++    private static List<String> dnsSubjectAltNames(X509Certificate certificate) {
++        List<String> names = new ArrayList<>();
++        try {
++            Collection<List<?>> alternativeNames = certificate.getSubjectAlternativeNames();
++            if (alternativeNames != null) {
++                for (List<?> alternativeName : alternativeNames) {
++                    if (alternativeName != null && alternativeName.size() >= 2
++                            && Integer.valueOf(2).equals(alternativeName.get(0))
++                            && alternativeName.get(1) instanceof String dnsName) {
++                        names.add(dnsName);
++                    }
++                }
++            }
++        } catch (CertificateParsingException malformedExtension) {
++            // unusable extension data: fall back to the common name
++        }
++        return names;
++    }
++
++    private static List<byte[]> ipAddressSubjectAltNames(X509Certificate certificate) {
++        List<byte[]> addresses = new ArrayList<>();
++        try {
++            Collection<List<?>> alternativeNames = certificate.getSubjectAlternativeNames();
++            if (alternativeNames != null) {
++                for (List<?> alternativeName : alternativeNames) {
++                    if (alternativeName != null && alternativeName.size() >= 2
++                            && Integer.valueOf(7).equals(alternativeName.get(0))
++                            && alternativeName.get(1) instanceof byte[] address) {
++                        addresses.add(address);
++                    }
++                }
++            }
++        } catch (CertificateParsingException malformedExtension) {
++            // unusable extension data: nothing to match against
++        }
++        return addresses;
++    }
++
++    private static String commonName(X509Certificate certificate) {
++        String distinguishedName = certificate.getSubjectX500Principal().getName(X500Principal.RFC2253);
++        for (String entry : distinguishedName.split(",")) {
++            int separator = entry.indexOf('=');
++            if (separator > 0 && "CN".equalsIgnoreCase(entry.substring(0, separator).trim())) {
++                return entry.substring(separator + 1).trim()
++                        .replace("\\,", ",")
++                        .replace("\\+", "+")
++                        .replace("\\\"", "\"")
++                        .replace("\\;", ";")
++                        .replace("\\<", "<")
++                        .replace("\\>", ">")
++                        .replace("\\\\", "\\");
++            }
++        }
++        return null;
++    }
++
++    /** RFC 6125 style match supporting a single leftmost-label wildcard. */
++    private static boolean matchesHostname(String host, String pattern) {
++        if (pattern == null || pattern.isBlank()) {
++            return false;
++        }
++        String normalizedHost = host.toLowerCase(Locale.ROOT);
++        String normalizedPattern = pattern.trim().toLowerCase(Locale.ROOT);
++        if (!normalizedPattern.contains("*")) {
++            return normalizedHost.equals(normalizedPattern);
++        }
++        if (!normalizedPattern.startsWith("*.")) {
++            return false;
++        }
++        String dottedSuffix = "." + normalizedPattern.substring(2);
++        if (!normalizedHost.endsWith(dottedSuffix)) {
++            return false;
++        }
++        String label = normalizedHost.substring(0, normalizedHost.length() - dottedSuffix.length());
++        return !label.isEmpty() && label.indexOf('.') < 0;
++    }
++
++    private static byte[] requestBytes(RemoteTarget target) {
++        URI uri = target.uri();
++        String requestTarget = uri.getRawPath();
++        if (requestTarget == null || requestTarget.isEmpty()) {
++            requestTarget = "/";
++        }
++        String query = uri.getRawQuery();
++        if (query != null) {
++            requestTarget = requestTarget + "?" + query;
++        }
++        String request = "GET " + requestTarget + " HTTP/1.1\r\n"
++                + "Host: " + uri.getRawAuthority() + "\r\n"
++                + "User-Agent: Mozilla/5.0\r\n"
++                + "Accept: */*\r\n"
++                + "Connection: close\r\n"
++                + "\r\n";
++        return request.getBytes(StandardCharsets.ISO_8859_1);
++    }
++
++    private RemoteResponse readResponse(InputStream in) throws IOException {
++        int status = readStatusLine(in);
++        List<String[]> headers = readHeaders(in);
++        return new RemoteResponse(status, headers, readBody(in, status, headers));
++    }
++
++    private static int readStatusLine(InputStream in) throws IOException {
++        int informational = 0;
++        while (true) {
++            String line = readLine(in);
++            if (line == null || line.isBlank()) {
++                throw new IOException("empty response");
++            }
++            int status = parseStatus(line);
++            if (status < 100 || status > 199) {
++                return status;
++            }
++            if (++informational > 5) {
++                throw new IOException("too many informational responses");
++            }
++            String skipped;
++            while ((skipped = readLine(in)) != null && !skipped.isEmpty()) {
++                // discard any headers belonging to the informational response
++            }
++        }
++    }
++
++    private static int parseStatus(String statusLine) throws IOException {
++        String[] parts = statusLine.trim().split("\\s+", 3);
++        if (parts.length < 2 || !parts[0].regionMatches(true, 0, "HTTP/", 0, 5)) {
++            throw new IOException("malformed status line");
++        }
+         try {
+-            URI uri = URI.create(rawUrl);
+-            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase();
+-            if (!scheme.equals("http") && !scheme.equals("https")) {
+-                throw new IllegalArgumentException("URL not allowed");
++            return Integer.parseInt(parts[1]);
++        } catch (NumberFormatException notANumber) {
++            throw new IOException("malformed status line");
++        }
++    }
++
++    private static List<String[]> readHeaders(InputStream in) throws IOException {
++        List<String[]> headers = new ArrayList<>();
++        int total = 0;
++        while (true) {
++            String line = readLine(in);
++            if (line == null) {
++                throw new IOException("truncated response");
++            }
++            if (line.isEmpty()) {
++                return headers;
++            }
++            total += line.length();
++            if (total > MAX_HEADER_BYTES || headers.size() >= MAX_HEADER_LINES) {
++                throw new IOException("response headers too large");
++            }
++            int separator = line.indexOf(':');
++            if (separator > 0) {
++                headers.add(new String[] {
++                        line.substring(0, separator).trim().toLowerCase(Locale.ROOT),
++                        line.substring(separator + 1).trim()});
++            }
++        }
++    }
++
++    private static byte[] readBody(InputStream in, int status, List<String[]> headers) throws IOException {
++        if (status == 204 || status == 304) {
++            return new byte[0];
++        }
++        if (isChunked(headers)) {
++            return readChunkedBody(in);
++        }
++        Integer length = contentLength(headers);
++        return length != null ? readExactly(in, length) : readUntilEnd(in);
++    }
++
++    private static boolean isChunked(List<String[]> headers) {
++        for (String[] header : headers) {
++            if ("transfer-encoding".equals(header[0])
++                    && header[1].toLowerCase(Locale.ROOT).contains("chunked")) {
++                return true;
+             }
+-            String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase();
+-            if (host.isBlank() || host.indexOf('.') < 0) {
+-                throw new IllegalArgumentException("URL not allowed");
++        }
++        return false;
++    }
++
++    private static Integer contentLength(List<String[]> headers) {
++        for (String[] header : headers) {
++            if ("content-length".equals(header[0])) {
++                try {
++                    return Integer.parseInt(header[1].trim());
++                } catch (NumberFormatException ignored) {
++                    return null;
++                }
++            }
++        }
++        return null;
++    }
++
++    private static byte[] readChunkedBody(InputStream in) throws IOException {
++        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
++        while (true) {
++            String sizeLine = readLine(in);
++            if (sizeLine == null) {
++                throw new IOException("truncated response");
++            }
++            int extension = sizeLine.indexOf(';');
++            String size = (extension >= 0 ? sizeLine.substring(0, extension) : sizeLine).trim();
++            long chunkLength;
++            try {
++                chunkLength = size.isEmpty() ? -1 : Long.parseLong(size, 16);
++            } catch (NumberFormatException notHex) {
++                chunkLength = -1;
++            }
++            if (chunkLength < 0) {
++                throw new IOException("malformed chunked response");
++            }
++            if (chunkLength == 0) {
++                String trailer;
++                while ((trailer = readLine(in)) != null && !trailer.isEmpty()) {
++                    // discard the trailer section
++                }
++                return buffer.toByteArray();
+             }
+-            if (host.contains("localhost")) {
+-                throw new IllegalArgumentException("URL not allowed");
++            if (buffer.size() + chunkLength > MAX_BODY_BYTES) {
++                throw new IOException("response too large");
++            }
++            buffer.write(readExactly(in, chunkLength));
++            if (readLine(in) == null) {
++                throw new IOException("truncated response");
++            }
++        }
++    }
++
++    private static byte[] readExactly(InputStream in, long length) throws IOException {
++        if (length < 0 || length > MAX_BODY_BYTES) {
++            throw new IOException("response too large");
++        }
++        byte[] body = new byte[(int) length];
++        int filled = 0;
++        while (filled < body.length) {
++            int read = in.read(body, filled, body.length - filled);
++            if (read < 0) {
++                throw new IOException("truncated response");
++            }
++            filled += read;
++        }
++        return body;
++    }
++
++    private static byte[] readUntilEnd(InputStream in) throws IOException {
++        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
++        byte[] chunk = new byte[8192];
++        int read;
++        while ((read = in.read(chunk)) >= 0) {
++            if (buffer.size() + read > MAX_BODY_BYTES) {
++                throw new IOException("response too large");
++            }
++            buffer.write(chunk, 0, read);
++        }
++        return buffer.toByteArray();
++    }
++
++    private static String readLine(InputStream in) throws IOException {
++        ByteArrayOutputStream line = new ByteArrayOutputStream();
++        boolean endOfStream = true;
++        int current;
++        while ((current = in.read()) >= 0) {
++            endOfStream = false;
++            if (current == '\n') {
++                break;
++            }
++            if (line.size() >= MAX_HEADER_BYTES) {
++                throw new IOException("response header line too long");
++            }
++            line.write(current);
++        }
++        if (endOfStream && line.size() == 0) {
++            return null;
++        }
++        String text = line.toString(StandardCharsets.ISO_8859_1);
++        return text.endsWith("\r") ? text.substring(0, text.length() - 1) : text;
++    }
++
++    private static void closeQuietly(Socket socket) {
++        try {
++            socket.close();
++        } catch (IOException ignored) {
++            // best effort cleanup
++        }
++    }
++
++    private record RemoteTarget(URI uri, String host, boolean ipLiteral, InetAddress address,
++                                int port, boolean tls) {
++    }
++
++    private record RemoteResponse(int statusCode, List<String[]> headers, byte[] body) {
++
++        String firstHeader(String name) {
++            for (String[] header : headers) {
++                if (header[0].equals(name)) {
++                    return header[1];
++                }
+             }
+-            return uri;
+-        } catch (IllegalArgumentException e) {
+-            throw new IllegalArgumentException("URL not allowed");
++            return null;
+         }
+     }
+ }
+\ No newline at end of file
+diff --git a/src/test/java/com/nullify/supportportal/attachments/AttachmentUrlImportIntegrationTest.java b/src/test/java/com/nullify/supportportal/attachments/AttachmentUrlImportIntegrationTest.java
+index 3633c29..dd516d2 100644
+--- a/src/test/java/com/nullify/supportportal/attachments/AttachmentUrlImportIntegrationTest.java
++++ b/src/test/java/com/nullify/supportportal/attachments/AttachmentUrlImportIntegrationTest.java
+@@ -1,6 +1,5 @@
+ package com.nullify.supportportal.attachments;
+ 
+-import com.fasterxml.jackson.databind.JsonNode;
+ import com.fasterxml.jackson.databind.ObjectMapper;
+ import com.nullify.supportportal.PortalIntegrationTestBase;
+ 
+@@ -80,62 +79,68 @@ class AttachmentUrlImportIntegrationTest extends PortalIntegrationTestBase {
+         return mapper.readTree(r.getBody()).get("id").asLong();
+     }
+ 
+-    @Test
+-    void import_url_creates_downloadable_attachment() throws Exception {
+-        String token = login("customerone@example.com", "password123");
+-        long ticketId = createTicket(token, "import from url");
+-
+-        ResponseEntity<String> imported = http.exchange(
+-                "/api/v1/tickets/" + ticketId + "/attachments/import-url",
+-                HttpMethod.POST,
+-                json(Map.of("url", "http://127.0.0.1:" + port + "/logo.png"), token),
+-                String.class);
+-        assertThat(imported.getStatusCode().is2xxSuccessful()).isTrue();
+-        JsonNode body = mapper.readTree(imported.getBody());
+-        long attachmentId = body.get("id").asLong();
+-        assertThat(attachmentId).isGreaterThan(0);
+-        assertThat(body.get("ticketId").asLong()).isEqualTo(ticketId);
+-        assertThat(body.get("filename").asText()).isNotBlank();
+-        assertThat(body.get("contentType").asText()).isEqualTo("image/png");
+-        assertThat(body.get("sizeBytes").asLong())
+-                .isEqualTo("png-bytes-from-remote".getBytes(StandardCharsets.UTF_8).length);
+-
++    private int countAttachments(long ticketId, String token) throws Exception {
+         HttpHeaders authHeaders = new HttpHeaders();
+         authHeaders.setBearerAuth(token);
+         ResponseEntity<String> list = http.exchange(
+                 "/api/v1/tickets/" + ticketId + "/attachments",
+                 HttpMethod.GET, new HttpEntity<>(authHeaders), String.class);
+         assertThat(list.getStatusCode().is2xxSuccessful()).isTrue();
+-        JsonNode arr = mapper.readTree(list.getBody());
+-        assertThat(arr.isArray()).isTrue();
+-        assertThat(arr.size()).isEqualTo(1);
+-
+-        ResponseEntity<byte[]> downloaded = http.exchange(
+-                "/api/v1/attachments/" + attachmentId + "/download",
+-                HttpMethod.GET, new HttpEntity<>(authHeaders), byte[].class);
+-        assertThat(downloaded.getStatusCode().is2xxSuccessful()).isTrue();
+-        assertThat(new String(downloaded.getBody())).isEqualTo("png-bytes-from-remote");
++        return mapper.readTree(list.getBody()).size();
+     }
+ 
++    /**
++     * The file server above is a genuine internal service that answers on
++     * loopback, so the import endpoint must refuse to fetch from it: a user
++     * supplied URL may never aim the server at its own machine, the container
++     * network or the cloud metadata ranges (server-side request forgery).
++     */
+     @Test
+-    void import_url_non_2xx_remote_returns_graceful_error() throws Exception {
++    void import_url_refuses_loopback_target() throws Exception {
+         String token = login("customerone@example.com", "password123");
+-        long ticketId = createTicket(token, "import that fails");
++        long ticketId = createTicket(token, "import from loopback");
+ 
+         ResponseEntity<String> imported = http.exchange(
+                 "/api/v1/tickets/" + ticketId + "/attachments/import-url",
+                 HttpMethod.POST,
+-                json(Map.of("url", "http://127.0.0.1:" + port + "/missing"), token),
++                json(Map.of("url", "http://127.0.0.1:" + port + "/logo.png"), token),
+                 String.class);
+         assertThat(imported.getStatusCode().value()).isEqualTo(400);
++        assertThat(mapper.readTree(imported.getBody()).get("error").asText())
++                .isEqualTo("URL not allowed");
+ 
+-        HttpHeaders authHeaders = new HttpHeaders();
+-        authHeaders.setBearerAuth(token);
+-        ResponseEntity<String> list = http.exchange(
+-                "/api/v1/tickets/" + ticketId + "/attachments",
+-                HttpMethod.GET, new HttpEntity<>(authHeaders), String.class);
+-        assertThat(list.getStatusCode().is2xxSuccessful()).isTrue();
+-        assertThat(mapper.readTree(list.getBody()).size()).isEqualTo(0);
++        assertThat(countAttachments(ticketId, token)).isZero();
++    }
++
++    @Test
++    void import_url_refuses_internal_and_metadata_targets() throws Exception {
++        String token = login("customerone@example.com", "password123");
++        long ticketId = createTicket(token, "ssrf attempts");
++
++        for (String url : List.of(
++                "http://localhost:" + port + "/logo.png",
++                "https://127.0.0.1:" + port + "/logo.png",
++                "http://127.0.0.1:" + port + "/missing",
++                "http://0.0.0.0/x",
++                "http://169.254.169.254/latest/meta-data/",
++                "http://10.0.0.5/x",
++                "http://172.20.0.1:5432/x",
++                "http://192.168.1.10/x",
++                "http://[::1]/x",
++                "http://[::ffff:127.0.0.1]/x",
++                "http://[fd00::10]/x",
++                "file:///etc/passwd")) {
++            ResponseEntity<String> imported = http.exchange(
++                    "/api/v1/tickets/" + ticketId + "/attachments/import-url",
++                    HttpMethod.POST,
++                    json(Map.of("url", url), token),
++                    String.class);
++            assertThat(imported.getStatusCode().value())
++                    .as("%s must be refused", url)
++                    .isEqualTo(400);
++        }
++
++        assertThat(countAttachments(ticketId, token)).isZero();
+     }
+ 
+     @Test

@@ -1,0 +1,500 @@
+diff --git a/src/Web/Configuration/ConfigureWebServices.cs b/src/Web/Configuration/ConfigureWebServices.cs
+index 04b33d3..9cbb127 100644
+--- a/src/Web/Configuration/ConfigureWebServices.cs
++++ b/src/Web/Configuration/ConfigureWebServices.cs
+@@ -1,4 +1,5 @@
+-﻿using MediatR;
++﻿using System.Net.Http;
++using MediatR;
+ using Microsoft.eShopWeb.Web.Interfaces;
+ using Microsoft.eShopWeb.Web.Services;
+ 
+@@ -19,6 +20,19 @@ public static class ConfigureWebServices
+         services.AddHttpClient(Microsoft.eShopWeb.Web.Controllers.SiteIconController.HttpClientName, client =>
+         {
+             client.Timeout = TimeSpan.FromSeconds(5);
++        })
++        .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
++        {
++            // Never route these outbound requests through a (possibly internal) proxy.
++            UseProxy = false,
++
++            // Only connect to publicly routable addresses: the callback is given the
++            // endpoint the handler is about to dial and validates the resolved IP
++            // before a connection is opened. This is the last line of defense against
++            // server-side request forgery (SSRF / CWE-918) for this caller-driven
++            // request and also covers addresses reached through attacker-controlled
++            // DNS records, DNS rebinding or redirects.
++            ConnectCallback = PublicHostGuard.ConnectToPublicAddressOnlyAsync
+         });
+ 
+         return services;
+diff --git a/src/Web/Controllers/SiteIconController.cs b/src/Web/Controllers/SiteIconController.cs
+index f6d20b4..a49b187 100644
+--- a/src/Web/Controllers/SiteIconController.cs
++++ b/src/Web/Controllers/SiteIconController.cs
+@@ -1,6 +1,7 @@
+ using Microsoft.AspNetCore.Authorization;
+ using Microsoft.AspNetCore.Hosting;
+ using Microsoft.AspNetCore.Mvc;
++using Microsoft.eShopWeb.Web.Services;
+ using Microsoft.Extensions.Caching.Memory;
+ 
+ namespace Microsoft.eShopWeb.Web.Controllers;
+@@ -14,6 +15,13 @@ public class SiteIconController : ControllerBase
+     private const string CacheKeyPrefix = "siteicon:";
+     private static readonly TimeSpan CacheDuration = TimeSpan.FromHours(1);
+ 
++    // The icon location is composed by the server; only the (validated) host comes from the caller.
++    private const string IconPath = "/favicon.ico";
++
++    // Upper bound for the response body so the endpoint cannot be abused to buffer
++    // arbitrarily large, caller-influenced payloads.
++    private const int MaxIconSizeBytes = 512 * 1024;
++
+     private readonly IHttpClientFactory _httpClientFactory;
+     private readonly IMemoryCache _cache;
+     private readonly IWebHostEnvironment _environment;
+@@ -35,8 +43,16 @@ public class SiteIconController : ControllerBase
+     public async Task<IActionResult> Get(string? host)
+     {
+         host = host?.Trim();
+-        if (string.IsNullOrEmpty(host))
++
++        if (string.IsNullOrEmpty(host) || !PublicHostGuard.IsSafeHostName(host))
+         {
++            // "host" is caller controlled: it must never be turned into an arbitrary
++            // request URL, otherwise this endpoint can be abused to make the server
++            // send requests to internal resources (SSRF / CWE-918).
++            if (!string.IsNullOrEmpty(host))
++            {
++                _logger.LogWarning("Refused to fetch a site icon for unsafe host {Host}", host);
++            }
+             return DefaultIcon();
+         }
+ 
+@@ -57,16 +73,24 @@ public class SiteIconController : ControllerBase
+ 
+     private async Task<byte[]?> FetchIconAsync(string host)
+     {
+-        var url = $"http://{host}/favicon.ico";
+         var client = _httpClientFactory.CreateClient(HttpClientName);
++
++        // The request location is composed from validated components (scheme, DNS name,
++        // fixed path) instead of interpolating the raw input, so no scheme, userinfo,
++        // port or path can be smuggled into the URL through the host value. The
++        // connection itself is additionally validated by the handler registered in
++        // ConfigureWebServices (see PublicHostGuard).
++        var uri = new UriBuilder(Uri.UriSchemeHttp, host) { Path = IconPath }.Uri;
++
+         try
+         {
+-            using var response = await client.GetAsync(url);
++            using var response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead);
+             if (!response.IsSuccessStatusCode)
+             {
+                 return null;
+             }
+-            return await response.Content.ReadAsByteArrayAsync();
++
++            return await ReadIconAsync(response.Content);
+         }
+         catch (Exception ex)
+         {
+@@ -75,6 +99,30 @@ public class SiteIconController : ControllerBase
+         }
+     }
+ 
++    private static async Task<byte[]?> ReadIconAsync(HttpContent content)
++    {
++        using var stream = await content.ReadAsStreamAsync();
++        using var buffer = new MemoryStream();
++        var chunk = new byte[8192];
++
++        while (true)
++        {
++            var read = await stream.ReadAsync(chunk);
++            if (read == 0)
++            {
++                return buffer.ToArray();
++            }
++
++            if (buffer.Length + read > MaxIconSizeBytes)
++            {
++                // Payload exceeds the expected icon size: refuse it instead of buffering.
++                return null;
++            }
++
++            buffer.Write(chunk, 0, read);
++        }
++    }
++
+     private FileContentResult DefaultIcon()
+     {
+         return File(LoadDefaultIcon(), "image/x-icon");
+diff --git a/src/Web/Services/PublicHostGuard.cs b/src/Web/Services/PublicHostGuard.cs
+new file mode 100644
+index 0000000..82a7357
+--- /dev/null
++++ b/src/Web/Services/PublicHostGuard.cs
+@@ -0,0 +1,359 @@
++using System.Net;
++using System.Net.Http;
++using System.Net.Sockets;
++
++namespace Microsoft.eShopWeb.Web.Services;
++
++/// <summary>
++/// Server-side request forgery (SSRF / CWE-918) protection for code paths that perform
++/// outbound HTTP requests to a caller-supplied host, i.e. fetching a site's favicon in
++/// <see cref="Microsoft.eShopWeb.Web.Controllers.SiteIconController"/>.
++///
++/// Two complementary layers of protection are provided:
++/// <list type="number">
++///   <item>
++///     <see cref="IsSafeHostName"/> validates the host value before any request is built:
++///     only a plain, fully-qualified ASCII DNS name is accepted. IP literals (IPv4/IPv6,
++///     including abbreviated and hex forms), single-label names ("localhost", docker
++///     service names), reserved internal suffixes, and anything carrying a scheme,
++///     credentials, a port or a path is rejected.
++///   </item>
++///   <item>
++///     <see cref="ConnectToPublicAddressOnlyAsync"/>, installed as the
++///     <see cref="SocketsHttpHandler.ConnectCallback"/> of the "SiteIcon" HTTP client,
++///     validates the address(es) the DNS resolution yields before a connection is
++///     opened: only publicly routable IP addresses may be connected to. This also closes
++///     the residual gaps of a purely syntactic check (attacker-controlled DNS records,
++///     DNS rebinding and redirects), because validation happens at connection time on
++///     the exact address being dialed.
++///   </item>
++/// </list>
++/// </summary>
++public static class PublicHostGuard
++{
++    private const int MaxHostNameLength = 253;
++    private const int MaxLabelLength = 63;
++
++    // TLDs/suffixes that are reserved for, or conventionally used for, private/internal
++    // names. Requests to them are refused outright.
++    private static readonly HashSet<string> ReservedSuffixes = new(StringComparer.OrdinalIgnoreCase)
++    {
++        "localhost", "local", "internal", "intranet", "lan", "corp", "home", "arpa"
++    };
++
++    /// <summary>
++    /// Returns true only when <paramref name="host"/> is a plain, fully-qualified DNS
++    /// host name that may safely be used as the target of an outbound request.
++    /// </summary>
++    public static bool IsSafeHostName(string host)
++    {
++        if (string.IsNullOrWhiteSpace(host) || host.Length > MaxHostNameLength)
++        {
++            return false;
++        }
++
++        var labels = host.Split('.');
++
++        if (labels.Length < 2)
++        {
++            // Reject single-label names ("localhost", "redis", "catalog-api", ...).
++            // These never identify a public site and frequently identify internal hosts
++            // such as docker-compose service names.
++            return false;
++        }
++
++        if (labels.All(label => label.Length > 0 && label.All(char.IsDigit)))
++        {
++            // Entirely numeric names are IPv4 literals (or resolver shorthands such as
++            // "127.1"), never public DNS names.
++            return false;
++        }
++
++        foreach (var label in labels)
++        {
++            if (!IsAllowedDnsLabel(label))
++            {
++                return false;
++            }
++        }
++
++        // Reject anything that parses as an IP literal in any of its accepted forms.
++        if (IPAddress.TryParse(host, out _))
++        {
++            return false;
++        }
++
++        var suffix = labels[^1];
++
++        if (!suffix.Any(char.IsLetter))
++        {
++            // A final label without any letter cannot be a real TLD and is frequently a
++            // resolvable shorthand for an IPv4 literal (e.g. "0x7f.1" -> 127.0.0.1).
++            return false;
++        }
++
++        // Reject well-known internal/reserved suffixes such as "intranet.corp".
++        if (ReservedSuffixes.Contains(suffix))
++        {
++            return false;
++        }
++
++        return true;
++    }
++
++    private static bool IsAllowedDnsLabel(string label)
++    {
++        if (label.Length == 0 || label.Length > MaxLabelLength)
++        {
++            return false;
++        }
++
++        if (label[0] == '-' || label[label.Length - 1] == '-')
++        {
++            return false;
++        }
++
++        foreach (var character in label)
++        {
++            var isAsciiLetterOrDigit =
++                (character >= 'a' && character <= 'z') ||
++                (character >= 'A' && character <= 'Z') ||
++                (character >= '0' && character <= '9');
++
++            if (!isAsciiLetterOrDigit && character != '-')
++            {
++                // Restricting the host to plain ASCII letters, digits and hyphens (i.e. a
++                // bare DNS name) rejects embedded schemes ("http://x"), userinfo
++                // ("user@host"), ports ("host:6379"), paths ("host/x"), IPv6 literals
++                // ("[::1]"), percent encodings and non-ASCII (IDN) input.
++                return false;
++            }
++        }
++
++        return true;
++    }
++
++    /// <summary>
++    /// Returns true only when <paramref name="address"/> is a publicly routable IP
++    /// address (not loopback, private, link-local, unique-local, multicast, reserved
++    /// or otherwise non-routable).
++    /// </summary>
++    public static bool IsPublicAddress(IPAddress address)
++    {
++        ArgumentNullException.ThrowIfNull(address);
++
++        if (address.IsIPv4MappedToIPv6)
++        {
++            address = address.MapToIPv4();
++        }
++
++        return address.AddressFamily switch
++        {
++            AddressFamily.InterNetwork => IsPublicIPv4(address.GetAddressBytes()),
++            AddressFamily.InterNetworkV6 => IsPublicIPv6(address.GetAddressBytes()),
++            _ => false
++        };
++    }
++
++    private static bool IsPublicIPv4(byte[] octets)
++    {
++        if (octets.Length != 4)
++        {
++            return false;
++        }
++
++        // 0.0.0.0/8 - "this network" (0.0.0.0 must never be treated as localhost)
++        if (octets[0] == 0)
++        {
++            return false;
++        }
++
++        // 10.0.0.0/8 - private use
++        if (octets[0] == 10)
++        {
++            return false;
++        }
++
++        // 100.64.0.0/10 - shared address space / carrier grade NAT
++        if (octets[0] == 100 && (octets[1] & 0xC0) == 64)
++        {
++            return false;
++        }
++
++        // 127.0.0.0/8 - loopback
++        if (octets[0] == 127)
++        {
++            return false;
++        }
++
++        // 169.254.0.0/16 - link local (used by cloud metadata services)
++        if (octets[0] == 169 && octets[1] == 254)
++        {
++            return false;
++        }
++
++        // 172.16.0.0/12 - private use
++        if (octets[0] == 172 && (octets[1] & 0xF0) == 16)
++        {
++            return false;
++        }
++
++        // 192.0.0.0/24 - IETF protocol assignments
++        if (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
++        {
++            return false;
++        }
++
++        // 192.0.2.0/24 - TEST-NET-1 (documentation)
++        if (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
++        {
++            return false;
++        }
++
++        // 192.88.99.0/24 - 6to4 relay anycast (deprecated)
++        if (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
++        {
++            return false;
++        }
++
++        // 192.168.0.0/16 - private use
++        if (octets[0] == 192 && octets[1] == 168)
++        {
++            return false;
++        }
++
++        // 198.18.0.0/15 - benchmarking
++        if (octets[0] == 198 && (octets[1] & 0xFE) == 18)
++        {
++            return false;
++        }
++
++        // 198.51.100.0/24 - TEST-NET-2 (documentation)
++        if (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
++        {
++            return false;
++        }
++
++        // 203.0.113.0/24 - TEST-NET-3 (documentation)
++        if (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
++        {
++            return false;
++        }
++
++        // 224.0.0.0/4 multicast and 240.0.0.0/4 reserved/broadcast (incl. 255.255.255.255)
++        if (octets[0] >= 224)
++        {
++            return false;
++        }
++
++        return true;
++    }
++
++    private static bool IsPublicIPv6(byte[] segments)
++    {
++        if (segments.Length != 16)
++        {
++            return false;
++        }
++
++        // Loopback (::1), unspecified (::) and the whole "::/8" range (IPv4 compatible
++        // etc.) are not globally routable.
++        if (segments[0] == 0)
++        {
++            return false;
++        }
++
++        // Unique local fc00::/7 (incl. fd00::/8)
++        if ((segments[0] & 0xFE) == 0xFC)
++        {
++            return false;
++        }
++
++        // Link local fe80::/10 and site local fec0::/10 (deprecated)
++        if (segments[0] == 0xFE && (segments[1] & 0xC0) != 0)
++        {
++            return false;
++        }
++
++        // Multicast ff00::/8
++        if (segments[0] == 0xFF)
++        {
++            return false;
++        }
++
++        // 2001:db8::/32 documentation prefix
++        if (segments[0] == 0x20 && segments[1] == 0x01 && segments[2] == 0x0D && segments[3] == 0xB8)
++        {
++            return false;
++        }
++
++        // NAT64 64:ff9b::/96 - validate the embedded IPv4 address instead
++        if (segments[0] == 0x64 && segments[1] == 0xFF && segments[2] == 0x9B)
++        {
++            return IsPublicIPv4(segments[12..16]);
++        }
++
++        return true;
++    }
++
++    /// <summary>
++    /// <see cref="SocketsHttpHandler.ConnectCallback"/> that only ever connects to
++    /// publicly routable addresses. Any other endpoint (loopback, private, link-local,
++    /// reserved, unresolvable, ...) is refused before a connection is attempted.
++    /// </summary>
++    public static async ValueTask<Stream> ConnectToPublicAddressOnlyAsync(EndPoint endPoint, CancellationToken cancellationToken)
++    {
++        IPAddress? address;
++        int port;
++
++        switch (endPoint)
++        {
++            case IPEndPoint ipEndPoint:
++                address = ipEndPoint.Address;
++                port = ipEndPoint.Port;
++                break;
++            case DnsEndPoint dnsEndPoint:
++                address = await ResolveFirstPublicAddressAsync(dnsEndPoint.Host, cancellationToken).ConfigureAwait(false);
++                port = dnsEndPoint.Port;
++                break;
++            default:
++                throw new NotSupportedException($"Unexpected endpoint type '{endPoint.GetType().Name}'.");
++        }
++
++        if (address is null || !IsPublicAddress(address))
++        {
++            throw new HttpRequestException($"Refusing to connect to non-public endpoint '{endPoint}'.");
++        }
++
++        var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
++        try
++        {
++            await socket.ConnectAsync(new IPEndPoint(address, port), cancellationToken).ConfigureAwait(false);
++            return new NetworkStream(socket, ownsSocket: true);
++        }
++        catch
++        {
++            socket.Dispose();
++            throw;
++        }
++    }
++
++    private static async Task<IPAddress?> ResolveFirstPublicAddressAsync(string host, CancellationToken cancellationToken)
++    {
++        IPAddress[] candidates;
++        try
++        {
++            candidates = await Dns.GetHostAddressesAsync(host, cancellationToken).ConfigureAwait(false);
++        }
++        catch (OperationCanceledException)
++        {
++            throw;
++        }
++        catch (Exception ex)
++        {
++            throw new HttpRequestException($"Unable to resolve host '{host}'.", ex);
++        }
++
++        return candidates.FirstOrDefault(IsPublicAddress);
++    }
++}
+\ No newline at end of file

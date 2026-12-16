@@ -1,0 +1,321 @@
+diff --git a/src/application/usecases/pack/pack.go b/src/application/usecases/pack/pack.go
+index 35ac6e2..ee0c834 100644
+--- a/src/application/usecases/pack/pack.go
++++ b/src/application/usecases/pack/pack.go
+@@ -3,9 +3,11 @@ package pack
+ import (
+ 	"crypto/rand"
+ 	"encoding/hex"
++	"fmt"
+ 	"io"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ 
+ 	"github.com/gbrayhan/microservices-go/src/application/usecases/pack/packutil"
+ 
+@@ -66,12 +68,43 @@ func (s *LocalPackStorage) Save(name string, size int64, reader io.Reader) (stri
+ 	return blob, nil
+ }
+ 
++// Path returns the on-disk location of a stored blob. The blob path is
++// always resolved inside the storage base directory: values that would
++// escape it (path traversal) are never honoured.
+ func (s *LocalPackStorage) Path(blob string) string {
+-	return filepath.Join(s.baseDir, blob)
++	return s.resolveWithinBase(blob)
+ }
+ 
++// CacheDir returns the on-disk cache directory of a pack. The id is always
++// resolved inside the storage base directory: values that would escape it
++// (path traversal) are never honoured.
+ func (s *LocalPackStorage) CacheDir(id string) string {
+-	return filepath.Join(s.baseDir, "cache", id)
++	return s.resolveWithinBase(filepath.Join("cache", id))
++}
++
++// resolveWithinBase resolves rel inside the storage base directory. When rel
++// would resolve outside of the base directory (for example through ".."
++// segments), the base directory itself is returned so callers fail safely
++// instead of touching files outside the storage root.
++func (s *LocalPackStorage) resolveWithinBase(rel string) string {
++	base := filepath.Clean(s.baseDir)
++
++	// Normalise separators so traversal segments cannot hide behind
++	// Windows-style separators.
++	rel = strings.ReplaceAll(rel, "\\", "/")
++	if filepath.VolumeName(rel) != "" {
++		// Volume-prefixed paths (e.g. "C:/...") are never relative to the
++		// storage root.
++		return base
++	}
++	rel = strings.TrimPrefix(rel, "/")
++
++	target := filepath.Join(base, filepath.FromSlash(rel))
++
++	if r, err := filepath.Rel(base, target); err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) || filepath.IsAbs(r) {
++		return base
++	}
++	return target
+ }
+ 
+ func newID() string {
+@@ -80,6 +113,20 @@ func newID() string {
+ 	return hex.EncodeToString(b)
+ }
+ 
++// isSafeSegment reports whether s is safe to use as a single path segment
++// when building filesystem paths: it must be non-empty and contain no
++// separators (so it cannot traverse out of the intended directory), no
++// "."/".." relative segments and no NUL bytes.
++func isSafeSegment(s string) bool {
++	if s == "" || s == "." || s == ".." {
++		return false
++	}
++	if strings.ContainsAny(s, `/\`) || strings.ContainsRune(s, 0) {
++		return false
++	}
++	return true
++}
++
+ type PackUseCase struct {
+ 	packRepository PackRepository
+ 	storage        PackStorage
+@@ -140,6 +187,12 @@ func (s *PackUseCase) Install(id string) (*InstallResult, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	// The id is used to build filesystem paths; reject anything that is
++	// not a plain, single path segment (path traversal, CWE-29).
++	if !isSafeSegment(id) {
++		s.Logger.Error("Refusing to install pack with unsafe id", zap.String("id", id))
++		return nil, fmt.Errorf("invalid pack id")
++	}
+ 	blobPath := s.storage.Path(record.BlobPath)
+ 	destDir := s.storage.CacheDir(id)
+ 
+diff --git a/src/application/usecases/pack/pack_test.go b/src/application/usecases/pack/pack_test.go
+index 1e45cbb..1527f1c 100644
+--- a/src/application/usecases/pack/pack_test.go
++++ b/src/application/usecases/pack/pack_test.go
+@@ -9,6 +9,7 @@ import (
+ 	"path/filepath"
+ 	"reflect"
+ 	"sort"
++	"strings"
+ 	"testing"
+ 
+ 	packDomain "github.com/gbrayhan/microservices-go/src/domain/pack"
+@@ -217,4 +218,60 @@ func TestPackUseCase_Install_SkipsWhenPopulated(t *testing.T) {
+ 	if _, err := os.Stat(filepath.Join(cacheDir, "hello.txt")); !os.IsNotExist(err) {
+ 		t.Error("expected extraction to be skipped, but hello.txt was written")
+ 	}
++}
++
++func TestPackUseCase_Install_RejectsUnsafeID(t *testing.T) {
++	archive := writeTarGzBytes(t, map[string]string{"hello.txt": "hello"})
++
++	archivePath := filepath.Join(t.TempDir(), "pack.tar.gz")
++	if err := os.WriteFile(archivePath, archive, 0o644); err != nil {
++		t.Fatalf("write archive: %v", err)
++	}
++
++	baseDir := t.TempDir()
++
++	repo := &mockPackRepo{
++		getByIDFn: func(id string) (*packDomain.PackRecord, error) {
++			// Simulate a record that somehow carries a traversal-style
++			// id or blob path.
++			return &packDomain.PackRecord{ID: id, BlobPath: "../../etc/passwd"}, nil
++		},
++	}
++	storage := NewLocalPackStorage(baseDir)
++
++	uc := NewPackUseCase(repo, storage, setupLogger(t))
++
++	for _, id := range []string{"../evil", "..", "a/b", "a\\b", "/etc", ""} {
++		res, err := uc.Install(id)
++		if err == nil {
++			t.Errorf("expected error for unsafe id %q, got result %+v", id, res)
++		}
++	}
++}
++
++func TestLocalPackStorage_ResolvesWithinBase(t *testing.T) {
++	baseDir := t.TempDir()
++	storage := NewLocalPackStorage(baseDir)
++
++	// Valid values keep resolving exactly as before.
++	if got, want := storage.Path("packs/abc123.tar.gz"), filepath.Join(baseDir, "packs", "abc123.tar.gz"); got != want {
++		t.Errorf("Path() = %q, want %q", got, want)
++	}
++	if got, want := storage.CacheDir("abc123"), filepath.Join(baseDir, "cache", "abc123"); got != want {
++		t.Errorf("CacheDir() = %q, want %q", got, want)
++	}
++
++	// Malicious values must never resolve outside the storage base directory.
++	for _, blob := range []string{"../../etc/passwd", "/etc/passwd", "..", "C:\\Windows\\evil", "C:/Windows/evil"} {
++		got := storage.Path(blob)
++		if rel, err := filepath.Rel(baseDir, got); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
++			t.Errorf("Path(%q) escaped the storage base directory: %q", blob, got)
++		}
++	}
++	for _, id := range []string{"../../etc", "..", "/etc/passwd", "C:\\Windows", "C:/Windows"} {
++		got := storage.CacheDir(id)
++		if rel, err := filepath.Rel(baseDir, got); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
++			t.Errorf("CacheDir(%q) escaped the storage base directory: %q", id, got)
++		}
++	}
+ }
+\ No newline at end of file
+diff --git a/src/application/usecases/pack/packutil/extract.go b/src/application/usecases/pack/packutil/extract.go
+index e4a337e..4070f61 100644
+--- a/src/application/usecases/pack/packutil/extract.go
++++ b/src/application/usecases/pack/packutil/extract.go
+@@ -7,10 +7,16 @@ import (
+ 	"io"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ )
+ 
+ // ExtractTarGz unpacks a gzip-compressed tar archive into destDir and
+ // returns the names of the members written out.
++//
++// Every member name is validated before anything is written to disk:
++// members that would resolve outside destDir (for example through ".."
++// traversal segments, absolute paths or volume names) are rejected, so a
++// malicious archive cannot write files outside the extraction directory.
+ func ExtractTarGz(archivePath, destDir string) ([]string, error) {
+ 	f, err := os.Open(archivePath)
+ 	if err != nil {
+@@ -24,6 +30,7 @@ func ExtractTarGz(archivePath, destDir string) ([]string, error) {
+ 	}
+ 	defer gzr.Close()
+ 
++	destDir = filepath.Clean(destDir)
+ 	if err := os.MkdirAll(destDir, 0o755); err != nil {
+ 		return nil, fmt.Errorf("creating destination directory: %w", err)
+ 	}
+@@ -39,7 +46,10 @@ func ExtractTarGz(archivePath, destDir string) ([]string, error) {
+ 			return nil, fmt.Errorf("reading tar header: %w", err)
+ 		}
+ 
+-		targetPath := filepath.Join(destDir, header.Name)
++		targetPath, err := joinWithinDir(destDir, header.Name)
++		if err != nil {
++			return nil, fmt.Errorf("refusing to extract archive member %q: %w", header.Name, err)
++		}
+ 
+ 		switch header.Typeflag {
+ 		case tar.TypeDir:
+@@ -67,4 +77,46 @@ func ExtractTarGz(archivePath, destDir string) ([]string, error) {
+ 		}
+ 	}
+ 	return files, nil
+-}
+\ No newline at end of file
++}
++
++// joinWithinDir resolves an archive member name against dir and returns the
++// resulting path only when it stays inside dir. Member names that use ".."
++// traversal segments, absolute paths or volume names are rejected, which
++// prevents path traversal (CWE-29) during extraction.
++func joinWithinDir(dir, name string) (string, error) {
++	if name == "" {
++		return dir, nil
++	}
++
++	// Archive member names use forward slashes; normalise Windows-style
++	// separators so traversal segments cannot hide behind them.
++	name = strings.ReplaceAll(name, "\\", "/")
++
++	// Volume-prefixed members (e.g. "C:/evil") are not relative names.
++	if filepath.VolumeName(name) != "" {
++		return "", fmt.Errorf("member name is not relative to the archive root")
++	}
++
++	// Anchor absolute member names inside the extraction directory.
++	name = strings.TrimPrefix(name, "/")
++
++	// Reject any member that tries to traverse out of the extraction
++	// directory, e.g. "../../etc/passwd".
++	for _, segment := range strings.Split(name, "/") {
++		if segment == ".." {
++			return "", fmt.Errorf("member name escapes the extraction directory")
++		}
++	}
++
++	target := filepath.Join(dir, filepath.FromSlash(name))
++
++	// Containment check: the resolved path must remain inside dir.
++	rel, err := filepath.Rel(dir, target)
++	if err != nil {
++		return "", fmt.Errorf("member name cannot be resolved inside the extraction directory")
++	}
++	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
++		return "", fmt.Errorf("member name escapes the extraction directory")
++	}
++	return target, nil
++}
+diff --git a/src/application/usecases/pack/packutil/extract_test.go b/src/application/usecases/pack/packutil/extract_test.go
+index 9deeded..63c35f5 100644
+--- a/src/application/usecases/pack/packutil/extract_test.go
++++ b/src/application/usecases/pack/packutil/extract_test.go
+@@ -103,4 +103,55 @@ func TestExtractTarGz_EmptyArchive(t *testing.T) {
+ 	if len(files) != 0 {
+ 		t.Errorf("expected no files, got %v", files)
+ 	}
++}
++
++func TestExtractTarGz_RejectsPathTraversal(t *testing.T) {
++	archivePath := writeTarGz(t, map[string]string{
++		"ok.txt":                     "safe",
++		"../evil.txt":                "must not be written",
++		"nested/../../evil-nest.txt": "must not be written",
++		"..\\evil-win.txt":           "must not be written",
++	})
++
++	root := t.TempDir()
++	destDir := filepath.Join(root, "dest")
++	if err := os.MkdirAll(destDir, 0o755); err != nil {
++		t.Fatalf("failed to create destination directory: %v", err)
++	}
++
++	files, err := ExtractTarGz(archivePath, destDir)
++	if err == nil {
++		t.Fatalf("expected extraction to fail on traversal members, got files: %v", files)
++	}
++
++	// Nothing may be written outside of the destination directory.
++	for _, escaped := range []string{
++		filepath.Join(root, "evil.txt"),
++		filepath.Join(root, "evil-nest.txt"),
++		filepath.Join(root, "evil-win.txt"),
++	} {
++		if _, statErr := os.Stat(escaped); !os.IsNotExist(statErr) {
++			t.Errorf("file was written outside the destination directory: %s", escaped)
++		}
++	}
++}
++
++func TestExtractTarGz_AnchorsAbsoluteMembersInsideDestination(t *testing.T) {
++	archivePath := writeTarGz(t, map[string]string{
++		"/absolute/evil.txt": "anchored inside destDir",
++	})
++
++	root := t.TempDir()
++	destDir := filepath.Join(root, "dest")
++
++	files, err := ExtractTarGz(archivePath, destDir)
++	if err != nil {
++		t.Fatalf("expected no error, got %v", err)
++	}
++	if len(files) != 1 || files[0] != "/absolute/evil.txt" {
++		t.Errorf("unexpected extracted file names: %v", files)
++	}
++	if _, statErr := os.Stat(filepath.Join(destDir, "absolute", "evil.txt")); statErr != nil {
++		t.Errorf("expected absolute member to be anchored inside the destination directory: %v", statErr)
++	}
+ }
+\ No newline at end of file

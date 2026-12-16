@@ -1,0 +1,246 @@
+diff --git a/app/services/bundle_extractor.py b/app/services/bundle_extractor.py
+index 296ecab..be1ff06 100644
+--- a/app/services/bundle_extractor.py
++++ b/app/services/bundle_extractor.py
+@@ -1,5 +1,7 @@
+ import os
+ import shutil
++import tarfile
++import zipfile
+ from pathlib import Path
+ from typing import Any
+ from uuid import uuid4
+@@ -18,6 +20,14 @@ GZIP_MAGIC = b"\x1f\x8b"
+ ZIP_MAGIC = b"PK"
+ 
+ ALLOWED_EXTENSIONS = (".tar.gz", ".tgz", ".tar", ".zip")
++TAR_EXTENSIONS = (".tar.gz", ".tgz", ".tar")
++
++# PEP 706 tar extraction filter intended for untrusted archives: it strips
++# leading slashes and refuses to extract members that would end up outside
++# of the destination directory (absolute paths, ".." traversal, links
++# resolving outside of the destination) as well as special files such as
++# devices or FIFOs.
++TAR_EXTRACTION_FILTER = "data"
+ 
+ 
+ def _extension(filename: str) -> str:
+@@ -32,6 +42,78 @@ def _sniff_extension(filename: str, data: bytes) -> str:
+     return _extension(filename)
+ 
+ 
++def _unsafe_paths_error() -> HTTPException:
++    return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Bundle contains unsafe file paths")
++
++
++def _member_target_path(extract_dir: Path, name: str) -> Path:
++    """
++    Resolve an archive member name into a path guaranteed to stay inside `extract_dir`.
++
++    Members that would be written outside of the extraction directory -
++    absolute paths, Windows drive letters or `..` traversal components
++    (CWE-22) - are rejected.
++    """
++    # Archives travel between POSIX and Windows systems, so treat both
++    # characters as path separators.
++    normalized = name.replace("\\", "/")
++
++    if os.path.isabs(normalized) or os.path.splitdrive(normalized)[0]:
++        raise _unsafe_paths_error()
++
++    normalized = os.path.normpath(normalized)
++
++    if normalized in ("", "."):
++        # Only harmless directory entries such as "./" may refer to the
++        # extraction directory itself.
++        if not name.endswith("/"):
++            raise _unsafe_paths_error()
++        return extract_dir
++
++    if normalized == ".." or normalized.startswith("../"):
++        raise _unsafe_paths_error()
++
++    target = extract_dir.joinpath(normalized)
++
++    # Defense in depth: the fully resolved path must remain within the
++    # extraction directory. This also detects traversal through symlinks
++    # left behind by previously extracted members.
++    try:
++        target.resolve().relative_to(extract_dir.resolve())
++    except ValueError:
++        raise _unsafe_paths_error() from None
++
++    return target
++
++
++def _extract_tar(archive_path: Path, extract_dir: Path) -> None:
++    with tarfile.open(archive_path, mode="r:*") as archive:
++        # Validate every member name before anything is written to disk.
++        for member in archive.getmembers():
++            _member_target_path(extract_dir, member.name)
++
++        try:
++            # The "data" filter (PEP 706) additionally refuses links
++            # pointing outside of the destination and special files.
++            archive.extractall(extract_dir, filter=TAR_EXTRACTION_FILTER)
++        except tarfile.FilterError as exc:
++            raise _unsafe_paths_error() from exc
++
++
++def _extract_zip(archive_path: Path, extract_dir: Path) -> None:
++    with zipfile.ZipFile(archive_path) as archive:
++        for member in archive.infolist():
++            _member_target_path(extract_dir, member.filename)
++            archive.extract(member, extract_dir)
++
++
++def _extract_archive(archive_path: Path, extract_dir: Path, extension: str) -> None:
++    if extension in TAR_EXTENSIONS:
++        _extract_tar(archive_path, extract_dir)
++    elif extension == ".zip":
++        _extract_zip(archive_path, extract_dir)
++
++
+ class BundleExtractor:
+     def __init__(self, db: AsyncSession, dbro: AsyncSession):
+         self.repository = BundlesRepository(db=db, dbro=dbro)
+@@ -81,7 +163,16 @@ class BundleExtractor:
+         extract_dir = BUNDLES_ROOT / str(bundle_id)
+         extract_dir.mkdir(parents=True, exist_ok=True)
+ 
+-        shutil.unpack_archive(archive_path, extract_dir)
++        try:
++            _extract_archive(archive_path, extract_dir, extension)
++        except Exception:
++            # Never leave content extracted from a rejected archive on disk.
++            shutil.rmtree(extract_dir, ignore_errors=True)
++            try:
++                os.remove(archive_path)
++            except OSError:
++                pass
++            raise
+ 
+         return archive_path
+ 
+@@ -91,4 +182,4 @@ class BundleExtractor:
+         for path in extract_dir.rglob("*"):
+             if path.is_file():
+                 members.append(str(path.relative_to(extract_dir)))
+-        return members
+\ No newline at end of file
++        return members
+diff --git a/tests/api/bundles/test_bundle_security.py b/tests/api/bundles/test_bundle_security.py
+new file mode 100644
+index 0000000..73194b2
+--- /dev/null
++++ b/tests/api/bundles/test_bundle_security.py
+@@ -0,0 +1,109 @@
++import io
++import tarfile
++import zipfile
++from pathlib import Path
++from uuid import uuid4
++
++from fastapi.testclient import TestClient
++from sqlalchemy import delete
++from sqlalchemy.ext.asyncio import AsyncSession
++from starlette import status
++
++
++def make_tar_gz(member_name: str) -> bytes:
++    buf = io.BytesIO()
++    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
++        data = b"pwned"
++        info = tarfile.TarInfo(member_name)
++        info.size = len(data)
++        tar.addfile(info, io.BytesIO(data))
++    return buf.getvalue()
++
++
++def make_tar_gz_symlink(member_name: str, linkname: str) -> bytes:
++    buf = io.BytesIO()
++    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
++        info = tarfile.TarInfo(member_name)
++        info.type = tarfile.SYMTYPE
++        info.linkname = linkname
++        tar.addfile(info)
++    return buf.getvalue()
++
++
++def make_zip(member_name: str) -> bytes:
++    buf = io.BytesIO()
++    with zipfile.ZipFile(buf, "w") as zf:
++        zf.writestr(member_name, "pwned")
++    return buf.getvalue()
++
++
++def upload(client: TestClient, name: str, filename: str, archive: bytes):
++    return client.post(
++        "/api/bundles",
++        data={"name": name},
++        files={"file": (filename, archive, "application/octet-stream")},
++    )
++
++
++async def cleanup(db: AsyncSession) -> None:
++    from app.models.bundle import Bundle
++
++    await db.execute(delete(Bundle))
++    await db.commit()
++
++
++async def test_rejects_tar_with_parent_directory_traversal(client: TestClient, db: AsyncSession) -> None:
++    victim = Path(f"/tmp/readwell-traversal-{uuid4().hex}.txt")
++    r = upload(client, "Evil Bundle", "evil.tar.gz", make_tar_gz(f"../../../../{victim}"))
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++    assert not victim.exists()
++
++    await cleanup(db)
++
++
++async def test_rejects_tar_with_absolute_member_path(client: TestClient, db: AsyncSession) -> None:
++    victim = Path(f"/tmp/readwell-absolute-{uuid4().hex}.txt")
++    r = upload(client, "Evil Bundle", "evil.tar.gz", make_tar_gz(str(victim)))
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++    assert not victim.exists()
++
++    await cleanup(db)
++
++
++async def test_rejects_tar_with_escaping_symlink(client: TestClient, db: AsyncSession) -> None:
++    r = upload(client, "Evil Bundle", "evil.tar.gz", make_tar_gz_symlink("escape", "/etc/passwd"))
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++    await cleanup(db)
++
++
++async def test_rejects_zip_with_parent_directory_traversal(client: TestClient, db: AsyncSession) -> None:
++    victim = Path(f"/tmp/readwell-zip-traversal-{uuid4().hex}.txt")
++    r = upload(client, "Evil Bundle", "evil.zip", make_zip(f"../../../../{victim}"))
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++    assert not victim.exists()
++
++    await cleanup(db)
++
++
++async def test_can_still_upload_valid_bundles(client: TestClient, db: AsyncSession) -> None:
++    tar_buf = io.BytesIO()
++    with tarfile.open(fileobj=tar_buf, mode="w:gz") as tar:
++        data = b"body { color: red; }"
++        info = tarfile.TarInfo("assets/style.css")
++        info.size = len(data)
++        tar.addfile(info, io.BytesIO(data))
++
++    r = upload(client, "Good Bundle", "good.tar.gz", tar_buf.getvalue())
++    assert r.status_code == status.HTTP_201_CREATED
++    assert "assets/style.css" in r.json()["bundle"]["files"]
++
++    zip_buf = io.BytesIO()
++    with zipfile.ZipFile(zip_buf, "w") as zf:
++        zf.writestr("assets/diagram.svg", "<svg></svg>")
++
++    r = upload(client, "Good Zip Bundle", "good.zip", zip_buf.getvalue())
++    assert r.status_code == status.HTTP_201_CREATED
++    assert "assets/diagram.svg" in r.json()["bundle"]["files"]
++
++    await cleanup(db)
