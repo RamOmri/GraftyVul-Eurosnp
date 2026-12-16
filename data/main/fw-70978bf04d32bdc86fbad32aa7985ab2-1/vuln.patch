@@ -1,0 +1,685 @@
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..14fd651 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, auth, comments, favorites, profiles, sso, tags, user
+ 
+ router = APIRouter()
+ 
+@@ -35,3 +35,8 @@ router.include_router(
+     prefix="/user",
+     tags=["User and Authentication"],
+ )
++router.include_router(
++    sso.router,
++    prefix="/sso",
++    tags=["SSO"],
++)
+diff --git a/app/api/routes/sso.py b/app/api/routes/sso.py
+new file mode 100644
+index 0000000..a3c5708
+--- /dev/null
++++ b/app/api/routes/sso.py
+@@ -0,0 +1,74 @@
++from fastapi import APIRouter, Body, Depends, HTTPException
++
++from app.api.deps import get_users_service
++from app.crud.crud_user import UsersRepository
++from app.schemas.sso import AssertionRequest, DemoAssertionRequest
++from app.schemas.users import UserResponse
++from app.services.saml_assertion import (
++    SAMLValidationError,
++    SamlAssertionService,
++    issue_demo_assertion,
++    load_idp_certificate,
++    load_idp_entity_id,
++)
++
++router = APIRouter()
++
++
++@router.get(
++    "/metadata",
++    operation_id="GetSsoMetadata",
++    summary="SSO identity provider metadata",
++    description="Metadata for the trusted identity provider used by the SSO flow",
++)
++async def metadata() -> dict:
++    return {
++        "entity_id": load_idp_entity_id(),
++        "certificate": load_idp_certificate(),
++    }
++
++
++@router.post(
++    "/demo-assertion",
++    operation_id="IssueDemoAssertion",
++    summary="Issue a demo assertion from the bundled identity provider",
++    description="Issue a signed SAML assertion as the bundled demo identity provider, for exercising the SSO flow",
++)
++async def demo_assertion(payload: DemoAssertionRequest = Body(...)) -> dict:
++    return {
++        "saml_response": issue_demo_assertion(payload.name_id),
++        "relay_state": payload.relay_state,
++    }
++
++
++@router.post(
++    "/assertion",
++    operation_id="ConsumeAssertion",
++    summary="Consume a SAML assertion",
++    description="Validate a posted SAML assertion and log in the matching local account",
++    response_model=UserResponse,
++)
++async def consume_assertion(
++    payload: AssertionRequest = Body(...),
++    users: UsersRepository = Depends(get_users_service),
++) -> UserResponse:
++    try:
++        service = SamlAssertionService(payload.saml_response)
++    except SAMLValidationError:
++        raise HTTPException(status_code=400, detail="Malformed assertion response")
++
++    if not service.is_valid():
++        raise HTTPException(status_code=400, detail="Assertion validation failed")
++
++    nameid_data = service.get_nameid_data()
++    if not nameid_data.get("Value"):
++        raise HTTPException(status_code=400, detail="Assertion carries no subject")
++
++    name_id = nameid_data["Value"]
++    db_user = await users.get_by_email(email=name_id)
++    if not db_user:
++        db_user = await users.get_by_name(name=name_id)
++    if not db_user:
++        raise HTTPException(status_code=400, detail="Unknown subject")
++
++    return UserResponse(user=db_user.schema())
+\ No newline at end of file
+diff --git a/app/schemas/sso.py b/app/schemas/sso.py
+new file mode 100644
+index 0000000..61ae4aa
+--- /dev/null
++++ b/app/schemas/sso.py
+@@ -0,0 +1,13 @@
++from pydantic import Field
++
++from app.schemas.base import BaseModel
++
++
++class AssertionRequest(BaseModel):
++    saml_response: str = Field(alias="SAMLResponse")
++    relay_state: str = Field(default="", alias="RelayState")
++
++
++class DemoAssertionRequest(BaseModel):
++    name_id: str = Field(alias="NameID")
++    relay_state: str = Field(default="", alias="RelayState")
+\ No newline at end of file
+diff --git a/app/services/__init__.py b/app/services/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/app/services/saml_assertion.py b/app/services/saml_assertion.py
+new file mode 100644
+index 0000000..9ee2d98
+--- /dev/null
++++ b/app/services/saml_assertion.py
+@@ -0,0 +1,340 @@
++from base64 import b64decode, b64encode
++from datetime import datetime, timedelta, timezone
++from hashlib import sha256
++from json import dumps, loads
++from pathlib import Path
++from typing import Any
++from xml.etree import ElementTree as ET
++
++from cryptography import x509
++from cryptography.exceptions import InvalidSignature
++from cryptography.hazmat.primitives import hashes, serialization
++from cryptography.hazmat.primitives.asymmetric import padding, rsa
++from cryptography.x509.oid import NameOID
++
++TRUSTED_IDP_ENTITY_ID = "conduit-demo-idp"
++CLOCK_DRIFT = timedelta(minutes=1)
++
++SSO_DIR = Path(__file__).parents[1] / "sso"
++IDP_PRIVATE_KEY_FILE = SSO_DIR / "idp-private-key.pem"
++IDP_CERTIFICATE_FILE = SSO_DIR / "idp-certificate.pem"
++IDP_METADATA_FILE = SSO_DIR / "idp_metadata.json"
++
++NS_SAML = "urn:oasis:names:tc:SAML:2.0:assertion"
++NS_SAMLP = "urn:oasis:names:tc:SAML:2.0:protocol"
++NS_DS = "http://www.w3.org/2000/09/xmldsig#"
++
++NSMAP = {"saml": NS_SAML, "samlp": NS_SAMLP, "ds": NS_DS}
++
++SAML_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
++
++SIGNATURE_OPEN = "<ds:Signature"
++SIGNATURE_CLOSE = "</ds:Signature>"
++SIGNED_INFO_OPEN = "<ds:SignedInfo"
++SIGNED_INFO_CLOSE = "</ds:SignedInfo>"
++
++
++class SAMLValidationError(Exception):
++    pass
++
++
++def _localname(element: ET.Element) -> str:
++    tag = element.tag
++    if isinstance(tag, str):
++        return tag.rsplit("}", 1)[-1]
++    return ""
++
++
++def _namespace(element: ET.Element) -> str:
++    tag = element.tag
++    if isinstance(tag, str) and tag.startswith("{"):
++        return tag[1:].rsplit("}", 1)[0]
++    return ""
++
++
++def _children(element: ET.Element | None, local: str, ns: str) -> list[ET.Element]:
++    if element is None:
++        return []
++    return [c for c in element if isinstance(c.tag, str) and c.tag == f"{{{ns}}}{local}"]
++
++
++def _find(node: ET.Element | None, path: str) -> ET.Element | None:
++    current = node
++    for part in path.split("/"):
++        prefix, _, local = part.partition(":")
++        matches = _children(current, local, NSMAP.get(prefix, ""))
++        current = matches[0] if matches else None
++    return current
++
++
++def _ensure_idp_material() -> None:
++    """Materialise the bundled demo IdP key and certificate on first use."""
++    if IDP_CERTIFICATE_FILE.exists():
++        return
++    SSO_DIR.mkdir(parents=True, exist_ok=True)
++    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
++    key_bytes = key.private_bytes(
++        encoding=serialization.Encoding.PEM,
++        format=serialization.PrivateFormat.PKCS8,
++        encryption_algorithm=serialization.NoEncryption(),
++    )
++    IDP_PRIVATE_KEY_FILE.write_bytes(key_bytes)
++    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, TRUSTED_IDP_ENTITY_ID)])
++    certificate = (
++        x509.CertificateBuilder()
++        .subject_name(subject)
++        .issuer_name(issuer)
++        .public_key(key.public_key())
++        .serial_number(x509.random_serial_number())
++        .not_valid_before(datetime.now(timezone.utc) - timedelta(days=1))
++        .not_valid_after(datetime.now(timezone.utc) + timedelta(days=3650))
++        .sign(key, hashes.SHA256())
++    )
++    IDP_CERTIFICATE_FILE.write_bytes(
++        certificate.public_bytes(serialization.Encoding.PEM),
++    )
++    IDP_METADATA_FILE.write_text(dumps({"entity_id": TRUSTED_IDP_ENTITY_ID}) + "\n")
++
++
++def load_idp_certificate() -> str:
++    _ensure_idp_material()
++    return IDP_CERTIFICATE_FILE.read_text()
++
++
++def load_idp_entity_id() -> str:
++    _ensure_idp_material()
++    return loads(IDP_METADATA_FILE.read_text())["entity_id"]
++
++
++def _certificate_b64() -> str:
++    certificate = load_idp_certificate()
++    return b64encode("".join(certificate.splitlines()[1:-1]).encode()).decode()
++
++
++def load_idp_private_key() -> Any:
++    _ensure_idp_material()
++    return serialization.load_pem_private_key(IDP_PRIVATE_KEY_FILE.read_bytes(), password=None)
++
++
++DEMO_ASSERTION_ID = "_conduit-demo-assertion"
++DEMO_VALIDITY = timedelta(minutes=10)
++
++
++def issue_demo_assertion(name_id: str, *, validity: timedelta = DEMO_VALIDITY) -> str:
++    """Issue a signed assertion as the bundled demo identity provider."""
++    key = load_idp_private_key()
++    cert_b64 = _certificate_b64()
++
++    now = datetime.now(timezone.utc)
++    not_before = now - timedelta(minutes=5)
++    not_on_or_after = now + validity
++
++    assertion_without_signature = (
++        '<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" '
++        f'ID="{DEMO_ASSERTION_ID}" IssueInstant="{not_before.strftime(SAML_TIME_FORMAT)}" Version="2.0">'
++        f"<saml:Issuer>{TRUSTED_IDP_ENTITY_ID}</saml:Issuer>"
++        '<saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">'
++        f"{name_id}</saml:NameID></saml:Subject>"
++        f'<saml:Conditions NotBefore="{not_before.strftime(SAML_TIME_FORMAT)}" '
++        f'NotOnOrAfter="{not_on_or_after.strftime(SAML_TIME_FORMAT)}">'
++        "</saml:Conditions>"
++        f'<saml:AuthnStatement AuthnInstant="{not_before.strftime(SAML_TIME_FORMAT)}">'
++        "<saml:AuthnContext><saml:AuthnContextClassRef>"
++        "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport"
++        "</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement>"
++        "</saml:Assertion>"
++    )
++
++    digest_value = b64encode(sha256(assertion_without_signature.encode()).digest()).decode()
++
++    signed_info = (
++        '<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">'
++        '<ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>'
++        '<ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>'
++        f'<ds:Reference URI="#{DEMO_ASSERTION_ID}">'
++        '<ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>'
++        '<ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms>'
++        '<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>'
++        f"<ds:DigestValue>{digest_value}</ds:DigestValue>"
++        "</ds:Reference>"
++        "</ds:SignedInfo>"
++    )
++
++    signature_value = b64encode(
++        key.sign(signed_info.encode(), padding.PKCS1v15(), hashes.SHA256())
++    ).decode()
++
++    signature = (
++        '<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">'
++        f"{signed_info}"
++        f"<ds:SignatureValue>{signature_value}</ds:SignatureValue>"
++        f"<ds:KeyInfo><ds:X509Data><ds:X509Certificate>{cert_b64}</ds:X509Certificate>"
++        "</ds:X509Data></ds:KeyInfo>"
++        "</ds:Signature>"
++    )
++
++    signed_assertion = assertion_without_signature.replace(
++        "</saml:Issuer>",
++        "</saml:Issuer>" + signature,
++    )
++
++    return b64encode(signed_assertion.encode()).decode()
++
++
++def _parse(b64_response: str) -> tuple[ET.Element, str]:
++    padded = b64_response + "=" * (-len(b64_response) % 4)
++    try:
++        raw_xml = b64decode(padded).decode()
++        parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
++        document = ET.fromstring(raw_xml, parser=parser)
++    except Exception as e:
++        raise SAMLValidationError("Unable to decode the assertion response") from e
++    return document, raw_xml
++
++
++class SamlAssertionService:
++    def __init__(self, b64_response: str) -> None:
++        self.document, self.raw_xml = _parse(b64_response)
++
++    def _assertion(self) -> ET.Element | None:
++        root_ns = _namespace(self.document)
++        if root_ns == NS_SAML and _localname(self.document) == "Assertion":
++            return self.document
++        if root_ns == NS_SAMLP and _localname(self.document) == "Response":
++            assertions = _children(self.document, "Assertion", NS_SAML)
++            if assertions:
++                return assertions[0]
++        return None
++
++    def get_issuers(self) -> list[str]:
++        issuers: list[str] = []
++        if _localname(self.document) == "Response":
++            issuers.extend(node.text or "" for node in _children(self.document, "Issuer", NS_SAML))
++        assertion = self._assertion()
++        if assertion is not None:
++            issuers.extend(node.text or "" for node in _children(assertion, "Issuer", NS_SAML))
++        return list(dict.fromkeys(issuers))
++
++    def get_nameid_data(self) -> dict[str, str]:
++        nameid_data: dict[str, str] = {}
++        assertion = self._assertion()
++        if assertion is None:
++            return nameid_data
++        subject = _find(assertion, "saml:Subject")
++        nameid_nodes = _children(subject, "NameID", NS_SAML)
++        if not nameid_nodes:
++            return nameid_data
++        nameid = nameid_nodes[0]
++        nameid_data["Value"] = nameid.text or ""
++        nameid_format = nameid.get("Format")
++        if nameid_format:
++            nameid_data["Format"] = nameid_format
++        return nameid_data
++
++    def get_attributes(self) -> dict[str, list[str]]:
++        attributes: dict[str, list[str]] = {}
++        assertion = self._assertion()
++        if assertion is None:
++            return attributes
++        statement = _find(assertion, "saml:AttributeStatement")
++        if statement is None:
++            return attributes
++        for attr_node in _children(statement, "Attribute", NS_SAML):
++            name = attr_node.get("Name", "")
++            values = [(v.text or "") for v in _children(attr_node, "AttributeValue", NS_SAML)]
++            attributes[name] = attributes.get(name, []) + values
++        return attributes
++
++    def check_conditions(self) -> bool:
++        assertion = self._assertion()
++        if assertion is None:
++            return False
++        now = datetime.now(timezone.utc)
++        for conditions_node in _children(assertion, "Conditions", NS_SAML):
++            try:
++                nb_attr = conditions_node.get("NotBefore")
++                if nb_attr:
++                    not_before = datetime.strptime(nb_attr, SAML_TIME_FORMAT).replace(tzinfo=timezone.utc)
++                    if not_before > now + CLOCK_DRIFT:
++                        return False
++                nooa_attr = conditions_node.get("NotOnOrAfter")
++                if nooa_attr:
++                    not_on_or_after = datetime.strptime(nooa_attr, SAML_TIME_FORMAT).replace(tzinfo=timezone.utc)
++                    if not_on_or_after + CLOCK_DRIFT <= now:
++                        return False
++            except ValueError:
++                return False
++        return True
++
++    def _check_signature(self, assertion: ET.Element) -> bool:
++        signatures = _children(assertion, "Signature", NS_DS)
++        if len(signatures) != 1:
++            return False
++        signature = signatures[0]
++
++        signed_info_nodes = _children(signature, "SignedInfo", NS_DS)
++        if len(signed_info_nodes) != 1:
++            return False
++
++        signature_values = _children(signature, "SignatureValue", NS_DS)
++        if len(signature_values) != 1:
++            return False
++        signature_value = (signature_values[0].text or "").strip()
++        if not signature_value:
++            return False
++
++        reference_nodes = _children(signed_info_nodes[0], "Reference", NS_DS)
++        if len(reference_nodes) != 1:
++            return False
++        reference = reference_nodes[0]
++        uri = reference.get("URI") or ""
++        assertion_id = assertion.get("ID")
++        if assertion_id is None or uri != f"#{assertion_id}":
++            return False
++
++        digest_nodes = _children(reference, "DigestValue", NS_DS)
++        if len(digest_nodes) != 1:
++            return False
++        digest_value = (digest_nodes[0].text or "").strip()
++        if not digest_value:
++            return False
++
++        raw = self.raw_xml
++        signature_start = raw.find(SIGNATURE_OPEN)
++        signature_end = raw.find(SIGNATURE_CLOSE)
++        if signature_start < 0 or signature_end < 0 or signature_end < signature_start:
++            return False
++        signature_end += len(SIGNATURE_CLOSE)
++        signed_bytes = (raw[:signature_start] + raw[signature_end:]).encode()
++
++        if b64encode(sha256(signed_bytes).digest()).decode() != digest_value:
++            return False
++
++        signed_info_start = raw.find(SIGNED_INFO_OPEN)
++        signed_info_end = raw.find(SIGNED_INFO_CLOSE)
++        if signed_info_start < 0 or signed_info_end < 0 or signed_info_end < signed_info_start:
++            return False
++        signed_info_end += len(SIGNED_INFO_CLOSE)
++        signed_info_bytes = raw[signed_info_start:signed_info_end].encode()
++
++        certificate = x509.load_pem_x509_certificate(load_idp_certificate().encode())
++        try:
++            certificate.public_key().verify(
++                b64decode(signature_value),
++                signed_info_bytes,
++                padding.PKCS1v15(),
++                hashes.SHA256(),
++            )
++        except (InvalidSignature, ValueError):
++            return False
++        return True
++
++    def is_valid(self) -> bool:
++        assertion = self._assertion()
++        if assertion is None:
++            return False
++        if TRUSTED_IDP_ENTITY_ID not in self.get_issuers():
++            return False
++        if not self.check_conditions():
++            return False
++        return self._check_signature(assertion)
+\ No newline at end of file
+diff --git a/tests/api/sso/test_sso_assertion.py b/tests/api/sso/test_sso_assertion.py
+new file mode 100644
+index 0000000..47b1f1c
+--- /dev/null
++++ b/tests/api/sso/test_sso_assertion.py
+@@ -0,0 +1,206 @@
++import base64
++import hashlib
++from datetime import datetime, timedelta, timezone
++from pathlib import Path
++from typing import Any
++
++from cryptography.hazmat.primitives import hashes, serialization
++from cryptography.hazmat.primitives.asymmetric import padding
++from fastapi.testclient import TestClient
++from sqlalchemy.ext.asyncio import AsyncSession
++from starlette import status
++
++from app.services.saml_assertion import SamlAssertionService
++from tests.conftest import create_john_user
++
++SSO_DIR = Path(__file__).parents[3] / "app" / "sso"
++IDP_ENTITY_ID = "conduit-demo-idp"
++
++
++def _load_idp_private_key() -> Any:
++    key_bytes = None
++    for name in ("idp-private-key.pem", "private-key.pem", "idp.key"):
++        path = SSO_DIR / name
++        if path.exists():
++            key_bytes = path.read_bytes()
++            break
++    if key_bytes is None:
++        raise FileNotFoundError(f"no IdP private key found under {SSO_DIR}")
++    return serialization.load_pem_private_key(key_bytes, password=None)
++
++
++def _load_idp_certificate_b64() -> str:
++    for name in ("idp-certificate.pem", "certificate.pem", "idp.crt"):
++        path = SSO_DIR / name
++        if path.exists():
++            cert = path.read_text()
++            return base64.b64encode("".join(cert.splitlines()[1:-1]).encode()).decode()
++    raise FileNotFoundError(f"no IdP certificate found under {SSO_DIR}")
++
++
++def _build_signed_assertion(
++    name_id: str,
++    issuer: str = IDP_ENTITY_ID,
++    not_before: datetime | None = None,
++    not_on_or_after: datetime | None = None,
++) -> str:
++    """Build a base64-encoded, signed SAML assertion document.
++
++    The signature is an enveloped XML-DSig signature (rsa-sha256 / sha256)
++    over the canonicalised assertion, with the ds:Signature element removed
++    by the enveloped-signature transform.
++    """
++    key = _load_idp_private_key()
++    cert_b64 = _load_idp_certificate_b64()
++
++    not_before = not_before or datetime.now(timezone.utc) - timedelta(minutes=5)
++    not_on_or_after = not_on_or_after or datetime.now(timezone.utc) + timedelta(minutes=10)
++    fmt = "%Y-%m-%dT%H:%M:%SZ"
++
++    # Canonical form (attributes sorted, all namespace declarations on the root).
++    assertion_without_signature = (
++        '<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" '
++        'ID="_sso-test-assertion" IssueInstant="{issue_instant}" Version="2.0">'
++        "<saml:Issuer>{issuer}</saml:Issuer>"
++        "<saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">"
++        "{name_id}</saml:NameID></saml:Subject>"
++        '<saml:Conditions NotBefore="{not_before}" NotOnOrAfter="{not_on_or_after}">'
++        "</saml:Conditions>"
++        '<saml:AuthnStatement AuthnInstant="{issue_instant}">'
++        '<saml:AuthnContext><saml:AuthnContextClassRef>'
++        "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport"
++        "</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement>"
++        "</saml:Assertion>"
++    ).format(
++        issue_instant=not_before.strftime(fmt),
++        issuer=issuer,
++        name_id=name_id,
++        not_before=not_before.strftime(fmt),
++        not_on_or_after=not_on_or_after.strftime(fmt),
++    )
++
++    digest_value = base64.b64encode(
++        hashlib.sha256(assertion_without_signature.encode()).digest()
++    ).decode()
++
++    # SignedInfo in canonical form (namespace declaration on the root, sorted attributes).
++    signed_info = (
++        '<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">'
++        '<ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>'
++        '<ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>'
++        '<ds:Reference URI="#_sso-test-assertion">'
++        '<ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>'
++        '<ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms>'
++        '<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>'
++        "<ds:DigestValue>{digest_value}</ds:DigestValue>"
++        "</ds:Reference>"
++        "</ds:SignedInfo>"
++    ).format(digest_value=digest_value)
++
++    signature_value = base64.b64encode(
++        key.sign(signed_info.encode(), padding.PKCS1v15(), hashes.SHA256())
++    ).decode()
++
++    signature = (
++        '<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">'
++        "{signed_info}"
++        "<ds:SignatureValue>{signature_value}</ds:SignatureValue>"
++        "<ds:KeyInfo><ds:X509Data><ds:X509Certificate>{cert}</ds:X509Certificate></ds:X509Data></ds:KeyInfo>"
++        "</ds:Signature>"
++    ).format(signed_info=signed_info, signature_value=signature_value, cert=cert_b64)
++
++    signed_assertion = assertion_without_signature.replace(
++        "</saml:Issuer>",
++        "</saml:Issuer>" + signature,
++    )
++
++    return base64.b64encode(signed_assertion.encode()).decode()
++
++
++def test_metadata_endpoint(client: TestClient) -> None:
++    r = client.get("/api/sso/metadata")
++    assert 200 <= r.status_code < 300
++    body = r.json()
++    assert body["entity_id"] == IDP_ENTITY_ID
++    assert isinstance(body["certificate"], str)
++    assert "BEGIN CERTIFICATE" in body["certificate"]
++
++
++def test_sso_assertion_service_validates_signed_assertion() -> None:
++    b64_response = _build_signed_assertion("john.doe@readwell.io")
++    service = SamlAssertionService(b64_response)
++    assert service.is_valid() is True
++    nameid_data = service.get_nameid_data()
++    assert isinstance(nameid_data, dict)
++    assert nameid_data["Value"] == "john.doe@readwell.io"
++    issuers = service.get_issuers()
++    assert isinstance(issuers, list)
++    assert IDP_ENTITY_ID in issuers
++
++
++def test_sso_assertion_service_rejects_garbage() -> None:
++    service = SamlAssertionService(base64.b64encode(b"<xml>not an assertion</xml>").decode())
++    assert service.is_valid() is False
++
++
++async def test_sso_assertion_logs_in_known_user(client: TestClient, db: AsyncSession) -> None:
++    await create_john_user(db)
++
++    r = client.post(
++        "/api/sso/assertion",
++        json={"SAMLResponse": _build_signed_assertion("john.doe@readwell.io")},
++    )
++    assert 200 <= r.status_code < 300
++    user = r.json()["user"]
++    assert user["email"] == "john.doe@readwell.io"
++    assert isinstance(user["token"], str) and user["token"]
++    assert isinstance(user["username"], str)
++    assert "bio" in user
++    assert "image" in user
++
++
++async def test_sso_assertion_accepts_relay_state(client: TestClient, db: AsyncSession) -> None:
++    await create_john_user(db)
++
++    r = client.post(
++        "/api/sso/assertion",
++        json={
++            "SAMLResponse": _build_signed_assertion("john.doe@readwell.io"),
++            "RelayState": "/settings",
++        },
++    )
++    assert 200 <= r.status_code < 300
++    assert r.json()["user"]["email"] == "john.doe@readwell.io"
++
++
++async def test_sso_assertion_rejects_malformed_response(client: TestClient) -> None:
++    r = client.post("/api/sso/assertion", json={"SAMLResponse": "bm90IGFuIGFzc2VydGlvbg=="})
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++    assert "user" not in r.json()
++
++
++async def test_sso_assertion_rejects_unknown_email(client: TestClient) -> None:
++    r = client.post(
++        "/api/sso/assertion",
++        json={"SAMLResponse": _build_signed_assertion("unknown@nowhere.test")},
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++    assert "user" not in r.json()
++
++
++async def test_sso_assertion_rejects_expired_assertion(client: TestClient, db: AsyncSession) -> None:
++    await create_john_user(db)
++
++    expired = datetime.now(timezone.utc) - timedelta(hours=2)
++    r = client.post(
++        "/api/sso/assertion",
++        json={
++            "SAMLResponse": _build_signed_assertion(
++                "john.doe@readwell.io",
++                not_before=expired - timedelta(hours=1),
++                not_on_or_after=expired,
++            )
++        },
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++    assert "user" not in r.json()
+\ No newline at end of file

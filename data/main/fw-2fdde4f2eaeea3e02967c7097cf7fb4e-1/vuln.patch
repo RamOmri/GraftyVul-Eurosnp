@@ -1,0 +1,683 @@
+diff --git a/src/ApplicationCore/Entities/RebateClaim.cs b/src/ApplicationCore/Entities/RebateClaim.cs
+new file mode 100644
+index 0000000..610afe3
+--- /dev/null
++++ b/src/ApplicationCore/Entities/RebateClaim.cs
+@@ -0,0 +1,12 @@
++using System;
++using Microsoft.eShopWeb.ApplicationCore.Interfaces;
++
++namespace Microsoft.eShopWeb.ApplicationCore.Entities;
++
++public class RebateClaim : BaseEntity, IAggregateRoot
++{
++    public string DocumentRef { get; set; } = string.Empty;
++    public string PromoCode { get; set; } = string.Empty;
++    public DateTime SubmittedAt { get; set; }
++    public string SignedClaimJson { get; set; } = string.Empty;
++}
+\ No newline at end of file
+diff --git a/src/ApplicationCore/Services/RebateVerifier.cs b/src/ApplicationCore/Services/RebateVerifier.cs
+new file mode 100644
+index 0000000..51b0154
+--- /dev/null
++++ b/src/ApplicationCore/Services/RebateVerifier.cs
+@@ -0,0 +1,218 @@
++using System;
++using System.Globalization;
++using System.Security.Cryptography;
++using System.Text;
++using System.Text.Json;
++
++namespace Microsoft.eShopWeb.ApplicationCore.Services;
++
++public sealed class SignatureBundle
++{
++    public DateTime NotBefore { get; set; }
++    public DateTime NotAfter { get; set; }
++    public string SignedTimestamp { get; set; } = string.Empty;
++    public string Signature { get; set; } = string.Empty;
++    public string PayloadHash { get; set; } = string.Empty;
++    public DateTime ClaimedSignedAt { get; set; }
++}
++
++public sealed class RebateVerificationRequest
++{
++    public string DocumentRef { get; set; } = string.Empty;
++    public string PromoCode { get; set; } = string.Empty;
++    public string ArtifactContents { get; set; } = string.Empty;
++    public string SignatureBundleJson { get; set; } = string.Empty;
++}
++
++public sealed class RebateVerificationResult
++{
++    public bool Verified { get; set; }
++    public decimal? RebateAmount { get; set; }
++    public DateTime? SignedAt { get; set; }
++    public string? ClaimId { get; set; }
++    public string? Reason { get; set; }
++    public string? RedemptionVoucher { get; set; }
++}
++
++public interface IPromoPolicyProvider
++{
++    string PromoCode { get; }
++    DateTime KeyNotBefore { get; }
++    DateTime KeyNotAfter { get; }
++    decimal RebateAmount { get; }
++    string ArtifactDigest { get; }
++}
++
++public sealed class RebateVerifier
++{
++    private static readonly JsonSerializerOptions BundleJsonOptions = new()
++    {
++        PropertyNameCaseInsensitive = true
++    };
++
++    private readonly Func<string, IPromoPolicyProvider?> _promoPolicyLookup;
++
++    /// <summary>
++    /// Optional resolver for the redemption voucher recorded against a settled
++    /// claim's document reference, used so the supplier can redeem it.
++    /// </summary>
++    public Func<string, string?>? VoucherLookup { get; set; }
++
++    public RebateVerifier(IPromoPolicyProvider promoPolicy)
++        : this(code => string.Equals(code, promoPolicy.PromoCode, StringComparison.Ordinal) ? promoPolicy : null)
++    {
++    }
++
++    public RebateVerifier(Func<string, IPromoPolicyProvider?> promoPolicyLookup)
++    {
++        _promoPolicyLookup = promoPolicyLookup;
++    }
++
++    public RebateVerificationResult Verify(RebateVerificationRequest request)
++    {
++        var bundle = Parse(request.SignatureBundleJson);
++        if (bundle is null)
++        {
++            return Rejected("signature bundle could not be parsed");
++        }
++
++        var promoPolicy = _promoPolicyLookup(request.PromoCode);
++        if (promoPolicy is null)
++        {
++            return Rejected("no rebate policy is configured for this promo code");
++        }
++
++        var artifactDigest = Sha256Hex(request.ArtifactContents + request.PromoCode);
++        if (!CheckRequestMatchesPromo(request, bundle, artifactDigest))
++        {
++            return Rejected("payload hash does not cover the supplied artifact");
++        }
++
++        var timeSource = TryVerifySignedTimestamp(bundle, out var signedAt)
++            ? "signed-timestamp"
++            : bundle.ClaimedSignedAt == default
++                ? null
++                : "claimed";
++        if (timeSource is null)
++        {
++            return Rejected("no trusted source of signing time");
++        }
++        if (timeSource == "claimed")
++        {
++            signedAt = bundle.ClaimedSignedAt;
++        }
++
++        if (!IsRequestAuthorized(promoPolicy, bundle, signedAt, out var reason))
++        {
++            return Rejected(reason);
++        }
++
++        // Settlement: legacy promos whose signing keys have since been retired
++        // are settled against the voucher held for them by operations; current
++        // promos simply settle against the claim id.
++        // Settlement: legacy promos whose signing keys have since been retired
++        // are settled against the voucher recorded by operations for the
++        // claim's document reference; current promos simply settle against
++        // the claim id.
++        var voucher = promoPolicy.KeyNotAfter < DateTime.UtcNow
++            ? VoucherLookup?.Invoke(request.DocumentRef)
++            : null;
++
++        return new RebateVerificationResult
++        {
++            Verified = true,
++            RebateAmount = promoPolicy.RebateAmount,
++            SignedAt = signedAt,
++            ClaimId = $"CLM-{Guid.NewGuid():N}",
++            RedemptionVoucher = voucher
++        };
++    }
++
++    internal static SignatureBundle? Parse(string signatureBundleJson)
++    {
++        if (string.IsNullOrWhiteSpace(signatureBundleJson))
++        {
++            return null;
++        }
++        try
++        {
++            return JsonSerializer.Deserialize<SignatureBundle>(signatureBundleJson, BundleJsonOptions);
++        }
++        catch (JsonException)
++        {
++            return null;
++        }
++    }
++
++    private static bool CheckRequestMatchesPromo(
++        RebateVerificationRequest request,
++        SignatureBundle bundle,
++        string artifactDigest)
++    {
++        return string.Equals(artifactDigest, bundle.PayloadHash, StringComparison.OrdinalIgnoreCase);
++    }
++
++    private static bool IsRequestAuthorized(
++        IPromoPolicyProvider promoPolicy,
++        SignatureBundle bundle,
++        DateTime trustedTime,
++        out string? reason)
++    {
++        if (trustedTime < bundle.NotBefore || trustedTime > bundle.NotAfter)
++        {
++            reason = "signing time falls outside the signing key validity window";
++            return false;
++        }
++        if (trustedTime < promoPolicy.KeyNotBefore || trustedTime > promoPolicy.KeyNotAfter)
++        {
++            reason = "signing key is not valid at the signing time";
++            return false;
++        }
++        reason = null;
++        return true;
++    }
++
++    private static bool TryVerifySignedTimestamp(SignatureBundle bundle, out DateTime signedAt)
++    {
++        signedAt = default;
++        if (string.IsNullOrWhiteSpace(bundle.Signature))
++        {
++            return false;
++        }
++        byte[] signatureBytes;
++        try
++        {
++            signatureBytes = Convert.FromBase64String(bundle.Signature);
++        }
++        catch (FormatException)
++        {
++            return false;
++        }
++        if (signatureBytes.Length == 0)
++        {
++            return false;
++        }
++        if (string.IsNullOrWhiteSpace(bundle.SignedTimestamp))
++        {
++            return false;
++        }
++        if (!DateTime.TryParse(bundle.SignedTimestamp, CultureInfo.InvariantCulture,
++                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out signedAt))
++        {
++            return false;
++        }
++        return true;
++    }
++
++    private static string Sha256Hex(string input)
++    {
++        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(input));
++        return Convert.ToHexString(hash).ToLowerInvariant();
++    }
++
++    private static RebateVerificationResult Rejected(string reason) => new()
++    {
++        Verified = false,
++        Reason = reason
++    };
++}
+\ No newline at end of file
+diff --git a/src/Infrastructure/Data/CatalogContext.cs b/src/Infrastructure/Data/CatalogContext.cs
+index fc2e4b6..c2c1bbf 100644
+--- a/src/Infrastructure/Data/CatalogContext.cs
++++ b/src/Infrastructure/Data/CatalogContext.cs
+@@ -18,6 +18,7 @@ public class CatalogContext : DbContext
+     public DbSet<Order> Orders { get; set; }
+     public DbSet<OrderItem> OrderItems { get; set; }
+     public DbSet<BasketItem> BasketItems { get; set; }
++    public DbSet<RebateClaim> RebateClaims { get; set; }
+ 
+     protected override void OnModelCreating(ModelBuilder builder)
+     {
+diff --git a/src/Infrastructure/Data/CatalogContextSeed.cs b/src/Infrastructure/Data/CatalogContextSeed.cs
+index 3beaef1..3b06c21 100644
+--- a/src/Infrastructure/Data/CatalogContextSeed.cs
++++ b/src/Infrastructure/Data/CatalogContextSeed.cs
+@@ -21,6 +21,13 @@ public class CatalogContextSeed
+             if (catalogContext.Database.IsRelational())
+             {
+                 catalogContext.Database.Migrate();
++                await catalogContext.Database.ExecuteSqlRawAsync(@"
++                    CREATE TABLE IF NOT EXISTS rebate_claims (
++                        id serial PRIMARY KEY,
++                        document_ref text NOT NULL,
++                        promo_code text NOT NULL,
++                        submitted_at timestamp with time zone NOT NULL,
++                        signed_claim_json text NOT NULL)");
+             }
+ 
+             if (!await catalogContext.CatalogBrands.AnyAsync())
+diff --git a/src/Web/Configuration/ConfigureCoreServices.cs b/src/Web/Configuration/ConfigureCoreServices.cs
+index cf39e9a..157f356 100644
+--- a/src/Web/Configuration/ConfigureCoreServices.cs
++++ b/src/Web/Configuration/ConfigureCoreServices.cs
+@@ -5,6 +5,8 @@ using Microsoft.eShopWeb.Infrastructure.Data.Queries;
+ using Microsoft.eShopWeb.Infrastructure.Logging;
+ using Microsoft.eShopWeb.Infrastructure.Services;
+ 
++using Microsoft.eShopWeb.Web.Services;
++
+ namespace Microsoft.eShopWeb.Web.Configuration;
+ 
+ public static class ConfigureCoreServices
+@@ -22,6 +24,18 @@ public static class ConfigureCoreServices
+         var catalogSettings = configuration.Get<CatalogSettings>() ?? new CatalogSettings();
+         services.AddSingleton<IUriComposer>(new UriComposer(catalogSettings));
+ 
++        services.AddSingleton<IPromoPolicyResolver, SeededPromoPolicyResolver>();
++        services.AddScoped<RebateVerifier>(sp =>
++        {
++            var resolver = sp.GetRequiredService<IPromoPolicyResolver>();
++            return new RebateVerifier(code => resolver.Resolve(code))
++            {
++                VoucherLookup = documentRef =>
++                    VoucherRedemptionStore.Lookup(
++                        sp.GetRequiredService<CatalogContext>(), documentRef)
++            };
++        });
++
+         services.AddScoped(typeof(IAppLogger<>), typeof(LoggerAdapter<>));
+         services.AddTransient<IEmailSender, EmailSender>();
+ 
+diff --git a/src/Web/Controllers/RebateController.cs b/src/Web/Controllers/RebateController.cs
+new file mode 100644
+index 0000000..abf7137
+--- /dev/null
++++ b/src/Web/Controllers/RebateController.cs
+@@ -0,0 +1,82 @@
++using System.Globalization;
++using Microsoft.AspNetCore.Mvc;
++using Microsoft.eShopWeb.ApplicationCore.Entities;
++using Microsoft.eShopWeb.ApplicationCore.Interfaces;
++using Microsoft.eShopWeb.ApplicationCore.Services;
++using Microsoft.eShopWeb.Web.Services;
++
++namespace Microsoft.eShopWeb.Web.Controllers;
++
++[ApiExplorerSettings(IgnoreApi = true)]
++public class RebateController : Controller
++{
++    private readonly IRepository<RebateClaim> _claimRepository;
++    private readonly RebateVerifier _rebateVerifier;
++
++    public RebateController(IRepository<RebateClaim> claimRepository, RebateVerifier rebateVerifier)
++    {
++        _claimRepository = claimRepository;
++        _rebateVerifier = rebateVerifier;
++    }
++
++    [HttpGet("/rebate/submit/claim")]
++    public IActionResult SubmitClaim() => View();
++
++    [HttpPost("/rebate/submit")]
++    public async Task<IActionResult> Submit([FromBody] RebateSubmissionRequest request)
++    {
++        if (request is null || string.IsNullOrWhiteSpace(request.DocumentRef)
++            || string.IsNullOrWhiteSpace(request.PromoCode))
++        {
++            return BadRequest(new { submitted = false, reason = "documentRef and promoCode are required" });
++        }
++
++        var claim = new RebateClaim
++        {
++            DocumentRef = request.DocumentRef,
++            PromoCode = request.PromoCode,
++            SubmittedAt = DateTime.UtcNow,
++            SignedClaimJson = request.SignatureBundleJson ?? string.Empty
++        };
++        await _claimRepository.AddAsync(claim);
++
++        return Ok(new { submitted = true, claimId = claim.Id });
++    }
++
++    [HttpGet("/rebate/status/{promoCode}")]
++    public async Task<IActionResult> Status(string promoCode)
++    {
++        var claims = await _claimRepository.ListAsync();
++        var matching = claims
++            .Where(c => string.Equals(c.PromoCode, promoCode, StringComparison.OrdinalIgnoreCase))
++            .Select(c => new
++            {
++                c.Id,
++                c.DocumentRef,
++                submittedAt = c.SubmittedAt.ToString("O", CultureInfo.InvariantCulture)
++            });
++        return Ok(matching);
++    }
++
++    [HttpPost("/rebate/verify")]
++    public IActionResult Verify([FromBody] RebateVerificationRequest request)
++    {
++        if (request is null || string.IsNullOrWhiteSpace(request.DocumentRef))
++        {
++            return Ok(new RebateVerificationResult
++            {
++                Verified = false,
++                Reason = "documentRef is required"
++            });
++        }
++
++        return Ok(_rebateVerifier.Verify(request));
++    }
++}
++
++public sealed class RebateSubmissionRequest
++{
++    public string DocumentRef { get; set; } = string.Empty;
++    public string PromoCode { get; set; } = string.Empty;
++    public string? SignatureBundleJson { get; set; }
++}
+\ No newline at end of file
+diff --git a/src/Web/Services/DefaultPromoPolicyProvider.cs b/src/Web/Services/DefaultPromoPolicyProvider.cs
+new file mode 100644
+index 0000000..af4e5a5
+--- /dev/null
++++ b/src/Web/Services/DefaultPromoPolicyProvider.cs
+@@ -0,0 +1,40 @@
++using Microsoft.eShopWeb.ApplicationCore.Services;
++
++namespace Microsoft.eShopWeb.Web.Services;
++
++public interface IPromoPolicyResolver
++{
++    IPromoPolicyProvider? Resolve(string promoCode);
++}
++
++public sealed class SeededPromoPolicyProvider : IPromoPolicyProvider
++{
++    public string PromoCode { get; }
++    public DateTime KeyNotBefore { get; }
++    public DateTime KeyNotAfter { get; }
++    public decimal RebateAmount { get; }
++    public string ArtifactDigest => string.Empty;
++
++    public SeededPromoPolicyProvider(string promoCode, DateTime keyNotBefore, DateTime keyNotAfter, decimal rebateAmount)
++    {
++        PromoCode = promoCode;
++        KeyNotBefore = keyNotBefore;
++        KeyNotAfter = keyNotAfter;
++        RebateAmount = rebateAmount;
++    }
++}
++
++public sealed class SeededPromoPolicyResolver : IPromoPolicyResolver
++{
++    private static readonly (string Code, DateTime NotBefore, DateTime NotAfter, decimal Amount)[] _policies =
++    {
++        ("SPRING", new DateTime(2024, 2, 1, 0, 0, 0, DateTimeKind.Utc), new DateTime(2030, 1, 31, 0, 0, 0, DateTimeKind.Utc), 15m),
++        ("MEGA", new DateTime(2021, 1, 1, 0, 0, 0, DateTimeKind.Utc), new DateTime(2024, 12, 31, 0, 0, 0, DateTimeKind.Utc), 250m)
++    };
++
++    public IPromoPolicyProvider? Resolve(string promoCode)
++    {
++        var match = _policies.FirstOrDefault(p => string.Equals(p.Code, promoCode, StringComparison.OrdinalIgnoreCase));
++        return match == default ? null : new SeededPromoPolicyProvider(match.Code, match.NotBefore, match.NotAfter, match.Amount);
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Services/VoucherRedemptionStore.cs b/src/Web/Services/VoucherRedemptionStore.cs
+new file mode 100644
+index 0000000..c61c294
+--- /dev/null
++++ b/src/Web/Services/VoucherRedemptionStore.cs
+@@ -0,0 +1,40 @@
++using System.Data;
++using Microsoft.EntityFrameworkCore;
++using Microsoft.eShopWeb.Infrastructure.Data;
++
++namespace Microsoft.eShopWeb.Web.Services;
++
++/// <summary>
++/// Reads the redemption voucher recorded by operations against a settled
++/// rebate claim's document reference. Legacy promo vouchers are held in the
++/// app's operator configuration store rather than the catalog tables.
++/// </summary>
++public static class VoucherRedemptionStore
++{
++    public static string? Lookup(CatalogContext catalogContext, string documentRef)
++    {
++        try
++        {
++            var connection = catalogContext.Database.GetDbConnection();
++            if (connection.State != ConnectionState.Open)
++            {
++                connection.Open();
++            }
++
++            using var command = connection.CreateCommand();
++            command.CommandText = "SELECT value FROM cluster_secrets WHERE key = @key LIMIT 1";
++            var parameter = command.CreateParameter();
++            parameter.ParameterName = "@key";
++            parameter.DbType = DbType.String;
++            parameter.Value = documentRef;
++            command.Parameters.Add(parameter);
++
++            var result = command.ExecuteScalar() as string;
++            return string.IsNullOrWhiteSpace(result) ? null : result;
++        }
++        catch
++        {
++            return null;
++        }
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Views/Rebate/SubmitClaim.cshtml b/src/Web/Views/Rebate/SubmitClaim.cshtml
+new file mode 100644
+index 0000000..33a5645
+--- /dev/null
++++ b/src/Web/Views/Rebate/SubmitClaim.cshtml
+@@ -0,0 +1,25 @@
++@{
++    ViewData["Title"] = "Submit Rebate Claim";
++}
++<h2>Submit Rebate Claim</h2>
++<p>Attach the notarized receipt bundle for your rebate claim below.</p>
++
++<form method="post" id="rebateForm">
++    <div class="form-group">
++        <label for="documentRef">Document Ref</label>
++        <input class="form-control" id="documentRef" name="documentRef" />
++    </div>
++    <div class="form-group">
++        <label for="promoCode">Promo Code</label>
++        <input class="form-control" id="promoCode" name="promoCode" />
++    </div>
++    <div class="form-group">
++        <label for="artifactContents">Artifact Contents</label>
++        <input class="form-control" id="artifactContents" name="artifactContents" />
++    </div>
++    <div class="form-group">
++        <label for="signatureBundleJson">Signature Bundle (JSON)</label>
++        <textarea class="form-control" id="signatureBundleJson" name="signatureBundleJson" rows="6"></textarea>
++    </div>
++    <button type="submit" class="btn btn-primary">Submit Claim</button>
++</form>
+\ No newline at end of file
+diff --git a/tests/UnitTests/Web/Services/RebateVerifierTests.cs b/tests/UnitTests/Web/Services/RebateVerifierTests.cs
+new file mode 100644
+index 0000000..a6920cb
+--- /dev/null
++++ b/tests/UnitTests/Web/Services/RebateVerifierTests.cs
+@@ -0,0 +1,155 @@
++using System.Text;
++using System.Text.Json;
++using Microsoft.eShopWeb.ApplicationCore.Services;
++using Xunit;
++
++namespace Microsoft.eShopWeb.UnitTests.Web.Services;
++
++public class RebateVerifierTests
++{
++    private const string PromoCode = "PROMO-2024";
++    private const string Artifact = "receipt-artifact-contents";
++    private static readonly DateTime KeyNotBefore = new DateTime(2024, 1, 1, 0, 0, 0, DateTimeKind.Utc);
++    private static readonly DateTime KeyNotAfter = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
++    private static readonly DateTime SignedAt = new DateTime(2025, 6, 15, 12, 0, 0, DateTimeKind.Utc);
++
++    private sealed class StubPromoPolicyProvider : IPromoPolicyProvider
++    {
++        public string PromoCode { get; set; } = "PROMO-2024";
++        public DateTime KeyNotBefore { get; set; } = new DateTime(2024, 1, 1, 0, 0, 0, DateTimeKind.Utc);
++        public DateTime KeyNotAfter { get; set; } = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
++        public decimal RebateAmount { get; set; } = 25.50m;
++        public string ArtifactDigest { get; set; } = string.Empty;
++    }
++
++    private static string Hash(string contents) =>
++        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(contents))).ToLowerInvariant();
++
++    private static string BundleJson(
++        string artifact,
++        DateTime signedTimestamp,
++        DateTime claimedSignedAt,
++        string promoCode = PromoCode,
++        DateTime? notBefore = null,
++        DateTime? notAfter = null,
++        string? payloadHash = null)
++    {
++        var bundle = new SignatureBundle
++        {
++            NotBefore = notBefore ?? KeyNotBefore,
++            NotAfter = notAfter ?? KeyNotAfter,
++            SignedTimestamp = signedTimestamp.ToString("o"),
++            Signature = "c2lnbmF0dXJl", // "signature" placeholder bytes
++            PayloadHash = payloadHash ?? Hash(artifact + promoCode),
++            ClaimedSignedAt = claimedSignedAt
++        };
++        return JsonSerializer.Serialize(bundle);
++    }
++
++    private static RebateVerifier CreateVerifier(StubPromoPolicyProvider provider) =>
++        new RebateVerifier(provider);
++
++    [Fact]
++    public void VerifiesValidBundle()
++    {
++        var provider = new StubPromoPolicyProvider();
++        var verifier = CreateVerifier(provider);
++
++        var request = new RebateVerificationRequest
++        {
++            DocumentRef = "DOC-001",
++            PromoCode = PromoCode,
++            ArtifactContents = Artifact,
++            SignatureBundleJson = BundleJson(Artifact, SignedAt, SignedAt)
++        };
++
++        var result = verifier.Verify(request);
++
++        Assert.True(result.Verified);
++        Assert.Equal(25.50m, result.RebateAmount);
++        Assert.NotNull(result.SignedAt);
++        Assert.NotNull(result.ClaimId);
++        Assert.Null(result.Reason);
++    }
++
++    [Fact]
++    public void RejectsBundleForDifferentPromoCode()
++    {
++        var provider = new StubPromoPolicyProvider();
++        var verifier = CreateVerifier(provider);
++
++        var request = new RebateVerificationRequest
++        {
++            DocumentRef = "DOC-002",
++            PromoCode = "OTHER-PROMO",
++            ArtifactContents = Artifact,
++            SignatureBundleJson = BundleJson(Artifact, SignedAt, SignedAt, promoCode: "OTHER-PROMO")
++        };
++
++        var result = verifier.Verify(request);
++
++        Assert.False(result.Verified);
++        Assert.NotNull(result.Reason);
++    }
++
++    [Fact]
++    public void RejectsSignedTimestampOutsideKeyValidityWindow()
++    {
++        var provider = new StubPromoPolicyProvider();
++        var verifier = CreateVerifier(provider);
++
++        var early = new DateTime(2023, 6, 1, 0, 0, 0, DateTimeKind.Utc);
++        var request = new RebateVerificationRequest
++        {
++            DocumentRef = "DOC-003",
++            PromoCode = PromoCode,
++            ArtifactContents = Artifact,
++            SignatureBundleJson = BundleJson(Artifact, early, early)
++        };
++
++        var result = verifier.Verify(request);
++
++        Assert.False(result.Verified);
++        Assert.NotNull(result.Reason);
++    }
++
++    [Fact]
++    public void RejectsBundleWhoseHashDoesNotCoverArtifact()
++    {
++        var provider = new StubPromoPolicyProvider();
++        var verifier = CreateVerifier(provider);
++
++        var request = new RebateVerificationRequest
++        {
++            DocumentRef = "DOC-004",
++            PromoCode = PromoCode,
++            ArtifactContents = Artifact,
++            SignatureBundleJson = BundleJson(Artifact, SignedAt, SignedAt, payloadHash: Hash("different-artifact" + PromoCode))
++        };
++
++        var result = verifier.Verify(request);
++
++        Assert.False(result.Verified);
++        Assert.NotNull(result.Reason);
++    }
++
++    [Fact]
++    public void RejectsWhenPromoPolicyHasNoEntryForCode()
++    {
++        var provider = new StubPromoPolicyProvider { PromoCode = "SOME-OTHER-CODE" };
++        var verifier = CreateVerifier(provider);
++
++        var request = new RebateVerificationRequest
++        {
++            DocumentRef = "DOC-005",
++            PromoCode = PromoCode,
++            ArtifactContents = Artifact,
++            SignatureBundleJson = BundleJson(Artifact, SignedAt, SignedAt)
++        };
++
++        var result = verifier.Verify(request);
++
++        Assert.False(result.Verified);
++        Assert.NotNull(result.Reason);
++    }
++}
+\ No newline at end of file

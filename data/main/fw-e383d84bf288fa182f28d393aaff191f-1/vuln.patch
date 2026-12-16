@@ -1,0 +1,396 @@
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..79d978f 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, auth, comments, favorites, profiles, tags, uploads, user
+ 
+ router = APIRouter()
+ 
+@@ -29,6 +29,11 @@ router.include_router(
+     prefix="/tags",
+     tags=["Tags"],
+ )
++router.include_router(
++    uploads.router,
++    prefix="/uploads",
++    tags=["Uploads"],
++)
+ router.include_router(auth.router, prefix="/users", tags=["User and Authentication"])
+ router.include_router(
+     user.router,
+diff --git a/app/api/routes/uploads.py b/app/api/routes/uploads.py
+new file mode 100644
+index 0000000..8bf9432
+--- /dev/null
++++ b/app/api/routes/uploads.py
+@@ -0,0 +1,147 @@
++import base64
++import json
++import uuid
++
++from fastapi import APIRouter, HTTPException, Request
++from pydantic import BaseModel
++
++from app.util.upload_item import UploadItem, checksum
++
++router = APIRouter()
++
++# In-process store of serialized upload items awaiting restore on a worker.
++_store: dict[str, bytes] = {}
++
++
++class NewUpload(BaseModel):
++    filename: str
++    content_base64: str
++    content_type: str = "application/octet-stream"
++
++
++class NewUploadRequest(BaseModel):
++    upload: NewUpload
++
++
++class UploadCreated(BaseModel):
++    id: str
++    filename: str
++    content_type: str
++    size: int
++    checksum: str
++
++
++class UploadCreatedResponse(BaseModel):
++    upload: UploadCreated
++
++
++class UploadRestored(BaseModel):
++    id: str
++    filename: str
++    content_type: str
++    size: int
++    spill_path: str | None
++    restored_content_base64: str
++
++
++class UploadRestoreResponse(BaseModel):
++    upload: UploadRestored
++
++
++@router.post(
++    "",
++    operation_id="CreateUpload",
++    summary="Create an upload part",
++    description="Store a serialized upload part for later restore. Auth not required",
++    response_model=UploadCreatedResponse,
++)
++async def create_upload(request: Request) -> UploadCreatedResponse:
++    content_type = request.headers.get("content-type") or ""
++    if "application/octet-stream" in content_type:
++        # A worker node forwards an already-serialized upload part so it can
++        # be restored on this node: the body is the base64 of the state blob.
++        raw = await request.body()
++        try:
++            blob = base64.b64decode(raw)
++        except Exception as exc:  # noqa: BLE001
++            raise HTTPException(status_code=400, detail="invalid state blob") from exc
++        item = UploadItem.from_bytes(blob)
++    else:
++        raw = await request.body()
++        try:
++            payload = json.loads(raw)
++            body = NewUploadRequest.model_validate(payload)
++        except Exception as exc:  # noqa: BLE001
++            raise HTTPException(status_code=422, detail="upload body required") from exc
++        try:
++            content = base64.b64decode(body.upload.content_base64)
++        except Exception as exc:  # noqa: BLE001
++            raise HTTPException(status_code=400, detail="invalid content_base64") from exc
++        item = UploadItem(
++            filename=body.upload.filename,
++            content_type=body.upload.content_type,
++            content=content,
++        )
++        blob = item.to_bytes()
++    upload_id = uuid.uuid4().hex
++    _store[upload_id] = blob
++    return UploadCreatedResponse(
++        upload=UploadCreated(
++            id=upload_id,
++            filename=item.filename,
++            content_type=item.content_type,
++            size=item.size(),
++            checksum=checksum(item.content) if item.content is not None else "",
++        )
++    )
++
++
++@router.get(
++    "/{upload_id}/restore",
++    operation_id="RestoreUpload",
++    summary="Restore an upload part",
++    description="Deserialize a stored upload part and restore its content. Auth not required",
++    response_model=UploadRestoreResponse,
++)
++async def restore_upload(upload_id: str) -> UploadRestoreResponse:
++    blob = _store.get(upload_id)
++    if blob is None:
++        raise HTTPException(status_code=404, detail="upload not found")
++    item = UploadItem.from_bytes(blob)
++    spill_path = item.restore()
++    restored = item.content
++    if spill_path is not None:
++        with open(spill_path, "rb") as f:
++            restored = f.read()
++    return UploadRestoreResponse(
++        upload=UploadRestored(
++            id=upload_id,
++            filename=item.filename,
++            content_type=item.content_type,
++            size=len(restored),
++            spill_path=spill_path,
++            restored_content_base64=base64.b64encode(restored).decode(),
++        )
++    )
++
++
++@router.get(
++    "/{upload_id}",
++    operation_id="GetUpload",
++    summary="Get upload metadata",
++    description="Get the metadata of a stored upload part. Auth not required",
++)
++async def get_upload(upload_id: str) -> dict:
++    blob = _store.get(upload_id)
++    if blob is None:
++        raise HTTPException(status_code=404, detail="upload not found")
++    item = UploadItem.from_bytes(blob)
++    return {
++        "upload": {
++            "id": upload_id,
++            "filename": item.filename,
++            "content_type": item.content_type,
++            "size": item.size(),
++            "checksum": checksum(item.content) if item.content is not None else "",
++        }
++    }
+\ No newline at end of file
+diff --git a/app/util/__init__.py b/app/util/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/app/util/upload_item.py b/app/util/upload_item.py
+new file mode 100644
+index 0000000..14bb756
+--- /dev/null
++++ b/app/util/upload_item.py
+@@ -0,0 +1,73 @@
++import hashlib
++import itertools
++import os
++import pickle
++import tempfile
++import uuid
++
++UID = uuid.uuid4().hex
++COUNTER = itertools.count()
++
++
++def checksum(content: bytes) -> str:
++    return hashlib.sha256(content).hexdigest()
++
++
++class UploadItem:
++    """One part of a multipart upload. Small parts stay cached in memory;
++    larger parts spill to a uniquely named temporary file inside the
++    configured repository directory. Instances can be serialized so the
++    state can be moved between workers."""
++
++    def __init__(
++        self,
++        filename: str,
++        content_type: str,
++        content: bytes,
++        size_threshold: int = 4096,
++        repository: str | None = None,
++    ) -> None:
++        self.filename = filename
++        self.content_type = content_type
++        self.content = content
++        self.size_threshold = size_threshold
++        self.repository = repository
++
++    def to_bytes(self) -> bytes:
++        state = {
++            "filename": self.filename,
++            "content_type": self.content_type,
++            "content": self.content,
++            "size_threshold": self.size_threshold,
++            "repository": self.repository,
++        }
++        return pickle.dumps(state)
++
++    @classmethod
++    def from_bytes(cls, blob: bytes) -> "UploadItem":
++        state = pickle.loads(blob)
++        item = cls.__new__(cls)
++        item.filename = state["filename"]
++        item.content_type = state["content_type"]
++        item.content = state["content"]
++        item.size_threshold = state["size_threshold"]
++        item.repository = state["repository"]
++        return item
++
++    def _spill_path(self) -> str:
++        directory = self.repository or tempfile.gettempdir()
++        return os.path.join(directory, f"upload_{UID}_{next(COUNTER)}.tmp")
++
++    def restore(self) -> str | None:
++        """Materialize the stored content, spilling oversize parts to a
++        temporary file. Returns the spill path, or None when the part is
++        small enough to stay in memory."""
++        if self.content is None or len(self.content) <= self.size_threshold:
++            return None
++        path = self._spill_path()
++        with open(path, "wb") as f:
++            f.write(self.content)
++        return path
++
++    def size(self) -> int:
++        return len(self.content) if self.content is not None else 0
+\ No newline at end of file
+diff --git a/tests/api/uploads/test_upload_roundtrip.py b/tests/api/uploads/test_upload_roundtrip.py
+new file mode 100644
+index 0000000..5e234c1
+--- /dev/null
++++ b/tests/api/uploads/test_upload_roundtrip.py
+@@ -0,0 +1,128 @@
++import base64
++import hashlib
++from pathlib import Path
++
++from fastapi.testclient import TestClient
++from starlette import status
++
++from app.util.upload_item import UploadItem, checksum
++
++
++def test_can_create_upload(client: TestClient) -> None:
++    content = b"hello upload"
++    r = client.post(
++        "/api/uploads",
++        json={
++            "upload": {
++                "filename": "part.bin",
++                "content_base64": base64.b64encode(content).decode(),
++                "content_type": "application/octet-stream",
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_200_OK
++    data = r.json()["upload"]
++    assert data["filename"] == "part.bin"
++    assert data["content_type"] == "application/octet-stream"
++    assert data["size"] == len(content)
++    assert data["checksum"] == hashlib.sha256(content).hexdigest()
++    assert isinstance(data["id"], str)
++
++
++def test_can_restore_small_upload_in_memory(client: TestClient) -> None:
++    content = b"tiny"
++    r = client.post(
++        "/api/uploads",
++        json={
++            "upload": {
++                "filename": "small.bin",
++                "content_base64": base64.b64encode(content).decode(),
++                "content_type": "text/plain",
++            }
++        },
++    )
++    upload_id = r.json()["upload"]["id"]
++
++    r = client.get(f"/api/uploads/{upload_id}/restore")
++    assert r.status_code == status.HTTP_200_OK
++    data = r.json()["upload"]
++    assert data["id"] == upload_id
++    assert data["size"] == len(content)
++    assert data["spill_path"] is None
++    assert base64.b64decode(data["restored_content_base64"]) == content
++
++
++def test_can_restore_large_upload_to_spill_file(client: TestClient) -> None:
++    content = b"x" * 8192
++    r = client.post(
++        "/api/uploads",
++        json={
++            "upload": {
++                "filename": "large.bin",
++                "content_base64": base64.b64encode(content).decode(),
++                "content_type": "application/octet-stream",
++            }
++        },
++    )
++    upload_id = r.json()["upload"]["id"]
++
++    r = client.get(f"/api/uploads/{upload_id}/restore")
++    assert r.status_code == status.HTTP_200_OK
++    data = r.json()["upload"]
++    assert data["size"] == len(content)
++    assert data["spill_path"] is not None
++    spill = Path(data["spill_path"])
++    assert spill.exists()
++    assert spill.read_bytes() == content
++    assert base64.b64decode(data["restored_content_base64"]) == content
++    spill.unlink()
++
++
++def test_can_get_upload_metadata_without_restoring(client: TestClient) -> None:
++    content = b"metadata"
++    r = client.post(
++        "/api/uploads",
++        json={
++            "upload": {
++                "filename": "meta.bin",
++                "content_base64": base64.b64encode(content).decode(),
++                "content_type": "text/plain",
++            }
++        },
++    )
++    upload_id = r.json()["upload"]["id"]
++
++    r = client.get(f"/api/uploads/{upload_id}")
++    assert r.status_code == status.HTTP_200_OK
++    data = r.json()["upload"]
++    assert data["id"] == upload_id
++    assert data["filename"] == "meta.bin"
++    assert data["size"] == len(content)
++    assert data["checksum"] == hashlib.sha256(content).hexdigest()
++
++
++def test_unknown_upload_returns_404(client: TestClient) -> None:
++    r = client.get("/api/uploads/does-not-exist")
++    assert r.status_code == status.HTTP_404_NOT_FOUND
++    assert "detail" in r.json()
++
++    r = client.get("/api/uploads/does-not-exist/restore")
++    assert r.status_code == status.HTTP_404_NOT_FOUND
++
++
++def test_upload_item_roundtrip() -> None:
++    item = UploadItem(
++        filename="a.txt", content_type="text/plain", content=b"roundtrip"
++    )
++    blob = item.to_bytes()
++    assert isinstance(blob, bytes)
++    restored = UploadItem.from_bytes(blob)
++    assert restored.filename == "a.txt"
++    assert restored.content_type == "text/plain"
++    assert restored.content == b"roundtrip"
++    assert restored.size_threshold == 4096
++    assert restored.repository is None
++
++
++def test_upload_item_checksum() -> None:
++    assert checksum(b"abc") == hashlib.sha256(b"abc").hexdigest()
+\ No newline at end of file

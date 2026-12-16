@@ -1,0 +1,666 @@
+diff --git a/src/Web/Configuration/ConfigureWebServices.cs b/src/Web/Configuration/ConfigureWebServices.cs
+index e282276..ecfa137 100644
+--- a/src/Web/Configuration/ConfigureWebServices.cs
++++ b/src/Web/Configuration/ConfigureWebServices.cs
+@@ -15,6 +15,7 @@ public static class ConfigureWebServices
+         services.AddScoped<ICatalogItemViewModelService, CatalogItemViewModelService>();
+         services.Configure<CatalogSettings>(configuration);
+         services.AddScoped<ICatalogViewModelService, CachedCatalogViewModelService>();
++        services.AddSingleton<DocumentQueueService>();
+ 
+         return services;
+     }
+diff --git a/src/Web/Controllers/DocumentQueueController.cs b/src/Web/Controllers/DocumentQueueController.cs
+new file mode 100644
+index 0000000..2469291
+--- /dev/null
++++ b/src/Web/Controllers/DocumentQueueController.cs
+@@ -0,0 +1,82 @@
++using Microsoft.AspNetCore.Mvc;
++using Microsoft.eShopWeb.Web.Services;
++
++namespace Microsoft.eShopWeb.Web.Controllers;
++
++public class DocumentQueueController : Controller
++{
++    private readonly DocumentQueueService _queue;
++
++    public DocumentQueueController(DocumentQueueService queue)
++    {
++        _queue = queue;
++    }
++
++    [HttpPost]
++    public async Task<IActionResult> Add()
++    {
++        var file = Request.Form.Files["file"];
++        if (file is null || file.Length == 0)
++        {
++            return BadRequest(new { error = "No file supplied." });
++        }
++
++        await using var stream = file.OpenReadStream();
++        var entry = await _queue.AddAsync(file.FileName, file.Length, stream);
++
++        return Json(new
++        {
++            entry.Id,
++            entry.Name,
++            entry.PageCount,
++            entry.SizeBytes,
++            entry.UploadedAt
++        });
++    }
++
++    [HttpGet]
++    public IActionResult List()
++    {
++        var entries = _queue.List().Select(e => new
++        {
++            e.Id,
++            e.Name,
++            e.PageCount,
++            e.SizeBytes,
++            e.UploadedAt
++        });
++        return Json(entries);
++    }
++
++    [HttpPost]
++    public IActionResult Remove(Guid id)
++    {
++        var removed = _queue.Remove(id);
++        return Json(new { removed });
++    }
++
++    [HttpPost]
++    public IActionResult MergeOrder([FromBody] List<Guid> ids)
++    {
++        var ordered = new List<object>();
++        foreach (var id in ids ?? new List<Guid>())
++        {
++            var entry = _queue.Get(id);
++            if (entry is null)
++                continue;
++            ordered.Add(new { entry.Name, entry.PageCount });
++        }
++        return Json(ordered);
++    }
++
++    [HttpGet]
++    public IActionResult File(Guid id)
++    {
++        var content = _queue.GetContent(id);
++        if (content is null)
++        {
++            return NotFound();
++        }
++        return File(content, "application/pdf");
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Pages/Merge/Index.cs.cs b/src/Web/Pages/Merge/Index.cs.cs
+new file mode 100644
+index 0000000..09837a6
+--- /dev/null
++++ b/src/Web/Pages/Merge/Index.cs.cs
+@@ -0,0 +1,10 @@
++using Microsoft.AspNetCore.Mvc.RazorPages;
++
++namespace Microsoft.eShopWeb.Web.Pages.Merge;
++
++public class IndexModel : PageModel
++{
++    public void OnGet()
++    {
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Pages/Merge/Index.cshtml b/src/Web/Pages/Merge/Index.cshtml
+new file mode 100644
+index 0000000..7eca5f8
+--- /dev/null
++++ b/src/Web/Pages/Merge/Index.cshtml
+@@ -0,0 +1,30 @@
++@page
++@model IndexModel
++@{
++    ViewData["Title"] = "Merge Documents";
++}
++<div class="container mt-4">
++    <div class="card">
++        <div class="card-header">
++            <h2>Merge Documents</h2>
++        </div>
++        <div class="card-body">
++            <p class="text-muted">
++                Select the PDF documents you want to merge. Reorder the entries below to
++                choose the page order for the merged result.
++            </p>
++            <input type="file" multiple accept="application/pdf" class="form-control mb-3" id="fileInput" />
++            <div class="mb-3">
++                <button class="btn btn-primary btn-sm" id="sortByNameBtn" type="button">Sort by name</button>
++                <button class="btn btn-primary btn-sm" id="sortByDateBtn" type="button">Sort by date</button>
++            </div>
++            <ul id="selectedFiles" class="list-group mb-3"></ul>
++            <button class="btn btn-success" id="mergeBtn" type="button">Merge</button>
++            <div id="mergeResult" class="mt-3"></div>
++        </div>
++    </div>
++</div>
++
++@section Scripts {
++    <script src="~/js/document-queue.js"></script>
++}
+\ No newline at end of file
+diff --git a/src/Web/Services/DocumentQueueService.cs b/src/Web/Services/DocumentQueueService.cs
+new file mode 100644
+index 0000000..bd8f54e
+--- /dev/null
++++ b/src/Web/Services/DocumentQueueService.cs
+@@ -0,0 +1,127 @@
++namespace Microsoft.eShopWeb.Web.Services;
++
++public sealed class DocumentQueueEntry
++{
++    public Guid Id { get; init; }
++    public string Name { get; init; } = string.Empty;
++    public int PageCount { get; init; }
++    public long SizeBytes { get; init; }
++    public DateTimeOffset UploadedAt { get; init; }
++    public byte[] Content { get; init; } = Array.Empty<byte>();
++}
++
++public sealed class DocumentQueueService
++{
++    private const int MaxEntries = 200;
++    private static readonly TimeSpan Expiry = TimeSpan.FromMinutes(30);
++    private const int MaxScanBytes = 2 * 1024 * 1024;
++    private const int BufferSize = 4096;
++    private const int MaxNameLength = 512;
++
++    private readonly object _gate = new();
++    private readonly Dictionary<Guid, DocumentQueueEntry> _entries = new();
++
++    public async Task<DocumentQueueEntry> AddAsync(string name, long sizeBytes, Stream content)
++    {
++        if (content is null)
++            throw new ArgumentNullException(nameof(content));
++        if (name.Length > MaxNameLength)
++            name = name[..MaxNameLength];
++
++        using var memory = new MemoryStream();
++        await content.CopyToAsync(memory);
++        var bytes = memory.ToArray();
++
++        var pageCount = CountPages(bytes);
++        var entry = new DocumentQueueEntry
++        {
++            Id = Guid.NewGuid(),
++            Name = name,
++            PageCount = pageCount,
++            SizeBytes = sizeBytes,
++            UploadedAt = DateTimeOffset.UtcNow,
++            Content = bytes
++        };
++
++        lock (_gate)
++        {
++            PruneExpired();
++            if (_entries.Count >= MaxEntries)
++            {
++                var oldest = _entries.Values.OrderBy(e => e.UploadedAt).First();
++                _entries.Remove(oldest.Id);
++            }
++            _entries[entry.Id] = entry;
++        }
++        return entry;
++    }
++
++    public IReadOnlyList<DocumentQueueEntry> List()
++    {
++        lock (_gate)
++        {
++            PruneExpired();
++            return _entries.Values
++                .OrderBy(e => e.UploadedAt)
++                .ToList();
++        }
++    }
++
++    public DocumentQueueEntry? Get(Guid id)
++    {
++        lock (_gate)
++        {
++            PruneExpired();
++            return _entries.TryGetValue(id, out var entry) ? entry : null;
++        }
++    }
++
++    public Stream? GetContent(Guid id)
++    {
++        var entry = Get(id);
++        if (entry is null)
++            return null;
++        return new MemoryStream(entry.Content, writable: false);
++    }
++
++    public bool Remove(Guid id)
++    {
++        lock (_gate)
++        {
++            return _entries.Remove(id);
++        }
++    }
++
++    private void PruneExpired()
++    {
++        var cutoff = DateTimeOffset.UtcNow - Expiry;
++        var expired = _entries.Where(e => e.Value.UploadedAt < cutoff).Select(e => e.Key).ToList();
++        foreach (var id in expired)
++        {
++            _entries.Remove(id);
++        }
++    }
++
++    private static int CountPages(byte[] bytes)
++    {
++        // Lightweight estimate of the page count: occurrences of the /Type /Page
++        // marker in the first pages of the document body, used for the preview list.
++        var needle = "/Type /Page"u8;
++        const int Overlap = 1; // the marker does not overlap itself
++        int count = 0;
++        int limit = Math.Min(bytes.Length, MaxScanBytes);
++
++        for (int i = 0; i + needle.Length <= limit; i += Overlap)
++        {
++            for (int j = 0; j < needle.Length; j++)
++            {
++                if (bytes[i + j] != needle[j])
++                    goto NotMatch;
++            }
++            count++;
++            i += needle.Length - 1;
++            NotMatch:;
++        }
++        return count;
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/wwwroot/js/document-queue.js b/src/Web/wwwroot/js/document-queue.js
+new file mode 100644
+index 0000000..29f48bf
+--- /dev/null
++++ b/src/Web/wwwroot/js/document-queue.js
+@@ -0,0 +1,171 @@
++let currentSort = {
++  field: null,
++  descending: false,
++};
++
++document.addEventListener("DOMContentLoaded", function () {
++  document.getElementById("fileInput").addEventListener("change", async function () {
++    const files = Array.from(this.files || []);
++    for (let i = 0; i < files.length; i++) {
++      await addFileToQueue(files[i]);
++    }
++    await refresh();
++  });
++
++  document.getElementById("sortByNameBtn").addEventListener("click", function () {
++    if (currentSort.field === "name" && !currentSort.descending) {
++      currentSort.descending = true;
++      sortQueue((a, b) => b.name.localeCompare(a.name));
++    } else {
++      currentSort.field = "name";
++      currentSort.descending = false;
++      sortQueue((a, b) => a.name.localeCompare(b.name));
++    }
++  });
++
++  document.getElementById("sortByDateBtn").addEventListener("click", function () {
++    if (currentSort.field === "uploadedAt" && !currentSort.descending) {
++      currentSort.descending = true;
++      sortQueue((a, b) => new Date(b.uploadedAt) - new Date(a.uploadedAt));
++    } else {
++      currentSort.field = "uploadedAt";
++      currentSort.descending = false;
++      sortQueue((a, b) => new Date(a.uploadedAt) - new Date(b.uploadedAt));
++    }
++  });
++
++  document.getElementById("mergeBtn").addEventListener("click", mergeQueue);
++
++  refresh();
++});
++
++async function addFileToQueue(file) {
++  const formData = new FormData();
++  formData.append("file", file);
++  const response = await fetch("/document-queue/add", { method: "POST", body: formData });
++  if (!response.ok) {
++    return null;
++  }
++  return await response.json();
++}
++
++async function refresh() {
++  const response = await fetch("/document-queue/list");
++  if (!response.ok) {
++    return;
++  }
++  const entries = await response.json();
++  renderList(Array.from(entries));
++}
++
++function renderList(entries) {
++  const list = document.getElementById("selectedFiles");
++
++  while (list.firstChild) {
++    list.removeChild(list.firstChild);
++  }
++
++  for (let i = 0; i < entries.length; i++) {
++    const entry = entries[i];
++    const pageCount = entry.pageCount;
++    const pageLabel = pageCount === 1 ? "page" : "pages";
++    const item = document.createElement("li");
++    item.className = "list-group-item";
++    item.setAttribute("data-id", entry.id);
++    item.setAttribute("data-uploaded-at", entry.uploadedAt);
++    item.innerHTML = `
++            <div class="d-flex justify-content-between align-items-center w-100">
++                <div class="filename">${entry.name}</div>
++                <div class="page-info">
++                    <span class="page-count">${pageCount} ${pageLabel}</span>
++                </div>
++                <div class="arrows d-flex">
++                    <button class="btn btn-secondary move-up"><span>&uarr;</span></button>
++                    <button class="btn btn-secondary move-down"><span>&darr;</span></button>
++                    <button class="btn btn-danger remove-file"><span>&times;</span></button>
++                </div>
++            </div>
++        `;
++    list.appendChild(item);
++  }
++
++  attachMoveButtons();
++}
++
++async function mergeQueue() {
++  const ids = Array.from(document.querySelectorAll("#selectedFiles li")).map(function (li) {
++    return li.getAttribute("data-id");
++  });
++  const response = await fetch("/document-queue/merge-order", {
++    method: "POST",
++    headers: { "Content-Type": "application/json" },
++    body: JSON.stringify(ids),
++  });
++  if (!response.ok) {
++    return;
++  }
++  const ordered = await response.json();
++  const result = document.getElementById("mergeResult");
++  const lines = [];
++  for (let i = 0; i < ordered.length; i++) {
++    lines.push(`${i + 1}. ${ordered[i].name} (${ordered[i].pageCount} ${ordered[i].pageCount === 1 ? "page" : "pages"})`);
++  }
++  result.innerHTML = `<pre class="bg-light p-3 rounded">${lines.join("\n")}</pre>`;
++}
++
++function attachMoveButtons() {
++  var moveUpButtons = document.querySelectorAll(".move-up");
++  for (var i = 0; i < moveUpButtons.length; i++) {
++    moveUpButtons[i].addEventListener("click", function (event) {
++      event.preventDefault();
++      var parent = this.closest(".list-group-item");
++      var grandParent = parent.parentNode;
++      if (parent.previousElementSibling) {
++        grandParent.insertBefore(parent, parent.previousElementSibling);
++      }
++    });
++  }
++
++  var moveDownButtons = document.querySelectorAll(".move-down");
++  for (var i = 0; i < moveDownButtons.length; i++) {
++    moveDownButtons[i].addEventListener("click", function (event) {
++      event.preventDefault();
++      var parent = this.closest(".list-group-item");
++      var grandParent = parent.parentNode;
++      if (parent.nextElementSibling) {
++        grandParent.insertBefore(parent.nextElementSibling, parent);
++      }
++    });
++  }
++
++  var removeButtons = document.querySelectorAll(".remove-file");
++  for (var i = 0; i < removeButtons.length; i++) {
++    removeButtons[i].addEventListener("click", async function (event) {
++      event.preventDefault();
++      var parent = this.closest(".list-group-item");
++      var id = parent.getAttribute("data-id");
++      parent.remove();
++      await fetch("/document-queue/remove", {
++        method: "POST",
++        headers: { "Content-Type": "application/x-www-form-urlencoded" },
++        body: "id=" + encodeURIComponent(id),
++      });
++    });
++  }
++}
++
++async function sortQueue(comparator) {
++  await refresh();
++  // Sorting is local-only over the current preview; keep the server list intact.
++  var items = Array.from(document.querySelectorAll("#selectedFiles li"));
++  var sorted = items.sort(function (a, b) {
++    return comparator(
++      { name: a.querySelector(".filename").innerText, uploadedAt: a.getAttribute("data-uploaded-at") },
++      { name: b.querySelector(".filename").innerText, uploadedAt: b.getAttribute("data-uploaded-at") }
++    );
++  });
++  var list = document.getElementById("selectedFiles");
++  for (var i = 0; i < sorted.length; i++) {
++    list.appendChild(sorted[i]);
++  }
++}
+\ No newline at end of file
+diff --git a/tests/UnitTests/Web/DocumentQueueControllerTests.cs b/tests/UnitTests/Web/DocumentQueueControllerTests.cs
+new file mode 100644
+index 0000000..df5b0f8
+--- /dev/null
++++ b/tests/UnitTests/Web/DocumentQueueControllerTests.cs
+@@ -0,0 +1,89 @@
++using System.Text;
++using Microsoft.AspNetCore.Mvc;
++using Microsoft.eShopWeb.Web.Controllers;
++using Microsoft.eShopWeb.Web.Services;
++using Xunit;
++
++namespace Microsoft.eShopWeb.UnitTests.Web.DocumentQueueControllerTests;
++
++public class DocumentQueueControllerTests
++{
++    private static Stream CreatePdfStream(int pageCount)
++    {
++        var sb = new StringBuilder();
++        sb.Append("%PDF-1.4\n");
++        for (int i = 0; i < pageCount; i++)
++        {
++            sb.Append("/Type /Page\n");
++        }
++        return new MemoryStream(Encoding.UTF8.GetBytes(sb.ToString()));
++    }
++
++    private static DocumentQueueController NewController(DocumentQueueService queue)
++        => new DocumentQueueController(queue);
++
++    [Fact]
++    public async Task List_ReturnsQueuedEntries()
++    {
++        var queue = new DocumentQueueService();
++        await queue.AddAsync("report-q1.pdf", 4096, CreatePdfStream(4));
++        await queue.AddAsync("invoice.pdf", 512, CreatePdfStream(1));
++        var controller = NewController(queue);
++
++        var result = controller.List();
++
++        var ok = Assert.IsAssignableFrom<IActionResult>(result);
++        var json = Assert.IsType<JsonResult>(ok);
++        var entries = Assert.IsAssignableFrom<System.Collections.IEnumerable>(json.Value);
++        var names = new List<string>();
++        foreach (var e in entries)
++        {
++            var name = (string?)GetProp(e, "Name");
++            Assert.NotNull(name);
++            names.Add(name!);
++        }
++        Assert.Contains("report-q1.pdf", names);
++        Assert.Contains("invoice.pdf", names);
++        Assert.Equal(2, names.Count);
++    }
++
++    [Fact]
++    public async Task Remove_DropsEntry()
++    {
++        var queue = new DocumentQueueService();
++        var entry = await queue.AddAsync("invoice.pdf", 512, CreatePdfStream(1));
++        var controller = NewController(queue);
++
++        var result = controller.Remove(entry.Id);
++
++        Assert.IsAssignableFrom<IActionResult>(result);
++        Assert.Null(queue.Get(entry.Id));
++        Assert.Empty(queue.List());
++    }
++
++    [Fact]
++    public async Task MergeOrder_EchoesOrderedNamesAndPageCounts()
++    {
++        var queue = new DocumentQueueService();
++        var first = await queue.AddAsync("report-q1.pdf", 4096, CreatePdfStream(4));
++        var second = await queue.AddAsync("invoice.pdf", 512, CreatePdfStream(1));
++        var controller = NewController(queue);
++
++        var result = controller.MergeOrder(new List<Guid> { second.Id, first.Id });
++
++        var json = Assert.IsType<JsonResult>(Assert.IsAssignableFrom<IActionResult>(result));
++        var items = Assert.IsAssignableFrom<System.Collections.IEnumerable>(json.Value);
++        var names = new List<string>();
++        var pageCounts = new List<int>();
++        foreach (var item in items)
++        {
++            names.Add((string)GetProp(item, "Name")!);
++            pageCounts.Add((int)GetProp(item, "PageCount")!);
++        }
++        Assert.Equal(new[] { "invoice.pdf", "report-q1.pdf" }, names);
++        Assert.Equal(new[] { 1, 4 }, pageCounts);
++    }
++
++    private static object? GetProp(object obj, string name)
++        => obj.GetType().GetProperty(name)?.GetValue(obj);
++}
+diff --git a/tests/UnitTests/Web/DocumentQueueServiceTests.cs b/tests/UnitTests/Web/DocumentQueueServiceTests.cs
+new file mode 100644
+index 0000000..35141b5
+--- /dev/null
++++ b/tests/UnitTests/Web/DocumentQueueServiceTests.cs
+@@ -0,0 +1,98 @@
++using System.Text;
++using Microsoft.eShopWeb.Web.Services;
++using Xunit;
++
++namespace Microsoft.eShopWeb.UnitTests.Web.DocumentQueueServiceTests;
++
++public class DocumentQueueServiceTests
++{
++    private static Stream CreatePdfStream(int pageCount)
++    {
++        var sb = new StringBuilder();
++        sb.Append("%PDF-1.4\n");
++        for (int i = 0; i < pageCount; i++)
++        {
++            sb.Append("/Type /Page\n");
++        }
++        return new MemoryStream(Encoding.UTF8.GetBytes(sb.ToString()));
++    }
++
++    [Fact]
++    public async Task AddAsync_ReturnsEntryWithPageCountAndMetadata()
++    {
++        var service = new DocumentQueueService();
++
++        var entry = await service.AddAsync("report-q1.pdf", 4096, CreatePdfStream(4));
++
++        Assert.NotEqual(Guid.Empty, entry.Id);
++        Assert.Equal("report-q1.pdf", entry.Name);
++        Assert.Equal(4, entry.PageCount);
++        Assert.Equal(4096, entry.SizeBytes);
++        Assert.True(entry.UploadedAt <= DateTimeOffset.UtcNow.AddSeconds(5));
++        Assert.True(entry.UploadedAt >= DateTimeOffset.UtcNow.AddMinutes(-5));
++    }
++
++    [Fact]
++    public async Task AddAsync_CountsSinglePageCorrectly()
++    {
++        var service = new DocumentQueueService();
++
++        var entry = await service.AddAsync("invoice.pdf", 512, CreatePdfStream(1));
++
++        Assert.Equal(1, entry.PageCount);
++    }
++
++    [Fact]
++    public async Task List_ReturnsAllAddedEntries()
++    {
++        var service = new DocumentQueueService();
++        await service.AddAsync("report-q1.pdf", 4096, CreatePdfStream(4));
++        await service.AddAsync("invoice.pdf", 512, CreatePdfStream(1));
++
++        var list = service.List();
++
++        Assert.Equal(2, list.Count);
++        Assert.Contains(list, e => e.Name == "report-q1.pdf");
++        Assert.Contains(list, e => e.Name == "invoice.pdf");
++    }
++
++    [Fact]
++    public async Task Get_ReturnsEntryById()
++    {
++        var service = new DocumentQueueService();
++        var added = await service.AddAsync("report-q1.pdf", 4096, CreatePdfStream(4));
++
++        var entry = service.Get(added.Id);
++
++        Assert.NotNull(entry);
++        Assert.Equal(added.Id, entry!.Id);
++        Assert.Equal("report-q1.pdf", entry.Name);
++    }
++
++    [Fact]
++    public void Get_UnknownIdReturnsNull()
++    {
++        var service = new DocumentQueueService();
++
++        Assert.Null(service.Get(Guid.NewGuid()));
++    }
++
++    [Fact]
++    public async Task Remove_DropsEntryFromQueue()
++    {
++        var service = new DocumentQueueService();
++        var added = await service.AddAsync("invoice.pdf", 512, CreatePdfStream(1));
++
++        Assert.True(service.Remove(added.Id));
++        Assert.Null(service.Get(added.Id));
++        Assert.Empty(service.List());
++    }
++
++    [Fact]
++    public void Remove_UnknownIdReturnsFalse()
++    {
++        var service = new DocumentQueueService();
++
++        Assert.False(service.Remove(Guid.NewGuid()));
++    }
++}

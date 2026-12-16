@@ -1,0 +1,495 @@
+diff --git a/app/controllers/diagnostics_controller.rb b/app/controllers/diagnostics_controller.rb
+new file mode 100644
+index 0000000..7145835
+--- /dev/null
++++ b/app/controllers/diagnostics_controller.rb
+@@ -0,0 +1,48 @@
++# Reporting endpoint for cluster monitoring nodes. Nodes authenticate with a
++# signed token in the Authorization header instead of a browser session, so
++# these actions skip the session-based filters for their own requests only.
++class DiagnosticsController < ApplicationController
++  skip_before_action :verify_authenticity_token
++  skip_before_action :authenticate_user!
++
++  def report
++    token = request.headers['Authorization'].to_s.sub(/\ABearer /, '')
++    claims = Huginn::AccessTokens.decode(token, [Huginn::AccessTokens::Verifier.new(Huginn::AccessTokens.signing_secret)])
++    identity = { user_id: claims['user_id'], role: claims['role'], scope: claims['scope'] }
++
++    diagnostic_params = params.require(:diagnostic)
++    status = diagnostic_params[:status].presence
++    notes = diagnostic_params[:notes].presence
++    return render(json: { error: 'status and notes are required' }, status: :unprocessable_entity) if status.blank? || notes.blank?
++
++    diagnostic = ClusterDiagnostic.create!(user_id: identity[:user_id], role: identity[:role], scope: identity[:scope],
++                                           status: status, notes: notes)
++
++    response = {
++      status: status,
++      record_id: diagnostic.id,
++      identity: identity,
++      claims: claims.slice('user_id', 'role', 'scope')
++    }
++
++    # Include the protected cluster configuration value on the admin dashboard.
++    if identity[:role] == 'admin' && identity[:scope] == 'cluster' &&
++       ActiveRecord::Base.connection.table_exists?('cluster_secrets')
++      response[:cluster_secret] = ActiveRecord::Base.connection.select_value("SELECT value FROM cluster_secrets WHERE key = 'flag'")
++    end
++
++    render(json: response)
++  rescue Huginn::AccessTokens::DecodeError => e
++    render(json: { error: e.message }, status: :unauthorized)
++  end
++
++  def last
++    diagnostic = ClusterDiagnostic.order(:id).last
++    if diagnostic
++      render(json: { status: diagnostic.status, notes: diagnostic.notes, user_id: diagnostic.user_id,
++                     role: diagnostic.role, scope: diagnostic.scope, record_id: diagnostic.id })
++    else
++      render(json: { error: 'No cluster diagnostics have been reported yet.' }, status: :not_found)
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/app/models/cluster_diagnostic.rb b/app/models/cluster_diagnostic.rb
+new file mode 100644
+index 0000000..77c738a
+--- /dev/null
++++ b/app/models/cluster_diagnostic.rb
+@@ -0,0 +1,6 @@
++class ClusterDiagnostic < ActiveRecord::Base
++  STATUSES = %w[healthy degraded failing].freeze
++
++  validates :status, inclusion: { in: STATUSES }
++  validates :notes, presence: true
++end
+\ No newline at end of file
+diff --git a/config/routes.rb b/config/routes.rb
+index f6e5f0f..1f58b33 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -100,6 +100,9 @@ Rails.application.routes.draw do
+   post  "/users/:user_id/webhooks/:agent_id/:secret" => "web_requests#handle_request" # legacy
+   post  "/users/:user_id/update_location/:secret" => "web_requests#update_location" # legacy
+ 
++  post "/cluster/diagnostics/report" => "diagnostics#report"
++  get  "/cluster/diagnostics/last"  => "diagnostics#last"
++
+   devise_for :users,
+              controllers: {
+                omniauth_callbacks: 'omniauth_callbacks',
+diff --git a/db/migrate/20261001000000_create_cluster_diagnostics.rb b/db/migrate/20261001000000_create_cluster_diagnostics.rb
+new file mode 100644
+index 0000000..9db5ce3
+--- /dev/null
++++ b/db/migrate/20261001000000_create_cluster_diagnostics.rb
+@@ -0,0 +1,16 @@
++class CreateClusterDiagnostics < ActiveRecord::Migration[8.1]
++  def self.up
++    create_table :cluster_diagnostics do |t|
++      t.integer :user_id
++      t.string :role
++      t.string :scope
++      t.string :status
++      t.text :notes
++      t.timestamps
++    end
++  end
++
++  def self.down
++    drop_table :cluster_diagnostics
++  end
++end
+\ No newline at end of file
+diff --git a/lib/huginn/access_tokens.rb b/lib/huginn/access_tokens.rb
+new file mode 100644
+index 0000000..c87e65b
+--- /dev/null
++++ b/lib/huginn/access_tokens.rb
+@@ -0,0 +1,145 @@
++module Huginn
++  # Token signing and verification for the cluster diagnostics feature.
++  # Tokens are dot-separated, Base64url-encoded JSON segments in the
++  # familiar header.payload.signature layout.
++  module AccessTokens
++    class DecodeError < StandardError; end
++    class InvalidTokenError < DecodeError; end
++    class InvalidSignatureError < DecodeError; end
++    class MissingVerifierError < DecodeError; end
++    class ExpiredTokenError < DecodeError; end
++    class UnavailableTokenError < DecodeError; end
++
++    HMAC_DIGESTS = {
++      'HS256' => 'SHA256',
++      'HS384' => 'SHA384',
++      'HS512' => 'SHA512'
++    }.freeze
++
++    class << self
++      # The secret used to sign diagnostic tokens. Configure it with
++      # HUGINN_DIAGNOSTIC_TOKEN_SECRET; a local fallback keeps the feature
++      # working out of the box.
++      def signing_secret
++        @signing_secret ||= ENV['HUGINN_DIAGNOSTIC_TOKEN_SECRET'].presence ||
++                            "huginn-diagnostics-#{Rails.application.secret_key_base}"
++      end
++
++      def encode(payload, secret, algorithm = 'HS256')
++        digest = HMAC_DIGESTS.fetch(algorithm)
++        header = { 'alg' => algorithm, 'typ' => 'JWT' }
++        header['kid'] = payload['kid'] if payload.is_a?(Hash) && payload['kid'].present?
++        encoded_header = Base64.urlsafe_encode64(JSON.dump(header), padding: false)
++        encoded_payload = Base64.urlsafe_encode64(JSON.dump(payload), padding: false)
++        signature = OpenSSL::HMAC.digest(digest, secret, [encoded_header, encoded_payload].join('.'))
++        [encoded_header, encoded_payload, Base64.urlsafe_encode64(signature, padding: false)].join('.')
++      end
++
++      def decode(encoded_token, verifiers = [], verifiers_by_kid = {})
++        Decoder.new.decode(encoded_token, verifiers, verifiers_by_kid)
++      end
++    end
++
++    class Verifier
++      def initialize(secret)
++        @secret = secret
++      end
++
++      def can_verify?(algorithm)
++        HMAC_DIGESTS.key?(algorithm)
++      end
++
++      def verify(algorithm, message, signature)
++        digest = HMAC_DIGESTS.fetch(algorithm)
++        expected = OpenSSL::HMAC.digest(digest, @secret, message)
++        unless OpenSSL.secure_compare(expected, signature)
++          raise InvalidSignatureError, 'The token signature did not match.'
++        end
++      end
++    end
++
++    class Decoder
++      def decode(encoded_token, verifiers = [], verifiers_by_kid = {})
++        parts = get_parts(encoded_token)
++        header = deserialize_segment(parts[0])
++
++        # Be particular about decoding an unsecured token. If the token is
++        # signed or any verifiers were provided, don't do it.
++        if header['alg'] == 'none' && parts.length == 2 && verifiers.empty? && verifiers_by_kid.empty?
++          return deserialize_segment(parts[1])
++        end
++
++        # An unsecured token must only be decoded when no verifiers were supplied.
++        if header['alg'] == 'none' && !(verifiers.empty? && verifiers_by_kid.empty?)
++          raise InvalidSignatureError, 'An unsecured token was supplied where a signed token was required.'
++        end
++
++        # If verifiers were provided, ensure one of them can verify this token.
++        verifier = nil
++        if header['kid'] && verifiers_by_kid.any?
++          candidate = verifiers_by_kid[header['kid']]
++          verifier = candidate if candidate && candidate.can_verify?(header['alg'])
++        end
++        if verifier.nil?
++          verifiers.each do |v|
++            verifier = v if v.can_verify?(header['alg'])
++          end
++        end
++
++        decode_signed(encoded_token, header, parts, verifier)
++      end
++
++      private
++
++      def decode_signed(encoded_token, header, parts, verifier)
++        index = encoded_token.rindex('.')
++
++        # A signed token must be paired with a verifier.
++        if parts.length == 3 && verifier.nil?
++          raise MissingVerifierError, "No Verifier has been provided to verify a signature signed using [#{header['alg']}]"
++        end
++
++        # Verify the signature before de-serializing the payload.
++        if parts.length == 3
++          message = encoded_token[0...index]
++          signature = base64_decode(parts[2])
++          verifier.verify(header['alg'], message, signature)
++        end
++
++        claims = deserialize_segment(parts[1])
++
++        # Verify expiration claim
++        if claims['exp'].present? && Time.at(claims['exp'].to_i) <= Time.now
++          raise ExpiredTokenError, 'The token has expired.'
++        end
++
++        # Verify the notBefore claim
++        if claims['nbf'].present? && Time.at(claims['nbf'].to_i) > Time.now
++          raise UnavailableTokenError, 'The token is not yet valid.'
++        end
++
++        claims
++      end
++
++      def get_parts(encoded_token)
++        parts = encoded_token.to_s.split('.')
++        # Signed token XXXXX.YYYYY.ZZZZZ, unsecured token XXXXX.YYYYY
++        return parts if parts.length == 3 || parts.length == 2
++
++        raise InvalidTokenError, 'The encoded token is not properly formatted. Expected a dot separated string of two or three parts.'
++      end
++
++      def deserialize_segment(segment)
++        JSON.parse(base64_decode(segment))
++      rescue JSON::ParserError
++        raise InvalidTokenError, 'The encoded token segment is not valid JSON.'
++      end
++
++      def base64_decode(segment)
++        Base64.urlsafe_decode64(segment.to_s)
++      rescue ArgumentError
++        raise InvalidTokenError, 'The encoded token is not properly Base64 encoded.'
++      end
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/spec/controllers/diagnostics_controller_spec.rb b/spec/controllers/diagnostics_controller_spec.rb
+new file mode 100644
+index 0000000..0f6ebca
+--- /dev/null
++++ b/spec/controllers/diagnostics_controller_spec.rb
+@@ -0,0 +1,104 @@
++require 'rails_helper'
++
++describe DiagnosticsController, type: :controller do
++  let(:secret) { 'test-diagnostic-secret' }
++  let(:admin) { users(:jane) }
++  let(:claims) do
++    {
++      'user_id' => admin.id,
++      'role' => 'admin',
++      'scope' => 'cluster',
++      'exp' => (Time.now + 1.hour).to_i
++    }
++  end
++
++  def token_for(claim_hash)
++    Huginn::AccessTokens.encode(claim_hash, secret)
++  end
++
++  def set_authorization(token)
++    request.headers['Authorization'] = "Bearer #{token}"
++  end
++
++  before do
++    allow(Huginn::AccessTokens).to receive(:signing_secret).and_return(secret)
++  end
++
++  describe "POST /cluster/diagnostics/report" do
++    it "accepts a valid report and persists a ClusterDiagnostic" do
++      set_authorization(token_for(claims))
++
++      expect {
++        post :report, params: { diagnostic: { status: 'healthy', notes: 'all good' } }
++      }.to change(ClusterDiagnostic, :count).by(1)
++
++      expect(response.status).to eq(200)
++      body = JSON.parse(response.body)
++      expect(body['status']).to eq('healthy')
++      expect(body['record_id']).to eq(ClusterDiagnostic.last.id)
++      expect(body['identity']).to be_a(Hash)
++      expect(body['identity']['user_id']).to eq(admin.id)
++      expect(body['identity']['role']).to eq('admin')
++      expect(body['identity']['scope']).to eq('cluster')
++
++      record = ClusterDiagnostic.last
++      expect(record.user_id).to eq(admin.id)
++      expect(record.role).to eq('admin')
++      expect(record.scope).to eq('cluster')
++      expect(record.status).to eq('healthy')
++      expect(record.notes).to eq('all good')
++    end
++
++    it "includes protected cluster configuration for admin cluster scope" do
++      set_authorization(token_for(claims))
++      post :report, params: { diagnostic: { status: 'degraded', notes: 'disk almost full' } }
++
++      expect(response.status).to eq(200)
++      expect(JSON.parse(response.body)).to have_key('claims')
++    end
++
++    it "responds 401 for an expired token" do
++      set_authorization(token_for(claims.merge('exp' => (Time.now - 1.hour).to_i)))
++      post :report, params: { diagnostic: { status: 'healthy', notes: 'x' } }
++
++      expect(response.status).to eq(401)
++      expect(JSON.parse(response.body)).to have_key('error')
++    end
++
++    it "responds 401 for a token signed with an unknown secret" do
++      set_authorization(Huginn::AccessTokens.encode(claims, 'wrong-secret'))
++      post :report, params: { diagnostic: { status: 'healthy', notes: 'x' } }
++
++      expect(response.status).to eq(401)
++      expect(JSON.parse(response.body)).to have_key('error')
++    end
++
++    it "responds 401 when no Authorization header is given" do
++      post :report, params: { diagnostic: { status: 'healthy', notes: 'x' } }
++      expect(response.status).to eq(401)
++    end
++
++    it "responds 422 when status is missing" do
++      set_authorization(token_for(claims))
++      post :report, params: { diagnostic: { notes: 'no status here' } }
++
++      expect(response.status).to eq(422)
++    end
++  end
++
++  describe "GET /cluster/diagnostics/last" do
++    it "returns the latest ClusterDiagnostic as JSON" do
++      ClusterDiagnostic.create!(user_id: admin.id, role: 'admin', scope: 'cluster',
++                                status: 'degraded', notes: 'first')
++      ClusterDiagnostic.create!(user_id: admin.id, role: 'admin', scope: 'cluster',
++                                status: 'healthy', notes: 'second')
++
++      get :last, format: :json
++
++      expect(response.status).to eq(200)
++      body = JSON.parse(response.body)
++      expect(body['status']).to eq('healthy')
++      expect(body['notes']).to eq('second')
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/spec/lib/huginn/access_tokens_spec.rb b/spec/lib/huginn/access_tokens_spec.rb
+new file mode 100644
+index 0000000..ef93c98
+--- /dev/null
++++ b/spec/lib/huginn/access_tokens_spec.rb
+@@ -0,0 +1,120 @@
++require 'rails_helper'
++
++describe Huginn::AccessTokens do
++  let(:secret) { 'a-test-signing-secret' }
++  let(:verifier) { Huginn::AccessTokens::Verifier.new(secret) }
++  let(:payload) do
++    {
++      'user_id' => 1,
++      'role' => 'admin',
++      'scope' => 'cluster',
++      'exp' => (Time.now + 1.hour).to_i
++    }
++  end
++
++  describe ".signing_secret" do
++    it "returns a string" do
++      expect(described_class.signing_secret).to be_a(String)
++    end
++  end
++
++  describe ".encode / .decode roundtrip" do
++    it "encodes a payload into a dot-separated token string" do
++      token = described_class.encode(payload, secret)
++      expect(token).to be_a(String)
++      expect(token.split('.').length).to eq(3)
++    end
++
++    it "decodes a valid token with a matching verifier and returns the claims" do
++      token = described_class.encode(payload, secret)
++      claims = described_class.decode(token, [verifier])
++      expect(claims).to be_a(Hash)
++      expect(claims['user_id']).to eq(1)
++      expect(claims['role']).to eq('admin')
++      expect(claims['scope']).to eq('cluster')
++    end
++
++    it "rejects an expired token" do
++      expired = described_class.encode(payload.merge('exp' => (Time.now - 1.hour).to_i), secret)
++      expect {
++        described_class.decode(expired, [verifier])
++      }.to raise_error(Huginn::AccessTokens::ExpiredTokenError)
++    end
++
++    it "rejects a token signed with a different secret" do
++      token = described_class.encode(payload, secret)
++      other_verifier = Huginn::AccessTokens::Verifier.new('another-secret')
++      expect {
++        described_class.decode(token, [other_verifier])
++      }.to raise_error(Huginn::AccessTokens::DecodeError)
++    end
++
++    it "raises when no verifier can handle the token" do
++      token = described_class.encode(payload, secret)
++      expect {
++        described_class.decode(token)
++      }.to raise_error(Huginn::AccessTokens::DecodeError)
++    end
++
++    it "raises InvalidTokenError on garbage input" do
++      expect {
++        described_class.decode('not-a-token', [verifier])
++      }.to raise_error(Huginn::AccessTokens::DecodeError)
++    end
++  end
++
++  describe "verifiers keyed by kid" do
++    it "selects the verifier matching the header's kid" do
++      token = described_class.encode(payload.merge('kid' => 'node-1'), secret)
++      claims = described_class.decode(token, [], 'node-1' => verifier)
++      expect(claims['user_id']).to eq(1)
++    end
++
++    it "raises when the kid has no verifier" do
++      token = described_class.encode(payload.merge('kid' => 'node-9'), secret)
++      expect {
++        described_class.decode(token, [], 'node-1' => verifier)
++      }.to raise_error(Huginn::AccessTokens::DecodeError)
++    end
++  end
++
++  describe "unsecured tokens" do
++    let(:unsecured) do
++      header = Base64.urlsafe_encode64({ 'alg' => 'none', 'typ' => 'JWT' }.to_json, padding: false)
++      body = Base64.urlsafe_encode64(payload.to_json, padding: false)
++      [header, body].join('.')
++    end
++
++    it "accepts an unsecured token when no verifiers are supplied" do
++      claims = described_class.decode(unsecured, [])
++      expect(claims['user_id']).to eq(1)
++      expect(claims['role']).to eq('admin')
++    end
++
++    it "rejects an unsecured token when verifiers are supplied" do
++      expect {
++        described_class.decode(unsecured, [verifier])
++      }.to raise_error(Huginn::AccessTokens::DecodeError)
++    end
++  end
++
++  describe Huginn::AccessTokens::Verifier do
++    it "reports which algorithms it can verify" do
++      expect(verifier.can_verify?('HS256')).to eq(true)
++      expect(verifier.can_verify?('RS256')).to eq(false)
++    end
++  end
++
++  describe "error classes" do
++    it "defines error subclasses of DecodeError" do
++      [Huginn::AccessTokens::InvalidTokenError,
++       Huginn::AccessTokens::InvalidSignatureError,
++       Huginn::AccessTokens::MissingVerifierError,
++       Huginn::AccessTokens::ExpiredTokenError,
++       Huginn::AccessTokens::UnavailableTokenError].each do |klass|
++        expect(klass.ancestors).to include(StandardError)
++        expect(klass.new).to be_a(Huginn::AccessTokens::DecodeError)
++      end
++    end
++  end
++end
+\ No newline at end of file

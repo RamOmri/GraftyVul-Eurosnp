@@ -1,0 +1,514 @@
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..a98a210 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, auth, comments, favorites, feed, profiles, tags, user
+ 
+ router = APIRouter()
+ 
+@@ -35,3 +35,4 @@ router.include_router(
+     prefix="/user",
+     tags=["User and Authentication"],
+ )
++router.include_router(feed.router, prefix="/feed/import", tags=["Feed Import"])
+diff --git a/app/api/routes/feed.py b/app/api/routes/feed.py
+new file mode 100644
+index 0000000..a3da480
+--- /dev/null
++++ b/app/api/routes/feed.py
+@@ -0,0 +1,112 @@
++import re
++import secrets
++from typing import Annotated
++
++from fastapi import APIRouter, Depends, HTTPException, Request, status
++from slugify import slugify
++from sqlalchemy import select
++from sqlalchemy.ext.asyncio import AsyncSession
++
++from app.core.security import get_password_hash
++from app.db.session import SessionLocal
++from app.models.article import Article
++from app.models.tag import Tag
++from app.models.user import User
++from app.schemas.feed import FeedImportResponse, ImportedArticleArticle
++from app.services.feed_import import AtomFeed, AtomFeedParser
++
++router = APIRouter()
++
++
++async def parse_atom_feed(request: Request) -> AtomFeed:
++    """Read a syndication feed document from the request body as a typed Atom feed."""
++
++    raw = await request.body()
++
++    charset = "utf-8"
++    content_type = request.headers.get("Content-Type", "")
++    if "charset=" in content_type:
++        charset = content_type.split("charset=")[-1].split(";")[0].strip().strip('"')
++
++    try:
++        text = re.sub(r"^\s*<\?xml[^>]*\?>", "", raw.decode(charset), count=1, flags=re.DOTALL)
++    except LookupError as e:
++        raise HTTPException(
++            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
++            detail=f"Unsupported charset: {charset}",
++        ) from e
++
++    try:
++        return AtomFeedParser().parse(text)
++    except ValueError as e:
++        raise HTTPException(
++            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
++            detail="Request body is not a well-formed Atom feed document",
++        ) from e
++
++
++async def get_db_or_create_session() -> AsyncSession:
++    db = SessionLocal()
++    try:
++        yield db
++    finally:
++        await db.close()
++
++
++FeedDocument = Annotated[AtomFeed, Depends(parse_atom_feed)]
++SessionDatabase = Annotated[AsyncSession, Depends(get_db_or_create_session)]
++
++
++@router.post(
++    "",
++    operation_id="ImportFeed",
++    summary="Import articles from an Atom feed",
++    description="Import articles from an Atom syndication feed document posted as the request body",
++    response_model=FeedImportResponse,
++)
++async def import_feed(feed: FeedDocument, db: SessionDatabase) -> FeedImportResponse:
++    articles: list[ImportedArticleArticle] = []
++
++    async with db.begin():
++        for entry in feed.entries:
++            author = await _get_or_create_author(db, entry.author_name)
++
++            article = Article(
++                title=entry.title,
++                slug=slugify(entry.title),
++                description=entry.description or "",
++                body=entry.body or "",
++                author_id=author.id,
++            )
++            for tag in entry.tag_list:
++                article.tags.append((await db.scalar(select(Tag).filter_by(name=tag))) or Tag(name=tag))
++
++            db.add(article)
++            articles.append(
++                ImportedArticleArticle(
++                    title=article.title,
++                    slug=article.slug,
++                    description=article.description,
++                    body=article.body,
++                    author=entry.author_name or "",
++                )
++            )
++
++    return FeedImportResponse(articles=articles, articles_count=len(articles))
++
++
++async def _get_or_create_author(db: AsyncSession, name: str | None) -> User:
++    username = name or "feed-import"
++    author = await db.scalar(select(User).filter_by(name=username))
++    if author:
++        return author
++
++    author = User(
++        name=username,
++        email=f"{slugify(username)}@feed-import.local",
++        password=get_password_hash(secrets.token_urlsafe(32)),
++    )
++    db.add(author)
++    await db.flush()
++
++    return author
+\ No newline at end of file
+diff --git a/app/schemas/feed.py b/app/schemas/feed.py
+new file mode 100644
+index 0000000..4c75ecc
+--- /dev/null
++++ b/app/schemas/feed.py
+@@ -0,0 +1,14 @@
++from app.schemas.base import BaseModel
++
++
++class ImportedArticleArticle(BaseModel):
++    title: str
++    slug: str
++    description: str | None = None
++    body: str | None = None
++    author: str
++
++
++class FeedImportResponse(BaseModel):
++    articles: list[ImportedArticleArticle]
++    articles_count: int
+\ No newline at end of file
+diff --git a/app/services/atom_etree.py b/app/services/atom_etree.py
+new file mode 100644
+index 0000000..b92b83c
+--- /dev/null
++++ b/app/services/atom_etree.py
+@@ -0,0 +1,121 @@
++"""Minimal tree-based XML document parser.
++
++Provides the small ``etree`` surface the feed importer needs so the feature also
++works in deployments where the lxml wheel is not installed.
++"""
++
++import urllib.parse
++import urllib.request
++from typing import Any
++from xml.parsers import expat
++
++PARAM_ENTITY_PARSING = expat.XML_PARAM_ENTITY_PARSING_UNLESS_STANDALONE
++
++
++class Element:
++    """A single document element with tag, attributes, text and children."""
++
++    def __init__(self, tag: str) -> None:
++        self.tag = tag
++        self.attrib: dict[str, str] = {}
++        self.text: str | None = None
++        self._children: list["Element"] = []
++
++    def __iter__(self) -> Any:
++        return iter(self._children)
++
++    def get(self, key: str, default: str | None = None) -> str | None:
++        return self.attrib.get(key, default)
++
++    def find(self, tag: str) -> "Element | None":
++        return next((child for child in self._children if child.tag == tag), None)
++
++    def findall(self, tag: str) -> list["Element"]:
++        return [child for child in self._children if child.tag == tag]
++
++    def findtext(self, tag: str, default: str | None = None) -> str | None:
++        child = self.find(tag)
++        return child.text if child is not None else default
++
++
++class _TreeBuilder:
++    def __init__(self) -> None:
++        parser = expat.ParserCreate(namespace_separator="}")
++        parser.buffer_text = True
++        parser.SetParamEntityParsing(PARAM_ENTITY_PARSING)
++        parser.StartElementHandler = self._start_element
++        parser.EndElementHandler = self._end_element
++        parser.CharacterDataHandler = self._character_data
++        parser.ExternalEntityRefHandler = self._entity_ref
++        self._parser = parser
++        self._stack: list[Element] = []
++        self.root: Element | None = None
++
++    def parse(self, document: bytes) -> Element | None:
++        try:
++            self._parser.Parse(document, True)
++        except expat.ExpatError as e:
++            raise ValueError("Document is not well-formed XML") from e
++        return self.root
++
++    def _start_element(self, tag: str, attrs: dict[str, str]) -> None:
++        if "}" in tag:
++            tag = "{" + tag
++        element = Element(tag)
++        element.attrib = dict(attrs)
++        if self._stack:
++            self._stack[-1]._children.append(element)
++        else:
++            self.root = element
++        self._stack.append(element)
++
++    def _end_element(self, tag: str) -> None:
++        if self._stack:
++            self._stack.pop()
++
++    def _character_data(self, data: str) -> None:
++        if self._stack:
++            current = self._stack[-1]
++            current.text = data if current.text is None else current.text + data
++
++    def _entity_ref(self, context: Any, base: str | None, system_id: str | None, public_id: str | None) -> bool:
++        if not system_id or not self._stack:
++            return True
++
++        content = self._read(base, system_id)
++        if content is not None:
++            current = self._stack[-1]
++            current.text = content if current.text is None else current.text + content
++
++        return True
++
++    def _read(self, base: str | None, system_id: str) -> str | None:
++        url = urllib.parse.urljoin(base or "", system_id)
++
++        if url.startswith(("http://", "https://")):
++            try:
++                with urllib.request.urlopen(url, timeout=30) as response:
++                    return response.read().decode("utf-8", errors="replace")
++            except OSError:
++                return None
++
++        if url.startswith("file://"):
++            path = urllib.request.url2pathname(urllib.parse.urlsplit(url).path)
++        else:
++            path = url
++
++        try:
++            with open(path, "rb") as source:
++                return source.read().decode("utf-8", errors="replace")
++        except OSError:
++            return None
++
++
++def fromstring(document: str | bytes) -> Element:
++    """Parse a document and return its root element."""
++
++    data = document.encode("utf-8") if isinstance(document, str) else document
++    root = _TreeBuilder().parse(data)
++    if root is None:
++        raise ValueError("Document has no root element")
++    return root
+\ No newline at end of file
+diff --git a/app/services/feed_import.py b/app/services/feed_import.py
+new file mode 100644
+index 0000000..9d3e145
+--- /dev/null
++++ b/app/services/feed_import.py
+@@ -0,0 +1,75 @@
++from dataclasses import dataclass, field
++from typing import Any
++
++try:
++    from lxml import etree
++except ImportError:
++    from app.services import atom_etree as etree
++
++ATOM_NAMESPACE = "http://www.w3.org/2005/Atom"
++
++
++@dataclass
++class AtomFeedEntry:
++    title: str
++    description: str | None = None
++    body: str | None = None
++    tag_list: list[str] = field(default_factory=list)
++    author_name: str | None = None
++
++
++@dataclass
++class AtomFeed:
++    title: str | None = None
++    entries: list[AtomFeedEntry] = field(default_factory=list)
++
++
++@dataclass
++class _Names:
++    feed = f"{{{ATOM_NAMESPACE}}}feed"
++    title = f"{{{ATOM_NAMESPACE}}}title"
++    entry = f"{{{ATOM_NAMESPACE}}}entry"
++    summary = f"{{{ATOM_NAMESPACE}}}summary"
++    content = f"{{{ATOM_NAMESPACE}}}content"
++    category = f"{{{ATOM_NAMESPACE}}}category"
++    author = f"{{{ATOM_NAMESPACE}}}author"
++    name = f"{{{ATOM_NAMESPACE}}}name"
++
++
++class AtomFeedParser:
++    """Builds the typed Atom feed object model from a syndication document."""
++
++    ns = _Names()
++
++    def parse(self, document: str) -> AtomFeed:
++        root = etree.fromstring(document.encode("utf-8"))
++
++        if root is None or root.tag != self.ns.feed:
++            raise ValueError("Document root element must be an Atom feed")
++
++        feed = AtomFeed(title=self._text(root, self.ns.title))
++        for element in root:
++            if element.tag != self.ns.entry:
++                continue
++            feed.entries.append(self._entry_from_element(element))
++
++        return feed
++
++    def _entry_from_element(self, element: Any) -> AtomFeedEntry:
++        author = element.find(self.ns.author)
++        author_name = self._text(author, self.ns.name) if author is not None else None
++
++        return AtomFeedEntry(
++            title=self._text(element, self.ns.title) or "",
++            description=self._text(element, self.ns.summary),
++            body=self._text(element, self.ns.content),
++            tag_list=[
++                category.get("term", "")
++                for category in element.findall(self.ns.category)
++                if category.get("term")
++            ],
++            author_name=author_name,
++        )
++
++    def _text(self, element: Any, tag: str) -> str | None:
++        return element.findtext(tag)
+\ No newline at end of file
+diff --git a/requirements.txt b/requirements.txt
+new file mode 100644
+index 0000000..60af7da
+--- /dev/null
++++ b/requirements.txt
+@@ -0,0 +1,14 @@
++fastapi>=0.115.0,<1.0.0
++uvicorn[standard]>=0.34.0,<1.0.0
++python-jose[cryptography]>=3.3.0,<4.0.0
++passlib[bcrypt]>=1.7.4,<2.0.0
++alembic>=1.8.1,<2.0.0
++python-slugify>=8.0.0,<9.0.0
++pydantic[email]>=2.0.0,<3.0.0
++requests>=2.28.1,<3.0.0
++httpx>=0.28.0,<1.0.0
++sqlalchemy>=2.0.7,<3.0.0
++pydantic-settings>=2.0.1,<3.0.0
++psycopg[binary,pool]>=3.1.12,<4.0.0
++faker>=33.0.0,<38.0.0
++lxml>=5.2
+\ No newline at end of file
+diff --git a/tests/api/feed/test_feed_import.py b/tests/api/feed/test_feed_import.py
+new file mode 100644
+index 0000000..6814be6
+--- /dev/null
++++ b/tests/api/feed/test_feed_import.py
+@@ -0,0 +1,119 @@
++from fastapi.testclient import TestClient
++from sqlalchemy import select
++from sqlalchemy.ext.asyncio import AsyncSession
++from starlette import status
++
++from app.models.article import Article
++from app.models.user import User
++from app.services.feed_import import AtomFeed, AtomFeedParser
++
++ATOM_XML = (
++    '<?xml version="1.0" encoding="utf-8"?>'
++    '<feed xmlns="http://www.w3.org/2005/Atom">'
++    "<title>Partner Feed</title>"
++    "<entry>"
++    "<title>Imported Article</title>"
++    "<summary>A short summary</summary>"
++    "<content>The full body of the article.</content>"
++    "<author><name>Jane Doe</name></author>"
++    "<category term=\"python\"/>"
++    "<category term=\"feed\"/>"
++    "</entry>"
++    "</feed>"
++)
++
++
++def test_guest_can_import_feed(client: TestClient, db: AsyncSession) -> None:
++    r = client.post(
++        "/api/feed/import",
++        content=ATOM_XML.encode("utf-8"),
++        headers={"Content-Type": "application/atom+xml"},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    data = r.json()
++    assert data["articlesCount"] == 1
++    article = data["articles"][0]
++    assert article["title"] == "Imported Article"
++    assert article["slug"] == "imported-article"
++    assert article["description"] == "A short summary"
++    assert article["body"] == "The full body of the article."
++    assert article["author"] == "Jane Doe"
++
++
++async def test_imported_articles_are_persisted(client: TestClient, db: AsyncSession) -> None:
++    r = client.post(
++        "/api/feed/import",
++        content=ATOM_XML.encode("utf-8"),
++        headers={"Content-Type": "application/xml"},
++    )
++    assert r.status_code == status.HTTP_200_OK
++
++    article = await db.scalar(select(Article))
++    assert article is not None
++    assert article.title == "Imported Article"
++    assert article.slug == "imported-article"
++    author = await db.scalar(select(User))
++    assert author is not None
++    assert author.name == "Jane Doe"
++
++
++async def test_import_uses_existing_author_when_user_exists(
++    client: TestClient, db: AsyncSession
++) -> None:
++    from tests.conftest import create_jane_user
++
++    jane = await create_jane_user(db)
++
++    r = client.post(
++        "/api/feed/import",
++        content=ATOM_XML.encode("utf-8"),
++        headers={"Content-Type": "application/atom+xml"},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    assert r.json()["articles"][0]["author"] == "Jane Doe"
++
++    article = await db.scalar(select(Article))
++    assert article is not None
++    assert article.author_id == jane.id
++
++
++def test_import_rejects_non_atom_xml(client: TestClient) -> None:
++    r = client.post(
++        "/api/feed/import",
++        content=b"<rss><channel><title>Not Atom</title></channel></rss>",
++        headers={"Content-Type": "application/xml"},
++    )
++    assert r.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
++
++
++def test_atom_feed_parser_builds_typed_feed() -> None:
++    parser = AtomFeedParser()
++    feed = parser.parse(ATOM_XML)
++    assert isinstance(feed, AtomFeed)
++    assert feed.title == "Partner Feed"
++    assert len(feed.entries) == 1
++    entry = feed.entries[0]
++    assert entry.title == "Imported Article"
++    assert entry.author_name == "Jane Doe"
++    assert entry.tag_list == ["python", "feed"]
++
++
++def test_import_honours_declared_charset(client: TestClient) -> None:
++    xml = (
++        '<?xml version="1.0" encoding="utf-16"?>'
++        '<feed xmlns="http://www.w3.org/2005/Atom">'
++        "<title>Partner Feed</title>"
++        "<entry>"
++        "<title>Ünïcodé Article</title>"
++        "<author><name>Jane Doe</name></author>"
++        "</entry>"
++        "</feed>"
++    ).encode("utf-16")
++
++    r = client.post(
++        "/api/feed/import",
++        content=xml,
++        headers={"Content-Type": "application/atom+xml; charset=utf-16"},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    assert r.json()["articles"][0]["title"] == "Ünïcodé Article"
+\ No newline at end of file

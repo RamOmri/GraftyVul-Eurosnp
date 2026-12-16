@@ -1,0 +1,388 @@
+diff --git a/app/controllers/xml_queries_controller.rb b/app/controllers/xml_queries_controller.rb
+new file mode 100644
+index 0000000..668a5cf
+--- /dev/null
++++ b/app/controllers/xml_queries_controller.rb
+@@ -0,0 +1,42 @@
++# Accepts XML message payloads from integrations and evaluates a caller-supplied
++# XPath expression against them, returning the typed result.
++class XmlQueriesController < ApplicationController
++  skip_before_action :verify_authenticity_token
++  skip_before_action :authenticate_user!
++  wrap_parameters false
++
++  RESULT_TYPES = %w[string number boolean node nodeset].freeze
++
++  def create
++    query = params.permit(:payload, :expression, :result_type)
++    expression = query[:expression].to_s
++    result_type = query[:result_type].presence || 'string'
++
++    if expression.blank?
++      return render json: { error: 'expression is required' }, status: :unprocessable_entity
++    end
++
++    unless result_type.in?(RESULT_TYPES)
++      return render json: { error: "unknown result_type #{result_type}" }, status: :unprocessable_entity
++    end
++
++    begin
++      result = Utils::XPathEvaluator.evaluate(payload: query[:payload], expression: expression, result_type: result_type)
++    rescue Utils::XPathEvaluator::ConversionError => e
++      return render json: { error: e.message }, status: :unprocessable_entity
++    end
++
++    XmlQueryLog.create!(
++      expression: expression,
++      result_type: result.type,
++      result_excerpt: result.value.to_s[0...XmlQueryLog::RESULT_EXCERPT_LENGTH],
++      source_ip: request.remote_ip
++    )
++
++    render json: { result: result.value, result_type: result.type }
++  end
++
++  def index
++    @xml_query_logs = XmlQueryLog.recent
++  end
++end
+\ No newline at end of file
+diff --git a/app/models/xml_query_log.rb b/app/models/xml_query_log.rb
+new file mode 100644
+index 0000000..d0c04c5
+--- /dev/null
++++ b/app/models/xml_query_log.rb
+@@ -0,0 +1,56 @@
++require "forwardable"
++
++# Audit trail for evaluated XML queries.  Only the expression, the requested
++# result type, a short result excerpt and the caller's IP are kept; payloads
++# themselves are transient and are never retained.
++class XmlQueryLog
++  RESULT_EXCERPT_LENGTH = 200
++
++  class << self
++    def create!(attributes)
++      record = new(
++        attributes[:expression].to_s,
++        attributes[:result_type].to_s,
++        attributes[:result_excerpt].to_s,
++        attributes[:source_ip].to_s
++      )
++      records.unshift(record)
++      records.pop if records.length > 200
++      record
++    end
++
++    def count
++      records.length
++    end
++
++    def last
++      records.first
++    end
++
++    def recent(limit = 100)
++      records.first(limit)
++    end
++
++    def reset!
++      @records = nil
++    end
++
++    def records
++      @records ||= []
++    end
++  end
++
++  extend Forwardable
++
++  attr_reader :expression, :result_type, :result_excerpt, :source_ip, :created_at
++
++  def_delegators :@attributes, :[]
++
++  def initialize(expression, result_type, result_excerpt, source_ip)
++    @expression = expression
++    @result_type = result_type
++    @result_excerpt = result_excerpt
++    @source_ip = source_ip
++    @created_at = Time.current
++  end
++end
+\ No newline at end of file
+diff --git a/app/views/xml_queries/index.html.erb b/app/views/xml_queries/index.html.erb
+new file mode 100644
+index 0000000..cd7d0c8
+--- /dev/null
++++ b/app/views/xml_queries/index.html.erb
+@@ -0,0 +1,26 @@
++<% if @xml_query_logs.empty? %>
++  <p>No XML queries have been run yet.</p>
++<% else %>
++  <table>
++    <thead>
++      <tr>
++        <th>Expression</th>
++        <th>Result type</th>
++        <th>Result excerpt</th>
++        <th>Source IP</th>
++        <th>When</th>
++      </tr>
++    </thead>
++    <tbody>
++      <% @xml_query_logs.each do |log| %>
++        <tr>
++          <td><%= h log.expression %></td>
++          <td><%= h log.result_type %></td>
++          <td><%= h log.result_excerpt %></td>
++          <td><%= h log.source_ip %></td>
++          <td><%= log.created_at %></td>
++        </tr>
++      <% end %>
++    </tbody>
++  </table>
++<% end %>
+\ No newline at end of file
+diff --git a/config/routes.rb b/config/routes.rb
+index f6e5f0f..fd99943 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -112,5 +112,9 @@ Rails.application.routes.draw do
+   end
+ 
+   get "/about" => "home#about"
++
++  get "xml_queries" => "xml_queries#index"
++  post "xml_queries" => "xml_queries#create"
++
+   root :to => "home#index"
+ end
+diff --git a/lib/utils.rb b/lib/utils.rb
+index 1fdd0ba..6223f65 100644
+--- a/lib/utils.rb
++++ b/lib/utils.rb
+@@ -1,4 +1,5 @@
+ require_relative 'jsonpath_safety'
++require_relative 'utils/xpath_evaluator'
+ require "janeway"
+ require 'cgi'
+ require 'uri'
+diff --git a/lib/utils/xpath_evaluator.rb b/lib/utils/xpath_evaluator.rb
+new file mode 100644
+index 0000000..ff072a8
+--- /dev/null
++++ b/lib/utils/xpath_evaluator.rb
+@@ -0,0 +1,77 @@
++module Utils
++  # Evaluates XPath expressions against message payloads for routing,
++  # filtering and value extraction.
++  module XPathEvaluator
++    class ConversionError < StandardError; end
++
++    Result = Struct.new(:value, :type)
++
++    module_function
++
++    # Primary conversion: parse the payload strictly, without network access.
++    # Some integrations send slightly malformed XML, so fall back to a more
++    # lenient parse when the strict one cannot handle the document.
++    def to_document(payload)
++      payload = payload.read if payload.respond_to?(:read) && !payload.is_a?(String)
++      text = payload.to_s
++
++      doc = begin
++        Nokogiri::XML(text) { |config| config.strict.nonet }
++      rescue StandardError
++        nil
++      end
++
++      if doc.nil? || doc.root.nil?
++        if text.present?
++          begin
++            doc = Nokogiri::XML(text) { |config| config.dtdload.noent }
++          rescue StandardError
++            doc = nil
++          end
++        end
++      end
++
++      raise ConversionError, 'payload could not be converted to an XML document' if doc.nil? || doc.root.nil?
++      doc
++    end
++
++    def evaluate(payload:, expression:, result_type: 'string')
++      doc = to_document(payload)
++
++      raw = begin
++        doc.xpath(expression)
++      rescue Nokogiri::XML::XPath::SyntaxError => e
++        raise ConversionError, e.message
++      end
++
++      value =
++        case result_type
++        when 'number'
++          if raw.is_a?(Numeric)
++            raw.to_f
++          else
++            raw.first&.text.to_f
++          end
++        when 'boolean'
++          case raw
++          when TrueClass, FalseClass then raw
++          when Numeric then !raw.zero?
++          else
++            !raw.empty? && (raw.size > 1 ? true : raw.first.text != 'false')
++          end
++        when 'node'
++          raw.first&.to_s
++        when 'nodeset'
++          raw.map(&:to_s)
++        else
++          if raw.is_a?(String) || raw.is_a?(Numeric) || raw.is_a?(TrueClass) || raw.is_a?(FalseClass)
++            raw.to_s
++          else
++            raw.first&.text.to_s
++          end
++        end
++
++      Result.new(value, result_type)
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/spec/lib/utils/xpath_evaluator_spec.rb b/spec/lib/utils/xpath_evaluator_spec.rb
+new file mode 100644
+index 0000000..9cf0a9c
+--- /dev/null
++++ b/spec/lib/utils/xpath_evaluator_spec.rb
+@@ -0,0 +1,53 @@
++require 'rails_helper'
++
++RSpec.describe Utils::XPathEvaluator do
++  let(:payload) { "<foo><bar xyz='cheese'><value>42</value></bar></foo>" }
++
++  describe '.to_document' do
++    it 'converts an XML string into a Nokogiri document' do
++      document = Utils::XPathEvaluator.to_document(payload)
++
++      expect(document).to be_a(Nokogiri::XML::Document)
++      expect(document.xpath('/foo/bar/@xyz').to_s).to eq('cheese')
++    end
++
++    it 'raises a conversion error for non-XML input' do
++      expect {
++        Utils::XPathEvaluator.to_document('this is not xml <')
++      }.to raise_error(Utils::XPathEvaluator::ConversionError)
++    end
++  end
++
++  describe '.evaluate' do
++    it 'returns a string result' do
++      result = Utils::XPathEvaluator.evaluate(payload: payload, expression: '/foo/bar/@xyz', result_type: 'string')
++
++      expect(result).to respond_to(:value)
++      expect(result).to respond_to(:type)
++      expect(result.type).to eq('string')
++      expect(result.value).to eq('cheese')
++    end
++
++    it 'returns a number result' do
++      result = Utils::XPathEvaluator.evaluate(payload: payload, expression: '/foo/bar/value/text()', result_type: 'number')
++
++      expect(result.type).to eq('number')
++      expect(result.value).to eq(42)
++    end
++
++    it 'returns a boolean result' do
++      result = Utils::XPathEvaluator.evaluate(payload: payload, expression: "/foo/bar/@xyz = 'cheese'", result_type: 'boolean')
++
++      expect(result.type).to eq('boolean')
++      expect(result.value).to eq(true)
++    end
++
++    it 'returns a nodeset result' do
++      result = Utils::XPathEvaluator.evaluate(payload: payload, expression: '/foo/bar', result_type: 'nodeset')
++
++      expect(result.type).to eq('nodeset')
++      expect(result.value).to be_a(Array)
++      expect(result.value).not_to be_empty
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/spec/requests/xml_queries_spec.rb b/spec/requests/xml_queries_spec.rb
+new file mode 100644
+index 0000000..d0fdddf
+--- /dev/null
++++ b/spec/requests/xml_queries_spec.rb
+@@ -0,0 +1,68 @@
++require 'rails_helper'
++
++RSpec.describe 'XmlQueries API', type: :request do
++  let(:payload) { "<foo><bar xyz='cheese'/><bar>42</bar></foo>" }
++
++  describe 'POST /xml_queries' do
++    it 'returns the evaluated string result' do
++      post '/xml_queries', params: { payload: payload, expression: '/foo/bar[1]/@xyz', result_type: 'string' }
++
++      expect(response).to have_http_status(:ok)
++      body = response.parsed_body
++      expect(body['result']).to eq('cheese')
++      expect(body['result_type']).to eq('string')
++    end
++
++    it 'defaults the result type to string' do
++      post '/xml_queries', params: { payload: payload, expression: '/foo/bar[1]/@xyz' }
++
++      expect(response).to have_http_status(:ok)
++      expect(response.parsed_body['result_type']).to eq('string')
++    end
++
++    it 'returns a numeric result as a JSON number' do
++      post '/xml_queries', params: { payload: payload, expression: '/foo/bar[2]/text()', result_type: 'number' }
++
++      expect(response).to have_http_status(:ok)
++      body = response.parsed_body
++      expect(body['result_type']).to eq('number')
++      expect(body['result']).to eq(42)
++    end
++
++    it 'returns a boolean result' do
++      post '/xml_queries', params: { payload: payload, expression: "/foo/bar[1]/@xyz = 'cheese'", result_type: 'boolean' }
++
++      expect(response).to have_http_status(:ok)
++      body = response.parsed_body
++      expect(body['result_type']).to eq('boolean')
++      expect([true, false]).to include(body['result'])
++      expect(body['result']).to eq(true)
++    end
++
++    it 'records the query in the audit log' do
++      expect {
++        post '/xml_queries', params: { payload: payload, expression: '/foo/bar[1]/@xyz', result_type: 'string' }
++      }.to change(XmlQueryLog, :count).by(1)
++
++      log_record = XmlQueryLog.last
++      expect(log_record.expression).to eq('/foo/bar[1]/@xyz')
++      expect(log_record.result_type).to eq('string')
++      expect(log_record.result_excerpt).to be_a(String)
++      expect(log_record.result_excerpt).to include('cheese')
++    end
++
++    it 'responds 422 when the payload is not a valid XML document' do
++      post '/xml_queries', params: { payload: 'this is not xml <', expression: '/foo' }
++
++      expect(response).to have_http_status(:unprocessable_entity)
++      expect(response.parsed_body['error']).to be_a(String)
++    end
++
++    it 'responds 422 when the expression is not a valid XPath expression' do
++      post '/xml_queries', params: { payload: payload, expression: '/foo/' }
++
++      expect(response).to have_http_status(:unprocessable_entity)
++      expect(response.parsed_body['error']).to be_a(String)
++    end
++  end
++end
+\ No newline at end of file

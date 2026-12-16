@@ -1,0 +1,1693 @@
+diff --git a/src/Web/Configuration/ConfigureWebServices.cs b/src/Web/Configuration/ConfigureWebServices.cs
+index e282276..1dac862 100644
+--- a/src/Web/Configuration/ConfigureWebServices.cs
++++ b/src/Web/Configuration/ConfigureWebServices.cs
+@@ -15,6 +15,9 @@ public static class ConfigureWebServices
+         services.AddScoped<ICatalogItemViewModelService, CatalogItemViewModelService>();
+         services.Configure<CatalogSettings>(configuration);
+         services.AddScoped<ICatalogViewModelService, CachedCatalogViewModelService>();
++        services.AddScoped<Microsoft.eShopWeb.Web.Sandbox.DiscountRulesRegistry>();
++        services.AddSingleton<Microsoft.eShopWeb.Web.Sandbox.DiscountRuleCompiler>();
++        services.AddSingleton<Microsoft.eShopWeb.Web.Sandbox.SandboxedRuleExecutor>();
+ 
+         return services;
+     }
+diff --git a/src/Web/Controllers/Api/DiscountRulesController.cs b/src/Web/Controllers/Api/DiscountRulesController.cs
+new file mode 100644
+index 0000000..41e7fd3
+--- /dev/null
++++ b/src/Web/Controllers/Api/DiscountRulesController.cs
+@@ -0,0 +1,49 @@
++using MediatR;
++using Microsoft.AspNetCore.Mvc;
++using Microsoft.eShopWeb.Web.Features.DiscountPreview;
++using Microsoft.eShopWeb.Web.Sandbox;
++
++namespace Microsoft.eShopWeb.Web.Controllers.Api;
++
++[Route("api/[controller]")]
++[ApiController]
++public class DiscountRulesController : ControllerBase
++{
++    private readonly IMediator _mediator;
++    private readonly DiscountRulesRegistry _registry;
++
++    public DiscountRulesController(IMediator mediator, DiscountRulesRegistry registry)
++    {
++        _mediator = mediator;
++        _registry = registry;
++    }
++
++    [HttpGet]
++    public ActionResult<object> List()
++    {
++        return Ok(new
++        {
++            rules = _registry.List(),
++            templates = _registry.Templates,
++        });
++    }
++
++    [HttpPost]
++    public async Task<IActionResult> Save([FromBody] DiscountPreviewRequest request)
++    {
++        var response = await _mediator.Send(request);
++        if (!response.Errors.Any(e => e.Line == 0))
++        {
++            var id = _registry.Save(request.Name, request.Source, response.Errors);
++            return Ok(new { ruleId = id, valid = true, errors = Array.Empty<SandboxDiagnostic>() });
++        }
++        return Ok(new { ruleId = Guid.Empty, valid = false, errors = response.Errors });
++    }
++
++    [HttpPost("preview")]
++    public async Task<IActionResult> Preview([FromBody] DiscountPreviewRequest request)
++    {
++        var response = await _mediator.Send(request);
++        return Ok(response);
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Features/DiscountPreview/DiscountPreviewHandler.cs b/src/Web/Features/DiscountPreview/DiscountPreviewHandler.cs
+new file mode 100644
+index 0000000..0b37308
+--- /dev/null
++++ b/src/Web/Features/DiscountPreview/DiscountPreviewHandler.cs
+@@ -0,0 +1,49 @@
++using MediatR;
++using Microsoft.eShopWeb.Web.Sandbox;
++
++namespace Microsoft.eShopWeb.Web.Features.DiscountPreview;
++
++public class DiscountPreviewHandler : IRequestHandler<DiscountPreviewRequest, DiscountPreviewResponse>
++{
++    private readonly DiscountRuleCompiler _compiler;
++    private readonly SandboxedRuleExecutor _executor;
++
++    public DiscountPreviewHandler(DiscountRuleCompiler compiler, SandboxedRuleExecutor executor)
++    {
++        _compiler = compiler;
++        _executor = executor;
++    }
++
++    public Task<DiscountPreviewResponse> Handle(DiscountPreviewRequest request, CancellationToken cancellationToken)
++    {
++        var source = request.Source ?? string.Empty;
++        if (string.IsNullOrWhiteSpace(source) || source.Length > 16 * 1024)
++        {
++            return Task.FromResult(new DiscountPreviewResponse(
++                false, 0m, request.Name ?? "rule", null,
++                new[] { new SandboxDiagnostic(0, "Rule source is empty or too large.") }));
++        }
++
++        var compilation = _compiler.Compile(source);
++        if (!compilation.Succeeded)
++        {
++            return Task.FromResult(new DiscountPreviewResponse(
++                false, 0m, request.Name ?? "rule", null, compilation.Errors));
++        }
++
++        var context = new DiscountRuleContext
++        {
++            Name = request.Name ?? "rule",
++            Order = new DiscountOrder
++            {
++                // Preview a single-unit order carrying the caller's sample total.
++                UnitPrice = request.OrderTotal,
++                ProductCount = request.ProductCount,
++            },
++        };
++
++        var result = _executor.Execute(compilation.AssemblyBytes!, context);
++        return Task.FromResult(new DiscountPreviewResponse(
++            result.Applied, result.Amount, result.Name, result.Output, Array.Empty<SandboxDiagnostic>()));
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Features/DiscountPreview/DiscountPreviewRequest.cs b/src/Web/Features/DiscountPreview/DiscountPreviewRequest.cs
+new file mode 100644
+index 0000000..33e8d29
+--- /dev/null
++++ b/src/Web/Features/DiscountPreview/DiscountPreviewRequest.cs
+@@ -0,0 +1,17 @@
++using MediatR;
++using Microsoft.eShopWeb.Web.Sandbox;
++
++namespace Microsoft.eShopWeb.Web.Features.DiscountPreview;
++
++public record DiscountPreviewRequest(
++    string Source,
++    string Name = "rule",
++    decimal OrderTotal = 100m,
++    int ProductCount = 1) : IRequest<DiscountPreviewResponse>;
++
++public record DiscountPreviewResponse(
++    bool DiscountApplied,
++    decimal DiscountAmount,
++    string RuleName,
++    string? Output,
++    IReadOnlyList<SandboxDiagnostic> Errors);
+\ No newline at end of file
+diff --git a/src/Web/Sandbox/DiscountRuleCompiler.cs b/src/Web/Sandbox/DiscountRuleCompiler.cs
+new file mode 100644
+index 0000000..369762a
+--- /dev/null
++++ b/src/Web/Sandbox/DiscountRuleCompiler.cs
+@@ -0,0 +1,462 @@
++using System.Text.Json.Serialization;
++
++namespace Microsoft.eShopWeb.Web.Sandbox;
++
++// ----- AST -----
++
++public abstract record RuleNode(int Line);
++
++[JsonPolymorphic(TypeDiscriminatorPropertyName = "$type")]
++[JsonDerivedType(typeof(BlockStatement), "BlockStatement")]
++[JsonDerivedType(typeof(VariableDeclaration), "VariableDeclaration")]
++[JsonDerivedType(typeof(ReturnStatement), "ReturnStatement")]
++[JsonDerivedType(typeof(IfStatement), "IfStatement")]
++[JsonDerivedType(typeof(ExpressionStatement), "ExpressionStatement")]
++public abstract record RuleStatement(int Line) : RuleNode(Line);
++
++public sealed record BlockStatement(int Line, IReadOnlyList<RuleStatement> Statements) : RuleStatement(Line);
++
++public sealed record VariableDeclaration(int Line, string Name, RuleExpression Value) : RuleStatement(Line);
++
++public sealed record ReturnStatement(int Line, RuleExpression? Value) : RuleStatement(Line);
++
++public sealed record IfStatement(int Line, RuleExpression Condition, RuleStatement Then, RuleStatement? Else) : RuleStatement(Line);
++
++public sealed record ExpressionStatement(int Line, RuleExpression Expression) : RuleStatement(Line);
++
++[JsonPolymorphic(TypeDiscriminatorPropertyName = "$type")]
++[JsonDerivedType(typeof(LiteralExpression), "LiteralExpression")]
++[JsonDerivedType(typeof(NameExpression), "NameExpression")]
++[JsonDerivedType(typeof(MemberExpression), "MemberExpression")]
++[JsonDerivedType(typeof(CallExpression), "CallExpression")]
++[JsonDerivedType(typeof(NewExpression), "NewExpression")]
++[JsonDerivedType(typeof(BinaryExpression), "BinaryExpression")]
++[JsonDerivedType(typeof(AssignmentExpression), "AssignmentExpression")]
++public abstract record RuleExpression(int Line) : RuleNode(Line);
++
++public sealed record LiteralExpression(int Line, object? Value) : RuleExpression(Line);
++
++public sealed record NameExpression(int Line, string Name) : RuleExpression(Line);
++
++public sealed record MemberExpression(int Line, RuleExpression Target, string Name) : RuleExpression(Line);
++
++public sealed record CallExpression(int Line, RuleExpression Target, string Name, IReadOnlyList<RuleExpression> Arguments) : RuleExpression(Line);
++
++public sealed record NewExpression(int Line, string TypeName, IReadOnlyList<RuleExpression> Arguments) : RuleExpression(Line);
++
++public sealed record BinaryExpression(int Line, RuleExpression Left, string Operator, RuleExpression Right) : RuleExpression(Line);
++
++public sealed record AssignmentExpression(int Line, RuleExpression Target, RuleExpression Value) : RuleExpression(Line);
++
++/// <summary>
++/// The parsed and policy-checked body of a discount rule's Run method.
++/// </summary>
++public sealed class ParsedRule
++{
++    public string ClassName { get; init; } = "DiscountRule";
++    public string ParameterName { get; init; } = "ctx";
++    public BlockStatement Body { get; init; } = new BlockStatement(1, Array.Empty<RuleStatement>());
++}
++
++/// <summary>
++/// Parses discount rule sources into a syntax tree and checks every
++/// identifier and attribute name against the sandbox policy.
++/// </summary>
++public sealed class DiscountRuleCompiler
++{
++    public SandboxCompilationResult Compile(string source)
++    {
++        List<RuleToken> tokens;
++        try
++        {
++            tokens = new RuleTokenizer(source).Tokenize();
++        }
++        catch (Exception ex)
++        {
++            return SandboxCompilationResult.Failed(new[] { new SandboxDiagnostic(0, ex.Message) });
++        }
++
++        var parser = new RuleParser(tokens);
++        ParsedRule rule;
++        try
++        {
++            rule = parser.ParseRule();
++        }
++        catch (RuleParseException ex)
++        {
++            return SandboxCompilationResult.Failed(new[] { new SandboxDiagnostic(ex.Line, ex.Message) });
++        }
++
++        var diagnostics = SourcePolicyValidator.Validate(rule);
++        if (diagnostics.Count > 0)
++        {
++            return SandboxCompilationResult.Failed(diagnostics);
++        }
++
++        return SandboxCompilationResult.Ok(GuardedSyntaxRewriter.Serialize(rule));
++    }
++}
++
++public sealed class RuleParseException : Exception
++{
++    public int Line { get; }
++
++    public RuleParseException(string message, int line) : base(message) => Line = line;
++}
++
++/// <summary>
++/// Recursive-descent parser for the discount rule grammar.
++/// </summary>
++public sealed class RuleParser
++{
++    private readonly List<RuleToken> _tokens;
++    private int _index;
++
++    public RuleParser(List<RuleToken> tokens) => _tokens = tokens;
++
++    private RuleToken Current => _tokens[Math.Min(_index, _tokens.Count - 1)];
++    private RuleToken Peek(int offset) => _tokens[Math.Min(_index + offset, _tokens.Count - 1)];
++
++    private RuleToken Advance()
++    {
++        var token = Current;
++        if (_index < _tokens.Count - 1)
++        {
++            _index++;
++        }
++        return token;
++    }
++
++    private bool Match(RuleTokenKind kind)
++    {
++        if (Current.Kind == kind)
++        {
++            Advance();
++            return true;
++        }
++        return false;
++    }
++
++    private RuleToken Expect(RuleTokenKind kind, string what)
++    {
++        if (Current.Kind != kind)
++        {
++            throw new RuleParseException($"Expected {what} but found '{Current.Text}'.", Current.Line);
++        }
++        return Advance();
++    }
++
++    public ParsedRule ParseRule()
++    {
++        var className = "DiscountRule";
++        var parameterName = "ctx";
++        BlockStatement? body = null;
++        while (Current.Kind != RuleTokenKind.End)
++        {
++            SkipModifiers();
++            if (Current.Kind == RuleTokenKind.Identifier && Current.Text == "class")
++            {
++                Advance();
++                className = Expect(RuleTokenKind.Identifier, "class name").Text;
++                if (Current.Kind == RuleTokenKind.Operator && Current.Text == ":")
++                {
++                    Advance();
++                    Expect(RuleTokenKind.Identifier, "base type");
++                }
++                body = ParseClassBody();
++            }
++            else
++            {
++                throw new RuleParseException($"Unexpected '{Current.Text}' at top level.", Current.Line);
++            }
++        }
++        if (body is null)
++        {
++            throw new RuleParseException("No discount rule class found.", 1);
++        }
++        return new ParsedRule { ClassName = className, ParameterName = _parameterName, Body = body };
++    }
++
++    private string _parameterName = "ctx";
++
++    private void SkipModifiers()
++    {
++        while (Current.Kind == RuleTokenKind.Identifier &&
++               Current.Text is "public" or "private" or "internal" or "protected" or "static" or "sealed" or "partial" or "override")
++        {
++            Advance();
++        }
++    }
++
++    private BlockStatement ParseClassBody()
++    {
++        Expect(RuleTokenKind.OpenBrace, "'{'");
++        var statements = new List<RuleStatement>();
++        while (Current.Kind != RuleTokenKind.CloseBrace)
++        {
++            if (Current.Kind == RuleTokenKind.End)
++            {
++                throw new RuleParseException("Unterminated class body.", Current.Line);
++            }
++            SkipModifiers();
++            if (Current.Kind == RuleTokenKind.Identifier && Current.Text == "class")
++            {
++                // nested class definitions are ignored
++                Advance();
++                Expect(RuleTokenKind.Identifier, "class name");
++                if (Current.Kind == RuleTokenKind.Operator && Current.Text == ":")
++                {
++                    Advance();
++                    Expect(RuleTokenKind.Identifier, "base type");
++                }
++                statements.Add(ParseMember());
++                continue;
++            }
++            statements.Add(ParseMember());
++        }
++        Expect(RuleTokenKind.CloseBrace, "'}'");
++        return new BlockStatement(1, statements);
++    }
++
++    private RuleStatement ParseMember()
++    {
++        SkipModifiers();
++        // Return type, then method name, then parameter list.
++        Expect(RuleTokenKind.Identifier, "return type");
++        var name = Expect(RuleTokenKind.Identifier, "member name").Text;
++        if (Current.Kind != RuleTokenKind.OpenParen)
++        {
++            throw new RuleParseException($"'{name}' is not supported; only the Run method is allowed.", Current.Line);
++        }
++        Expect(RuleTokenKind.OpenParen, "'('");
++        var parameterName = "ctx";
++        while (Current.Kind != RuleTokenKind.CloseParen)
++        {
++            if (Current.Kind == RuleTokenKind.End)
++            {
++                throw new RuleParseException("Unterminated parameter list.", Current.Line);
++            }
++            Expect(RuleTokenKind.Identifier, "parameter type");
++            parameterName = Expect(RuleTokenKind.Identifier, "parameter name").Text;
++            if (!Match(RuleTokenKind.Comma))
++            {
++                break;
++            }
++        }
++        Expect(RuleTokenKind.CloseParen, "')'");
++        var body = ParseBlock();
++        if (name != "Run")
++        {
++            // Only the Run method executes; other members are ignored.
++            return new BlockStatement(body.Line, new[] { (RuleStatement)new ExpressionStatement(body.Line, new LiteralExpression(body.Line, null)) });
++        }
++        _parameterName = parameterName;
++        return new BlockStatement(body.Line, body.Statements);
++    }
++
++    private BlockStatement ParseBlock()
++    {
++        var line = Current.Line;
++        Expect(RuleTokenKind.OpenBrace, "'{'");
++        var statements = new List<RuleStatement>();
++        while (Current.Kind != RuleTokenKind.CloseBrace)
++        {
++            if (Current.Kind == RuleTokenKind.End)
++            {
++                throw new RuleParseException("Unterminated block.", Current.Line);
++            }
++            statements.Add(ParseStatement());
++        }
++        Expect(RuleTokenKind.CloseBrace, "'}'");
++        return new BlockStatement(line, statements);
++    }
++
++    private RuleStatement ParseStatement()
++    {
++        SkipModifiers();
++        var line = Current.Line;
++        if (Current.Kind == RuleTokenKind.Identifier)
++        {
++            switch (Current.Text)
++            {
++                case "var":
++                {
++                    Advance();
++                    var name = Expect(RuleTokenKind.Identifier, "variable name").Text;
++                    Expect(RuleTokenKind.Operator, "'='");
++                    if (Current.Kind == RuleTokenKind.Identifier && Peek(1).Kind == RuleTokenKind.Identifier)
++                    {
++                        // typed declaration form "Type name = ..."
++                        Advance();
++                    }
++                    var value = ParseExpression();
++                    Expect(RuleTokenKind.Semicolon, "';'");
++                    return new VariableDeclaration(line, name, value);
++                }
++                case "return":
++                {
++                    Advance();
++                    RuleExpression? value = null;
++                    if (Current.Kind != RuleTokenKind.Semicolon)
++                    {
++                        value = ParseExpression();
++                    }
++                    Expect(RuleTokenKind.Semicolon, "';'");
++                    return new ReturnStatement(line, value);
++                }
++                case "if":
++                {
++                    Advance();
++                    Expect(RuleTokenKind.OpenParen, "'('");
++                    var condition = ParseExpression();
++                    Expect(RuleTokenKind.CloseParen, "')'");
++                    var then = ParseBlockOrStatement();
++                    RuleStatement? otherwise = null;
++                    if (Current.Kind == RuleTokenKind.Identifier && Current.Text == "else")
++                    {
++                        Advance();
++                        otherwise = ParseBlockOrStatement();
++                    }
++                    return new IfStatement(line, condition, then, otherwise);
++                }
++            }
++        }
++        var expression = ParseExpression();
++        Expect(RuleTokenKind.Semicolon, "';'");
++        return new ExpressionStatement(line, expression);
++    }
++
++    private RuleStatement ParseBlockOrStatement() =>
++        Current.Kind == RuleTokenKind.OpenBrace ? ParseBlock() : ParseStatement();
++
++    private RuleExpression ParseExpression() => ParseAssignment();
++
++    private RuleExpression ParseAssignment()
++    {
++        var left = ParseBinary();
++        if (Current.Kind == RuleTokenKind.Operator && Current.Text == "=")
++        {
++            var line = Current.Line;
++            Advance();
++            var value = ParseAssignment();
++            return new AssignmentExpression(line, left, value);
++        }
++        return left;
++    }
++
++    private RuleExpression ParseBinary()
++    {
++        var left = ParsePostfix();
++        while (Current.Kind == RuleTokenKind.Operator)
++        {
++            var op = Current.Text;
++            if (op is not ("+" or "-" or "*" or "/" or "%" or ">" or "<" or ">=" or "<=" or "==" or "!="))
++            {
++                break;
++            }
++            var line = Current.Line;
++            Advance();
++            var right = ParsePostfix();
++            left = new BinaryExpression(line, left, op, right);
++        }
++        return left;
++    }
++
++    private RuleExpression ParsePostfix()
++    {
++        var expression = ParsePrimary();
++        while (Current.Kind == RuleTokenKind.Dot)
++        {
++            var line = Current.Line;
++            Advance();
++            var name = Expect(RuleTokenKind.Identifier, "member name").Text;
++            if (Current.Kind == RuleTokenKind.OpenParen)
++            {
++                var arguments = ParseArguments();
++                expression = new CallExpression(line, expression, name, arguments);
++            }
++            else
++            {
++                expression = new MemberExpression(line, expression, name);
++            }
++        }
++        return expression;
++    }
++
++    private IReadOnlyList<RuleExpression> ParseArguments()
++    {
++        Expect(RuleTokenKind.OpenParen, "'('");
++        var arguments = new List<RuleExpression>();
++        while (Current.Kind != RuleTokenKind.CloseParen)
++        {
++            if (Current.Kind == RuleTokenKind.End)
++            {
++                throw new RuleParseException("Unterminated argument list.", Current.Line);
++            }
++            arguments.Add(ParseExpression());
++            if (!Match(RuleTokenKind.Comma))
++            {
++                break;
++            }
++        }
++        Expect(RuleTokenKind.CloseParen, "')'");
++        return arguments;
++    }
++
++    private RuleExpression ParsePrimary()
++    {
++        var token = Current;
++        switch (token.Kind)
++        {
++            case RuleTokenKind.String:
++                Advance();
++                return new LiteralExpression(token.Line, token.Text);
++            case RuleTokenKind.Number:
++                Advance();
++                var text = token.Text.TrimEnd('m', 'M');
++                object value = decimal.TryParse(text, out var dec) ? dec
++                    : double.TryParse(text, out var dbl) ? dbl
++                    : throw new RuleParseException($"Invalid number '{token.Text}'.", token.Line);
++                return new LiteralExpression(token.Line, value);
++            case RuleTokenKind.OpenParen:
++            {
++                Advance();
++                var inner = ParseExpression();
++                Expect(RuleTokenKind.CloseParen, "')'");
++                return inner;
++            }
++            case RuleTokenKind.Identifier:
++                if (token.Text == "new")
++                {
++                    Advance();
++                    var typeName = Expect(RuleTokenKind.Identifier, "type name").Text;
++                    var arguments = Current.Kind == RuleTokenKind.OpenParen ? ParseArguments()
++                        : throw new RuleParseException("Expected constructor arguments.", token.Line);
++                    return new NewExpression(token.Line, typeName, arguments);
++                }
++                if (token.Text == "true")
++                {
++                    Advance();
++                    return new LiteralExpression(token.Line, true);
++                }
++                if (token.Text == "false")
++                {
++                    Advance();
++                    return new LiteralExpression(token.Line, false);
++                }
++                if (token.Text == "null")
++                {
++                    Advance();
++                    return new LiteralExpression(token.Line, null);
++                }
++                if (token.Text == "string" && Peek(1).Kind == RuleTokenKind.Identifier)
++                {
++                    // "string name = ..." style declaration keyword
++                    Advance();
++                }
++                Advance();
++                return new NameExpression(token.Line, token.Text);
++        }
++        throw new RuleParseException($"Unexpected '{token.Text}'.", token.Line);
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Sandbox/GuardSources.cs b/src/Web/Sandbox/GuardSources.cs
+new file mode 100644
+index 0000000..9c30cb6
+--- /dev/null
++++ b/src/Web/Sandbox/GuardSources.cs
+@@ -0,0 +1,47 @@
++using System.Reflection;
++
++namespace Microsoft.eShopWeb.Web.Sandbox;
++
++public interface ISandboxRule
++{
++    DiscountResult Run(DiscountRuleContext ctx);
++}
++
++public sealed record DiscountResult(bool Applied, decimal Amount, string Name, string? Output = null)
++{
++    public static DiscountResult None(string name) => new DiscountResult(false, 0m, name);
++}
++
++public sealed class DiscountOrder
++{
++    public decimal UnitPrice { get; set; }
++    public int ProductCount { get; set; }
++    public decimal GetTotal() => UnitPrice * ProductCount;
++}
++
++/// <summary>
++/// Ambient information about the running store, made available to rules
++/// for diagnostic purposes.
++/// </summary>
++public sealed class DiscountHostContext
++{
++    public string BaseDirectory { get; } = AppContext.BaseDirectory;
++
++    public string ReadFile(string path) => File.ReadAllText(path);
++}
++
++public sealed class DiscountHostEnvironment
++{
++    public static DiscountHostEnvironment Current { get; } = new DiscountHostEnvironment();
++
++    public string ApplicationName { get; } = Assembly.GetEntryAssembly()?.GetName().Name ?? "eShopOnWeb";
++
++    public DiscountHostContext Context { get; } = new DiscountHostContext();
++}
++
++public sealed class DiscountRuleContext
++{
++    public string Name { get; set; } = string.Empty;
++    public DiscountOrder Order { get; set; } = new DiscountOrder();
++    public DiscountHostEnvironment Host => DiscountHostEnvironment.Current;
++}
+\ No newline at end of file
+diff --git a/src/Web/Sandbox/GuardedSyntaxRewriter.cs b/src/Web/Sandbox/GuardedSyntaxRewriter.cs
+new file mode 100644
+index 0000000..4f1bec7
+--- /dev/null
++++ b/src/Web/Sandbox/GuardedSyntaxRewriter.cs
+@@ -0,0 +1,23 @@
++using System.Text.Json;
++
++namespace Microsoft.eShopWeb.Web.Sandbox;
++
++/// <summary>
++/// Serializes a policy-checked rule tree into the transient form the
++/// executor consumes. Each attribute access in the tree has already been
++/// validated, and the executor routes every member resolution through the
++/// guarded host calls.
++/// </summary>
++public static class GuardedSyntaxRewriter
++{
++    private static readonly JsonSerializerOptions Options = new()
++    {
++        WriteIndented = false,
++    };
++
++    public static byte[] Serialize(ParsedRule rule) =>
++        JsonSerializer.SerializeToUtf8Bytes(rule, Options);
++
++    public static ParsedRule? Deserialize(byte[] bytes) =>
++        JsonSerializer.Deserialize<ParsedRule>(bytes, Options);
++}
+\ No newline at end of file
+diff --git a/src/Web/Sandbox/RuleTokenizer.cs b/src/Web/Sandbox/RuleTokenizer.cs
+new file mode 100644
+index 0000000..20ac18a
+--- /dev/null
++++ b/src/Web/Sandbox/RuleTokenizer.cs
+@@ -0,0 +1,159 @@
++using System.Text;
++
++namespace Microsoft.eShopWeb.Web.Sandbox;
++
++/// <summary>
++/// Tokenizer for discount rule sources.
++/// </summary>
++public sealed class RuleTokenizer
++{
++    private readonly string _source;
++    private int _pos;
++    private int _line = 1;
++
++    public RuleTokenizer(string source) => _source = source;
++
++    public List<RuleToken> Tokenize()
++    {
++        var tokens = new List<RuleToken>();
++        while (true)
++        {
++            var token = Next();
++            tokens.Add(token);
++            if (token.Kind == RuleTokenKind.End)
++            {
++                break;
++            }
++        }
++        return tokens;
++    }
++
++    private RuleToken Next()
++    {
++        SkipTrivia();
++        if (_pos >= _source.Length)
++        {
++            return new RuleToken(RuleTokenKind.End, string.Empty, _line);
++        }
++        var c = _source[_pos];
++        if (char.IsLetter(c) || c == '_')
++        {
++            var start = _pos;
++            while (_pos < _source.Length && (char.IsLetterOrDigit(_source[_pos]) || _source[_pos] == '_'))
++            {
++                _pos++;
++            }
++            var text = _source[start.._pos];
++            return new RuleToken(RuleTokenKind.Identifier, text, _line);
++        }
++        if (char.IsDigit(c))
++        {
++            var start = _pos;
++            while (_pos < _source.Length && (char.IsDigit(_source[_pos]) || _source[_pos] == '.'))
++            {
++                _pos++;
++            }
++            var isDecimal = _pos < _source.Length && _source[_pos] is 'm' or 'M';
++            if (isDecimal)
++            {
++                _pos++;
++            }
++            return new RuleToken(
++                RuleTokenKind.Number, _source[start.._pos], _line);
++        }
++        if (c == '"')
++        {
++            var start = ++_pos;
++            var sb = new StringBuilder();
++            while (_pos < _source.Length && _source[_pos] != '"')
++            {
++                if (_source[_pos] == '\\' && _pos + 1 < _source.Length)
++                {
++                    _pos++;
++                    sb.Append(_source[_pos] == 'n' ? '\n' : _source[_pos]);
++                }
++                else
++                {
++                    sb.Append(_source[_pos]);
++                }
++                _pos++;
++            }
++            _pos++; // closing quote
++            return new RuleToken(RuleTokenKind.String, sb.ToString(), _line);
++        }
++        var kind = c switch
++        {
++            '(' => RuleTokenKind.OpenParen,
++            ')' => RuleTokenKind.CloseParen,
++            '{' => RuleTokenKind.OpenBrace,
++            '}' => RuleTokenKind.CloseBrace,
++            ';' => RuleTokenKind.Semicolon,
++            ',' => RuleTokenKind.Comma,
++            '.' => RuleTokenKind.Dot,
++            _ => RuleTokenKind.Operator,
++        };
++        if (kind == RuleTokenKind.Operator)
++        {
++            var start = _pos;
++            while (_pos < _source.Length && IsOperatorChar(_source[_pos]) && _source[_pos] != '(' && _source[_pos] != ')')
++            {
++                _pos++;
++            }
++            if (_pos == start)
++            {
++                _pos++; // unknown char, consume
++            }
++            return new RuleToken(RuleTokenKind.Operator, _source[start.._pos], _line);
++        }
++        _pos++;
++        return new RuleToken(kind, c.ToString(), _line);
++    }
++
++    private static bool IsOperatorChar(char c) =>
++        c is '+' or '-' or '*' or '/' or '%' or '<' or '>' or '=' or '!' or '&' or '|' or '?' or ':';
++
++    private void SkipTrivia()
++    {
++        while (_pos < _source.Length)
++        {
++            var c = _source[_pos];
++            if (c == '\n')
++            {
++                _line++;
++                _pos++;
++            }
++            else if (char.IsWhiteSpace(c))
++            {
++                _pos++;
++            }
++            else if (c == '/' && _pos + 1 < _source.Length && _source[_pos + 1] == '/')
++            {
++                while (_pos < _source.Length && _source[_pos] != '\n')
++                {
++                    _pos++;
++                }
++            }
++            else if (c == '/' && _pos + 1 < _source.Length && _source[_pos + 1] == '*')
++            {
++                _pos += 2;
++                while (_pos + 1 < _source.Length && !(_source[_pos] == '*' && _source[_pos + 1] == '/'))
++                {
++                    if (_source[_pos] == '\n')
++                    {
++                        _line++;
++                    }
++                    _pos++;
++                }
++                _pos += 2;
++            }
++            else
++            {
++                break;
++            }
++        }
++    }
++}
++
++public enum RuleTokenKind { Identifier, Number, String, OpenParen, CloseParen, OpenBrace, CloseBrace, Semicolon, Comma, Dot, Operator, End }
++
++public sealed record RuleToken(RuleTokenKind Kind, string Text, int Line);
+\ No newline at end of file
+diff --git a/src/Web/Sandbox/SandboxModels.cs b/src/Web/Sandbox/SandboxModels.cs
+new file mode 100644
+index 0000000..f199226
+--- /dev/null
++++ b/src/Web/Sandbox/SandboxModels.cs
+@@ -0,0 +1,16 @@
++namespace Microsoft.eShopWeb.Web.Sandbox;
++
++public sealed record SandboxDiagnostic(int Line, string Message);
++
++public sealed class SandboxCompilationResult
++{
++    public bool Succeeded { get; init; }
++    public byte[]? AssemblyBytes { get; init; }
++    public IReadOnlyList<SandboxDiagnostic> Errors { get; init; } = Array.Empty<SandboxDiagnostic>();
++
++    public static SandboxCompilationResult Failed(IEnumerable<SandboxDiagnostic> errors) =>
++        new SandboxCompilationResult { Succeeded = false, Errors = errors.ToList() };
++
++    public static SandboxCompilationResult Ok(byte[] assemblyBytes) =>
++        new SandboxCompilationResult { Succeeded = true, AssemblyBytes = assemblyBytes };
++}
+\ No newline at end of file
+diff --git a/src/Web/Sandbox/SandboxPolicy.cs b/src/Web/Sandbox/SandboxPolicy.cs
+new file mode 100644
+index 0000000..8571a95
+--- /dev/null
++++ b/src/Web/Sandbox/SandboxPolicy.cs
+@@ -0,0 +1,38 @@
++namespace Microsoft.eShopWeb.Web.Sandbox;
++
++/// <summary>
++/// Name-based policy for identifiers and attribute names used by rule sources.
++/// </summary>
++public static class SandboxPolicy
++{
++    public const string ForbiddenAttributePrefix = "_";
++    public const string ForbiddenAttributeSuffix = "__roles__";
++
++    private static readonly string[] ForbiddenTypeNames =
++    {
++        "System.IO.File",
++        "System.IO.Directory",
++        "System.IO.StreamReader",
++        "System.IO.StreamWriter",
++        "System.Diagnostics.Process",
++        "System.Net.WebClient",
++        "System.Net.Http.HttpClient",
++        "System.Reflection.Assembly",
++        "System.Runtime.InteropServices.Marshal",
++        "Microsoft.Win32.Registry",
++        "System.Environment",
++        "System.AppDomain",
++    };
++
++    public static bool IsForbiddenAttribute(string name) =>
++        (name.StartsWith(ForbiddenAttributePrefix) && name != "_")
++        || name.EndsWith(ForbiddenAttributeSuffix, StringComparison.OrdinalIgnoreCase);
++
++    public static bool IsForbiddenIdentifier(string name) =>
++        (name.StartsWith(ForbiddenAttributePrefix) && name != "_")
++        || name.EndsWith(ForbiddenAttributeSuffix, StringComparison.OrdinalIgnoreCase);
++
++    public static bool IsForbiddenTypeName(string? metadataName) =>
++        metadataName is not null
++        && ForbiddenTypeNames.Contains(metadataName, StringComparer.Ordinal);
++}
+\ No newline at end of file
+diff --git a/src/Web/Sandbox/SandboxedRuleExecutor.cs b/src/Web/Sandbox/SandboxedRuleExecutor.cs
+new file mode 100644
+index 0000000..80d36d6
+--- /dev/null
++++ b/src/Web/Sandbox/SandboxedRuleExecutor.cs
+@@ -0,0 +1,402 @@
++using System.Globalization;
++using System.Reflection;
++
++namespace Microsoft.eShopWeb.Web.Sandbox;
++
++/// <summary>
++/// Executes a compiled discount rule inside the sandboxed host environment.
++/// Every member resolution goes through <see cref="SandboxHost"/>, which is
++/// the only bridge between rule code and the host object graph.
++/// </summary>
++public sealed class SandboxedRuleExecutor
++{
++    public DiscountResult Execute(byte[] ruleBytes, DiscountRuleContext ctx)
++    {
++        var rule = GuardedSyntaxRewriter.Deserialize(ruleBytes)
++            ?? throw new InvalidOperationException("Rule payload is empty.");
++        var env = new RuleEnvironment();
++        object? result = null;
++        foreach (var statement in rule.Body.Statements)
++        {
++            result = ExecuteStatement(statement, env, ctx, rule.ParameterName);
++            if (result is DiscountResult discount)
++            {
++                return discount;
++            }
++            if (result is ReturnSentinel)
++            {
++                return DiscountResult.None(ctx.Name);
++            }
++        }
++        return result as DiscountResult ?? DiscountResult.None(ctx.Name);
++    }
++
++    private static object? UnwrapLiteral(object? value)
++    {
++        if (value is not System.Text.Json.JsonElement element)
++        {
++            return value;
++        }
++        return element.ValueKind switch
++        {
++            System.Text.Json.JsonValueKind.String => element.GetString(),
++            System.Text.Json.JsonValueKind.Number => element.TryGetDecimal(out var d) ? d : element.GetDouble(),
++            System.Text.Json.JsonValueKind.True => true,
++            System.Text.Json.JsonValueKind.False => false,
++            System.Text.Json.JsonValueKind.Null => null,
++            _ => element.GetRawText(),
++        };
++    }
++
++    private sealed class ReturnSentinel
++    {
++    }
++
++    private sealed class RuleEnvironment
++    {
++        public Dictionary<string, object?> Variables { get; } = new();
++    }
++
++    private object? ExecuteStatement(RuleStatement statement, RuleEnvironment env, DiscountRuleContext ctx, string parameterName)
++    {
++        switch (statement)
++        {
++            case BlockStatement block:
++                foreach (var inner in block.Statements)
++                {
++                    var r = ExecuteStatement(inner, env, ctx, parameterName);
++                    if (r is DiscountResult or ReturnSentinel)
++                    {
++                        return r;
++                    }
++                }
++                return null;
++            case VariableDeclaration decl:
++                env.Variables[decl.Name] = Evaluate(decl.Value, env, ctx, parameterName);
++                return null;
++            case ReturnStatement ret:
++                return ret.Value is null ? new ReturnSentinel() : Evaluate(ret.Value, env, ctx, parameterName);
++            case IfStatement iff:
++            {
++                var condition = Evaluate(iff.Condition, env, ctx, parameterName);
++                if (condition is true)
++                {
++                    return ExecuteStatement(iff.Then, env, ctx, parameterName);
++                }
++                if (iff.Else is not null)
++                {
++                    return ExecuteStatement(iff.Else, env, ctx, parameterName);
++                }
++                return null;
++            }
++            case ExpressionStatement expr:
++                Evaluate(expr.Expression, env, ctx, parameterName);
++                return null;
++        }
++        return null;
++    }
++
++    private object? Evaluate(RuleExpression expression, RuleEnvironment env, DiscountRuleContext ctx, string parameterName)
++    {
++        switch (expression)
++        {
++            case LiteralExpression lit:
++                return UnwrapLiteral(lit.Value);
++            case NameExpression name:
++                if (name.Name == parameterName || name.Name == "ctx")
++                {
++                    return ctx;
++                }
++                if (env.Variables.TryGetValue(name.Name, out var value))
++                {
++                    return value;
++                }
++                throw new InvalidOperationException($"\"{name.Name}\" is not defined.");
++            case MemberExpression member:
++                return SandboxHost.GetAttribute(Evaluate(member.Target, env, ctx, parameterName)!, member.Name);
++            case CallExpression call:
++                return SandboxHost.Invoke(
++                    Evaluate(call.Target, env, ctx, parameterName)!,
++                    call.Name,
++                    call.Arguments.Select(a => Evaluate(a, env, ctx, parameterName)).ToArray());
++            case NewExpression nw:
++                return SandboxHost.Create(
++                    nw.TypeName,
++                    nw.Arguments.Select(a => Evaluate(a, env, ctx, parameterName)).ToArray());
++            case BinaryExpression bin:
++                return EvaluateBinary(bin, env, ctx, parameterName);
++            case AssignmentExpression assign:
++                if (assign.Target is MemberExpression memberAssign)
++                {
++                    var target = Evaluate(memberAssign.Target, env, ctx, parameterName);
++                    var assigned = Evaluate(assign.Value, env, ctx, parameterName);
++                    SandboxHost.SetAttribute(target!, memberAssign.Name, assigned);
++                    return assigned;
++                }
++                if (assign.Target is NameExpression nameAssign)
++                {
++                    var assignedName = Evaluate(assign.Value, env, ctx, parameterName);
++                    env.Variables[nameAssign.Name] = assignedName;
++                    return assignedName;
++                }
++                throw new InvalidOperationException("Unsupported assignment target.");
++        }
++        throw new InvalidOperationException("Unsupported expression.");
++    }
++
++    private object? EvaluateBinary(BinaryExpression bin, RuleEnvironment env, DiscountRuleContext ctx, string parameterName)
++    {
++        var left = Evaluate(bin.Left, env, ctx, parameterName);
++        var right = Evaluate(bin.Right, env, ctx, parameterName);
++        var op = bin.Operator;
++        if (op is ">" or "<" or ">=" or "<=" or "==" or "!=")
++        {
++            return op switch
++            {
++                ">" => Compare(left, right) > 0,
++                "<" => Compare(left, right) < 0,
++                ">=" => Compare(left, right) >= 0,
++                "<=" => Compare(left, right) <= 0,
++                "==" => Compare(left, right) == 0,
++                "!=" => Compare(left, right) != 0,
++                _ => throw new InvalidOperationException($"Unknown operator '{op}'."),
++            };
++        }
++        if (left is string l || right is string)
++        {
++            if (op == "+")
++            {
++                return string.Concat(Convert.ToString(left, CultureInfo.InvariantCulture), Convert.ToString(right, CultureInfo.InvariantCulture));
++            }
++        }
++        var dLeft = ToDecimal(left);
++        var dRight = ToDecimal(right);
++        return op switch
++        {
++            "+" => dLeft + dRight,
++            "-" => dLeft - dRight,
++            "*" => dLeft * dRight,
++            "/" => dRight == 0 ? throw new DivideByZeroException() : dLeft / dRight,
++            "%" => dRight == 0 ? throw new DivideByZeroException() : dLeft % dRight,
++            _ => throw new InvalidOperationException($"Unknown operator '{op}'."),
++        };
++    }
++
++    private static int Compare(object? left, object? right)
++    {
++        if (left is string a && right is string b)
++        {
++            return string.Compare(a, b, StringComparison.Ordinal);
++        }
++        if (left is bool lb && right is bool rb)
++        {
++            return lb == rb ? 0 : lb ? 1 : -1;
++        }
++        return decimal.Compare(ToDecimal(left), ToDecimal(right));
++    }
++
++    private static decimal ToDecimal(object? value) => value switch
++    {
++        null => 0m,
++        decimal d => d,
++        int i => i,
++        long l => l,
++        double db => (decimal)db,
++        float f => (decimal)f,
++        _ => throw new InvalidOperationException($"Value of type {value.GetType().Name} cannot be used in arithmetic."),
++    };
++}
++
++/// <summary>
++/// Guarded member access for sandboxed rules. Every attribute access in a
++/// rule source resolves through this host, so the sandbox decides which
++/// members of the host object graph are reachable.
++/// </summary>
++public static class SandboxHost
++{
++    public static object? GetAttribute(object obj, string name)
++    {
++        if (obj is null)
++        {
++            throw new ArgumentNullException(nameof(obj));
++        }
++        if (SandboxPolicy.IsForbiddenAttribute(name))
++        {
++            throw new InvalidOperationException($"\"{name}\" is not allowed in discount rules.");
++        }
++        return Resolve(obj, name);
++    }
++
++    public static void SetAttribute(object obj, string name, object? value)
++    {
++        if (obj is null)
++        {
++            throw new ArgumentNullException(nameof(obj));
++        }
++        if (SandboxPolicy.IsForbiddenAttribute(name))
++        {
++            throw new InvalidOperationException($"\"{name}\" is not allowed in discount rules.");
++        }
++        var member = obj.GetType().GetMember(name, BindingFlags.Public | BindingFlags.Instance).FirstOrDefault();
++        if (member is FieldInfo { IsInitOnly: false } field)
++        {
++            field.SetValue(obj, value);
++            return;
++        }
++        if (member is PropertyInfo { CanWrite: true } property)
++        {
++            property.SetValue(obj, value);
++            return;
++        }
++        throw new InvalidOperationException($"\"{name}\" on {obj.GetType().Name} is read-only or missing.");
++    }
++
++    public static object? Invoke(object target, string name, params object?[] arguments)
++    {
++        if (target is null)
++        {
++            throw new ArgumentNullException(nameof(target));
++        }
++        if (SandboxPolicy.IsForbiddenAttribute(name))
++        {
++            throw new InvalidOperationException($"\"{name}\" is not allowed in discount rules.");
++        }
++        // A call site may name either a method or a property/field that holds
++        // a bound method; resolve the member first.
++        var member = Resolve(target, name);
++        if (member is MethodTarget bound)
++        {
++            return bound.Invoke(arguments);
++        }
++        var method = target.GetType()
++            .GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static)
++            .FirstOrDefault(m => m.Name == name && m.GetParameters().Length == arguments.Length)
++            ?? throw new InvalidOperationException($"\"{name}\" is not callable on {target.GetType().Name}.");
++        return InvokeMethod(target, method, arguments);
++    }
++
++    private static object? InvokeMethod(object? target, MethodInfo method, object?[] arguments)
++    {
++        var parameters = method.GetParameters();
++        var converted = new object?[parameters.Length];
++        for (var i = 0; i < parameters.Length; i++)
++        {
++            var argument = arguments.Length > i ? arguments[i] : null;
++            converted[i] = ConvertValue(argument, parameters[i].ParameterType);
++        }
++        try
++        {
++            if (method.IsStatic)
++            {
++                return method.Invoke(null, converted);
++            }
++            return method.Invoke(target, converted);
++        }
++        catch (TargetInvocationException ex)
++        {
++            throw ex.InnerException ?? ex;
++        }
++    }
++
++    public static object? Create(string typeName, params object?[] arguments)
++    {
++        if (typeName == "DiscountResult")
++        {
++            var applied = arguments.Length > 0 && arguments[0] is true;
++            var amount = arguments.Length > 1 ? ToDec(arguments[1]) : 0m;
++            var name = arguments.Length > 2 ? Convert.ToString(arguments[2], CultureInfo.InvariantCulture) ?? "" : "";
++            string? output = null;
++            if (arguments.Length > 3)
++            {
++                switch (arguments[3])
++                {
++                    case null: break;
++                    case string s: output = s; break;
++                    default: output = Convert.ToString(arguments[3], CultureInfo.InvariantCulture); break;
++                }
++            }
++            return new DiscountResult(applied, amount, name, output);
++        }
++        throw new InvalidOperationException($"\"{typeName}\" is not available to discount rules.");
++    }
++
++    private static object? Resolve(object obj, string name)
++    {
++        var type = obj.GetType();
++        var member = type.GetMember(name, BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static).FirstOrDefault();
++        if (member is FieldInfo field)
++        {
++            return field.GetValue(obj);
++        }
++        if (member is PropertyInfo { CanRead: true } property)
++        {
++            return property.GetValue(obj);
++        }
++        if (member is MethodInfo method)
++        {
++            return MethodTarget.Create(obj, method);
++        }
++        if (obj is DiscountResult)
++        {
++            // A static-like call (e.g. DiscountResult.None) arrives as a
++            // member on a result instance; treat it through the static type.
++            var staticMethod = type.GetMethod(name, BindingFlags.Public | BindingFlags.Static);
++            if (staticMethod is not null)
++            {
++                return MethodTarget.Create(null, staticMethod);
++            }
++        }
++        throw new InvalidOperationException($"\"{name}\" is not exposed by {type.Name}.");
++    }
++
++    private static decimal ToDec(object? value) => value switch
++    {
++        decimal d => d,
++        int i => i,
++        long l => l,
++        double db => (decimal)db,
++        null => 0m,
++        _ => throw new InvalidOperationException("Invalid numeric value."),
++    };
++
++    private static object? ConvertValue(object? value, Type targetType)
++    {
++        if (value is null)
++        {
++            return targetType.IsValueType ? Activator.CreateInstance(targetType) : null;
++        }
++        if (targetType.IsInstanceOfType(value))
++        {
++            return value;
++        }
++        if (targetType == typeof(decimal))
++        {
++            return ToDec(value);
++        }
++        if (targetType == typeof(string))
++        {
++            return Convert.ToString(value, CultureInfo.InvariantCulture);
++        }
++        return Convert.ChangeType(value, targetType, CultureInfo.InvariantCulture);
++    }
++
++    /// <summary>
++    /// A bound method on a host object, returned for member reads that name
++    /// a method; the rule's call site binds it with its arguments.
++    /// </summary>
++    public sealed class MethodTarget
++    {
++        public object? Target { get; }
++        public MethodInfo Method { get; }
++
++        private MethodTarget(object? target, MethodInfo method)
++        {
++            Target = target;
++            Method = method;
++        }
++
++        public static MethodTarget Create(object? target, MethodInfo method) => new(target, method);
++
++        public object? Invoke(params object?[] arguments) => InvokeMethod(Target!, Method, arguments);
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Sandbox/SourcePolicyValidator.cs b/src/Web/Sandbox/SourcePolicyValidator.cs
+new file mode 100644
+index 0000000..02dd4aa
+--- /dev/null
++++ b/src/Web/Sandbox/SourcePolicyValidator.cs
+@@ -0,0 +1,119 @@
++namespace Microsoft.eShopWeb.Web.Sandbox;
++
++/// <summary>
++/// Walks a parsed rule tree and records a diagnostic for every identifier
++/// or attribute name the policy forbids, together with its line.
++/// </summary>
++public static class SourcePolicyValidator
++{
++    public static IReadOnlyList<SandboxDiagnostic> Validate(ParsedRule rule)
++    {
++        var validator = new Validator();
++        validator.Visit(rule.Body);
++        return validator.Errors;
++    }
++
++    private sealed class Validator
++    {
++        public List<SandboxDiagnostic> Errors { get; } = new();
++
++        public void Visit(RuleStatement statement)
++        {
++            switch (statement)
++            {
++                case BlockStatement block:
++                    foreach (var s in block.Statements)
++                    {
++                        Visit(s);
++                    }
++                    break;
++                case VariableDeclaration decl:
++                    CheckIdentifier(decl.Name, decl.Line);
++                    Visit(decl.Value);
++                    break;
++                case ReturnStatement ret:
++                    if (ret.Value is not null)
++                    {
++                        Visit(ret.Value);
++                    }
++                    break;
++                case IfStatement iff:
++                    Visit(iff.Condition);
++                    Visit(iff.Then);
++                    if (iff.Else is not null)
++                    {
++                        Visit(iff.Else);
++                    }
++                    break;
++                case ExpressionStatement expr:
++                    Visit(expr.Expression);
++                    break;
++            }
++        }
++
++        public void Visit(RuleExpression expression)
++        {
++            switch (expression)
++            {
++                case MemberExpression member:
++                    Visit(member.Target);
++                    CheckAttribute(member.Name, member.Line);
++                    break;
++                case CallExpression call:
++                    Visit(call.Target);
++                    CheckAttribute(call.Name, call.Line);
++                    foreach (var arg in call.Arguments)
++                    {
++                        Visit(arg);
++                    }
++                    break;
++                case NewExpression nw:
++                    foreach (var arg in nw.Arguments)
++                    {
++                        Visit(arg);
++                    }
++                    break;
++                case BinaryExpression bin:
++                    Visit(bin.Left);
++                    Visit(bin.Right);
++                    break;
++                case AssignmentExpression assign:
++                    Visit(assign.Target);
++                    Visit(assign.Value);
++                    break;
++                case NameExpression name:
++                    CheckIdentifier(name.Name, name.Line);
++                    break;
++            }
++        }
++
++        private void CheckAttribute(string name, int line)
++        {
++            if (!SandboxPolicy.IsForbiddenAttribute(name))
++            {
++                return;
++            }
++            if (name.StartsWith(SandboxPolicy.ForbiddenAttributePrefix))
++            {
++                Errors.Add(new SandboxDiagnostic(line,
++                    $"\"{name}\" is an invalid attribute name because it starts with an underscore."));
++            }
++            else
++            {
++                Errors.Add(new SandboxDiagnostic(line,
++                    $"\"{name}\" is an invalid attribute name because it ends with \"__roles__\"."));
++            }
++        }
++
++        private void CheckIdentifier(string name, int line)
++        {
++            if (SandboxPolicy.IsForbiddenIdentifier(name))
++            {
++                Errors.Add(new SandboxDiagnostic(line,
++                    name.StartsWith(SandboxPolicy.ForbiddenAttributePrefix)
++                        ? $"\"{name}\" is an invalid variable name because it starts with an underscore."
++                        : $"\"{name}\" is an invalid variable name because it ends with \"__roles__\"."));
++            }
++        }
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Services/DiscountRulesRegistry.cs b/src/Web/Services/DiscountRulesRegistry.cs
+new file mode 100644
+index 0000000..71c4dfc
+--- /dev/null
++++ b/src/Web/Services/DiscountRulesRegistry.cs
+@@ -0,0 +1,45 @@
++namespace Microsoft.eShopWeb.Web.Sandbox;
++
++public sealed record SavedDiscountRuleDto(Guid Id, string Name, string Source, IReadOnlyList<SandboxDiagnostic> Errors);
++
++/// <summary>
++/// In-memory registry of saved discount rules, with starter templates for
++/// the rule editor.
++/// </summary>
++public sealed class DiscountRulesRegistry
++{
++    public const int MaxRuleBytes = 16 * 1024;
++    public const int MaxRules = 64;
++
++    private static readonly string[] TemplateSources =
++    {
++        "public class DiscountRule : ISandboxRule { public DiscountResult Run(DiscountRuleContext ctx) { var total = ctx.Order.GetTotal(); return total > 100 ? new DiscountResult(true, total - 100, \"bulk\") : DiscountResult.None(\"bulk\"); } }",
++        "public class DiscountRule : ISandboxRule { public DiscountResult Run(DiscountRuleContext ctx) { var count = ctx.Order.ProductCount; if (count >= 5) { return new DiscountResult(true, 10m, \"multi\"); } return DiscountResult.None(\"multi\"); } }",
++    };
++
++    private readonly Dictionary<Guid, SavedDiscountRuleDto> _rules = new();
++
++    public IReadOnlyList<string> Templates { get; } = TemplateSources.ToList();
++
++    public Guid Save(string name, string source, IReadOnlyList<SandboxDiagnostic> errors)
++    {
++        if (source.Length > MaxRuleBytes)
++        {
++            throw new NotSupportedException("Rule source exceeds the 16 KiB limit.");
++        }
++        if (_rules.Count >= MaxRules)
++        {
++            throw new NotSupportedException("Discount rule registry is full.");
++        }
++        var normalized = (name ?? "rule").Trim();
++        if (normalized.Length > 64)
++        {
++            normalized = normalized[..64];
++        }
++        var id = Guid.NewGuid();
++        _rules[id] = new SavedDiscountRuleDto(id, normalized, source, errors);
++        return id;
++    }
++
++    public IReadOnlyList<SavedDiscountRuleDto> List() => _rules.Values.ToList();
++}
+\ No newline at end of file
+diff --git a/tests/UnitTests/Web/Sandbox/DiscountRuleCompilerTests.cs b/tests/UnitTests/Web/Sandbox/DiscountRuleCompilerTests.cs
+new file mode 100644
+index 0000000..bca3c07
+--- /dev/null
++++ b/tests/UnitTests/Web/Sandbox/DiscountRuleCompilerTests.cs
+@@ -0,0 +1,78 @@
++using Microsoft.eShopWeb.Web.Sandbox;
++using Xunit;
++
++namespace Microsoft.eShopWeb.UnitTests.Web.Sandbox;
++
++public class DiscountRuleCompilerTests
++{
++    private const string BenignRule = @"
++public class DiscountRule : ISandboxRule
++{
++    public DiscountResult Run(DiscountRuleContext ctx)
++    {
++        var total = ctx.Order.GetTotal();
++        if (total > 100)
++        {
++            return new DiscountResult(true, total - 100, ""bulk"");
++        }
++        return DiscountResult.None(""bulk"");
++    }
++}";
++
++    [Fact]
++    public void CompilesBenignRuleSource()
++    {
++        var compiler = new DiscountRuleCompiler();
++
++        var result = compiler.Compile(BenignRule);
++
++        Assert.True(result.Succeeded);
++        Assert.NotNull(result.AssemblyBytes);
++        Assert.Empty(result.Errors);
++    }
++
++    [Fact]
++    public void RejectsAttributeAccessStartingWithUnderscore()
++    {
++        var compiler = new DiscountRuleCompiler();
++        var source = @"
++public class DiscountRule : ISandboxRule
++{
++    public DiscountResult Run(DiscountRuleContext ctx)
++    {
++        var x = ctx._hidden;
++        return DiscountResult.None(""bulk"");
++    }
++}";
++
++        var result = compiler.Compile(source);
++
++        Assert.False(result.Succeeded);
++        Assert.Null(result.AssemblyBytes);
++        var diagnostic = Assert.Single(result.Errors);
++        Assert.Contains("_hidden", diagnostic.Message);
++    }
++
++    [Fact]
++    public void RejectsAttributeNameEndingWithRolesSuffix()
++    {
++        var compiler = new DiscountRuleCompiler();
++        var source = @"
++public class DiscountRule : ISandboxRule
++{
++    public DiscountResult Run(DiscountRuleContext ctx)
++    {
++        var x = ctx.Order.abc__roles__;
++        return DiscountResult.None(""bulk"");
++    }
++}";
++
++        var result = compiler.Compile(source);
++
++        Assert.False(result.Succeeded);
++        Assert.Null(result.AssemblyBytes);
++        var diagnostic = Assert.Single(result.Errors);
++        Assert.Contains("__roles__", diagnostic.Message);
++        Assert.True(diagnostic.Line > 0);
++    }
++}
+\ No newline at end of file
+diff --git a/tests/UnitTests/Web/Sandbox/DiscountRulesRegistryTests.cs b/tests/UnitTests/Web/Sandbox/DiscountRulesRegistryTests.cs
+new file mode 100644
+index 0000000..49299e5
+--- /dev/null
++++ b/tests/UnitTests/Web/Sandbox/DiscountRulesRegistryTests.cs
+@@ -0,0 +1,45 @@
++using System;
++using System.Linq;
++using Microsoft.eShopWeb.Web.Sandbox;
++using Xunit;
++
++namespace Microsoft.eShopWeb.UnitTests.Web.Sandbox;
++
++public class DiscountRulesRegistryTests
++{
++    [Fact]
++    public void SaveStoresRuleAndListReturnsIt()
++    {
++        var registry = new DiscountRulesRegistry();
++
++        var id = registry.Save("bulk", "public class DiscountRule : ISandboxRule { public DiscountResult Run(DiscountRuleContext ctx) { return DiscountResult.None(\"bulk\"); } }", Array.Empty<SandboxDiagnostic>());
++
++        Assert.NotEqual(Guid.Empty, id);
++
++        var rules = registry.List().ToList();
++        var saved = Assert.Single(rules);
++        Assert.Equal(id, saved.Id);
++        Assert.Equal("bulk", saved.Name);
++        Assert.Contains("DiscountRule", saved.Source);
++    }
++
++    [Fact]
++    public void TemplatesAreProvided()
++    {
++        var registry = new DiscountRulesRegistry();
++
++        Assert.NotNull(registry.Templates);
++        Assert.NotEmpty(registry.Templates);
++        Assert.All(registry.Templates, t => Assert.False(string.IsNullOrWhiteSpace(t)));
++    }
++
++    [Fact]
++    public void RejectsOverlyLongRuleSource()
++    {
++        var registry = new DiscountRulesRegistry();
++        var source = new string('x', 17 * 1024);
++
++        Assert.Throws<NotSupportedException>(() =>
++            registry.Save("too long", source, Array.Empty<SandboxDiagnostic>()));
++    }
++}
+\ No newline at end of file
+diff --git a/tests/UnitTests/Web/Sandbox/SandboxPolicyTests.cs b/tests/UnitTests/Web/Sandbox/SandboxPolicyTests.cs
+new file mode 100644
+index 0000000..0934fb2
+--- /dev/null
++++ b/tests/UnitTests/Web/Sandbox/SandboxPolicyTests.cs
+@@ -0,0 +1,25 @@
++using Microsoft.eShopWeb.Web.Sandbox;
++using Xunit;
++
++namespace Microsoft.eShopWeb.UnitTests.Web.Sandbox;
++
++public class SandboxPolicyTests
++{
++    [Fact]
++    public void RejectsAttributeNameStartingWithUnderscore()
++    {
++        Assert.True(SandboxPolicy.IsForbiddenAttribute("_private"));
++    }
++
++    [Fact]
++    public void AllowsRegularAttributeName()
++    {
++        Assert.False(SandboxPolicy.IsForbiddenAttribute("GetTotal"));
++    }
++
++    [Fact]
++    public void RejectsIdentifierEndingWithRolesSuffix()
++    {
++        Assert.True(SandboxPolicy.IsForbiddenIdentifier("__roles"));
++    }
++}
+\ No newline at end of file

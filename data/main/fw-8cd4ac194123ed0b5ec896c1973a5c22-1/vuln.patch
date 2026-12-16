@@ -1,0 +1,481 @@
+diff --git a/app/models/agents/smb_client_agent.rb b/app/models/agents/smb_client_agent.rb
+new file mode 100644
+index 0000000..a489c05
+--- /dev/null
++++ b/app/models/agents/smb_client_agent.rb
+@@ -0,0 +1,92 @@
++module Agents
++  class SmbClientAgent < Agent
++    include FormConfigurable
++
++    can_dry_run!
++
++    default_schedule 'every_1h'
++
++    description <<~MD
++      The SmbClientAgent connects to a remote SMB/CIFS file server and emits events for the files it finds there.
++
++      Set `host` to the name or address of the remote file server, `share` to the name of the disk share to browse, and `path` to the directory on that share to list. Credentials are optional; specify `username` and `password` if the share requires authentication. A domain or workgroup can be included in `username` as a `DOMAIN\\user` string.
++    MD
++
++    event_description <<~MD
++      Events will have the following fields:
++
++          {
++            "share": "public",
++            "name": "readme.txt",
++            "path": "readme.txt",
++            "size": 1234,
++            "last_modified": "Wed May 13 13:51:34 2020"
++          }
++    MD
++
++    def default_options
++      {
++        'host' => 'localhost',
++        'username' => 'guest',
++        'password' => '',
++        'share' => 'public',
++        'path' => ''
++      }
++    end
++
++    form_configurable :host
++    form_configurable :username
++    form_configurable :password
++    form_configurable :share
++    form_configurable :path
++
++    def validate_options
++      errors.add(:options, "a host must be specified") unless options['host'].present?
++      errors.add(:options, "the host must not start with a '-'") if options['host'].present? && options['host'].to_s.start_with?('-')
++      errors.add(:options, "a share must be specified") unless options['share'].present?
++    end
++
++    def working?
++      memory['last_check'].present? && !recent_error_logs?
++    end
++
++    def check
++      host = interpolated['host']
++      username = interpolated['username']
++      password = interpolated['password']
++      share = interpolated['share']
++      path = interpolated['path']
++
++      client = SmbClient.new(host, username, password, share)
++
++      shares = client.list_shares
++      files = client.files(path)
++
++      files.each do |file|
++        create_event payload: {
++          'share' => share,
++          'name' => file.name,
++          'path' => file.path,
++          'size' => file.size,
++          'last_modified' => file.last_modified
++        }
++      end
++
++      memory['last_check'] = Time.current.to_i
++    rescue SmbClient::InvalidHostError => e
++      error("Invalid host: #{e.message}")
++    rescue SmbClient::AuthenticationError => e
++      error("Authentication failed: #{e.message}")
++    rescue Errno::ENOENT
++      error("Unable to run because smbclient is not installed.  Edit the USE_SMBCLIENT environment variable.")
++    end
++
++    def receive(incoming_events)
++      incoming_events.each do |event|
++        interpolate_with(event) do
++          check
++        end
++      end
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/lib/smb_client.rb b/lib/smb_client.rb
+new file mode 100644
+index 0000000..3bca949
+--- /dev/null
++++ b/lib/smb_client.rb
+@@ -0,0 +1,124 @@
++require 'open3'
++require 'tempfile'
++
++class SmbClient
++  CLIENT = ENV['USE_SMBCLIENT'].presence || 'smbclient'
++
++  Share = Struct.new(:name, :comment, keyword_init: true)
++  FileEntry = Struct.new(:name, :path, :size, :last_modified, keyword_init: true)
++
++  class Error < StandardError; end
++  class InvalidHostError < Error; end
++  class AuthenticationError < Error; end
++
++  LOGON_FAILURE = 'NT_STATUS_LOGON_FAILURE'
++  BAD_HOST_NAME = 'NT_STATUS_BAD_NETWORK_NAME'
++
++  def initialize(host, user, password, share = nil)
++    @host = host
++    @user = user
++    @password = password
++    @share = share
++  end
++
++  attr_reader :host, :user, :password, :share
++
++  # Split a domain/workgroup prefix off the username. Windows-style
++  # DOMAIN\user strings are handled here.
++  def split_username
++    if @user.to_s.include?('\\')
++      domain, name = @user.split('\\', 2)
++      [domain, name]
++    else
++      [nil, @user]
++    end
++  end
++
++  def workgroup
++    split_username.first
++  end
++
++  def username
++    split_username.last
++  end
++
++  def client_args
++    args = "#{CLIENT} --authentication-file=#{auth_file.path}"
++    args += " -W #{workgroup}" if workgroup.present?
++    args += " -U #{username}"
++    args += " -gL #{host}" if share.blank?
++    args += " //#{host}/#{share}" if share.present?
++    args
++  end
++
++  def list_shares
++    output, errout, status = run(client_args)
++    check_status(status, errout)
++    output.split("\n").map { |line|
++      columns = line.split(/\s{2,}/)
++      columns.reject(&:blank?)
++    }.select { |columns|
++      columns[1] == 'Disk'
++    }.map { |columns|
++      Share.new(name: columns[0], comment: columns[2])
++    }
++  end
++
++  def files(path)
++    output, errout, status = run("#{CLIENT} --authentication-file=#{auth_file.path} //#{host}/#{share} -c 'ls'")
++    check_status(status, errout)
++    output.split("\n").grep(/\S/).map { |line|
++      name, type, size, *rest = line.split(/\s+/)
++      next if type == 'D'
++      next if size !~ /\A\d+\z/
++      FileEntry.new(
++        name: name,
++        path: path.to_s == '' ? name : "#{path}/#{name}",
++        size: size.to_i,
++        last_modified: rest.join(' ')
++      )
++    }.compact
++  end
++
++  def read(path)
++    output, _errout, status = run("#{CLIENT} --authentication-file=#{auth_file.path} //#{host}/#{share} -c 'get \"#{path}\" /dev/stdout'")
++    check_status(status, '')
++    output
++  end
++
++  def working?
++    list_shares.any?
++  rescue Error
++    false
++  end
++
++  def to_liquid
++    self
++  end
++
++  private
++
++  def check_status(status, errout)
++    if errout.to_s.include?(LOGON_FAILURE)
++      raise AuthenticationError, errout
++    elsif !status.success?
++      raise InvalidHostError, errout.presence || 'smbclient failed'
++    end
++  end
++
++  def auth_file
++    return @auth_file if @auth_file
++    @auth_file = Tempfile.new('smb-auth')
++    @auth_file.write("username=#{username}\npassword=#{@password}\n")
++    if workgroup
++      @auth_file.write("domain=#{workgroup}\n")
++    end
++    @auth_file.flush
++    @auth_file
++  end
++
++  def run(command)
++    output, errout, status = Open3.capture3(command)
++    [output, errout, status]
++  end
++end
+\ No newline at end of file
+diff --git a/spec/lib/smb_client_spec.rb b/spec/lib/smb_client_spec.rb
+new file mode 100644
+index 0000000..a85e97b
+--- /dev/null
++++ b/spec/lib/smb_client_spec.rb
+@@ -0,0 +1,132 @@
++require 'rails_helper'
++
++describe SmbClient do
++  let(:host)     { 'localhost' }
++  let(:user)     { 'guest' }
++  let(:password) { 'secret' }
++  let(:share)    { 'public' }
++  let(:client)   { SmbClient.new(host, user, password, share) }
++
++  # The client shells out to the smbclient binary (SmbClient::CLIENT).
++  # Stub the process boundary so the real parsing path runs on canned output.
++  def stub_client_output(pairs)
++    allow(Open3).to receive(:capture3).and_invoke ->(_cmd, *_rest) {
++      pair = pairs.shift || ['', '', nil]
++      [pair[0], pair[1], double('status', success?: pair[2].nil? ? true : pair[2], exitstatus: 0)]
++    }
++  end
++
++  describe "constants and error classes" do
++    it "uses the smbclient binary, overridable via USE_SMBCLIENT" do
++      expect(SmbClient::CLIENT).to eq('smbclient')
++    end
++
++    it "defines its error classes" do
++      expect(SmbClient::InvalidHostError.ancestors).to include(StandardError)
++      expect(SmbClient::AuthenticationError.ancestors).to include(StandardError)
++    end
++  end
++
++  describe "#client_args" do
++    it "builds a command string targeting the requested host and share" do
++      args = client.client_args
++      expect(args).to be_a(String)
++      expect(args).to include(SmbClient::CLIENT)
++      expect(args).to include(host)
++      expect(args).to include(share)
++    end
++
++    it "passes the username along" do
++      expect(client.client_args).to include(user)
++    end
++
++    it "splits a domain-prefixed username into workgroup and user" do
++      domain_client = SmbClient.new(host, 'MYDOMAIN\\guest', password, share)
++      args = domain_client.client_args
++      expect(args).to include('guest')
++      expect(args).to include('MYDOMAIN')
++    end
++  end
++
++  describe "#list_shares" do
++    let(:share_listing) do
++      <<~OUT
++        Sharename       Type      Comment
++        ---------       ----      -------
++        public          Disk      Public stuff
++        special         Disk      Special share
++        IPC$            IPC       IPC Service (Samba)
++      OUT
++    end
++
++    it "returns the Disk shares as SmbClient::Share structs" do
++      stub_client_output([[share_listing, '', nil]])
++
++      shares = client.list_shares
++      expect(shares).to be_a(Array)
++      expect(shares).to all(be_a(SmbClient::Share))
++
++      names = shares.map(&:name)
++      expect(names).to include('public')
++      expect(names).to include('special')
++      expect(names).not_to include('IPC$')
++
++      public_share = shares.find { |s| s.name == 'public' }
++      expect(public_share.comment).to eq('Public stuff')
++    end
++
++    it "returns an empty list when the host has no disk shares" do
++      stub_client_output([["Sharename       Type      Comment\n---------       ----      -------\n", '', nil]])
++      expect(client.list_shares).to eq([])
++    end
++
++    it "raises AuthenticationError when the server rejects the credentials" do
++      stub_client_output([["", "session setup failed: NT_STATUS_LOGON_FAILURE\n", nil]])
++      expect { client.list_shares }.to raise_error(SmbClient::AuthenticationError)
++    end
++  end
++
++  describe "#files" do
++    let(:file_listing) do
++      <<~OUT
++        docs            D         0  Wed May 13 13:51:34 2020
++        readme.txt      N      1234  Mon May 11 10:00:00 2020
++        data.csv        N      5678  Tue May 12 09:30:00 2020
++      OUT
++    end
++
++    it "returns the files as SmbClient::FileEntry structs" do
++      stub_client_output([[file_listing, '', nil]])
++
++      files = client.files('some/path')
++      expect(files).to be_a(Array)
++      expect(files).to all(be_a(SmbClient::FileEntry))
++
++      readme = files.find { |f| f.name == 'readme.txt' }
++      expect(readme).not_to be_nil
++      expect(readme.size).to eq(1234)
++      expect(readme.path).to be_a(String)
++      expect(readme.last_modified).to be_present
++
++      expect(files.map(&:name)).not_to include('docs')
++    end
++
++    it "returns an empty list for an empty directory" do
++      stub_client_output([['', '', nil]])
++      expect(client.files('empty')).to eq([])
++    end
++  end
++
++  describe "#read" do
++    it "reads a file's contents from the share" do
++      stub_client_output([["file contents\n", '', nil]])
++      expect(client.read('docs/readme.txt')).to eq("file contents\n")
++    end
++
++    it "returns binary contents unchanged" do
++      blob = "binary\x00data".dup.force_encoding('ASCII-8BIT')
++      stub_client_output([[blob, '', nil]])
++      expect(client.read('data.bin')).to eq(blob)
++    end
++  end
++end
+diff --git a/spec/models/agents/smb_client_agent_spec.rb b/spec/models/agents/smb_client_agent_spec.rb
+new file mode 100644
+index 0000000..814e713
+--- /dev/null
++++ b/spec/models/agents/smb_client_agent_spec.rb
+@@ -0,0 +1,106 @@
++require 'rails_helper'
++
++describe Agents::SmbClientAgent do
++  let(:valid_options) do
++    {
++      'host' => 'localhost',
++      'username' => 'guest',
++      'password' => 'password',
++      'share' => 'public',
++      'path' => '.'
++    }
++  end
++
++  let(:agent) do
++    described_class.new(
++      name: SecureRandom.uuid,
++      user: users(:jane),
++      options: valid_options
++    )
++  end
++
++  before do
++    agent.save!
++  end
++
++  describe "#default_options" do
++    it "returns a Hash" do
++      expect(agent.default_options).to be_a(Hash)
++    end
++  end
++
++  describe "#validate_options" do
++    it "is valid with the required options" do
++      agent.validate_options
++      expect(agent.errors[:options]).to be_empty
++      expect(agent).to be_valid
++    end
++
++    it "errors when required options are missing" do
++      agent.options = {}
++      agent.validate_options
++      expect(agent.errors[:options]).not_to be_empty
++    end
++  end
++
++  describe "#check" do
++    it "emits an event per discovered file" do
++      share = SmbClient::Share.new(name: 'public', comment: 'Public')
++      entry = SmbClient::FileEntry.new(
++        name: 'readme.txt',
++        path: 'readme.txt',
++        size: 1234,
++        last_modified: 'Wed May 13 13:51:34 2020'
++      )
++
++      smb_client = SmbClient.new('localhost', 'guest', 'password', 'public')
++      allow(SmbClient).to receive(:new).and_return(smb_client)
++      allow(smb_client).to receive(:list_shares).and_return([share])
++      allow(smb_client).to receive(:files).and_return([entry])
++
++      expect {
++        agent.check
++      }.to change { agent.events.count }.by(1)
++
++      event = agent.events.last
++      expect(event.payload['share']).to eq('public')
++      expect(event.payload['name']).to eq('readme.txt')
++      expect(event.payload['path']).to eq('readme.txt')
++      expect(event.payload['size']).to eq(1234)
++      expect(event.payload['last_modified']).to be_present
++    end
++
++    it "logs an error and emits no events on an invalid host" do
++      smb_client = SmbClient.new('localhost', 'guest', 'password', 'public')
++      allow(SmbClient).to receive(:new).and_return(smb_client)
++      allow(smb_client).to receive(:list_shares).and_raise(SmbClient::InvalidHostError)
++
++      expect {
++        agent.check
++      }.not_to change { agent.events.count }
++    end
++
++    it "logs an error and emits no events on bad credentials" do
++      smb_client = SmbClient.new('localhost', 'guest', 'password', 'public')
++      allow(SmbClient).to receive(:new).and_return(smb_client)
++      allow(smb_client).to receive(:list_shares).and_raise(SmbClient::AuthenticationError)
++
++      expect {
++        agent.check
++      }.not_to change { agent.events.count }
++    end
++  end
++
++  describe "#working?" do
++    it "returns a boolean" do
++      expect([true, false]).to include(agent.working?)
++    end
++  end
++
++  describe "#receive" do
++    it "accepts an array of events without error" do
++      event = agents(:jane_weather_agent).events.first
++      agent.receive([event])
++    end
++  end
++end
+\ No newline at end of file

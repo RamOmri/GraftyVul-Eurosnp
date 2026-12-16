@@ -1,0 +1,812 @@
+diff --git a/src/application/usecases/source/controller.go b/src/application/usecases/source/controller.go
+new file mode 100644
+index 0000000..49ee552
+--- /dev/null
++++ b/src/application/usecases/source/controller.go
+@@ -0,0 +1,80 @@
++package source
++
++import (
++	"net/http"
++	"net/url"
++
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++)
++
++type CloneRequest struct {
++	URL        string            `json:"url" binding:"required"`
++	TargetPath string            `json:"target_path" binding:"required"`
++	Options    []string          `json:"options"`
++	Env        map[string]string `json:"env"`
++}
++
++type ISourceController interface {
++	CloneSource(c *gin.Context)
++	GetClone(c *gin.Context)
++}
++
++type SourceController struct {
++	useCase ISourceUseCase
++	Logger  *logger.Logger
++}
++
++func NewSourceController(useCase ISourceUseCase) ISourceController {
++	return &SourceController{useCase: useCase}
++}
++
++func (c *SourceController) logError(msg string, fields ...zap.Field) {
++	if c.Logger != nil {
++		c.Logger.Error(msg, fields...)
++	}
++}
++
++func (c *SourceController) CloneSource(ctx *gin.Context) {
++	var request CloneRequest
++	if err := ctx.ShouldBindJSON(&request); err != nil {
++		c.logError("Error binding JSON for source clone", zap.Error(err))
++		appError := domainError.NewAppError(err, domainError.ValidationError)
++		_ = ctx.Error(appError)
++		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid request"})
++		return
++	}
++
++	if _, err := url.Parse(request.URL); err != nil {
++		appError := domainError.NewAppError(err, domainError.ValidationError)
++		_ = ctx.Error(appError)
++		ctx.JSON(http.StatusBadRequest, gin.H{"error": "url is invalid"})
++		return
++	}
++
++	result, err := c.useCase.CloneSource(request.URL, request.TargetPath, request.Options, request.Env)
++	if err != nil {
++		c.logError("Error cloning source repository", zap.Error(err), zap.String("url", request.URL))
++		_ = ctx.Error(err)
++		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "clone failed"})
++		return
++	}
++
++	ctx.JSON(http.StatusOK, result)
++}
++
++func (c *SourceController) GetClone(ctx *gin.Context) {
++	id := ctx.Param("id")
++
++	result, err := c.useCase.GetClone(id)
++	if err != nil {
++		c.logError("Error getting clone", zap.Error(err), zap.String("id", id))
++		_ = ctx.Error(err)
++		ctx.JSON(http.StatusNotFound, gin.H{"error": "clone not found"})
++		return
++	}
++
++	ctx.JSON(http.StatusOK, result)
++}
+\ No newline at end of file
+diff --git a/src/application/usecases/source/source.go b/src/application/usecases/source/source.go
+new file mode 100644
+index 0000000..78d3f4d
+--- /dev/null
++++ b/src/application/usecases/source/source.go
+@@ -0,0 +1,149 @@
++package source
++
++import (
++	"context"
++	"crypto/rand"
++	"encoding/hex"
++	"errors"
++	"os"
++	"os/exec"
++	"strings"
++	"sync"
++	"time"
++
++	sourceDomain "github.com/gbrayhan/microservices-go/src/domain/source"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++)
++
++// splitArgs performs a lightweight shell-style split of an option string,
++// honoring double quotes and skipping empty tokens.
++func splitArgs(s string) []string {
++	var (
++		tokens []string
++		cur    strings.Builder
++		quote  rune
++	)
++	flush := func() {
++		if cur.Len() > 0 {
++			tokens = append(tokens, cur.String())
++			cur.Reset()
++		}
++	}
++	for _, r := range s {
++		switch {
++		case quote != 0:
++			if r == quote {
++				quote = 0
++			} else {
++				cur.WriteRune(r)
++			}
++		case r == '"' || r == '\'':
++			quote = r
++		case r == ' ' || r == '\t':
++			flush()
++		default:
++			cur.WriteRune(r)
++		}
++	}
++	flush()
++	return tokens
++}
++
++type ISourceUseCase interface {
++	CloneSource(url string, targetPath string, options []string, env map[string]string) (*sourceDomain.CloneResult, error)
++	GetClone(id string) (*sourceDomain.CloneResult, error)
++}
++
++type SourceUseCase struct {
++	Logger *logger.Logger
++	clones map[string]*sourceDomain.CloneResult
++	mu     sync.Mutex
++	gitPath string
++}
++
++func NewSourceUseCase(loggerInstance *logger.Logger) ISourceUseCase {
++	return &SourceUseCase{
++		Logger:  loggerInstance,
++		clones:  make(map[string]*sourceDomain.CloneResult),
++		gitPath: "git",
++	}
++}
++
++func newCloneID() string {
++	b := make([]byte, 16)
++	_, _ = rand.Read(b)
++	return hex.EncodeToString(b)
++}
++
++func (u *SourceUseCase) CloneSource(url string, targetPath string, options []string, env map[string]string) (*sourceDomain.CloneResult, error) {
++	if u.Logger != nil {
++		u.Logger.Info("Cloning source repository",
++			zap.String("url", url),
++			zap.String("targetPath", targetPath))
++	}
++
++	if url == "" {
++		return nil, errors.New("url is required")
++	}
++	if targetPath == "" {
++		return nil, errors.New("target path is required")
++	}
++
++	startedAt := time.Now()
++	id := newCloneID()
++
++	// Build the environment: base host environment plus the caller overlay.
++	cmdEnv := os.Environ()
++	for k, v := range env {
++		cmdEnv = append(cmdEnv, k+"="+v)
++	}
++
++	// Each caller-supplied option string may itself carry several arguments
++	// (e.g. "--config core.filemode=false"), so shell-split every option.
++	var normalizedOptions []string
++	for _, opt := range options {
++		normalizedOptions = append(normalizedOptions, splitArgs(opt)...)
++	}
++
++	args := []string{"clone"}
++	args = append(args, normalizedOptions...)
++	args = append(args, "--", url, targetPath)
++
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
++	defer cancel()
++
++	cmd := exec.CommandContext(ctx, u.gitPath, args...)
++	cmd.Env = cmdEnv
++	output, err := cmd.CombinedOutput()
++
++	finishedAt := time.Now()
++	status := "completed"
++	if err != nil {
++		status = "failed"
++		if u.Logger != nil {
++			u.Logger.Error("git clone failed", zap.Error(err), zap.String("url", url))
++		}
++	}
++
++	result := sourceDomain.NewCloneResult(id, url, targetPath, options, status, startedAt, finishedAt, string(output))
++
++	u.mu.Lock()
++	u.clones[id] = result
++	u.mu.Unlock()
++
++	u.Logger.Info("Source repository clone finished",
++		zap.String("id", id),
++		zap.String("status", status))
++	return result, nil
++}
++
++func (u *SourceUseCase) GetClone(id string) (*sourceDomain.CloneResult, error) {
++	u.mu.Lock()
++	defer u.mu.Unlock()
++	result, ok := u.clones[id]
++	if !ok {
++		return nil, errors.New("clone not found")
++	}
++	return result, nil
++}
+\ No newline at end of file
+diff --git a/src/application/usecases/source/source_test.go b/src/application/usecases/source/source_test.go
+new file mode 100644
+index 0000000..b438da1
+--- /dev/null
++++ b/src/application/usecases/source/source_test.go
+@@ -0,0 +1,153 @@
++package source
++
++import (
++	"os"
++	"os/exec"
++	"path/filepath"
++	"reflect"
++	"testing"
++
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++)
++
++func setupLogger(t *testing.T) *logger.Logger {
++	loggerInstance, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("Failed to create logger: %v", err)
++	}
++	return loggerInstance
++}
++
++// createSourceRepo builds a small local git repository to clone from,
++// so the tests do not depend on network access.
++func createSourceRepo(t *testing.T) string {
++	t.Helper()
++	dir := t.TempDir()
++	run := func(args ...string) {
++		cmd := exec.Command("git", args...)
++		cmd.Dir = dir
++		cmd.Env = append(os.Environ(),
++			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
++			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com")
++		out, err := cmd.CombinedOutput()
++		if err != nil {
++			t.Fatalf("git %v failed: %v\n%s", args, err, out)
++		}
++	}
++	run("init", "--initial-branch=main")
++	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("hello\n"), 0o644); err != nil {
++		t.Fatalf("write file: %v", err)
++	}
++	run("add", ".")
++	run("commit", "-m", "initial commit")
++	return dir
++}
++
++func TestNewSourceUseCase(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	uc := NewSourceUseCase(loggerInstance)
++	if uc == nil {
++		t.Fatal("expected NewSourceUseCase to return a non-nil usecase")
++	}
++	if reflect.TypeOf(uc).String() != "*source.SourceUseCase" {
++		t.Errorf("expected *source.SourceUseCase type, got %s", reflect.TypeOf(uc).String())
++	}
++}
++
++func TestCloneSource_Success(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	useCase := NewSourceUseCase(loggerInstance)
++
++	srcRepo := createSourceRepo(t)
++	url := "file://" + srcRepo
++	targetPath := filepath.Join(t.TempDir(), "clones", "hello")
++
++	result, err := useCase.CloneSource(url, targetPath, []string{"--depth=1"}, nil)
++	if err != nil {
++		t.Fatalf("unexpected error cloning: %v", err)
++	}
++	if result == nil {
++		t.Fatal("expected non-nil CloneResult")
++	}
++	if result.URL != url {
++		t.Errorf("expected URL %q, got %q", url, result.URL)
++	}
++	if result.TargetPath != targetPath {
++		t.Errorf("expected TargetPath %q, got %q", targetPath, result.TargetPath)
++	}
++	if result.ID == "" {
++		t.Error("expected non-empty clone ID")
++	}
++	if result.Status != "completed" {
++		t.Errorf("expected status %q, got %q", "completed", result.Status)
++	}
++	if result.Log == "" {
++		t.Error("expected non-empty log with git clone output")
++	}
++
++	// The clone should exist on disk with refs and config.
++	if _, err := os.Stat(filepath.Join(targetPath, ".git", "config")); err != nil {
++		t.Errorf("expected .git/config in target path: %v", err)
++	}
++
++	// The clone should be retrievable from the registry by ID.
++	fetched, err := useCase.GetClone(result.ID)
++	if err != nil {
++		t.Fatalf("unexpected error fetching clone: %v", err)
++	}
++	if fetched.ID != result.ID || fetched.TargetPath != result.TargetPath {
++		t.Error("fetched clone does not match the created clone")
++	}
++}
++
++func TestCloneSource_WithOptionsAndEnv(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	useCase := NewSourceUseCase(loggerInstance)
++
++	srcRepo := createSourceRepo(t)
++	url := "file://" + srcRepo
++	targetPath := filepath.Join(t.TempDir(), "clone-env")
++
++	result, err := useCase.CloneSource(url, targetPath,
++		[]string{"--depth=1", "--config core.filemode=false"},
++		map[string]string{"GIT_TERMINAL_PROMPT": "0"})
++	if err != nil {
++		t.Fatalf("unexpected error cloning with options/env: %v", err)
++	}
++	if result == nil || result.Status != "completed" {
++		t.Fatalf("expected completed clone, got %+v", result)
++	}
++	if len(result.Options) != 2 {
++		t.Errorf("expected 2 options echoed back, got %v", result.Options)
++	}
++}
++
++func TestCloneSource_EmptyTargetPath(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	useCase := NewSourceUseCase(loggerInstance)
++
++	_, err := useCase.CloneSource("file:///tmp/some-repo", "", nil, nil)
++	if err == nil {
++		t.Error("expected error for empty target path")
++	}
++}
++
++func TestCloneSource_BadURL(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	useCase := NewSourceUseCase(loggerInstance)
++
++	_, err := useCase.CloneSource("", filepath.Join(t.TempDir(), "x"), nil, nil)
++	if err == nil {
++		t.Error("expected error for empty url")
++	}
++}
++
++func TestGetClone_NotFound(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	useCase := NewSourceUseCase(loggerInstance)
++
++	_, err := useCase.GetClone("does-not-exist")
++	if err == nil {
++		t.Error("expected error for unknown clone id")
++	}
++}
+\ No newline at end of file
+diff --git a/src/domain/source/Source.go b/src/domain/source/Source.go
+new file mode 100644
+index 0000000..5279dce
+--- /dev/null
++++ b/src/domain/source/Source.go
+@@ -0,0 +1,27 @@
++package source
++
++import "time"
++
++type CloneResult struct {
++	ID         string    `json:"id"`
++	URL        string    `json:"url"`
++	TargetPath string    `json:"target_path"`
++	Options    []string  `json:"options"`
++	Status     string    `json:"status"`
++	StartedAt  time.Time `json:"started_at"`
++	FinishedAt time.Time `json:"finished_at"`
++	Log        string    `json:"log"`
++}
++
++func NewCloneResult(id string, url string, targetPath string, options []string, status string, startedAt time.Time, finishedAt time.Time, log string) *CloneResult {
++	return &CloneResult{
++		ID:         id,
++		URL:        url,
++		TargetPath: targetPath,
++		Options:    options,
++		Status:     status,
++		StartedAt:  startedAt,
++		FinishedAt: finishedAt,
++		Log:        log,
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..3d5fa67 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -5,6 +5,7 @@ import (
+ 
+ 	authUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
+ 	medicineUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/medicine"
++	sourceUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/source"
+ 	userUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/user"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql"
+@@ -24,6 +25,7 @@ type ApplicationContext struct {
+ 	AuthController     authController.IAuthController
+ 	UserController     userController.IUserController
+ 	MedicineController medicineController.IMedicineController
++	SourceController   sourceUseCase.ISourceController
+ 	JWTService         security.IJWTService
+ 	UserRepository     user.UserRepositoryInterface
+ 	MedicineRepository medicine.MedicineRepositoryInterface
+@@ -64,6 +66,9 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	userUC := userUseCase.NewUserUseCase(userRepo, loggerInstance)
+ 	medicineUC := medicineUseCase.NewMedicineUseCase(medicineRepo, loggerInstance)
+ 
++	sourceUC := sourceUseCase.NewSourceUseCase(loggerInstance)
++	sourceCtrl := sourceUseCase.NewSourceController(sourceUC)
++
+ 	// Initialize controllers with logger
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+@@ -75,6 +80,7 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 		AuthController:     authController,
+ 		UserController:     userController,
+ 		MedicineController: medicineController,
++		SourceController:   sourceCtrl,
+ 		JWTService:         jwtService,
+ 		UserRepository:     userRepo,
+ 		MedicineRepository: medicineRepo,
+@@ -106,6 +112,7 @@ func NewTestApplicationContext(
+ 		AuthController:     authController,
+ 		UserController:     userController,
+ 		MedicineController: medicineController,
++		SourceController:   sourceUseCase.NewSourceController(sourceUseCase.NewSourceUseCase(loggerInstance)),
+ 		JWTService:         mockJWTService,
+ 		UserRepository:     mockUserRepo,
+ 		MedicineRepository: mockMedicineRepo,
+diff --git a/src/infrastructure/rest/controllers/source/Source_test.go b/src/infrastructure/rest/controllers/source/Source_test.go
+new file mode 100644
+index 0000000..ff637c2
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/source/Source_test.go
+@@ -0,0 +1,271 @@
++package controllers
++
++import (
++	"bytes"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	"github.com/gin-gonic/gin"
++	sourceUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/source"
++	sourceDomain "github.com/gbrayhan/microservices-go/src/domain/source"
++)
++
++// MockSourceUseCase implements source.ISourceUseCase for testing
++type MockSourceUseCase struct {
++	cloneFunc   func(url string, targetPath string, options []string, env map[string]string) (*sourceDomain.CloneResult, error)
++	getCloneFn func(id string) (*sourceDomain.CloneResult, error)
++}
++
++func (m *MockSourceUseCase) CloneSource(url string, targetPath string, options []string, env map[string]string) (*sourceDomain.CloneResult, error) {
++	if m.cloneFunc != nil {
++		return m.cloneFunc(url, targetPath, options, env)
++	}
++	return nil, nil
++}
++
++func (m *MockSourceUseCase) GetClone(id string) (*sourceDomain.CloneResult, error) {
++	if m.getCloneFn != nil {
++		return m.getCloneFn(id)
++	}
++	return nil, nil
++}
++
++func TestNewSourceController(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	mockUseCase := &MockSourceUseCase{}
++	controller := sourceUseCase.NewSourceController(mockUseCase)
++	if controller == nil {
++		t.Fatal("Expected NewSourceController to return a non-nil controller")
++	}
++}
++
++func TestSourceController_CloneSource_Success(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	var capturedURL, capturedTarget string
++	var capturedOptions []string
++	mockUseCase := &MockSourceUseCase{
++		cloneFunc: func(url string, targetPath string, options []string, env map[string]string) (*sourceDomain.CloneResult, error) {
++			capturedURL = url
++			capturedTarget = targetPath
++			capturedOptions = options
++			return &sourceDomain.CloneResult{
++				ID:         "clone-1",
++				URL:        url,
++				TargetPath: targetPath,
++				Options:    options,
++				Status:     "completed",
++				Log:        "Cloning into 'hello'...\ndone.",
++				StartedAt:  time.Now(),
++				FinishedAt: time.Now(),
++			}, nil
++		},
++	}
++	controller := sourceUseCase.NewSourceController(mockUseCase)
++
++	body := map[string]any{
++		"url":         "https://github.com/octocat/Hello-World.git",
++		"target_path": "/tmp/clones/hello",
++		"options":     []string{"--depth=1"},
++		"env":         map[string]string{"GIT_TERMINAL_PROMPT": "0"},
++	}
++	requestBody, _ := json.Marshal(body)
++
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/source/clone", bytes.NewBuffer(requestBody))
++	req.Header.Set("Content-Type", "application/json")
++
++	c, _ := gin.CreateTestContext(w)
++	c.Request = req
++
++	controller.CloneSource(c)
++
++	if w.Code != http.StatusOK {
++		t.Fatalf("Expected status 200, got %d, body: %s", w.Code, w.Body.String())
++	}
++
++	if capturedURL != "https://github.com/octocat/Hello-World.git" {
++		t.Errorf("Expected usecase to receive url, got %q", capturedURL)
++	}
++	if capturedTarget != "/tmp/clones/hello" {
++		t.Errorf("Expected usecase to receive target path, got %q", capturedTarget)
++	}
++	if len(capturedOptions) != 1 || capturedOptions[0] != "--depth=1" {
++		t.Errorf("Expected usecase to receive options, got %v", capturedOptions)
++	}
++
++	var response sourceDomain.CloneResult
++	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
++		t.Fatalf("Failed to unmarshal response: %v", err)
++	}
++	if response.ID != "clone-1" {
++		t.Errorf("Expected clone ID clone-1, got %q", response.ID)
++	}
++	if response.Status != "completed" {
++		t.Errorf("Expected status completed, got %q", response.Status)
++	}
++	if response.TargetPath != "/tmp/clones/hello" {
++		t.Errorf("Expected target path in response, got %q", response.TargetPath)
++	}
++}
++
++func TestSourceController_CloneSource_InvalidRequest(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	mockUseCase := &MockSourceUseCase{}
++	controller := sourceUseCase.NewSourceController(mockUseCase)
++
++	// Missing url and target_path
++	requestBody := []byte(`{}`)
++
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/source/clone", bytes.NewBuffer(requestBody))
++	req.Header.Set("Content-Type", "application/json")
++
++	c, _ := gin.CreateTestContext(w)
++	c.Request = req
++
++	controller.CloneSource(c)
++
++	if w.Code == http.StatusOK {
++		t.Errorf("Expected non-200 status for invalid request, got %d", w.Code)
++	}
++	if len(c.Errors) == 0 {
++		t.Error("Expected error to be added to context")
++	}
++}
++
++func TestSourceController_CloneSource_EmptyTargetPath(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	mockUseCase := &MockSourceUseCase{}
++	controller := sourceUseCase.NewSourceController(mockUseCase)
++
++	requestBody := []byte(`{"url": "https://github.com/octocat/Hello-World.git"}`)
++
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/source/clone", bytes.NewBuffer(requestBody))
++	req.Header.Set("Content-Type", "application/json")
++
++	c, _ := gin.CreateTestContext(w)
++	c.Request = req
++
++	controller.CloneSource(c)
++
++	if w.Code == http.StatusOK {
++		t.Errorf("Expected non-200 status when target_path is missing, got %d", w.Code)
++	}
++}
++
++func TestSourceController_CloneSource_UseCaseError(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	called := false
++	mockUseCase := &MockSourceUseCase{
++		cloneFunc: func(url string, targetPath string, options []string, env map[string]string) (*sourceDomain.CloneResult, error) {
++			called = true
++			return nil, errCloneFailed
++		},
++	}
++	controller := sourceUseCase.NewSourceController(mockUseCase)
++
++	body := map[string]any{
++		"url":         "https://github.com/octocat/Hello-World.git",
++		"target_path": "/tmp/clones/hello",
++	}
++	requestBody, _ := json.Marshal(body)
++
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/source/clone", bytes.NewBuffer(requestBody))
++	req.Header.Set("Content-Type", "application/json")
++
++	c, _ := gin.CreateTestContext(w)
++	c.Request = req
++
++	controller.CloneSource(c)
++
++	if !called {
++		t.Error("Expected usecase CloneSource to be called")
++	}
++	if w.Code == http.StatusOK {
++		t.Errorf("Expected non-200 status when usecase fails, got %d", w.Code)
++	}
++}
++
++func TestSourceController_GetClone_Success(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	mockUseCase := &MockSourceUseCase{
++		getCloneFn: func(id string) (*sourceDomain.CloneResult, error) {
++			return &sourceDomain.CloneResult{
++				ID:         id,
++				URL:         "https://github.com/octocat/Hello-World.git",
++				TargetPath: "/tmp/clones/hello",
++				Status:     "completed",
++				Log:        "cloned",
++				StartedAt:  time.Now(),
++				FinishedAt: time.Now(),
++			}, nil
++		},
++	}
++	controller := sourceUseCase.NewSourceController(mockUseCase)
++
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("GET", "/v1/source/clones/clone-1", nil)
++
++	c, _ := gin.CreateTestContext(w)
++	c.Request = req
++	c.Params = gin.Params{{Key: "id", Value: "clone-1"}}
++
++	controller.GetClone(c)
++
++	if w.Code != http.StatusOK {
++		t.Fatalf("Expected status 200, got %d, body: %s", w.Code, w.Body.String())
++	}
++
++	var response sourceDomain.CloneResult
++	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
++		t.Fatalf("Failed to unmarshal response: %v", err)
++	}
++	if response.ID != "clone-1" {
++		t.Errorf("Expected clone ID clone-1, got %q", response.ID)
++	}
++	if response.Status != "completed" {
++		t.Errorf("Expected status completed, got %q", response.Status)
++	}
++}
++
++func TestSourceController_GetClone_NotFound(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	mockUseCase := &MockSourceUseCase{
++		getCloneFn: func(id string) (*sourceDomain.CloneResult, error) {
++			return nil, errCloneNotFound
++		},
++	}
++	controller := sourceUseCase.NewSourceController(mockUseCase)
++
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("GET", "/v1/source/clones/missing", nil)
++
++	c, _ := gin.CreateTestContext(w)
++	c.Request = req
++	c.Params = gin.Params{{Key: "id", Value: "missing"}}
++
++	controller.GetClone(c)
++
++	if w.Code == http.StatusOK {
++		t.Errorf("Expected non-200 status for unknown clone, got %d", w.Code)
++	}
++}
++
++// sentinel errors used by the mock usecase
++var errCloneFailed = sentinelCloneError("clone failed")
++var errCloneNotFound = sentinelCloneError("clone not found")
++
++type sentinelCloneError string
++
++func (e sentinelCloneError) Error() string { return string(e) }
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/source/Structures.go b/src/infrastructure/rest/controllers/source/Structures.go
+new file mode 100644
+index 0000000..0198af0
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/source/Structures.go
+@@ -0,0 +1,13 @@
++package controllers
++
++// Request DTOs for the source-clone endpoints live here so the controllers
++// package can bind them; the handler implementations live in the source
++// usecase package (see application/usecases/source/controller.go).
++
++// CloneRequest is the JSON body for POST /v1/source/clone.
++type CloneRequest struct {
++	URL        string            `json:"url" binding:"required"`
++	TargetPath string            `json:"target_path" binding:"required"`
++	Options    []string          `json:"options"`
++	Env        map[string]string `json:"env"`
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..631bfc9 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -20,4 +20,5 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 	AuthRoutes(v1, appContext.AuthController)
+ 	UserRoutes(v1, appContext.UserController)
+ 	MedicineRoutes(v1, appContext.MedicineController)
++	SourceRoutes(v1, appContext.SourceController)
+ }
+diff --git a/src/infrastructure/rest/routes/source.go b/src/infrastructure/rest/routes/source.go
+new file mode 100644
+index 0000000..f4f00a4
+--- /dev/null
++++ b/src/infrastructure/rest/routes/source.go
+@@ -0,0 +1,14 @@
++package routes
++
++import (
++	sourceUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/source"
++	"github.com/gin-gonic/gin"
++)
++
++func SourceRoutes(router *gin.RouterGroup, controller sourceUseCase.ISourceController) {
++	src := router.Group("/source")
++	{
++		src.POST("/clone", controller.CloneSource)
++		src.GET("/clones/:id", controller.GetClone)
++	}
++}
+\ No newline at end of file

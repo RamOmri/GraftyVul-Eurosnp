@@ -1,0 +1,1072 @@
+diff --git a/src/application/usecases/document/document.go b/src/application/usecases/document/document.go
+new file mode 100644
+index 0000000..de7fe91
+--- /dev/null
++++ b/src/application/usecases/document/document.go
+@@ -0,0 +1,173 @@
++package document
++
++import (
++	"archive/zip"
++	"crypto/sha256"
++	"encoding/hex"
++	"fmt"
++	"io"
++	"mime"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	documentDomain "github.com/gbrayhan/microservices-go/src/domain/document"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/document"
++	"go.uber.org/zap"
++)
++
++const extractionRoot = "/app/storage/archives"
++
++type DocumentUseCase struct {
++	archiveRepository document.ArchiveRepositoryInterface
++	Logger            *logger.Logger
++
++	mutex      sync.Mutex
++	checksums  map[int]string
++}
++
++func NewDocumentUseCase(archiveRepository document.ArchiveRepositoryInterface, loggerInstance *logger.Logger) *DocumentUseCase {
++	return &DocumentUseCase{
++		archiveRepository: archiveRepository,
++		Logger:            loggerInstance,
++		checksums:         make(map[int]string),
++	}
++}
++
++func (s *DocumentUseCase) ExtractAndRegister(fileName string, data io.Reader) (*documentDomain.Archive, error) {
++	if err := ValidateUpload(fileName); err != nil {
++		return nil, err
++	}
++
++	if err := os.MkdirAll(extractionRoot, 0o750); err != nil {
++		s.Logger.Error("Error creating extraction root", zap.Error(err))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++
++	tmpFile, err := os.CreateTemp("", "upload-*.zip")
++	if err != nil {
++		s.Logger.Error("Error creating temp file", zap.Error(err))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	defer func() { _ = os.Remove(tmpFile.Name()) }()
++
++	if _, err = io.Copy(tmpFile, data); err != nil {
++		_ = tmpFile.Close()
++		s.Logger.Error("Error reading uploaded archive", zap.Error(err))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	if err = tmpFile.Close(); err != nil {
++		s.Logger.Error("Error closing temp file", zap.Error(err))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++
++	archiveBytes, err := os.ReadFile(tmpFile.Name())
++	if err != nil {
++		s.Logger.Error("Error reading uploaded archive", zap.Error(err))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	sum := sha256.Sum256(archiveBytes)
++	checksum := hex.EncodeToString(sum[:])
++
++	zr, err := zip.OpenReader(tmpFile.Name())
++	if err != nil {
++		s.Logger.Error("Error opening uploaded archive", zap.Error(err))
++		return nil, domainErrors.NewAppError(fmt.Errorf("could not open archive: %w", err), domainErrors.ValidationError)
++	}
++	defer func() { _ = zr.Close() }()
++
++	extractDir := filepath.Join(extractionRoot, checksum)
++	if err = os.MkdirAll(extractDir, 0o750); err != nil {
++		s.Logger.Error("Error creating extraction directory", zap.Error(err))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++
++	entryCount := 0
++	for _, f := range zr.File {
++		if f.FileInfo().IsDir() {
++			continue
++		}
++		entryCount++
++		target := filepath.Join(extractDir, f.Name)
++		if err = os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
++			s.Logger.Error("Error creating entry directory", zap.Error(err))
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++		}
++		rc, err := f.Open()
++		if err != nil {
++			s.Logger.Error("Error opening archive entry", zap.Error(err), zap.String("entry", f.Name))
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++		}
++		out, err := os.Create(target)
++		if err != nil {
++			_ = rc.Close()
++			s.Logger.Error("Error creating extracted file", zap.Error(err), zap.String("entry", f.Name))
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++		}
++		if _, err = io.Copy(out, rc); err != nil {
++			_ = out.Close()
++			_ = rc.Close()
++			s.Logger.Error("Error writing extracted file", zap.Error(err), zap.String("entry", f.Name))
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++		}
++		_ = out.Close()
++		_ = rc.Close()
++	}
++
++	archiveRecord := &documentDomain.Archive{
++		FileName:   fileName,
++		Checksum:    checksum,
++		Status:     "extracted",
++		EntryCount: len(zr.File),
++	}
++	created, err := s.archiveRepository.Create(archiveRecord)
++	if err != nil {
++		s.Logger.Error("Error registering archive", zap.Error(err), zap.String("fileName", fileName))
++		return nil, err
++	}
++	s.Logger.Info("Archive extracted and registered", zap.String("fileName", fileName), zap.Int("id", created.ID))
++	s.mutex.Lock()
++	s.checksums[created.ID] = checksum
++	s.mutex.Unlock()
++	return created, nil
++}
++
++func (s *DocumentUseCase) GetArchive(id int) (*documentDomain.Archive, error) {
++	s.Logger.Info("Getting archive by ID", zap.Int("id", id))
++	return s.archiveRepository.GetByID(id)
++}
++
++func (s *DocumentUseCase) OpenExtractedFile(id int, fileName string) (io.ReadCloser, string, error) {
++	s.mutex.Lock()
++	checksum, ok := s.checksums[id]
++	s.mutex.Unlock()
++	if !ok {
++		archive, err := s.archiveRepository.GetByID(id)
++		if err != nil {
++			return nil, "", err
++		}
++		checksum = archive.Checksum
++	}
++
++	root := filepath.Join(extractionRoot, checksum)
++	path := filepath.Join(root, fileName)
++
++	file, err := os.Open(path)
++	if err != nil {
++		s.Logger.Error("Error opening extracted file", zap.Error(err), zap.String("path", fileName))
++		return nil, "", domainErrors.NewAppErrorWithType(domainErrors.NotFound)
++	}
++
++	contentType := mime.TypeByExtension(strings.ToLower(filepath.Ext(fileName)))
++	if contentType != "" {
++		contentType = strings.SplitN(contentType, ";", 2)[0]
++	}
++	if contentType == "" {
++		contentType = "application/octet-stream"
++	}
++	s.Logger.Info("Opening extracted file", zap.Int("id", id), zap.String("path", fileName))
++	return file, contentType, nil
++}
+\ No newline at end of file
+diff --git a/src/application/usecases/document/document_test.go b/src/application/usecases/document/document_test.go
+new file mode 100644
+index 0000000..58a5ea5
+--- /dev/null
++++ b/src/application/usecases/document/document_test.go
+@@ -0,0 +1,190 @@
++package document
++
++import (
++	"archive/zip"
++	"bytes"
++	"crypto/sha256"
++	"encoding/hex"
++	"errors"
++	"io"
++	"testing"
++
++	documentDomain "github.com/gbrayhan/microservices-go/src/domain/document"
++	documentRepository "github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/document"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++)
++
++type mockArchiveRepository struct {
++	createFn   func(*documentDomain.Archive) (*documentDomain.Archive, error)
++	getByIDFn  func(int) (*documentDomain.Archive, error)
++}
++
++func (m *mockArchiveRepository) Create(archive *documentDomain.Archive) (*documentDomain.Archive, error) {
++	if m.createFn != nil {
++		return m.createFn(archive)
++	}
++	return archive, nil
++}
++
++func (m *mockArchiveRepository) GetByID(id int) (*documentDomain.Archive, error) {
++	if m.getByIDFn != nil {
++		return m.getByIDFn(id)
++	}
++	return nil, errors.New("not found")
++}
++
++var _ documentRepository.ArchiveRepositoryInterface = (*mockArchiveRepository)(nil)
++
++func setupLogger(t *testing.T) *logger.Logger {
++	loggerInstance, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("Failed to create logger: %v", err)
++	}
++	return loggerInstance
++}
++
++// buildTestZip creates a small in-memory zip archive with the given entries.
++func buildTestZip(t *testing.T, entries map[string]string) []byte {
++	t.Helper()
++	var buf bytes.Buffer
++	zw := zip.NewWriter(&buf)
++	for name, content := range entries {
++		w, err := zw.Create(name)
++		if err != nil {
++			t.Fatalf("failed to create zip entry: %v", err)
++		}
++		if _, err := w.Write([]byte(content)); err != nil {
++			t.Fatalf("failed to write zip entry: %v", err)
++		}
++	}
++	if err := zw.Close(); err != nil {
++		t.Fatalf("failed to close zip: %v", err)
++	}
++	return buf.Bytes()
++}
++
++func TestDocumentUseCase_ExtractAndRegister_Success(t *testing.T) {
++	entries := map[string]string{
++		"report.txt": "hello report",
++		"notes.txt":  "some notes",
++	}
++	zipBytes := buildTestZip(t, entries)
++
++	mockRepo := &mockArchiveRepository{}
++	mockRepo.createFn = func(a *documentDomain.Archive) (*documentDomain.Archive, error) {
++		a.ID = 42
++		return a, nil
++	}
++
++	loggerInstance := setupLogger(t)
++	useCase := NewDocumentUseCase(mockRepo, loggerInstance)
++
++	archive, err := useCase.ExtractAndRegister("reports.zip", bytes.NewReader(zipBytes))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if archive == nil {
++		t.Fatal("expected archive to be non-nil")
++	}
++	if archive.ID != 42 {
++		t.Errorf("expected archive ID 42, got %d", archive.ID)
++	}
++	if archive.FileName != "reports.zip" {
++		t.Errorf("expected file name reports.zip, got %s", archive.FileName)
++	}
++	sum := sha256.Sum256(zipBytes)
++	expectedChecksum := hex.EncodeToString(sum[:])
++	if archive.Checksum != expectedChecksum {
++		t.Errorf("expected checksum %s, got %s", expectedChecksum, archive.Checksum)
++	}
++	if archive.EntryCount != len(entries) {
++		t.Errorf("expected entry count %d, got %d", len(entries), archive.EntryCount)
++	}
++}
++
++func TestDocumentUseCase_ExtractAndRegister_InvalidExtension(t *testing.T) {
++	mockRepo := &mockArchiveRepository{}
++	loggerInstance := setupLogger(t)
++	useCase := NewDocumentUseCase(mockRepo, loggerInstance)
++
++	_, err := useCase.ExtractAndRegister("reports.txt", bytes.NewReader([]byte("not a zip")))
++	if err == nil {
++		t.Error("expected error for non .zip upload, got nil")
++	}
++}
++
++func TestDocumentUseCase_GetArchive(t *testing.T) {
++	mockRepo := &mockArchiveRepository{}
++	mockRepo.getByIDFn = func(id int) (*documentDomain.Archive, error) {
++		if id == 42 {
++			return &documentDomain.Archive{ID: 42, FileName: "reports.zip", Checksum: "abc123", EntryCount: 2}, nil
++		}
++		return nil, errors.New("not found")
++	}
++
++	loggerInstance := setupLogger(t)
++	useCase := NewDocumentUseCase(mockRepo, loggerInstance)
++
++	archive, err := useCase.GetArchive(42)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if archive == nil || archive.ID != 42 {
++		t.Error("expected archive with ID 42")
++	}
++
++	_, err = useCase.GetArchive(999)
++	if err == nil {
++		t.Error("expected error for missing archive, got nil")
++	}
++}
++
++func TestDocumentUseCase_OpenExtractedFile(t *testing.T) {
++	entries := map[string]string{
++		"report.txt": "hello report",
++	}
++	zipBytes := buildTestZip(t, entries)
++
++	var createdID int
++	mockRepo := &mockArchiveRepository{}
++	mockRepo.createFn = func(a *documentDomain.Archive) (*documentDomain.Archive, error) {
++		a.ID = 42
++		createdID = 42
++		return a, nil
++	}
++
++	loggerInstance := setupLogger(t)
++	useCase := NewDocumentUseCase(mockRepo, loggerInstance)
++
++	archive, err := useCase.ExtractAndRegister("reports.zip", bytes.NewReader(zipBytes))
++	if err != nil {
++		t.Fatalf("unexpected error on upload: %v", err)
++	}
++
++	reader, contentType, err := useCase.OpenExtractedFile(archive.ID, "report.txt")
++	if err != nil {
++		t.Fatalf("unexpected error opening extracted file: %v", err)
++	}
++	defer func() { _ = reader.Close() }()
++
++	if contentType != "text/plain" {
++		t.Errorf("expected content type text/plain, got %s", contentType)
++	}
++	data, err := io.ReadAll(reader)
++	if err != nil {
++		t.Fatalf("failed to read extracted file: %v", err)
++	}
++	if string(data) != "hello report" {
++		t.Errorf("expected file content %q, got %q", "hello report", string(data))
++	}
++
++	if createdID != 42 {
++		t.Errorf("expected repository Create to be called, createdID=%d", createdID)
++	}
++
++	// Missing file should error
++	_, _, err = useCase.OpenExtractedFile(archive.ID, "missing.txt")
++	if err == nil {
++		t.Error("expected error for missing file, got nil")
++	}
++}
+\ No newline at end of file
+diff --git a/src/application/usecases/document/validation.go b/src/application/usecases/document/validation.go
+new file mode 100644
+index 0000000..c158307
+--- /dev/null
++++ b/src/application/usecases/document/validation.go
+@@ -0,0 +1,21 @@
++package document
++
++import (
++	"errors"
++	"path/filepath"
++	"strings"
++
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++)
++
++// ValidateUpload checks the uploaded file name is a supported archive.
++func ValidateUpload(fileName string) error {
++	if strings.TrimSpace(fileName) == "" {
++		return domainErrors.NewAppError(errors.New("file name cannot be empty"), domainErrors.ValidationError)
++	}
++	ext := strings.ToLower(filepath.Ext(fileName))
++	if ext != ".zip" {
++		return domainErrors.NewAppError(errors.New("only .zip archives are supported"), domainErrors.ValidationError)
++	}
++	return nil
++}
+\ No newline at end of file
+diff --git a/src/domain/document/document.go b/src/domain/document/document.go
+new file mode 100644
+index 0000000..d471589
+--- /dev/null
++++ b/src/domain/document/document.go
+@@ -0,0 +1,27 @@
++package document
++
++import (
++	"io"
++	"time"
++)
++
++type Archive struct {
++	ID         int
++	FileName   string
++	Checksum    string
++	Status     string
++	EntryCount int
++	CreatedAt  time.Time
++	UpdatedAt  time.Time
++}
++
++type ExtractionResult struct {
++	Checksum   string
++	EntryCount int
++}
++
++type IDocumentService interface {
++	ExtractAndRegister(fileName string, data io.Reader) (*Archive, error)
++	GetArchive(id int) (*Archive, error)
++	OpenExtractedFile(id int, fileName string) (io.ReadCloser, string, error)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..490c5f2 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -4,13 +4,16 @@ import (
+ 	"sync"
+ 
+ 	authUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
++	documentUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/document"
+ 	medicineUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/medicine"
+ 	userUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/user"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/document"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
++	documentController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/document"
+ 	medicineController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/medicine"
+ 	userController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/user"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/security"
+@@ -24,12 +27,15 @@ type ApplicationContext struct {
+ 	AuthController     authController.IAuthController
+ 	UserController     userController.IUserController
+ 	MedicineController medicineController.IMedicineController
++	DocumentController documentController.IDocumentController
+ 	JWTService         security.IJWTService
+ 	UserRepository     user.UserRepositoryInterface
+ 	MedicineRepository medicine.MedicineRepositoryInterface
++	ArchiveRepository  document.ArchiveRepositoryInterface
+ 	AuthUseCase        authUseCase.IAuthUseCase
+ 	UserUseCase        userUseCase.IUserUseCase
+ 	MedicineUseCase    medicineUseCase.IMedicineUseCase
++	DocumentUseCase    *documentUseCase.DocumentUseCase
+ }
+ 
+ var (
+@@ -58,16 +64,22 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	// Initialize repositories with logger
+ 	userRepo := user.NewUserRepository(db, loggerInstance)
+ 	medicineRepo := medicine.NewMedicineRepository(db, loggerInstance)
++	documentRepo := document.NewArchiveRepository(db, loggerInstance)
++	if err = document.MigrateDB(db); err != nil {
++		return nil, err
++	}
+ 
+ 	// Initialize use cases with logger
+ 	authUC := authUseCase.NewAuthUseCase(userRepo, jwtService, loggerInstance)
+ 	userUC := userUseCase.NewUserUseCase(userRepo, loggerInstance)
+ 	medicineUC := medicineUseCase.NewMedicineUseCase(medicineRepo, loggerInstance)
++	documentUC := documentUseCase.NewDocumentUseCase(documentRepo, loggerInstance)
+ 
+ 	// Initialize controllers with logger
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
++	documentControllerInstance := documentController.NewDocumentController(documentUC, loggerInstance)
+ 
+ 	return &ApplicationContext{
+ 		DB:                 db,
+@@ -75,12 +87,15 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 		AuthController:     authController,
+ 		UserController:     userController,
+ 		MedicineController: medicineController,
++		DocumentController: documentControllerInstance,
+ 		JWTService:         jwtService,
+ 		UserRepository:     userRepo,
+ 		MedicineRepository: medicineRepo,
++		ArchiveRepository:  documentRepo,
+ 		AuthUseCase:        authUC,
+-		UserUseCase:        userUC,
++		UserUseCase:         userUC,
+ 		MedicineUseCase:    medicineUC,
++		DocumentUseCase:    documentUC,
+ 	}, nil
+ }
+ 
+diff --git a/src/infrastructure/repository/psql/document/document.go b/src/infrastructure/repository/psql/document/document.go
+new file mode 100644
+index 0000000..d78c498
+--- /dev/null
++++ b/src/infrastructure/repository/psql/document/document.go
+@@ -0,0 +1,106 @@
++package document
++
++import (
++	"encoding/json"
++	"time"
++
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	documentDomain "github.com/gbrayhan/microservices-go/src/domain/document"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++// ArchiveRepositoryInterface defines the interface for archive repository operations
++type ArchiveRepositoryInterface interface {
++	Create(archive *documentDomain.Archive) (*documentDomain.Archive, error)
++	GetByID(id int) (*documentDomain.Archive, error)
++}
++
++// Structures
++type ArchiveDocument struct {
++	ID         int       `gorm:"primaryKey"`
++	FileName   string
++	Checksum    string
++	Status     string
++	EntryCount int
++	CreatedAt  time.Time `gorm:"autoCreateTime:milli"`
++	UpdatedAt  time.Time `gorm:"autoUpdateTime:milli"`
++}
++
++func (*ArchiveDocument) TableName() string {
++	return "archives"
++}
++
++type ArchiveRepository struct {
++	DB     *gorm.DB
++	Logger *logger.Logger
++}
++
++func NewArchiveRepository(DB *gorm.DB, loggerInstance *logger.Logger) ArchiveRepositoryInterface {
++	return &ArchiveRepository{
++		DB:     DB,
++		Logger: loggerInstance,
++	}
++}
++
++// MigrateDB creates the archives table if it does not exist yet
++func MigrateDB(db *gorm.DB) error {
++	return db.AutoMigrate(&ArchiveDocument{})
++}
++
++func (r *ArchiveRepository) Create(newArchive *documentDomain.Archive) (*documentDomain.Archive, error) {
++	archive := &ArchiveDocument{
++		FileName:   newArchive.FileName,
++		Checksum:    newArchive.Checksum,
++		Status:     newArchive.Status,
++		EntryCount: newArchive.EntryCount,
++	}
++
++	tx := r.DB.Create(archive)
++	if tx.Error != nil {
++		r.Logger.Error("Error creating archive", zap.Error(tx.Error), zap.String("fileName", newArchive.FileName))
++		byteErr, _ := json.Marshal(tx.Error)
++		var newError domainErrors.GormErr
++		err := json.Unmarshal(byteErr, &newError)
++		if err != nil {
++			return nil, err
++		}
++		switch newError.Number {
++		case 1062:
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.ResourceAlreadyExists)
++		default:
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++		}
++	}
++	r.Logger.Info("Successfully created archive", zap.String("fileName", newArchive.FileName), zap.Int("id", archive.ID))
++	return archive.toDomainMapper(), nil
++}
++
++func (r *ArchiveRepository) GetByID(id int) (*documentDomain.Archive, error) {
++	var archive ArchiveDocument
++	err := r.DB.Where("id = ?", id).First(&archive).Error
++	if err != nil {
++		if err == gorm.ErrRecordNotFound {
++			r.Logger.Warn("Archive not found", zap.Int("id", id))
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.NotFound)
++		}
++		r.Logger.Error("Error getting archive by ID", zap.Error(err), zap.Int("id", id))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	r.Logger.Info("Successfully retrieved archive by ID", zap.Int("id", id))
++	return archive.toDomainMapper(), nil
++}
++
++// Mappers
++func (a *ArchiveDocument) toDomainMapper() *documentDomain.Archive {
++	return &documentDomain.Archive{
++		ID:         a.ID,
++		FileName:   a.FileName,
++		Checksum:    a.Checksum,
++		Status:     a.Status,
++		EntryCount: a.EntryCount,
++		CreatedAt:  a.CreatedAt,
++		UpdatedAt:  a.UpdatedAt,
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/document/Document.go b/src/infrastructure/rest/controllers/document/Document.go
+new file mode 100644
+index 0000000..6b727ef
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/document/Document.go
+@@ -0,0 +1,85 @@
++package document
++
++import (
++	"strconv"
++
++	documentDomain "github.com/gbrayhan/microservices-go/src/domain/document"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++)
++
++type IDocumentController interface {
++	UploadArchive(ctx *gin.Context)
++	DownloadFile(ctx *gin.Context)
++}
++
++type Controller struct {
++	documentService documentDomain.IDocumentService
++	Logger          *logger.Logger
++}
++
++func NewDocumentController(documentService documentDomain.IDocumentService, loggerInstance *logger.Logger) IDocumentController {
++	return &Controller{documentService: documentService, Logger: loggerInstance}
++}
++
++func (c *Controller) UploadArchive(ctx *gin.Context) {
++	c.Logger.Info("Uploading archive")
++
++	fileHeader, err := ctx.FormFile("file")
++	if err != nil {
++		c.Logger.Error("Error reading uploaded file", zap.Error(err))
++		ctx.JSON(400, gin.H{"error": "file field 'file' is required"})
++		return
++	}
++
++	if err = ValidateUpload(fileHeader.Filename); err != nil {
++		c.Logger.Error("Validation error for archive upload", zap.Error(err), zap.String("fileName", fileHeader.Filename))
++		ctx.JSON(400, gin.H{"error": err.Error()})
++		return
++	}
++
++	file, err := fileHeader.Open()
++	if err != nil {
++		c.Logger.Error("Error opening uploaded file", zap.Error(err))
++		ctx.JSON(400, gin.H{"error": "could not open uploaded file"})
++		return
++	}
++	defer func() { _ = file.Close() }()
++
++	archive, err := c.documentService.ExtractAndRegister(fileHeader.Filename, file)
++	if err != nil {
++		c.Logger.Error("Error extracting archive", zap.Error(err), zap.String("fileName", fileHeader.Filename))
++		ctx.JSON(422, gin.H{"error": "could not process uploaded archive"})
++		return
++	}
++
++	resp := domainToResponseMapper(archive)
++	c.Logger.Info("Archive uploaded successfully", zap.Int("id", archive.ID))
++	ctx.JSON(201, resp)
++}
++
++func (c *Controller) DownloadFile(ctx *gin.Context) {
++	archiveID, err := strconv.Atoi(ctx.Param("id"))
++	if err != nil {
++		c.Logger.Error("Invalid archive ID parameter", zap.Error(err), zap.String("id", ctx.Param("id")))
++		ctx.JSON(400, gin.H{"error": "invalid archive id"})
++		return
++	}
++	fileName := ctx.Param("file_name")
++	c.Logger.Info("Downloading extracted file", zap.Int("id", archiveID), zap.String("fileName", fileName))
++
++	reader, contentType, err := c.documentService.OpenExtractedFile(archiveID, fileName)
++	if err != nil {
++		c.Logger.Error("Error opening extracted file", zap.Error(err), zap.Int("id", archiveID), zap.String("fileName", fileName))
++		ctx.JSON(404, gin.H{"error": "file not found"})
++		return
++	}
++	defer func() { _ = reader.Close() }()
++
++	ctx.Header("Content-Disposition", `attachment; filename="`+fileName+`"`)
++	ctx.Header("Content-Type", contentType)
++	buf := make([]byte, 512)
++	n, _ := reader.Read(buf)
++	ctx.Data(200, contentType, buf[:n])
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/document/Structures.go b/src/infrastructure/rest/controllers/document/Structures.go
+new file mode 100644
+index 0000000..36da7e2
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/document/Structures.go
+@@ -0,0 +1,30 @@
++package document
++
++import (
++	"time"
++
++	documentDomain "github.com/gbrayhan/microservices-go/src/domain/document"
++)
++
++// ResponseArchive is the HTTP representation of a processed archive.
++type ResponseArchive struct {
++	ID         int       `json:"id"`
++	FileName   string    `json:"fileName"`
++	Checksum    string    `json:"checksum"`
++	Status     string    `json:"status"`
++	EntryCount int       `json:"entryCount"`
++	CreatedAt  time.Time `json:"createdAt,omitempty"`
++	UpdatedAt  time.Time `json:"updatedAt,omitempty"`
++}
++
++func domainToResponseMapper(a *documentDomain.Archive) *ResponseArchive {
++	return &ResponseArchive{
++		ID:         a.ID,
++		FileName:   a.FileName,
++		Checksum:    a.Checksum,
++		Status:     a.Status,
++		EntryCount: a.EntryCount,
++		CreatedAt:  a.CreatedAt,
++		UpdatedAt:  a.UpdatedAt,
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/document/Validation.go b/src/infrastructure/rest/controllers/document/Validation.go
+new file mode 100644
+index 0000000..c158307
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/document/Validation.go
+@@ -0,0 +1,21 @@
++package document
++
++import (
++	"errors"
++	"path/filepath"
++	"strings"
++
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++)
++
++// ValidateUpload checks the uploaded file name is a supported archive.
++func ValidateUpload(fileName string) error {
++	if strings.TrimSpace(fileName) == "" {
++		return domainErrors.NewAppError(errors.New("file name cannot be empty"), domainErrors.ValidationError)
++	}
++	ext := strings.ToLower(filepath.Ext(fileName))
++	if ext != ".zip" {
++		return domainErrors.NewAppError(errors.New("only .zip archives are supported"), domainErrors.ValidationError)
++	}
++	return nil
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/document/document_test.go b/src/infrastructure/rest/controllers/document/document_test.go
+new file mode 100644
+index 0000000..780bb2c
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/document/document_test.go
+@@ -0,0 +1,246 @@
++package document
++
++import (
++	"archive/zip"
++	"bytes"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"io"
++	"mime/multipart"
++	"net/http"
++	"net/http/httptest"
++	"strconv"
++	"testing"
++
++	documentDomain "github.com/gbrayhan/microservices-go/src/domain/document"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gin-gonic/gin"
++)
++
++// MockDocumentService implements IDocumentService for testing
++type MockDocumentService struct {
++	extractAndRegisterFunc func(fileName string, data io.Reader) (*documentDomain.Archive, error)
++	getArchiveFunc          func(id int) (*documentDomain.Archive, error)
++	openExtractedFileFunc   func(id int, fileName string) (io.ReadCloser, string, error)
++}
++
++func (m *MockDocumentService) ExtractAndRegister(fileName string, data io.Reader) (*documentDomain.Archive, error) {
++	if m.extractAndRegisterFunc != nil {
++		return m.extractAndRegisterFunc(fileName, data)
++	}
++	return nil, nil
++}
++
++func (m *MockDocumentService) GetArchive(id int) (*documentDomain.Archive, error) {
++	if m.getArchiveFunc != nil {
++		return m.getArchiveFunc(id)
++	}
++	return nil, nil
++}
++
++func (m *MockDocumentService) OpenExtractedFile(id int, fileName string) (io.ReadCloser, string, error) {
++	if m.openExtractedFileFunc != nil {
++		return m.openExtractedFileFunc(id, fileName)
++	}
++	return nil, "", nil
++}
++
++func setupLogger(t *testing.T) *logger.Logger {
++	loggerInstance, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("Failed to create logger: %v", err)
++	}
++	return loggerInstance
++}
++
++// buildTestZip creates a small in-memory zip archive.
++func buildTestZip(t *testing.T, entries map[string]string) []byte {
++	t.Helper()
++	var buf bytes.Buffer
++	zw := zip.NewWriter(&buf)
++	for name, content := range entries {
++		w, err := zw.Create(name)
++		if err != nil {
++			t.Fatalf("failed to create zip entry: %v", err)
++		}
++		if _, err := w.Write([]byte(content)); err != nil {
++			t.Fatalf("failed to write zip entry: %v", err)
++		}
++	}
++	if err := zw.Close(); err != nil {
++		t.Fatalf("failed to close zip: %v", err)
++	}
++	return buf.Bytes()
++}
++
++// buildMultipartUpload builds a multipart request body with the given file part.
++func buildMultipartUpload(t *testing.T, fileName string, fileBytes []byte) (*bytes.Buffer, string) {
++	t.Helper()
++	var body bytes.Buffer
++	mw := multipart.NewWriter(&body)
++	part, err := mw.CreateFormFile("file", fileName)
++	if err != nil {
++		t.Fatalf("failed to create form file: %v", err)
++	}
++	if _, err := part.Write(fileBytes); err != nil {
++		t.Fatalf("failed to write form file: %v", err)
++	}
++	if err := mw.Close(); err != nil {
++		t.Fatalf("failed to close multipart writer: %v", err)
++	}
++	return &body, mw.FormDataContentType()
++}
++
++func newRouterWithDocumentRoutes(controller IDocumentController) *gin.Engine {
++	gin.SetMode(gin.TestMode)
++	router := gin.New()
++	v1 := router.Group("/v1")
++	v1.POST("/document/upload", controller.UploadArchive)
++	v1.GET("/document/:id/files/:file_name", controller.DownloadFile)
++	return router
++}
++
++func TestNewDocumentController(t *testing.T) {
++	mockService := &MockDocumentService{}
++	loggerInstance := setupLogger(t)
++	controller := NewDocumentController(mockService, loggerInstance)
++	if controller == nil {
++		t.Error("Expected NewDocumentController to return a non-nil controller")
++	}
++}
++
++func TestDocumentController_UploadArchive_Success(t *testing.T) {
++	entries := map[string]string{"report.txt": "hello report"}
++	zipBytes := buildTestZip(t, entries)
++	sum := sha256.Sum256(zipBytes)
++	checksum := hex.EncodeToString(sum[:])
++
++	mockService := &MockDocumentService{
++		extractAndRegisterFunc: func(fileName string, data io.Reader) (*documentDomain.Archive, error) {
++			actual, _ := io.ReadAll(data)
++			if fileName != "reports.zip" {
++				t.Errorf("expected file name reports.zip, got %s", fileName)
++			}
++			actualSum := sha256.Sum256(actual)
++			if hex.EncodeToString(actualSum[:]) != checksum {
++				t.Error("expected uploaded data to match zip bytes")
++			}
++			return &documentDomain.Archive{ID: 7, FileName: fileName, Checksum: checksum, EntryCount: 1}, nil
++		},
++	}
++
++	loggerInstance := setupLogger(t)
++	controller := NewDocumentController(mockService, loggerInstance)
++	router := newRouterWithDocumentRoutes(controller)
++
++	body, contentType := buildMultipartUpload(t, "reports.zip", zipBytes)
++	req, _ := http.NewRequest("POST", "/v1/document/upload", body)
++	req.Header.Set("Content-Type", contentType)
++
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	if w.Code != http.StatusCreated {
++		t.Fatalf("expected status 201, got %d", w.Code)
++	}
++
++	var response map[string]any
++	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
++		t.Fatalf("failed to unmarshal response: %v", err)
++	}
++	if response["id"] == nil {
++		t.Error("expected response to contain id")
++	}
++	if response["fileName"] != "reports.zip" {
++		t.Errorf("expected fileName reports.zip, got %v", response["fileName"])
++	}
++	if response["checksum"] != checksum {
++		t.Errorf("expected checksum %s, got %v", checksum, response["checksum"])
++	}
++	if response["entryCount"] != float64(1) {
++		t.Errorf("expected entryCount 1, got %v", response["entryCount"])
++	}
++}
++
++func TestDocumentController_UploadArchive_MissingFile(t *testing.T) {
++	mockService := &MockDocumentService{}
++	loggerInstance := setupLogger(t)
++	controller := NewDocumentController(mockService, loggerInstance)
++	router := newRouterWithDocumentRoutes(controller)
++
++	var emptyBody bytes.Buffer
++	mw := multipart.NewWriter(&emptyBody)
++	_ = mw.Close()
++	req, _ := http.NewRequest("POST", "/v1/document/upload", &emptyBody)
++	req.Header.Set("Content-Type", mw.FormDataContentType())
++
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	if w.Code >= 500 {
++		t.Fatalf("unexpected server error, got %d", w.Code)
++	}
++	if w.Code == http.StatusCreated {
++		t.Error("expected failure status when no file part is present")
++	}
++}
++
++func TestDocumentController_DownloadFile_Success(t *testing.T) {
++	mockService := &MockDocumentService{
++		openExtractedFileFunc: func(id int, fileName string) (io.ReadCloser, string, error) {
++			if id != 7 {
++				t.Errorf("expected archive id 7, got %d", id)
++			}
++			if fileName != "report.txt" {
++				t.Errorf("expected file name report.txt, got %s", fileName)
++			}
++			return io.NopCloser(bytes.NewReader([]byte("hello report"))), "text/plain", nil
++		},
++	}
++
++	loggerInstance := setupLogger(t)
++	controller := NewDocumentController(mockService, loggerInstance)
++	router := newRouterWithDocumentRoutes(controller)
++
++	req, _ := http.NewRequest("GET", "/v1/document/7/files/report.txt", nil)
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	if w.Code != http.StatusOK {
++		t.Fatalf("expected status 200, got %d", w.Code)
++	}
++	if w.Body.String() != "hello report" {
++		t.Errorf("expected file content %q, got %q", "hello report", w.Body.String())
++	}
++	if got := w.Header().Get("Content-Type"); got != "text/plain" {
++		t.Errorf("expected content type text/plain, got %q", got)
++	}
++	if disposition := w.Header().Get("Content-Disposition"); disposition == "" {
++		t.Error("expected Content-Disposition attachment header to be set")
++	}
++}
++
++func TestDocumentController_DownloadFile_NotFound(t *testing.T) {
++	mockService := &MockDocumentService{
++		openExtractedFileFunc: func(id int, fileName string) (io.ReadCloser, string, error) {
++			return nil, "", errors.New("file not found")
++		},
++	}
++
++	loggerInstance := setupLogger(t)
++	controller := NewDocumentController(mockService, loggerInstance)
++	router := newRouterWithDocumentRoutes(controller)
++
++	req, _ := http.NewRequest("GET", "/v1/document/"+strconv.Itoa(999)+"/files/missing.txt", nil)
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	if w.Code >= 500 {
++		t.Fatalf("unexpected server error, got %d", w.Code)
++	}
++	if w.Code == http.StatusOK {
++		t.Error("expected non-200 status for missing file")
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/document.go b/src/infrastructure/rest/routes/document.go
+new file mode 100644
+index 0000000..8d6d165
+--- /dev/null
++++ b/src/infrastructure/rest/routes/document.go
+@@ -0,0 +1,16 @@
++package routes
++
++import (
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/document"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/middlewares"
++	"github.com/gin-gonic/gin"
++)
++
++func DocumentRoutes(router *gin.RouterGroup, controller document.IDocumentController) {
++	doc := router.Group("/document")
++	doc.Use(middlewares.AuthJWTMiddleware())
++	{
++		doc.POST("/upload", controller.UploadArchive)
++		doc.GET("/:id/files/:file_name", controller.DownloadFile)
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..9d02d94 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -20,4 +20,5 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 	AuthRoutes(v1, appContext.AuthController)
+ 	UserRoutes(v1, appContext.UserController)
+ 	MedicineRoutes(v1, appContext.MedicineController)
++	DocumentRoutes(v1, appContext.DocumentController)
+ }

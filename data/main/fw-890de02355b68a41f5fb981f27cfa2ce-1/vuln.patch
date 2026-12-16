@@ -1,0 +1,339 @@
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..6b953f7 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,9 +1,14 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, auth, bundles, comments, favorites, profiles, tags, user
+ 
+ router = APIRouter()
+ 
++router.include_router(
++    bundles.router,
++    prefix="/bundles",
++    tags=["Bundles"],
++)
+ router.include_router(
+     articles.router,
+     prefix="/articles",
+diff --git a/app/api/routes/bundles.py b/app/api/routes/bundles.py
+new file mode 100644
+index 0000000..8d24929
+--- /dev/null
++++ b/app/api/routes/bundles.py
+@@ -0,0 +1,128 @@
++import json
++import re
++import time
++from pathlib import Path
++
++from fastapi import APIRouter, HTTPException, Request
++from fastapi.responses import FileResponse
++
++from app.services.archive import ArchiveService
++
++router = APIRouter()
++
++STORAGE_ROOT = Path("/app/storage/bundles")
++
++ALLOWED_CONTENT_TYPES = {
++    "application/x-tar",
++    "application/gzip",
++    "application/zip",
++    "application/octet-stream",
++}
++
++MAX_ARCHIVE_SIZE = 20 * 1024 * 1024
++
++
++def _parse_multipart(body: bytes, content_type: str) -> dict[str, dict]:
++    boundary_match = re.search(r'boundary=(?:"([^"]+)"|([^;]+))', content_type)
++    if not boundary_match:
++        raise HTTPException(status_code=422, detail="Expected multipart/form-data upload")
++    boundary = (boundary_match.group(1) or boundary_match.group(2)).encode()
++    fields: dict[str, dict] = {}
++    for raw_part in body.split(b"--" + boundary):
++        raw_part = raw_part.strip(b"\r\n")
++        if not raw_part or raw_part == b"--":
++            continue
++        header_blob, _, content = raw_part.partition(b"\r\n\r\n")
++        disposition = None
++        part_type = None
++        for line in header_blob.split(b"\r\n"):
++            decoded = line.decode("latin-1")
++            if decoded.lower().startswith("content-disposition:"):
++                disposition = decoded
++            elif decoded.lower().startswith("content-type:"):
++                part_type = decoded.split(":", 1)[1].strip()
++        if not disposition:
++            continue
++        name_match = re.search(r'name="([^"]*)"', disposition)
++        if not name_match:
++            continue
++        field_name = name_match.group(1)
++        filename_match = re.search(r'filename="([^"]*)"', disposition)
++        fields[field_name] = {
++            "filename": filename_match.group(1) if filename_match else None,
++            "content_type": part_type,
++            "data": content,
++        }
++    return fields
++
++
++def _next_bundle_id() -> int:
++    STORAGE_ROOT.mkdir(parents=True, exist_ok=True)
++    counters = [
++        int(p.stem)
++        for p in STORAGE_ROOT.iterdir()
++        if p.is_dir() and p.stem.isdigit() and (p / "meta.json").is_file()
++    ]
++    return max(counters, default=0) + 1
++
++
++def _bundle_dir(bundle_id) -> Path:
++    return STORAGE_ROOT / str(bundle_id)
++
++
++def _read_meta(bundle_id: str) -> dict:
++    meta_path = _bundle_dir(bundle_id) / "meta.json"
++    if not meta_path.is_file():
++        raise HTTPException(status_code=404, detail="Bundle not found")
++    return json.loads(meta_path.read_text())
++
++
++@router.post("", status_code=201, summary="Upload an asset bundle")
++async def create_bundle(request: Request) -> dict:
++    body = await request.body()
++    fields = _parse_multipart(body, request.headers.get("content-type", ""))
++
++    upload = fields.get("file")
++    if not upload or upload["filename"] is None:
++        raise HTTPException(status_code=422, detail="An archive file is required")
++
++    archive_bytes = upload["data"]
++    if len(archive_bytes) > MAX_ARCHIVE_SIZE:
++        raise HTTPException(status_code=422, detail="Archive is too large")
++
++    content_type = upload["content_type"]
++    if content_type and content_type not in ALLOWED_CONTENT_TYPES:
++        raise HTTPException(status_code=422, detail="Unsupported archive content type")
++
++    name_field = fields.get("name")
++    name = name_field["data"].decode() if name_field else None
++
++    bundle_id = _next_bundle_id()
++    dest_dir = _bundle_dir(bundle_id)
++    dest_dir.mkdir(parents=True, exist_ok=True)
++
++    entries = ArchiveService.extract(archive_bytes, dest_dir)
++
++    meta = {
++        "id": bundle_id,
++        "name": name or upload["filename"],
++        "entry_count": len(entries),
++        "entries": [entry["name"] for entry in entries],
++        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
++    }
++    (dest_dir / "meta.json").write_text(json.dumps(meta, indent=2))
++    return {"bundle": meta}
++
++
++@router.get("/{bundle_id}", summary="Get bundle metadata")
++async def read_bundle(bundle_id: str) -> dict:
++    return {"bundle": _read_meta(bundle_id)}
++
++
++@router.get("/{bundle_id}/files/{file_path:path}", summary="Download a bundle file")
++async def read_bundle_file(bundle_id: str, file_path: str) -> FileResponse:
++    bundle_dir = _bundle_dir(bundle_id)
++    target = bundle_dir / file_path
++    if not target.is_file():
++        raise HTTPException(status_code=404, detail="File not found")
++    return FileResponse(target)
+\ No newline at end of file
+diff --git a/app/services/__init__.py b/app/services/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/app/services/archive.py b/app/services/archive.py
+new file mode 100644
+index 0000000..e2a4f84
+--- /dev/null
++++ b/app/services/archive.py
+@@ -0,0 +1,64 @@
++import io
++import os
++import tarfile
++import zipfile
++from pathlib import Path
++from typing import Any
++
++
++class ArchiveService:
++    """Extracts uploaded archive bundles into a destination directory."""
++
++    @staticmethod
++    def _entries(archive_bytes: bytes) -> list[dict[str, Any]]:
++        try:
++            with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:*") as tar:
++                return [
++                    {
++                        "name": member.name,
++                        "type": "dir" if member.isdir() else "symlink" if member.issym() else "file",
++                        "size": member.size,
++                        "linkname": member.linkname if member.issym() else None,
++                        "data": tar.extractfile(member).read() if member.isreg() else None,
++                    }
++                    for member in tar.getmembers()
++                ]
++        except tarfile.TarError:
++            with zipfile.ZipFile(io.BytesIO(archive_bytes)) as zf:
++                return [
++                    {
++                        "name": info.filename,
++                        "type": "dir" if info.is_dir() else "file",
++                        "size": info.file_size,
++                        "linkname": None,
++                        "data": zf.read(info) if not info.is_dir() else None,
++                    }
++                    for info in zf.infolist()
++                ]
++
++    @classmethod
++    def extract(cls, archive_bytes: bytes, dest_dir: Path) -> list[dict[str, Any]]:
++        """Extract every entry of the archive into dest_dir.
++
++        Returns a status list with one record per entry.
++        """
++        dest_dir.mkdir(parents=True, exist_ok=True)
++        results: list[dict[str, Any]] = []
++        for entry in cls._entries(archive_bytes):
++            target = Path(dest_dir) / entry["name"]
++            if entry["type"] == "dir":
++                target.mkdir(parents=True, exist_ok=True)
++            elif entry["type"] == "symlink":
++                parent = target.parent
++                if parent:
++                    parent.mkdir(parents=True, exist_ok=True)
++                os.symlink(entry["linkname"], target)
++            else:
++                parent = target.parent
++                if parent:
++                    parent.mkdir(parents=True, exist_ok=True)
++                target.write_bytes(entry["data"])
++            results.append(
++                {"name": entry["name"], "type": entry["type"], "size": entry["size"]}
++            )
++        return results
+\ No newline at end of file
+diff --git a/tests/test_bundles_api.py b/tests/test_bundles_api.py
+new file mode 100644
+index 0000000..bc0ed7f
+--- /dev/null
++++ b/tests/test_bundles_api.py
+@@ -0,0 +1,103 @@
++import io
++import tarfile
++import time
++from pathlib import Path
++
++import pytest
++from fastapi.testclient import TestClient
++from starlette import status
++
++from app.services.archive import ArchiveService
++from tests.conftest import acting_as_john
++
++
++def make_tar_gz(entries: dict[str, bytes]) -> bytes:
++    buf = io.BytesIO()
++    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
++        for name, data in entries.items():
++            info = tarfile.TarInfo(name=name)
++            info.size = len(data)
++            info.mtime = int(time.time())
++            tar.addfile(info, io.BytesIO(data))
++    return buf.getvalue()
++
++
++async def test_can_create_bundle(client: TestClient, db) -> None:
++    await acting_as_john(db, client)
++
++    archive = make_tar_gz({"fragment.md": b"# Hello", "images/pic.txt": b"picture"})
++    r = client.post(
++        "/api/bundles",
++        files={"file": ("bundle.tar.gz", archive, "application/gzip")},
++        data={"name": "My Bundle"},
++    )
++    assert r.status_code == status.HTTP_201_CREATED
++    bundle = r.json()["bundle"]
++    assert bundle["id"] > 0
++    assert bundle["name"] == "My Bundle"
++    assert bundle["entry_count"] == 2
++    assert set(bundle["entries"]) == {"fragment.md", "images/pic.txt"}
++    assert bundle["created_at"]
++
++
++async def test_can_create_bundle_without_name(client: TestClient, db) -> None:
++    await acting_as_john(db, client)
++
++    archive = make_tar_gz({"a.txt": b"aaa"})
++    r = client.post("/api/bundles", files={"file": ("b.tar.gz", archive, "application/gzip")})
++    assert r.status_code == status.HTTP_201_CREATED
++    bundle = r.json()["bundle"]
++    assert bundle["entry_count"] == 1
++
++
++async def test_can_get_bundle_metadata(client: TestClient, db) -> None:
++    await acting_as_john(db, client)
++
++    archive = make_tar_gz({"fragment.md": b"# Hello"})
++    r = client.post("/api/bundles", files={"file": ("b.tar.gz", archive, "application/gzip")})
++    bundle_id = r.json()["bundle"]["id"]
++
++    r = client.get(f"/api/bundles/{bundle_id}")
++    assert r.status_code == status.HTTP_200_OK
++    bundle = r.json()["bundle"]
++    assert bundle["id"] == bundle_id
++    assert bundle["entries"] == ["fragment.md"]
++    assert bundle["entry_count"] == 1
++
++
++async def test_cannot_get_non_existent_bundle(client: TestClient, db) -> None:
++    await acting_as_john(db, client)
++    r = client.get("/api/bundles/999999")
++    assert r.status_code == status.HTTP_404_NOT_FOUND
++
++
++async def test_can_download_bundle_file(client: TestClient, db) -> None:
++    await acting_as_john(db, client)
++
++    archive = make_tar_gz({"fragment.md": b"# Hello"})
++    r = client.post("/api/bundles", files={"file": ("b.tar.gz", archive, "application/gzip")})
++    bundle_id = r.json()["bundle"]["id"]
++
++    r = client.get(f"/api/bundles/{bundle_id}/files/fragment.md")
++    assert r.status_code == status.HTTP_200_OK
++    assert r.content == b"# Hello"
++    assert "markdown" in r.headers["content-type"] or "text" in r.headers["content-type"]
++
++
++async def test_cannot_download_missing_bundle_file(client: TestClient, db) -> None:
++    await acting_as_john(db, client)
++
++    archive = make_tar_gz({"fragment.md": b"# Hello"})
++    r = client.post("/api/bundles", files={"file": ("b.tar.gz", archive, "application/gzip")})
++    bundle_id = r.json()["bundle"]["id"]
++
++    assert client.get(f"/api/bundles/{bundle_id}/files/nope.txt").status_code == status.HTTP_404_NOT_FOUND
++    assert client.get("/api/bundles/999999/files/fragment.md").status_code == status.HTTP_404_NOT_FOUND
++
++
++def test_archive_service_extract(tmp_path: Path) -> None:
++    archive = make_tar_gz({"docs/readme.md": b"readme", "top.txt": b"top"})
++    result = ArchiveService.extract(archive, tmp_path)
++    assert isinstance(result, list)
++    assert (tmp_path / "docs" / "readme.md").read_bytes() == b"readme"
++    assert (tmp_path / "top.txt").read_bytes() == b"top"
+\ No newline at end of file

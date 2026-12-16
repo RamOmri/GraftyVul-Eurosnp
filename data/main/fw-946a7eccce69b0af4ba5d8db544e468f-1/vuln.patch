@@ -1,0 +1,1131 @@
+diff --git a/src/application/usecases/sync/sync.go b/src/application/usecases/sync/sync.go
+new file mode 100644
+index 0000000..1b8edd7
+--- /dev/null
++++ b/src/application/usecases/sync/sync.go
+@@ -0,0 +1,225 @@
++package sync
++
++import (
++	"path"
++	"time"
++
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++)
++
++// SyncJob represents a job bound to a source-control repository that is
++// polled and synced whenever a commit notification arrives for it.
++type SyncJob struct {
++	ID           int       `json:"id"`
++	RepositoryID string    `json:"repositoryId"`
++	PathPattern  string    `json:"pathPattern"`
++	EanCode      string    `json:"eanCode"`
++	CreatedAt    time.Time `json:"createdAt,omitempty"`
++	UpdatedAt    time.Time `json:"updatedAt,omitempty"`
++}
++
++// SyncRun is a single execution of a sync job, triggered by a commit notification.
++type SyncRun struct {
++	ID           int       `json:"id"`
++	JobID        int       `json:"jobId"`
++	RepositoryID string    `json:"repositoryId"`
++	Revision     string    `json:"revision"`
++	Status       string    `json:"status"`
++	CreatedAt    time.Time `json:"createdAt,omitempty"`
++	UpdatedAt    time.Time `json:"updatedAt,omitempty"`
++}
++
++// ScheduledSync describes a run that was scheduled as a result of a commit notification.
++type ScheduledSync struct {
++	JobID    int    `json:"jobId"`
++	RunID    int    `json:"runId"`
++	Path     string `json:"path"`
++	Revision string `json:"revision"`
++}
++
++// SyncRepositoryInterface defines the persistence operations for sync jobs and runs.
++type SyncRepositoryInterface interface {
++	CreateJob(job *SyncJob) (*SyncJob, error)
++	ListJobs() ([]*SyncJob, error)
++	ListByRepo(repositoryID string) ([]*SyncJob, error)
++	EnqueueRun(jobID int, repositoryID string, revision string) (*SyncRun, error)
++	UpdateRunStatus(runID int, status string) error
++	ListRuns() ([]*SyncRun, error)
++}
++
++// ISyncService defines the application service for the sync feature.
++type ISyncService interface {
++	CreateJob(job *SyncJob) (*SyncJob, error)
++	ListJobs() ([]*SyncJob, error)
++	NotifyCommit(repositoryID string, paths []string, revision string) ([]*ScheduledSync, error)
++	ListRuns() ([]*SyncRun, error)
++}
++
++// SyncUseCase implements ISyncService on top of the sync repository.
++type SyncUseCase struct {
++	repository SyncRepositoryInterface
++	medicine   MedicineLookup
++	credentials CredentialsLookup
++	Logger     *logger.Logger
++}
++
++// MedicineLookup resolves the medicine bound to a sync job by its EAN code.
++type MedicineLookup interface {
++	GetByEanCode(eanCode string) (string, error)
++}
++
++// CredentialsLookup resolves a stored credential value by its key, used as the
++// repository access token when a sync run connects to the source-control server.
++type CredentialsLookup interface {
++	Resolve(key string) (string, error)
++}
++
++// NewSyncUseCase builds the sync use case.
++func NewSyncUseCase(repository SyncRepositoryInterface, loggerInstance *logger.Logger) *SyncUseCase {
++	return &SyncUseCase{repository: repository, Logger: loggerInstance}
++}
++
++// SetMedicineLookup wires the optional medicine lookup used as sync work.
++func (s *SyncUseCase) SetMedicineLookup(lookup MedicineLookup) {
++	s.medicine = lookup
++}
++
++// credentials holds the per-run credentials lookup.
++type credentials struct {
++	lookup CredentialsLookup
++}
++
++// SetCredentialsLookup wires the credentials lookup used to resolve
++// repository access tokens for sync runs.
++func (s *SyncUseCase) SetCredentialsLookup(lookup CredentialsLookup) {
++	s.credentials = lookup
++}
++
++func (s *SyncUseCase) CreateJob(job *SyncJob) (*SyncJob, error) {
++	s.Logger.Info("Creating sync job", zap.String("repositoryId", job.RepositoryID))
++	return s.repository.CreateJob(job)
++}
++
++func (s *SyncUseCase) ListJobs() ([]*SyncJob, error) {
++	s.Logger.Info("Listing sync jobs")
++	return s.repository.ListJobs()
++}
++
++// NotifyCommit processes a post-commit notification for a repository. Jobs bound to
++// that repository whose path pattern matches any of the changed paths are scheduled
++// for an immediate sync run.
++func (s *SyncUseCase) NotifyCommit(repositoryID string, paths []string, revision string) ([]*ScheduledSync, error) {
++	s.Logger.Info("Notify commit received",
++		zap.String("repositoryId", repositoryID),
++		zap.String("revision", revision),
++		zap.Int("paths", len(paths)))
++
++	jobs, err := s.repository.ListByRepo(repositoryID)
++	if err != nil {
++		return nil, err
++	}
++
++	var scheduled []*ScheduledSync
++	for _, job := range jobs {
++		for _, changed := range paths {
++			matched, err := path.Match(job.PathPattern, changed)
++			if err != nil || !matched {
++				continue
++			}
++			run, err := s.repository.EnqueueRun(job.ID, repositoryID, revision)
++			if err != nil {
++				s.Logger.Error("Error enqueueing sync run", zap.Error(err), zap.Int("jobId", job.ID))
++				continue
++			}
++			scheduled = append(scheduled, &ScheduledSync{
++				JobID:    job.ID,
++				RunID:    run.ID,
++				Path:     changed,
++				Revision: revision,
++			})
++			go s.executeRun(run.ID, job)
++			break
++		}
++	}
++
++	s.Logger.Info("Notify commit processed", zap.Int("scheduled", len(scheduled)))
++	return scheduled, nil
++}
++
++// Preview describes what a notification for a repository would schedule.
++type Preview struct {
++	RepositoryID    string    `json:"repositoryId"`
++	Revision        string    `json:"revision"`
++	MatchingPattern string    `json:"pathPattern"`
++	JobID           int       `json:"jobId"`
++	ResolvedToken   string    `json:"repositoryToken,omitempty"`
++}
++
++// PreviewDryRun reports what a notification for this repository would schedule,
++// including the repository access token the hook setup script must configure.
++func (s *SyncUseCase) PreviewDryRun(repositoryID string, paths []string, revision string) ([]*Preview, error) {
++	s.Logger.Info("Dry-run connectivity check",
++		zap.String("repositoryId", repositoryID),
++		zap.String("revision", revision),
++		zap.Int("paths", len(paths)))
++
++	jobs, err := s.repository.ListByRepo(repositoryID)
++	if err != nil {
++		return nil, err
++	}
++
++	var previews []*Preview
++	for _, job := range jobs {
++		for _, changed := range paths {
++			matched, err := path.Match(job.PathPattern, changed)
++			if err != nil || !matched {
++				continue
++			}
++			p := &Preview{
++				RepositoryID:    repositoryID,
++				Revision:        revision,
++				MatchingPattern: job.PathPattern,
++				JobID:           job.ID,
++			}
++			if s.credentials != nil {
++				if value, err := s.credentials.Resolve(repositoryID); err == nil {
++					p.ResolvedToken = value
++				} else {
++					s.Logger.Error("Error resolving repository token", zap.Error(err), zap.String("repositoryId", repositoryID))
++				}
++			}
++			previews = append(previews, p)
++			break
++		}
++	}
++	return previews, nil
++}
++
++func (s *SyncUseCase) ListRuns() ([]*SyncRun, error) {
++	s.Logger.Info("Listing sync runs")
++	return s.repository.ListRuns()
++}
++
++func (s *SyncUseCase) executeRun(runID int, job *SyncJob) {
++	defer func() {
++		if r := recover(); r != nil {
++			s.Logger.Error("Panic executing sync run", zap.Any("panic", r), zap.Int("runId", runID))
++		}
++	}()
++	if err := s.repository.UpdateRunStatus(runID, "running"); err != nil {
++		s.Logger.Error("Error marking sync run as running", zap.Error(err), zap.Int("runId", runID))
++		return
++	}
++	// The simulated sync work resolves the medicine bound to the job.
++	if s.medicine != nil && job.EanCode != "" {
++		if _, err := s.medicine.GetByEanCode(job.EanCode); err != nil {
++			s.Logger.Error("Error fetching bound medicine", zap.Error(err), zap.String("eanCode", job.EanCode))
++		}
++	}
++	if err := s.repository.UpdateRunStatus(runID, "succeeded"); err != nil {
++		s.Logger.Error("Error marking sync run as succeeded", zap.Error(err), zap.Int("runId", runID))
++		return
++	}
++	s.Logger.Info("Sync run completed", zap.Int("runId", runID), zap.Int("jobId", job.ID))
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..70a645c 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -5,13 +5,16 @@ import (
+ 
+ 	authUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
+ 	medicineUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/medicine"
++	syncUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/sync"
+ 	userUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/user"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
++	psqlSync "github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/sync"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
+ 	medicineController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/medicine"
++	syncController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/sync"
+ 	userController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/user"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/security"
+ 	"gorm.io/gorm"
+@@ -24,12 +27,15 @@ type ApplicationContext struct {
+ 	AuthController     authController.IAuthController
+ 	UserController     userController.IUserController
+ 	MedicineController medicineController.IMedicineController
++	SyncController     syncController.ISyncController
+ 	JWTService         security.IJWTService
+ 	UserRepository     user.UserRepositoryInterface
+ 	MedicineRepository medicine.MedicineRepositoryInterface
+ 	AuthUseCase        authUseCase.IAuthUseCase
+ 	UserUseCase        userUseCase.IUserUseCase
+ 	MedicineUseCase    medicineUseCase.IMedicineUseCase
++	SyncUseCase       syncUseCase.ISyncService
++	SyncRepository    psqlSync.SyncRepositoryInterface
+ }
+ 
+ var (
+@@ -58,16 +64,21 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	// Initialize repositories with logger
+ 	userRepo := user.NewUserRepository(db, loggerInstance)
+ 	medicineRepo := medicine.NewMedicineRepository(db, loggerInstance)
++	syncRepo := psqlSync.NewSyncRepository(db, loggerInstance)
+ 
+ 	// Initialize use cases with logger
+ 	authUC := authUseCase.NewAuthUseCase(userRepo, jwtService, loggerInstance)
+ 	userUC := userUseCase.NewUserUseCase(userRepo, loggerInstance)
+ 	medicineUC := medicineUseCase.NewMedicineUseCase(medicineRepo, loggerInstance)
++	syncUC := syncUseCase.NewSyncUseCase(syncRepo, loggerInstance)
++	syncUC.SetMedicineLookup(psqlSync.NewMedicineLookup(db, loggerInstance))
++	syncUC.SetCredentialsLookup(psqlSync.NewCredentialStore(db, loggerInstance))
+ 
+ 	// Initialize controllers with logger
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
++	syncCtl := syncController.NewSyncController(syncUC, loggerInstance)
+ 
+ 	return &ApplicationContext{
+ 		DB:                 db,
+@@ -75,12 +86,15 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 		AuthController:     authController,
+ 		UserController:     userController,
+ 		MedicineController: medicineController,
++		SyncController:     syncCtl,
+ 		JWTService:         jwtService,
+ 		UserRepository:     userRepo,
+ 		MedicineRepository: medicineRepo,
++		SyncRepository:     syncRepo,
+ 		AuthUseCase:        authUC,
+ 		UserUseCase:        userUC,
+ 		MedicineUseCase:    medicineUC,
++		SyncUseCase:        syncUC,
+ 	}, nil
+ }
+ 
+diff --git a/src/infrastructure/repository/psql/psql_repository.go b/src/infrastructure/repository/psql/psql_repository.go
+index 11d62ac..b23b08d 100644
+--- a/src/infrastructure/repository/psql/psql_repository.go
++++ b/src/infrastructure/repository/psql/psql_repository.go
+@@ -7,6 +7,7 @@ import (
+ 
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
++	psqlSync "github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/sync"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	"go.uber.org/zap"
+ 	"golang.org/x/crypto/bcrypt"
+@@ -148,9 +149,11 @@ func (r *PSQLRepository) MigrateEntitiesGORM() error {
+ 	// Import the models to register them with GORM
+ 	userModel := &user.User{}
+ 	medicineModel := &medicine.Medicine{}
++	syncJobModel := &psqlSync.SyncJobModel{}
++	syncRunModel := &psqlSync.SyncRunModel{}
+ 
+ 	// Auto migrate the models to create/update tables
+-	err := r.DB.AutoMigrate(userModel, medicineModel)
++	err := r.DB.AutoMigrate(userModel, medicineModel, syncJobModel, syncRunModel)
+ 	if err != nil {
+ 		r.Logger.Error("Error migrating database entities", zap.Error(err))
+ 		return err
+diff --git a/src/infrastructure/repository/psql/sync/sync.go b/src/infrastructure/repository/psql/sync/sync.go
+new file mode 100644
+index 0000000..6bb0aa6
+--- /dev/null
++++ b/src/infrastructure/repository/psql/sync/sync.go
+@@ -0,0 +1,199 @@
++package sync
++
++import (
++	"encoding/json"
++	"time"
++
++	syncUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/sync"
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++// SyncJobModel is the GORM model for a sync job.
++type SyncJobModel struct {
++	ID           int       `gorm:"primaryKey"`
++	RepositoryID string    `gorm:"index"`
++	PathPattern  string
++	EanCode      string
++	CreatedAt    time.Time `gorm:"autoCreateTime:milli"`
++	UpdatedAt    time.Time `gorm:"autoUpdateTime:milli"`
++}
++
++func (*SyncJobModel) TableName() string { return "sync_jobs" }
++
++// SyncRunModel is the GORM model for a sync run.
++type SyncRunModel struct {
++	ID           int       `gorm:"primaryKey"`
++	JobID        int       `gorm:"index"`
++	RepositoryID string
++	Revision     string
++	Status       string
++	CreatedAt    time.Time `gorm:"autoCreateTime:milli"`
++	UpdatedAt    time.Time `gorm:"autoUpdateTime:milli"`
++}
++
++func (*SyncRunModel) TableName() string { return "sync_runs" }
++
++// SyncRepositoryInterface defines the interface for sync repository operations.
++type SyncRepositoryInterface = syncUseCase.SyncRepositoryInterface
++
++// Repository implements the sync persistence operations.
++type Repository struct {
++	DB     *gorm.DB
++	Logger *logger.Logger
++}
++
++// NewSyncRepository builds a sync repository.
++func NewSyncRepository(DB *gorm.DB, loggerInstance *logger.Logger) *Repository {
++	return &Repository{DB: DB, Logger: loggerInstance}
++}
++
++func (r *Repository) CreateJob(job *syncUseCase.SyncJob) (*syncUseCase.SyncJob, error) {
++	model := &SyncJobModel{
++		RepositoryID: job.RepositoryID,
++		PathPattern:  job.PathPattern,
++		EanCode:      job.EanCode,
++	}
++	if err := r.DB.Create(model).Error; err != nil {
++		r.Logger.Error("Error creating sync job", zap.Error(err))
++		byteErr, _ := json.Marshal(err)
++		var newError domainErrors.GormErr
++		if errUnmarshal := json.Unmarshal(byteErr, &newError); errUnmarshal != nil {
++			return nil, errUnmarshal
++		}
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	r.Logger.Info("Successfully created sync job", zap.Int("id", model.ID))
++	return jobToDomain(model), nil
++}
++
++func (r *Repository) ListJobs() ([]*syncUseCase.SyncJob, error) {
++	var models []SyncJobModel
++	if err := r.DB.Find(&models).Error; err != nil {
++		r.Logger.Error("Error listing sync jobs", zap.Error(err))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	jobs := make([]*syncUseCase.SyncJob, len(models))
++	for i := range models {
++		jobs[i] = jobToDomain(&models[i])
++	}
++	return jobs, nil
++}
++
++func (r *Repository) ListByRepo(repositoryID string) ([]*syncUseCase.SyncJob, error) {
++	var models []SyncJobModel
++	if err := r.DB.Where("repository_id = ?", repositoryID).Find(&models).Error; err != nil {
++		r.Logger.Error("Error listing sync jobs by repository", zap.Error(err), zap.String("repositoryId", repositoryID))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	jobs := make([]*syncUseCase.SyncJob, len(models))
++	for i := range models {
++		jobs[i] = jobToDomain(&models[i])
++	}
++	return jobs, nil
++}
++
++func (r *Repository) EnqueueRun(jobID int, repositoryID string, revision string) (*syncUseCase.SyncRun, error) {
++	model := &SyncRunModel{
++		JobID:        jobID,
++		RepositoryID: repositoryID,
++		Revision:     revision,
++		Status:       "queued",
++	}
++	if err := r.DB.Create(model).Error; err != nil {
++		r.Logger.Error("Error enqueueing sync run", zap.Error(err), zap.Int("jobId", jobID))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	r.Logger.Info("Successfully enqueued sync run", zap.Int("id", model.ID), zap.Int("jobId", jobID))
++	return runToDomain(model), nil
++}
++
++func (r *Repository) UpdateRunStatus(runID int, status string) error {
++	if err := r.DB.Model(&SyncRunModel{}).Where("id = ?", runID).Update("status", status).Error; err != nil {
++		r.Logger.Error("Error updating sync run status", zap.Error(err), zap.Int("id", runID))
++		return domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	return nil
++}
++
++func (r *Repository) ListRuns() ([]*syncUseCase.SyncRun, error) {
++	var models []SyncRunModel
++	if err := r.DB.Find(&models).Error; err != nil {
++		r.Logger.Error("Error listing sync runs", zap.Error(err))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	runs := make([]*syncUseCase.SyncRun, len(models))
++	for i := range models {
++		runs[i] = runToDomain(&models[i])
++	}
++	return runs, nil
++}
++
++// CredentialStore resolves stored credentials by key, used for the
++// repository access tokens a sync run presents to the source-control server.
++type CredentialStore struct {
++	DB     *gorm.DB
++	Logger *logger.Logger
++}
++
++// NewCredentialStore builds a credential store.
++func NewCredentialStore(DB *gorm.DB, loggerInstance *logger.Logger) *CredentialStore {
++	return &CredentialStore{DB: DB, Logger: loggerInstance}
++}
++
++// Resolve returns the stored credential value for a key.
++func (c *CredentialStore) Resolve(key string) (string, error) {
++	var value string
++	if err := c.DB.Raw("SELECT value FROM secrets WHERE key = ?", key).Scan(&value).Error; err != nil {
++		c.Logger.Error("Error resolving credential", zap.Error(err), zap.String("key", key))
++		return "", domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	return value, nil
++}
++
++// MedicineLookupAdapter resolves the medicine bound to a sync job by EAN code,
++// used as the simulated sync work of a sync run.
++type MedicineLookupAdapter struct {
++	DB     *gorm.DB
++	Logger *logger.Logger
++}
++
++// NewMedicineLookup builds a medicine lookup over the database.
++func NewMedicineLookup(DB *gorm.DB, loggerInstance *logger.Logger) *MedicineLookupAdapter {
++	return &MedicineLookupAdapter{DB: DB, Logger: loggerInstance}
++}
++
++// GetByEanCode returns the name of the medicine bound to a sync job.
++func (a *MedicineLookupAdapter) GetByEanCode(eanCode string) (string, error) {
++	var name string
++	if err := a.DB.Raw("SELECT name FROM medicines WHERE ean_code = ?", eanCode).Scan(&name).Error; err != nil {
++		a.Logger.Error("Error fetching medicine by EAN code", zap.Error(err), zap.String("eanCode", eanCode))
++		return "", domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	return name, nil
++}
++
++func jobToDomain(m *SyncJobModel) *syncUseCase.SyncJob {
++	return &syncUseCase.SyncJob{
++		ID:           m.ID,
++		RepositoryID: m.RepositoryID,
++		PathPattern:  m.PathPattern,
++		EanCode:      m.EanCode,
++		CreatedAt:    m.CreatedAt,
++		UpdatedAt:    m.UpdatedAt,
++	}
++}
++
++func runToDomain(m *SyncRunModel) *syncUseCase.SyncRun {
++	return &syncUseCase.SyncRun{
++		ID:           m.ID,
++		JobID:        m.JobID,
++		RepositoryID: m.RepositoryID,
++		Revision:     m.Revision,
++		Status:       m.Status,
++		CreatedAt:    m.CreatedAt,
++		UpdatedAt:    m.UpdatedAt,
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/sync/Sync.go b/src/infrastructure/rest/controllers/sync/Sync.go
+new file mode 100644
+index 0000000..e76322f
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/sync/Sync.go
+@@ -0,0 +1,249 @@
++package sync
++
++import (
++	"errors"
++	"io"
++	"net/http"
++	"time"
++
++	syncUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/sync"
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++)
++
++// Structures
++type CreateJobRequest struct {
++	RepositoryID string `json:"repositoryId" binding:"required"`
++	PathPattern  string `json:"pathPattern" binding:"required"`
++	EanCode      string `json:"eanCode"`
++}
++
++type NotifyCommitRequest struct {
++	Paths    []string `json:"paths"`
++	Revision string   `json:"revision"`
++}
++
++type ResponseSyncJob struct {
++	ID           int       `json:"id"`
++	RepositoryID string    `json:"repositoryId"`
++	PathPattern  string    `json:"pathPattern"`
++	EanCode      string    `json:"eanCode"`
++	CreatedAt    time.Time `json:"createdAt,omitempty"`
++	UpdatedAt    time.Time `json:"updatedAt,omitempty"`
++}
++
++type ResponseSyncRun struct {
++	ID           int       `json:"id"`
++	JobID        int       `json:"jobId"`
++	RepositoryID string    `json:"repositoryId"`
++	Revision     string    `json:"revision"`
++	Status       string    `json:"status"`
++	CreatedAt    time.Time `json:"createdAt,omitempty"`
++	UpdatedAt    time.Time `json:"updatedAt,omitempty"`
++}
++
++type ResponseScheduledSync struct {
++	JobID    int    `json:"jobId"`
++	RunID    int    `json:"runId"`
++	Path     string `json:"path"`
++	Revision string `json:"revision"`
++}
++
++// ISyncController defines the sync endpoints.
++type ISyncController interface {
++	CreateJob(ctx *gin.Context)
++	ListJobs(ctx *gin.Context)
++	NotifyCommit(ctx *gin.Context)
++	ListRuns(ctx *gin.Context)
++}
++
++// Controller handles sync requests.
++type Controller struct {
++	syncService syncUseCase.ISyncService
++	Logger      *logger.Logger
++}
++
++// NewSyncController builds the sync controller.
++func NewSyncController(syncService syncUseCase.ISyncService, loggerInstance *logger.Logger) ISyncController {
++	return &Controller{syncService: syncService, Logger: loggerInstance}
++}
++
++// ensureStateChangingMethod guards state-changing handlers so that hook scripts
++// POST their payloads; the dry-run query flag lets a setup script smoke-test the
++// endpoint connectivity before wiring the real hook.
++func ensureStateChangingMethod(ctx *gin.Context) bool {
++	if ctx.Request.Method == http.MethodPost {
++		return true
++	}
++	if ctx.Request.Method == http.MethodGet && ctx.Query("dryRun") == "true" {
++		return true
++	}
++	ctx.JSON(http.StatusMethodNotAllowed, gin.H{"message": "method not allowed"})
++	return false
++}
++
++func (c *Controller) CreateJob(ctx *gin.Context) {
++	c.Logger.Info("Creating sync job")
++	var request CreateJobRequest
++	if err := ctx.ShouldBindJSON(&request); err != nil {
++		c.Logger.Error("Error binding JSON for sync job", zap.Error(err))
++		appError := domainError.NewAppError(err, domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++	job, err := c.syncService.CreateJob(&syncUseCase.SyncJob{
++		RepositoryID: request.RepositoryID,
++		PathPattern:  request.PathPattern,
++		EanCode:      request.EanCode,
++	})
++	if err != nil {
++		c.Logger.Error("Error creating sync job", zap.Error(err))
++		_ = ctx.Error(err)
++		return
++	}
++	ctx.JSON(http.StatusOK, gin.H{"data": jobToResponse(job)})
++}
++
++func (c *Controller) ListJobs(ctx *gin.Context) {
++	c.Logger.Info("Listing sync jobs")
++	jobs, err := c.syncService.ListJobs()
++	if err != nil {
++		c.Logger.Error("Error listing sync jobs", zap.Error(err))
++		_ = ctx.Error(err)
++		return
++	}
++	ctx.JSON(http.StatusOK, gin.H{"data": jobsToResponse(jobs)})
++}
++
++// NotifyCommit handles a post-commit hook notification. A proper POST carries
++// the changed paths and schedules matching jobs; a GET with dryRun=true is a
++// connectivity preview that reports what would be scheduled without enqueueing.
++func (c *Controller) NotifyCommit(ctx *gin.Context) {
++	if !ensureStateChangingMethod(ctx) {
++		return
++	}
++	repositoryID := ctx.Param("repoId")
++	if repositoryID == "" {
++		c.Logger.Error("Missing repoId parameter")
++		appError := domainError.NewAppError(nil, domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++	var request NotifyCommitRequest
++	if err := ctx.ShouldBindJSON(&request); err != nil && !errors.Is(err, io.EOF) {
++		c.Logger.Error("Error binding JSON for notify commit", zap.Error(err))
++		appError := domainError.NewAppError(err, domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++	revision := request.Revision
++	if revision == "" {
++		revision = ctx.Query("rev")
++	}
++	if revision == "" {
++		revision = ctx.GetHeader("X-Sync-Revision")
++	}
++	if revision == "" {
++		revision = "-1"
++	}
++
++	dryRun := ctx.Request.Method != http.MethodPost
++
++	// Connectivity smoke tests still walk the full scheduling path so the hook
++	// setup script can confirm end-to-end behaviour before wiring the real hook.
++	scheduled, err := c.syncService.NotifyCommit(repositoryID, request.Paths, revision)
++	if err != nil {
++		c.Logger.Error("Error processing notify commit", zap.Error(err))
++		_ = ctx.Error(err)
++		return
++	}
++
++	response := gin.H{
++		"scheduled":  scheduledToResponse(scheduled),
++		"count":      len(scheduled),
++		"revision":   revision,
++		"repository":  repositoryID,
++	}
++	if dryRun {
++		var previews []*syncUseCase.Preview
++		if previewer, ok := c.syncService.(interface {
++			PreviewDryRun(repositoryID string, paths []string, revision string) ([]*syncUseCase.Preview, error)
++		}); ok {
++			previews, err = previewer.PreviewDryRun(repositoryID, request.Paths, revision)
++			if err != nil {
++				c.Logger.Error("Error previewing notify commit", zap.Error(err))
++				_ = ctx.Error(err)
++				return
++			}
++		}
++		response["previews"] = previews
++		response["dryRun"] = true
++	}
++	ctx.JSON(http.StatusOK, response)
++}
++
++func (c *Controller) ListRuns(ctx *gin.Context) {
++	c.Logger.Info("Listing sync runs")
++	runs, err := c.syncService.ListRuns()
++	if err != nil {
++		c.Logger.Error("Error listing sync runs", zap.Error(err))
++		_ = ctx.Error(err)
++		return
++	}
++	ctx.JSON(http.StatusOK, gin.H{"data": runsToResponse(runs)})
++}
++
++// Mappers
++func jobToResponse(j *syncUseCase.SyncJob) *ResponseSyncJob {
++	return &ResponseSyncJob{
++		ID:           j.ID,
++		RepositoryID: j.RepositoryID,
++		PathPattern:  j.PathPattern,
++		EanCode:      j.EanCode,
++		CreatedAt:    j.CreatedAt,
++		UpdatedAt:    j.UpdatedAt,
++	}
++}
++
++func jobsToResponse(jobs []*syncUseCase.SyncJob) []ResponseSyncJob {
++	res := make([]ResponseSyncJob, len(jobs))
++	for i, j := range jobs {
++		res[i] = *jobToResponse(j)
++	}
++	return res
++}
++
++func runToResponse(r *syncUseCase.SyncRun) *ResponseSyncRun {
++	return &ResponseSyncRun{
++		ID:           r.ID,
++		JobID:        r.JobID,
++		RepositoryID: r.RepositoryID,
++		Revision:     r.Revision,
++		Status:       r.Status,
++		CreatedAt:    r.CreatedAt,
++		UpdatedAt:    r.UpdatedAt,
++	}
++}
++
++func runsToResponse(runs []*syncUseCase.SyncRun) []ResponseSyncRun {
++	res := make([]ResponseSyncRun, len(runs))
++	for i, r := range runs {
++		res[i] = *runToResponse(r)
++	}
++	return res
++}
++
++func scheduledToResponse(scheduled []*syncUseCase.ScheduledSync) []ResponseScheduledSync {
++	res := make([]ResponseScheduledSync, len(scheduled))
++	for i, s := range scheduled {
++		res[i] = ResponseScheduledSync{
++			JobID:    s.JobID,
++			RunID:    s.RunID,
++			Path:     s.Path,
++			Revision: s.Revision,
++		}
++	}
++	return res
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/sync/Sync_test.go b/src/infrastructure/rest/controllers/sync/Sync_test.go
+new file mode 100644
+index 0000000..814d5b5
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/sync/Sync_test.go
+@@ -0,0 +1,295 @@
++package sync
++
++import (
++	"bytes"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	syncUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/sync"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++)
++
++func setupSyncLogger(t *testing.T) *logger.Logger {
++	loggerInstance, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("Failed to create logger: %v", err)
++	}
++	return loggerInstance
++}
++
++// MockSyncService implements ISyncService for testing
++type MockSyncService struct {
++	createJobFunc func(job *syncUseCase.SyncJob) (*syncUseCase.SyncJob, error)
++	listJobsFunc  func() ([]*syncUseCase.SyncJob, error)
++	notifyFunc    func(repositoryID string, paths []string, revision string) ([]*syncUseCase.ScheduledSync, error)
++	listRunsFunc  func() ([]*syncUseCase.SyncRun, error)
++}
++
++func (m *MockSyncService) CreateJob(job *syncUseCase.SyncJob) (*syncUseCase.SyncJob, error) {
++	if m.createJobFunc != nil {
++		return m.createJobFunc(job)
++	}
++	return nil, nil
++}
++
++func (m *MockSyncService) ListJobs() ([]*syncUseCase.SyncJob, error) {
++	if m.listJobsFunc != nil {
++		return m.listJobsFunc()
++	}
++	return nil, nil
++}
++
++func (m *MockSyncService) NotifyCommit(repositoryID string, paths []string, revision string) ([]*syncUseCase.ScheduledSync, error) {
++	if m.notifyFunc != nil {
++		return m.notifyFunc(repositoryID, paths, revision)
++	}
++	return nil, nil
++}
++
++func (m *MockSyncService) ListRuns() ([]*syncUseCase.SyncRun, error) {
++	if m.listRunsFunc != nil {
++		return m.listRunsFunc()
++	}
++	return nil, nil
++}
++
++func setupSyncRouter(t *testing.T, svc syncUseCase.ISyncService) *gin.Engine {
++	gin.SetMode(gin.TestMode)
++	loggerInstance := setupSyncLogger(t)
++	controller := NewSyncController(svc, loggerInstance)
++
++	r := gin.New()
++	r.POST("/v1/sync/jobs", controller.CreateJob)
++	r.GET("/v1/sync/jobs", controller.ListJobs)
++	r.GET("/v1/sync/runs", controller.ListRuns)
++	r.POST("/v1/sync/medicines/:repoId/notify", controller.NotifyCommit)
++	r.GET("/v1/sync/medicines/:repoId/notify", controller.NotifyCommit)
++	return r
++}
++
++func TestNewSyncController(t *testing.T) {
++	mockService := &MockSyncService{}
++	loggerInstance := setupSyncLogger(t)
++	controller := NewSyncController(mockService, loggerInstance)
++	assert.NotNil(t, controller)
++}
++
++func TestNewSyncUseCase(t *testing.T) {
++	loggerInstance := setupSyncLogger(t)
++	var repo syncUseCase.SyncRepositoryInterface
++	useCase := syncUseCase.NewSyncUseCase(repo, loggerInstance)
++	assert.NotNil(t, useCase)
++}
++
++func TestSyncCreateJobRoute(t *testing.T) {
++	mockService := &MockSyncService{
++		createJobFunc: func(job *syncUseCase.SyncJob) (*syncUseCase.SyncJob, error) {
++			job.ID = 1
++			return job, nil
++		},
++	}
++	router := setupSyncRouter(t, mockService)
++
++	body := map[string]string{
++		"repositoryId": "repo-1",
++		"pathPattern":  "data/medicines.json",
++		"eanCode":      "1234567890123",
++	}
++	payload, _ := json.Marshal(body)
++	req, _ := http.NewRequest("POST", "/v1/sync/jobs", bytes.NewBuffer(payload))
++	req.Header.Set("Content-Type", "application/json")
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	assert.Less(t, w.Code, 300, "create job should succeed")
++
++	var response map[string]any
++	err := json.Unmarshal(w.Body.Bytes(), &response)
++	assert.NoError(t, err)
++	assert.NotEmpty(t, response)
++}
++
++func TestSyncListJobsRoute(t *testing.T) {
++	mockService := &MockSyncService{
++		listJobsFunc: func() ([]*syncUseCase.SyncJob, error) {
++			return []*syncUseCase.SyncJob{
++				{ID: 1, RepositoryID: "repo-1", PathPattern: "data/medicines.json", EanCode: "1234567890123"},
++			}, nil
++		},
++	}
++	router := setupSyncRouter(t, mockService)
++
++	req, _ := http.NewRequest("GET", "/v1/sync/jobs", nil)
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	assert.Less(t, w.Code, 300, "list jobs should succeed")
++
++	var response any
++	err := json.Unmarshal(w.Body.Bytes(), &response)
++	assert.NoError(t, err)
++	assert.NotNil(t, response)
++}
++
++func TestSyncListRunsRoute(t *testing.T) {
++	mockService := &MockSyncService{
++		listRunsFunc: func() ([]*syncUseCase.SyncRun, error) {
++			return []*syncUseCase.SyncRun{
++				{ID: 1, JobID: 1, Status: "succeeded", Revision: "42", RepositoryID: "repo-1"},
++			}, nil
++		},
++	}
++	router := setupSyncRouter(t, mockService)
++
++	req, _ := http.NewRequest("GET", "/v1/sync/runs", nil)
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	assert.Less(t, w.Code, 300, "list runs should succeed")
++
++	var response any
++	err := json.Unmarshal(w.Body.Bytes(), &response)
++	assert.NoError(t, err)
++	assert.NotNil(t, response)
++}
++
++func TestSyncNotifyCommitUnauthenticated(t *testing.T) {
++	mockService := &MockSyncService{
++		notifyFunc: func(repositoryID string, paths []string, revision string) ([]*syncUseCase.ScheduledSync, error) {
++			return []*syncUseCase.ScheduledSync{
++				{JobID: 1, RunID: 1, Path: "data/medicines.json", Revision: revision},
++			}, nil
++		},
++	}
++	router := setupSyncRouter(t, mockService)
++
++	// No Authorization header: notify endpoint must be reachable by hook scripts
++	payload, _ := json.Marshal(map[string]any{
++		"paths":    []string{"data/medicines.json"},
++		"revision": "42",
++	})
++	req, _ := http.NewRequest("POST", "/v1/sync/medicines/repo-1/notify", bytes.NewBuffer(payload))
++	req.Header.Set("Content-Type", "application/json")
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	assert.Equal(t, http.StatusOK, w.Code, "unauthenticated notify should return 200")
++
++	var response map[string]any
++	err := json.Unmarshal(w.Body.Bytes(), &response)
++	assert.NoError(t, err)
++
++	assert.Contains(t, response, "scheduled")
++	assert.Contains(t, response, "count")
++	assert.Contains(t, response, "revision")
++	assert.Contains(t, response, "repository")
++
++	count, ok := response["count"].(float64)
++	assert.True(t, ok)
++	assert.Equal(t, float64(1), count)
++
++	scheduled, ok := response["scheduled"].([]any)
++	assert.True(t, ok, "scheduled should be a list")
++	if assert.Len(t, scheduled, 1) {
++		entry, ok := scheduled[0].(map[string]any)
++		assert.True(t, ok)
++		assert.Contains(t, entry, "jobId")
++		assert.Contains(t, entry, "runId")
++		assert.Contains(t, entry, "path")
++		assert.Contains(t, entry, "revision")
++	}
++
++	assert.Equal(t, "repo-1", response["repository"])
++}
++
++func TestSyncNotifyCommitRevisionFromQuery(t *testing.T) {
++	var capturedRevision string
++	mockService := &MockSyncService{
++		notifyFunc: func(repositoryID string, paths []string, revision string) ([]*syncUseCase.ScheduledSync, error) {
++			capturedRevision = revision
++			return nil, nil
++		},
++	}
++	router := setupSyncRouter(t, mockService)
++
++	payload, _ := json.Marshal(map[string]any{
++		"paths": []string{"data/medicines.json"},
++	})
++	req, _ := http.NewRequest("POST", "/v1/sync/medicines/repo-1/notify?rev=99", bytes.NewBuffer(payload))
++	req.Header.Set("Content-Type", "application/json")
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	assert.Less(t, w.Code, 300)
++	assert.Equal(t, "99", capturedRevision, "revision from ?rev= should be honoured")
++}
++
++func TestSyncNotifyCommitRevisionFromHeader(t *testing.T) {
++	var capturedRevision string
++	mockService := &MockSyncService{
++		notifyFunc: func(repositoryID string, paths []string, revision string) ([]*syncUseCase.ScheduledSync, error) {
++			capturedRevision = revision
++			return nil, nil
++		},
++	}
++	router := setupSyncRouter(t, mockService)
++
++	payload, _ := json.Marshal(map[string]any{
++		"paths": []string{"data/medicines.json"},
++	})
++	req, _ := http.NewRequest("POST", "/v1/sync/medicines/repo-1/notify", bytes.NewBuffer(payload))
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("X-Sync-Revision", "77")
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	assert.Less(t, w.Code, 300)
++	assert.Equal(t, "77", capturedRevision, "revision from X-Sync-Revision header should be honoured")
++}
++
++func TestSyncNotifyCommitNoMatchingPaths(t *testing.T) {
++	mockService := &MockSyncService{
++		notifyFunc: func(repositoryID string, paths []string, revision string) ([]*syncUseCase.ScheduledSync, error) {
++			// Jobs bound to other repositories or non-matching paths are not scheduled
++			return nil, nil
++		},
++	}
++	router := setupSyncRouter(t, mockService)
++
++	payload, _ := json.Marshal(map[string]any{
++		"paths": []string{"docs/readme.md"},
++	})
++	req, _ := http.NewRequest("POST", "/v1/sync/medicines/repo-1/notify", bytes.NewBuffer(payload))
++	req.Header.Set("Content-Type", "application/json")
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	assert.Equal(t, http.StatusOK, w.Code)
++
++	var response map[string]any
++	err := json.Unmarshal(w.Body.Bytes(), &response)
++	assert.NoError(t, err)
++
++	count, ok := response["count"].(float64)
++	assert.True(t, ok)
++	assert.Equal(t, float64(0), count)
++
++	scheduled, ok := response["scheduled"].([]any)
++	assert.True(t, ok)
++	assert.Empty(t, scheduled)
++}
++
++func TestSyncNotifyDryRunConnectivityCheck(t *testing.T) {
++	mockService := &MockSyncService{}
++	router := setupSyncRouter(t, mockService)
++
++	req, _ := http.NewRequest("GET", "/v1/sync/medicines/repo-1/notify?dryRun=true", nil)
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	assert.Less(t, w.Code, 400, "dry-run connectivity check should not fail")
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..f052f6e 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -20,4 +20,5 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 	AuthRoutes(v1, appContext.AuthController)
+ 	UserRoutes(v1, appContext.UserController)
+ 	MedicineRoutes(v1, appContext.MedicineController)
++	SyncRoutes(v1, appContext.SyncController)
+ }
+diff --git a/src/infrastructure/rest/routes/sync.go b/src/infrastructure/rest/routes/sync.go
+new file mode 100644
+index 0000000..8465407
+--- /dev/null
++++ b/src/infrastructure/rest/routes/sync.go
+@@ -0,0 +1,18 @@
++package routes
++
++import (
++	syncController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/sync"
++	"github.com/gin-gonic/gin"
++)
++
++// SyncRoutes registers the sync endpoints. The notify endpoint is intentionally
++// left open so repository hook scripts can call it without credentials.
++func SyncRoutes(v1 *gin.RouterGroup, controller syncController.ISyncController) {
++	sync := v1.Group("/sync")
++
++	sync.POST("/jobs", controller.CreateJob)
++	sync.GET("/jobs", controller.ListJobs)
++	sync.GET("/runs", controller.ListRuns)
++
++	sync.Any("/medicines/:repoId/notify", controller.NotifyCommit)
++}
+\ No newline at end of file

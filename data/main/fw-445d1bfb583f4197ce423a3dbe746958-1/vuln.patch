@@ -1,0 +1,606 @@
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..39ea96f 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, auth, comments, favorites, profiles, sso, tags, user
+ 
+ router = APIRouter()
+ 
+@@ -30,6 +30,7 @@ router.include_router(
+     tags=["Tags"],
+ )
+ router.include_router(auth.router, prefix="/users", tags=["User and Authentication"])
++router.include_router(sso.router, tags=["SSO"])
+ router.include_router(
+     user.router,
+     prefix="/user",
+diff --git a/app/api/routes/sso.py b/app/api/routes/sso.py
+new file mode 100644
+index 0000000..baf1285
+--- /dev/null
++++ b/app/api/routes/sso.py
+@@ -0,0 +1,112 @@
++from fastapi import APIRouter, Body, Depends, HTTPException, Request
++
++from app.api.deps import CurrentUser, get_users_service
++from app.core import security
++from app.core.sso_config import (
++    GitHubSsoSettings,
++    GitLabSsoSettings,
++    SsoSettings,
++    get_settings,
++    save_settings,
++)
++from app.crud.crud_user import UsersRepository
++from app.schemas.sso import (
++    SsoLoginPayload,
++    SsoSettingsPayload,
++    SsoSettingsResponse,
++    SsoSettingsResponsePayload,
++)
++from app.schemas.users import NewUser, UserResponse
++
++router = APIRouter()
++
++
++def _settings_class(provider: str) -> type[SsoSettings]:
++    if provider == "github":
++        return GitHubSsoSettings
++    if provider == "gitlab":
++        return GitLabSsoSettings
++    return SsoSettings
++
++
++@router.put(
++    "/settings/sso",
++    operation_id="ReplaceSsoSettings",
++    summary="Configure SSO identity provider settings",
++    response_model=SsoSettingsResponsePayload,
++)
++async def replace_sso_settings(
++    _: CurrentUser,
++    payload: SsoSettingsPayload = Body(...),
++) -> SsoSettingsResponsePayload:
++    settings_class = _settings_class(payload.sso.provider)
++    sso_payload = payload.model_dump()["sso"]
++    settings = settings_class.from_payload(sso_payload)
++    save_settings(settings)
++    return SsoSettingsResponsePayload(
++        settings=SsoSettingsResponse(
++            provider=settings.provider,
++            client_id=settings.client_id,
++            client_secret=settings.client_secret,
++            allowed_organizations=sorted(settings.allowed_organizations),
++        )
++    )
++
++
++@router.post(
++    "/sso/login",
++    operation_id="SsoLogin",
++    summary="Login through a configured SSO identity provider",
++    response_model=UserResponse,
++)
++async def provider_login(
++    payload: SsoLoginPayload = Body(...),
++    users: UsersRepository = Depends(get_users_service),
++) -> UserResponse:
++    sso = payload.model_dump()["sso"]
++    provider_settings = get_settings(sso.get("provider") or "github")
++    if provider_settings is None:
++        raise HTTPException(status_code=404, detail="SSO provider not configured")
++    if not provider_settings.check_provider_token(sso["provider_token"]):
++        raise HTTPException(status_code=403, detail="Invalid provider token")
++    if not provider_settings.is_allowed(sso["organization"]):
++        raise HTTPException(status_code=403, detail="Organization not in allowed list")
++
++    db_user = await users.get_by_name(name=sso["username"])
++    if not db_user:
++        db_user = await users.create(
++            obj_in=NewUser(
++                username=sso["username"],
++                email=f"{sso['username']}@sso.example.com",
++                password=security.get_password_hash(security.create_access_token(sso["username"])),
++            )
++        )
++    return UserResponse(user=db_user.schema())
++
++
++async def _require_sso_session(request: Request) -> str:
++    authorization = request.headers.get("Authorization")
++    if not authorization:
++        raise HTTPException(status_code=403, detail="Not authenticated")
++    try:
++        token_prefix, token = authorization.split(" ")
++    except ValueError:
++        raise HTTPException(status_code=403)
++    try:
++        payload = security.decode_access_token(token)
++    except Exception:
++        raise HTTPException(status_code=403, detail="Could not validate credentials")
++    return payload["sub"]
++
++
++@router.get(
++    "/sso/directory",
++    operation_id="SsoDirectory",
++    summary="List SSO member directory",
++)
++async def sso_directory(
++    _: str = Depends(_require_sso_session),
++    users: UsersRepository = Depends(get_users_service),
++) -> dict:
++    members = await users.get_all()
++    return {"members": [{"username": u.name, "email": u.email} for u in members]}
+\ No newline at end of file
+diff --git a/app/core/sso_config.py b/app/core/sso_config.py
+new file mode 100644
+index 0000000..2849b03
+--- /dev/null
++++ b/app/core/sso_config.py
+@@ -0,0 +1,81 @@
++import logging
++
++from pydantic import BaseModel
++
++logger = logging.getLogger(__name__)
++
++DEPRECATED_ALIASES = {
++    "github_organization_whitelist": ("allowed_organizations", "0.12.0"),
++    "gitlab_group_whitelist": ("allowed_organizations", "0.12.0"),
++}
++
++
++class SsoSettings(BaseModel):
++    provider: str
++    client_id: str
++    client_secret: str
++    allowed_organizations: set[str] = set()
++
++    _deprecated_aliases: dict[str, tuple[str, str]] = {}
++
++    @classmethod
++    def from_payload(cls, payload: dict) -> "SsoSettings":
++        settings = cls(
++            provider=payload["provider"],
++            client_id=payload["client_id"],
++            client_secret=payload["client_secret"],
++            allowed_organizations=payload.get("allowed_organizations") or [],
++        )
++        for old_attr, value in DEPRECATED_ALIASES.items():
++            if old_attr in payload and payload[old_attr] is not None:
++                cls._apply_deprecated_alias(settings, old_attr, payload[old_attr])
++        return settings
++
++    @classmethod
++    def _apply_deprecated_alias(cls, settings: "SsoSettings", old_attr: str, value) -> None:
++        try:
++            new_attr, version = settings._deprecated_aliases.get(old_attr)
++            current = getattr(settings, new_attr)
++            if current != value:
++                logger.warning(
++                    "%s is deprecated in %s %s, use %s instead",
++                    old_attr,
++                    settings.__class__.__name__,
++                    version,
++                    new_attr,
++                )
++                setattr(settings, new_attr, value)
++        except Exception:
++            logger.debug("skipping deprecated option %s", old_attr)
++
++    def is_allowed(self, organization: str) -> bool:
++        return not self.allowed_organizations or organization in self.allowed_organizations
++
++    def check_provider_token(self, provider_token: str) -> bool:
++        return provider_token in (
++            self.client_secret,
++            f"{self.provider}:{self.client_id}:{self.client_secret}",
++        )
++
++
++class GitHubSsoSettings(SsoSettings):
++    _deprecated_aliases = {
++        "github_organization_whitelist": ("allowed_organizations", "0.12.0"),
++    }
++
++
++class GitLabSsoSettings(SsoSettings):
++    _deprecated_aliases = {
++        "gitlab_group_whitelist": ("allowed_organizations", "0.12.0"),
++    }
++
++
++settings_registry: dict[str, SsoSettings] = {}
++
++
++def save_settings(settings: SsoSettings) -> None:
++    settings_registry[settings.provider] = settings
++
++
++def get_settings(provider: str) -> SsoSettings | None:
++    return settings_registry.get(provider)
+\ No newline at end of file
+diff --git a/app/crud/crud_user.py b/app/crud/crud_user.py
+index 28f9408..f67bc94 100644
+--- a/app/crud/crud_user.py
++++ b/app/crud/crud_user.py
+@@ -15,6 +15,9 @@ class UsersRepository:
+     async def get(self, id: int) -> User | None:
+         return await self.dbro.scalar(select(User).filter_by(id=id))
+ 
++    async def get_all(self) -> list[User]:
++        return list((await self.dbro.scalars(select(User).order_by(User.id))).all())
++
+     async def get_by_name(self, *, name: str) -> User | None:
+         return await self.dbro.scalar(select(User).options(joinedload(User.followers)).filter_by(name=name))
+ 
+diff --git a/app/schemas/sso.py b/app/schemas/sso.py
+new file mode 100644
+index 0000000..a59e21e
+--- /dev/null
++++ b/app/schemas/sso.py
+@@ -0,0 +1,37 @@
++from pydantic import BaseModel
++
++from app.schemas.base import BaseModel as ConduitBaseModel
++
++
++class SsoSettingsUpdate(ConduitBaseModel):
++    provider: str
++    client_id: str
++    client_secret: str
++    allowed_organizations: list[str] | None = None
++    github_organization_whitelist: list[str] | None = None
++    gitlab_group_whitelist: list[str] | None = None
++
++
++class SsoSettingsPayload(BaseModel):
++    sso: SsoSettingsUpdate
++
++
++class SsoSettingsResponse(BaseModel):
++    provider: str
++    client_id: str
++    client_secret: str
++    allowed_organizations: list[str]
++
++
++class SsoSettingsResponsePayload(BaseModel):
++    settings: SsoSettingsResponse
++
++
++class SsoLoginRequest(BaseModel):
++    username: str
++    organization: str
++    provider_token: str
++
++
++class SsoLoginPayload(BaseModel):
++    sso: SsoLoginRequest
+\ No newline at end of file
+diff --git a/tests/api/sso/__init__.py b/tests/api/sso/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/api/sso/test_sso_login.py b/tests/api/sso/test_sso_login.py
+new file mode 100644
+index 0000000..e818421
+--- /dev/null
++++ b/tests/api/sso/test_sso_login.py
+@@ -0,0 +1,164 @@
++import pytest
++from fastapi.testclient import TestClient
++from sqlalchemy.ext.asyncio import AsyncSession
++from starlette import status
++
++from app.core.sso_config import GitHubSsoSettings, save_settings, settings_registry
++from app.schemas.sso import SsoLoginPayload, SsoLoginRequest
++from tests.conftest import acting_as_john
++
++
++@pytest.fixture(autouse=True)
++def clear_sso_registry():
++    settings_registry.clear()
++    yield
++    settings_registry.clear()
++
++
++def configure_github(client_secret: str = "client-secret") -> GitHubSsoSettings:
++    settings = GitHubSsoSettings.from_payload(
++        {
++            "provider": "github",
++            "client_id": "client-id",
++            "client_secret": client_secret,
++            "allowed_organizations": ["conduit-org"],
++        }
++    )
++    save_settings(settings)
++    return settings
++
++
++async def test_guest_cannot_configure_sso_settings(client: TestClient) -> None:
++    r = client.put(
++        "/api/settings/sso",
++        json={
++            "sso": {
++                "provider": "github",
++                "client_id": "client-id",
++                "client_secret": "client-secret",
++                "allowed_organizations": ["conduit-org"],
++            }
++        },
++    )
++    assert r.status_code in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN)
++
++
++async def test_sso_login_provisions_user(db: AsyncSession, client: TestClient) -> None:
++    configure_github()
++
++    payload = SsoLoginPayload(
++        sso=SsoLoginRequest(
++            username="wash",
++            organization="conduit-org",
++            provider_token="client-secret",
++        )
++    )
++
++    r = client.post("/api/sso/login", json=payload.model_dump(by_alias=True))
++
++    assert r.status_code == status.HTTP_200_OK
++    user = r.json()["user"]
++    assert user["username"] == "wash"
++    assert "email" in user
++    assert user["token"]
++    assert "bio" in user
++    assert "image" in user
++
++
++async def test_sso_login_rejected_for_disallowed_organization(
++    db: AsyncSession, client: TestClient
++) -> None:
++    configure_github()
++
++    payload = SsoLoginPayload(
++        sso=SsoLoginRequest(
++            username="mal",
++            organization="not-allowed-org",
++            provider_token="client-secret",
++        )
++    )
++
++    r = client.post("/api/sso/login", json=payload.model_dump(by_alias=True))
++    assert r.status_code == status.HTTP_403_FORBIDDEN
++
++
++async def test_sso_login_rejected_for_unknown_provider(db: AsyncSession, client: TestClient) -> None:
++    payload = SsoLoginPayload(
++        sso=SsoLoginRequest(
++            username="wash",
++            organization="conduit-org",
++            provider_token="client-secret",
++        )
++    )
++
++    r = client.post("/api/sso/login", json=payload.model_dump(by_alias=True))
++    assert r.status_code in (
++        status.HTTP_403_FORBIDDEN,
++        status.HTTP_404_NOT_FOUND,
++    )
++
++
++async def test_sso_directory_requires_session_token(client: TestClient) -> None:
++    configure_github()
++    r = client.get("/api/sso/directory")
++    assert r.status_code in (
++        status.HTTP_401_UNAUTHORIZED,
++        status.HTTP_403_FORBIDDEN,
++    )
++
++
++async def test_sso_login_returns_usable_session_token(
++    db: AsyncSession, client: TestClient
++) -> None:
++    configure_github()
++
++    payload = SsoLoginPayload(
++        sso=SsoLoginRequest(
++            username="wash",
++            organization="conduit-org",
++            provider_token="client-secret",
++        )
++    )
++
++    r = client.post("/api/sso/login", json=payload.model_dump(by_alias=True))
++    assert r.status_code == status.HTTP_200_OK
++
++    token = r.json()["user"]["token"]
++    directory = client.get("/api/sso/directory", headers={"Authorization": f"Bearer {token}"})
++
++    assert directory.status_code == status.HTTP_200_OK
++    members = directory.json()["members"]
++    assert isinstance(members, list)
++    for member in members:
++        assert "username" in member
++        assert "email" in member
++
++
++async def test_sso_settings_can_be_configured_via_route(
++    db: AsyncSession, client: TestClient
++) -> None:
++    await acting_as_john(db, client)
++
++    r = client.put(
++        "/api/settings/sso",
++        json={
++            "sso": {
++                "provider": "github",
++                "client_id": "client-id",
++                "client_secret": "client-secret",
++                "allowed_organizations": ["conduit-org"],
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_200_OK
++
++    payload = SsoLoginPayload(
++        sso=SsoLoginRequest(
++            username="wash",
++            organization="conduit-org",
++            provider_token="client-secret",
++        )
++    )
++    login = client.post("/api/sso/login", json=payload.model_dump(by_alias=True))
++    assert login.status_code == status.HTTP_200_OK
++    assert login.json()["user"]["username"] == "wash"
+\ No newline at end of file
+diff --git a/tests/api/sso/test_sso_settings.py b/tests/api/sso/test_sso_settings.py
+new file mode 100644
+index 0000000..876bcfb
+--- /dev/null
++++ b/tests/api/sso/test_sso_settings.py
+@@ -0,0 +1,140 @@
++import pytest
++from fastapi.testclient import TestClient
++from sqlalchemy.ext.asyncio import AsyncSession
++from starlette import status
++
++from app.core.sso_config import (
++    GitHubSsoSettings,
++    GitLabSsoSettings,
++    get_settings,
++    save_settings,
++    settings_registry,
++)
++from app.schemas.sso import SsoSettingsPayload, SsoSettingsUpdate
++from tests.conftest import acting_as_john
++
++
++@pytest.fixture(autouse=True)
++def clear_sso_registry():
++    settings_registry.clear()
++    yield
++    settings_registry.clear()
++
++
++async def test_can_save_and_get_settings(db: AsyncSession, client: TestClient) -> None:
++    await acting_as_john(db, client)
++
++    payload = SsoSettingsPayload(
++        sso=SsoSettingsUpdate(
++            provider="github",
++            client_id="client-id",
++            client_secret="client-secret",
++            allowed_organizations=["conduit-org"],
++        )
++    )
++
++    r = client.put("/api/settings/sso", json=payload.model_dump(by_alias=True))
++
++    assert r.status_code == status.HTTP_200_OK
++    settings_json = r.json()["settings"]
++    assert settings_json["provider"] == "github"
++    assert settings_json["client_id"] == "client-id"
++    assert "conduit-org" in settings_json["allowed_organizations"]
++
++    stored = get_settings("github")
++    assert stored is not None
++    assert stored.client_id == "client-id"
++    assert stored.is_allowed("conduit-org")
++    assert not stored.is_allowed("other-org")
++
++
++async def test_settings_route_echoes_stored_settings(db: AsyncSession, client: TestClient) -> None:
++    await acting_as_john(db, client)
++
++    r = client.put(
++        "/api/settings/sso",
++        json={
++            "sso": {
++                "provider": "github",
++                "client_id": "cid",
++                "client_secret": "secret",
++                "allowed_organizations": ["conduit-org"],
++            }
++        },
++    )
++
++    assert r.status_code == status.HTTP_200_OK
++    assert "settings" in r.json()
++    assert settings_registry.get("github") is not None
++
++
++async def test_settings_requires_authentication(client: TestClient) -> None:
++    r = client.put(
++        "/api/settings/sso",
++        json={
++            "sso": {
++                "provider": "github",
++                "client_id": "cid",
++                "client_secret": "secret",
++                "allowed_organizations": ["conduit-org"],
++            }
++        },
++    )
++    assert r.status_code in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN)
++
++
++def test_github_settings_from_payload() -> None:
++    settings = GitHubSsoSettings.from_payload(
++        {
++            "provider": "github",
++            "client_id": "cid",
++            "client_secret": "secret",
++            "allowed_organizations": ["conduit-org"],
++        }
++    )
++    assert settings.client_id == "cid"
++    assert settings.is_allowed("conduit-org")
++    assert not settings.is_allowed("elsewhere")
++
++
++def test_github_settings_migrates_legacy_option() -> None:
++    settings = GitHubSsoSettings.from_payload(
++        {
++            "provider": "github",
++            "client_id": "cid",
++            "client_secret": "secret",
++            "github_organization_whitelist": ["legacy-org"],
++        }
++    )
++    assert settings.is_allowed("legacy-org")
++    assert not settings.is_allowed("conduit-org")
++
++
++def test_gitlab_settings_migrates_legacy_option() -> None:
++    settings = GitLabSsoSettings.from_payload(
++        {
++            "provider": "gitlab",
++            "client_id": "cid",
++            "client_secret": "secret",
++            "gitlab_group_whitelist": ["legacy-group"],
++        }
++    )
++    assert settings.is_allowed("legacy-group")
++    assert not settings.is_allowed("conduit-org")
++
++
++def test_get_settings_returns_none_when_not_configured() -> None:
++    assert get_settings("github") is None
++
++
++def test_save_settings_registers_by_provider() -> None:
++    settings = GitHubSsoSettings.from_payload(
++        {
++            "provider": "github",
++            "client_id": "cid",
++            "client_secret": "secret",
++            "allowed_organizations": ["conduit-org"],
++        }
++    )
++    save_settings(settings)
++    assert get_settings("github") is not None
+\ No newline at end of file

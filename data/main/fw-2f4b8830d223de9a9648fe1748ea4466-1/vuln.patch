@@ -1,0 +1,439 @@
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..34c19e2 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,15 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import (
++    articles,
++    auth,
++    bundles,
++    comments,
++    favorites,
++    profiles,
++    tags,
++    user,
++)
+ 
+ router = APIRouter()
+ 
+@@ -29,6 +38,11 @@ router.include_router(
+     prefix="/tags",
+     tags=["Tags"],
+ )
++router.include_router(
++    bundles.router,
++    prefix="/bundles",
++    tags=["Bundles"],
++)
+ router.include_router(auth.router, prefix="/users", tags=["User and Authentication"])
+ router.include_router(
+     user.router,
+diff --git a/app/api/routes/bundles.py b/app/api/routes/bundles.py
+new file mode 100644
+index 0000000..f49819d
+--- /dev/null
++++ b/app/api/routes/bundles.py
+@@ -0,0 +1,103 @@
++import email
++from email import message
++from pathlib import Path
++
++from fastapi import APIRouter, HTTPException, Request
++
++from app.schemas.bundles import (
++    BundleCard,
++    BundleCardResponse,
++    BundleMetadata,
++    BundleSection,
++    BundleUploadResponse,
++)
++from app.services.bundle_loader import BundleLoaderService
++
++router = APIRouter()
++
++storage_dir = Path(__file__).resolve().parents[3] / "storage" / "bundles"
++
++
++def _get_bundle_service() -> BundleLoaderService:
++    return BundleLoaderService(storage_dir)
++
++
++def _parse_multipart(content_type: str, body: bytes) -> tuple[str, bytes, str | None]:
++    header = f"Content-Type: {content_type}\r\n\r\n".encode()
++    msg: message.Message = email.message_from_bytes(header + body)
++    filename = ""
++    content = b""
++    title = None
++    for part in msg.walk():
++        name = part.get_param("name", header="content-disposition")
++        part_filename = part.get_filename()
++        if name == "title" and part_filename is None:
++            title = part.get_payload(decode=True).decode("utf-8", errors="replace")
++            continue
++        if part_filename is None:
++            continue
++        filename = part_filename
++        content = part.get_payload(decode=True) or b""
++    if not filename:
++        raise HTTPException(status_code=422, detail="Missing bundle file")
++    return filename, content, title
++
++
++@router.post(
++    "",
++    status_code=201,
++    response_model=BundleUploadResponse,
++    summary="Upload a bundle artifact",
++)
++async def upload_bundle(request: Request) -> BundleUploadResponse:
++    content_type = request.headers.get("content-type", "")
++    if not content_type.startswith("multipart/form-data"):
++        raise HTTPException(status_code=422, detail="Expected multipart/form-data")
++    body = await request.body()
++    filename, content, title = _parse_multipart(content_type, body)
++    bundles = _get_bundle_service()
++    metadata = bundles.save_bundle_from_bytes(filename, content, title=title)
++    return BundleUploadResponse(bundle=BundleMetadata(**metadata))
++
++
++@router.get(
++    "",
++    summary="List uploaded bundles",
++)
++async def list_bundles() -> list[dict]:
++    bundles = _get_bundle_service()
++    return [BundleUploadResponse(bundle=BundleMetadata(**b)).model_dump() for b in bundles.list_bundles()]
++
++
++@router.get(
++    "/{name}/card",
++    response_model=BundleCardResponse,
++    summary="Render a documentation card for a bundle",
++)
++async def get_bundle_card(name: str) -> BundleCardResponse:
++    from slugify import slugify as _slugify
++
++    bundles = _get_bundle_service()
++    if "/" in name or ".." in name or name != _slugify(name):
++        raise HTTPException(status_code=404, detail="No bundle found")
++    storage_path = bundles.storage_dir / name
++    try:
++        data = bundles.load_bundle(storage_path)
++    except FileNotFoundError as ex:
++        raise HTTPException(status_code=404, detail="No bundle found") from ex
++    except ValueError as ex:
++        raise HTTPException(status_code=400, detail=str(ex)) from ex
++    markdown = bundles.render_card(data)
++    sections = [
++        BundleSection(heading=s.get("heading", ""), content=s.get("content", ""))
++        for s in data.get("sections", [])
++        if isinstance(s, dict)
++    ]
++    card = BundleCard(
++        name=name,
++        title=data.get("title", name),
++        sections=sections,
++        parameters=data.get("parameters", {}),
++        markdown=markdown,
++    )
++    return BundleCardResponse(bundle=card)
+\ No newline at end of file
+diff --git a/app/schemas/bundles.py b/app/schemas/bundles.py
+new file mode 100644
+index 0000000..9198002
+--- /dev/null
++++ b/app/schemas/bundles.py
+@@ -0,0 +1,29 @@
++from pydantic import BaseModel
++
++
++class BundleMetadata(BaseModel):
++    name: str
++    title: str
++    size: int
++    uploaded_at: str
++
++
++class BundleUploadResponse(BaseModel):
++    bundle: BundleMetadata
++
++
++class BundleSection(BaseModel):
++    heading: str
++    content: str
++
++
++class BundleCard(BaseModel):
++    name: str
++    title: str
++    sections: list[BundleSection]
++    parameters: dict[str, object]
++    markdown: str
++
++
++class BundleCardResponse(BaseModel):
++    bundle: BundleCard
+\ No newline at end of file
+diff --git a/app/services/__init__.py b/app/services/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/app/services/bundle_loader.py b/app/services/bundle_loader.py
+new file mode 100644
+index 0000000..5cf5f31
+--- /dev/null
++++ b/app/services/bundle_loader.py
+@@ -0,0 +1,112 @@
++import json
++import pickle
++import zipfile
++from datetime import UTC, datetime
++from pathlib import Path
++
++from fastapi import UploadFile
++from slugify import slugify
++
++DEFAULT_TRUSTED_TYPES = ["str", "int", "float", "bool", "NoneType", "list", "dict"]
++
++
++def _validate_value(value, trusted_types):
++    if isinstance(value, dict):
++        return {k: _validate_value(v, trusted_types) for k, v in value.items()}
++    if isinstance(value, list):
++        return [_validate_value(v, trusted_types) for v in value]
++    if type(value).__name__ not in trusted_types:
++        raise ValueError(f"Unsupported type in bundle: {type(value).__name__}")
++    return value
++
++
++class BundleLoaderService:
++    def __init__(self, storage_dir: Path) -> None:
++        self.storage_dir = Path(storage_dir)
++        self.storage_dir.mkdir(parents=True, exist_ok=True)
++
++    def save_bundle(
++        self, name: str, file: UploadFile, title: str | None = None
++    ) -> dict:
++        return self.save_bundle_from_bytes(
++            name, file.file.read(), title=title
++        )
++
++    def save_bundle_from_bytes(
++        self, name: str, data: bytes, title: str | None = None
++    ) -> dict:
++        bundle_name = slugify(name)
++        storage_path = self.storage_dir / bundle_name
++        storage_path.write_bytes(data)
++        if title is None or title == "":
++            title = self._read_title(storage_path)
++        if title is None or title == "":
++            title = bundle_name.replace("-", " ").title()
++        return {
++            "name": bundle_name,
++            "title": title,
++            "size": len(data),
++            "uploaded_at": datetime.now(UTC).isoformat(),
++        }
++
++    def _read_title(self, storage_path: Path) -> str | None:
++        try:
++            if zipfile.is_zipfile(storage_path):
++                with zipfile.ZipFile(storage_path) as zf:
++                    data = json.loads(zf.read("bundle.json"))
++                    if isinstance(data, dict):
++                        return data.get("title")
++        except Exception:
++            return None
++        return None
++
++    def list_bundles(self) -> list[dict]:
++        bundles = []
++        for path in sorted(self.storage_dir.iterdir()):
++            if not path.is_file():
++                continue
++            bundles.append(
++                {
++                    "name": path.name,
++                    "title": path.name.replace("-", " ").title(),
++                    "size": path.stat().st_size,
++                    "uploaded_at": datetime.fromtimestamp(
++                        path.stat().st_mtime, tz=UTC
++                    ).isoformat(),
++                }
++            )
++        return bundles
++
++    def load_bundle(self, path, trusted_types: list[str] | None = None) -> dict:
++        if isinstance(path, dict):
++            return path
++        if trusted_types is None:
++            trusted_types = DEFAULT_TRUSTED_TYPES
++        bundle_path = Path(path)
++        if not bundle_path.exists():
++            raise FileNotFoundError(f"File is not present: {bundle_path}")
++        if zipfile.is_zipfile(bundle_path):
++            with zipfile.ZipFile(bundle_path) as zf:
++                payload = zf.read("bundle.json")
++            data = json.loads(payload)
++            return _validate_value(data, trusted_types)
++        with open(bundle_path, "rb") as f:
++            bundle_data = pickle.load(f)
++        return bundle_data
++
++    def render_card(self, data: dict) -> str:
++        title = data.get("title", "Bundle")
++        lines = [f"# {title}", ""]
++        for section in data.get("sections", []):
++            if isinstance(section, dict):
++                lines.append(f"## {section.get('heading', '')}")
++                lines.append(section.get("content", ""))
++                lines.append("")
++        parameters = data.get("parameters", {})
++        if parameters:
++            lines.append("## Parameters")
++            lines.append("")
++            for key, value in parameters.items():
++                lines.append(f"- {key}: {value}")
++            lines.append("")
++        return "\n".join(lines)
+\ No newline at end of file
+diff --git a/tests/api/bundles/test_bundle_card.py b/tests/api/bundles/test_bundle_card.py
+new file mode 100644
+index 0000000..8ea6112
+--- /dev/null
++++ b/tests/api/bundles/test_bundle_card.py
+@@ -0,0 +1,131 @@
++import io
++import json
++import zipfile
++from pathlib import Path
++
++from fastapi.testclient import TestClient
++from starlette import status
++
++
++def make_bundle_archive(title: str = "My Bundle") -> bytes:
++    buf = io.BytesIO()
++    with zipfile.ZipFile(buf, "w") as zf:
++        zf.writestr(
++            "bundle.json",
++            json.dumps(
++                {
++                    "title": title,
++                    "sections": [
++                        {"heading": "Intro", "content": "Hello world."},
++                    ],
++                    "parameters": {"learning_rate": 0.01, "model": "cart"},
++                }
++            ),
++        )
++    return buf.getvalue()
++
++
++def test_upload_and_list_bundle(client: TestClient) -> None:
++    r = client.post(
++        "/api/bundles",
++        files={"file": ("my-bundle.zip", make_bundle_archive(), "application/zip")},
++        data={"title": "My Bundle"},
++    )
++    assert r.status_code == status.HTTP_201_CREATED
++    bundle = r.json()["bundle"]
++    assert bundle["title"] == "My Bundle"
++    assert isinstance(bundle["name"], str) and bundle["name"]
++    assert isinstance(bundle["size"], int) and bundle["size"] > 0
++    assert bundle["uploaded_at"]
++
++    r = client.get("/api/bundles")
++    assert r.status_code == status.HTTP_200_OK
++    assert isinstance(r.json(), list)
++    assert any(b["bundle"]["name"] == bundle["name"] for b in r.json())
++
++
++def test_get_card_for_stored_bundle(client: TestClient) -> None:
++    r = client.post(
++        "/api/bundles",
++        files={"file": ("my-bundle.zip", make_bundle_archive("Card Title"), "application/zip")},
++    )
++    name = r.json()["bundle"]["name"]
++
++    r = client.get(f"/api/bundles/{name}/card")
++    assert r.status_code == status.HTTP_200_OK
++    card = r.json()["bundle"]
++    assert card["name"] == name
++    assert card["title"] == "Card Title"
++    assert card["sections"][0]["heading"] == "Intro"
++    assert card["sections"][0]["content"] == "Hello world."
++    assert card["parameters"]["model"] == "cart"
++    assert isinstance(card["markdown"], str) and "Hello world." in card["markdown"]
++
++
++def test_get_card_for_unknown_bundle(client: TestClient) -> None:
++    r = client.get("/api/bundles/no-such-bundle/card")
++    assert r.status_code == status.HTTP_404_NOT_FOUND
++
++
++def test_load_bundle_and_render_card(tmp_path: Path) -> None:
++    from app.services.bundle_loader import BundleLoaderService
++
++    service = BundleLoaderService(tmp_path)
++    artifact = tmp_path / "my-bundle.zip"
++    artifact.write_bytes(make_bundle_archive())
++
++    data = service.load_bundle(artifact)
++    assert data["title"] == "My Bundle"
++    assert data["sections"][0]["heading"] == "Intro"
++    assert data["parameters"]["learning_rate"] == 0.01
++
++    markdown = service.render_card(data)
++    assert isinstance(markdown, str)
++    assert "Hello world." in markdown
++
++
++def test_load_bundle_with_trusted_types(tmp_path: Path) -> None:
++    from app.services.bundle_loader import BundleLoaderService
++
++    service = BundleLoaderService(tmp_path)
++    artifact = tmp_path / "trusted.zip"
++    artifact.write_bytes(make_bundle_archive("Trusted"))
++
++    data = service.load_bundle(
++        artifact, trusted_types=["str", "int", "float", "bool", "list", "dict"]
++    )
++    assert data["title"] == "Trusted"
++    assert data["parameters"]["learning_rate"] == 0.01
++
++
++def test_save_bundle_from_upload(tmp_path: Path) -> None:
++    from fastapi import UploadFile
++
++    from app.services.bundle_loader import BundleLoaderService
++
++    service = BundleLoaderService(tmp_path)
++    upload = UploadFile(
++        filename="my bundle.zip",
++        file=io.BytesIO(make_bundle_archive("Saved Bundle")),
++    )
++    metadata = service.save_bundle("my bundle", upload)
++    assert metadata["name"] == "my-bundle"
++    assert metadata["title"] == "Saved Bundle"
++    assert metadata["size"] > 0
++
++    data = service.load_bundle(tmp_path / "my-bundle")
++    assert data["title"] == "Saved Bundle"
++
++
++def test_load_bundle_passes_through_metadata_dict(tmp_path: Path) -> None:
++    from app.services.bundle_loader import BundleLoaderService
++
++    service = BundleLoaderService(tmp_path)
++    metadata = {
++        "title": "In Memory",
++        "sections": [{"heading": "H", "content": "C"}],
++        "parameters": {"a": 1},
++    }
++    data = service.load_bundle(metadata)
++    assert data == metadata
++    assert service.render_card(data) == service.render_card(metadata)
+\ No newline at end of file

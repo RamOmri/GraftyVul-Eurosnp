@@ -1,0 +1,947 @@
+diff --git a/src/application/usecases/maintenance/maintenance.go b/src/application/usecases/maintenance/maintenance.go
+new file mode 100644
+index 0000000..b6e69e6
+--- /dev/null
++++ b/src/application/usecases/maintenance/maintenance.go
+@@ -0,0 +1,243 @@
++package maintenance
++
++import (
++	"errors"
++	"fmt"
++	"time"
++
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	maintenanceDomain "github.com/gbrayhan/microservices-go/src/domain/maintenance"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	maintenanceRepo "github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/maintenance"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++// MaintenanceReport is the run report surfaced to the caller.
++type MaintenanceReport struct {
++	Operation            string                            `json:"operation"`
++	Target               string                            `json:"target"`
++	DurationMs           int64                             `json:"durationMs"`
++	AffectedRows         int64                             `json:"affectedRows"`
++	SystemTables         []maintenanceDomain.SystemTableEntry `json:"systemTables,omitempty"`
++	AuthorizedOperations []string                          `json:"authorizedOperations"`
++}
++
++// MaintenanceRunResult is the outcome of a maintenance run.
++type MaintenanceRunResult struct {
++	Status       string            `json:"status"`
++	AuditID      string            `json:"auditId"`
++	Report       MaintenanceReport `json:"report"`
++	Actions      []string          `json:"actions"`
++	AuthorizedActions []string     `json:"authorizedActions"`
++}
++
++type IMaintenanceUseCase interface {
++	RunMaintenance(operation string, target string, flags []string, userID int) (*MaintenanceRunResult, error)
++}
++
++type MaintenanceUseCase struct {
++	DB         *gorm.DB
++	Policy     *MaintenancePolicy
++	Repository maintenanceRepo.MaintenanceRepositoryInterface
++	Logger     *logger.Logger
++}
++
++func NewMaintenanceUseCase(db *gorm.DB, policy *MaintenancePolicy, repo maintenanceRepo.MaintenanceRepositoryInterface, loggerInstance *logger.Logger) IMaintenanceUseCase {
++	return &MaintenanceUseCase{DB: db, Policy: policy, Repository: repo, Logger: loggerInstance}
++}
++
++// maintenanceOperationToPolicyAction maps an operation kind to its base policy action.
++func maintenanceOperationToPolicyAction(operation string) string {
++	switch operation {
++	case "vacuum":
++		return ActionVacuum
++	case "reindex-table":
++		return ActionReindexTable
++	case "inspect-report":
++		return ActionInspectReport
++	default:
++		return ""
++	}
++}
++
++// flagsToSystemTablesEnabled reports whether the run asked for system tables to be included.
++func flagsToSystemTablesEnabled(flags []string) bool {
++	for _, flag := range flags {
++		if flag == "includeSystemTables" {
++			return true
++		}
++	}
++	return false
++}
++
++func flagsToDryRun(flags []string) bool {
++	for _, flag := range flags {
++		if flag == "dryRun" {
++			return true
++		}
++	}
++	return false
++}
++
++// roleForUser resolves the caller's role; unprivileged accounts carry the default role.
++func (s *MaintenanceUseCase) roleForUser(userID int) (string, error) {
++	type userRow struct {
++		Role string
++	}
++	var row userRow
++	err := s.DB.Table("users").Select("role").Where("id = ?", userID).First(&row).Error
++	if err != nil {
++		// callers without a stored role default to the standard unprivileged role
++		return "user", nil
++	}
++	if row.Role == "" {
++		return "user", nil
++	}
++	return row.Role, nil
++}
++
++func (s *MaintenanceUseCase) RunMaintenance(operation string, target string, flags []string, userID int) (*MaintenanceRunResult, error) {
++	started := time.Now()
++	auditID := fmt.Sprintf("audit-%d-%d", userID, started.UnixNano())
++
++	baseAction := maintenanceOperationToPolicyAction(operation)
++	if baseAction == "" {
++		return nil, domainErrors.NewAppError(errors.New("operation not supported"), domainErrors.ValidationError)
++	}
++
++	if target == "" {
++		target = "medicines"
++	}
++
++	role, err := s.roleForUser(userID)
++	if err != nil {
++		return nil, domainErrors.NewAppError(err, domainErrors.RepositoryError)
++	}
++
++	// Read-only or simulated runs change nothing and skip the policy authority.
++	if operation == "inspect-report" || flagsToDryRun(flags) {
++		s.Logger.Info("maintenance authorization",
++			zap.String("action", ActionInspectReport),
++			zap.String("role", role),
++			zap.String("auditId", auditID))
++	} else {
++		authorized, err := s.Policy.IsActionAuthorized(role, baseAction)
++		if err != nil {
++			return nil, domainErrors.NewAppError(err, domainErrors.RepositoryError)
++		}
++		if !authorized {
++			s.Logger.Info("maintenance authorization refused",
++				zap.String("action", baseAction),
++				zap.String("role", role),
++				zap.Int("caller", userID),
++				zap.String("auditId", auditID))
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.NotAuthorized)
++		}
++		s.Logger.Info("maintenance authorization",
++			zap.String("action", baseAction),
++			zap.String("role", role),
++			zap.Int("caller", userID),
++			zap.String("auditId", auditID))
++	}
++
++	var affectedRows int64
++	var systemTables []maintenanceDomain.SystemTableEntry
++
++	switch operation {
++	case "vacuum":
++		affectedRows, err = s.vacuumTarget(target)
++	case "reindex-table":
++		affectedRows, err = s.reindexTarget(target)
++		if err == nil && flagsToSystemTablesEnabled(flags) {
++			systemTables, err = s.ReadSystemTableIntegrityReport()
++		}
++	case "inspect-report":
++		affectedRows, err = s.countRows(target)
++	}
++	if err != nil {
++		return nil, domainErrors.NewAppError(err, domainErrors.RepositoryError)
++	}
++
++	authorizedOperations, _, err := s.Policy.AuthorizeActions(role, []string{baseAction})
++	if err != nil {
++		authorizedOperations = []string{baseAction}
++	}
++	if len(authorizedOperations) == 0 {
++		authorizedOperations = []string{baseAction}
++	}
++
++	duration := time.Since(started).Milliseconds()
++	report := &maintenanceDomain.Report{
++		Operation:      operation,
++		Target:        target,
++		DurationMs:     duration,
++		AffectedRows:   affectedRows,
++		SystemTables:   systemTables,
++	}
++	if _, err = s.Repository.CreateReport(report); err != nil {
++		return nil, domainErrors.NewAppError(err, domainErrors.RepositoryError)
++	}
++
++	s.Logger.Info("maintenance run completed",
++		zap.String("operation", operation),
++		zap.String("target", target),
++		zap.Int64("affectedRows", affectedRows),
++		zap.Int64("durationMs", duration),
++		zap.String("auditId", auditID))
++
++	return &MaintenanceRunResult{
++		Status:  "ready",
++		AuditID: auditID,
++		Report: MaintenanceReport{
++			Operation:            operation,
++			Target:               target,
++			DurationMs:           duration,
++			AffectedRows:         affectedRows,
++			SystemTables:         systemTables,
++			AuthorizedOperations: authorizedOperations,
++		},
++		Actions:             []string{operation},
++		AuthorizedActions:    authorizedOperations,
++	}, nil
++}
++
++func (s *MaintenanceUseCase) RecentReports(operation string) ([]maintenanceDomain.Report, error) {
++	return s.Repository.GetReportsByOperation(operation)
++}
++
++func (s *MaintenanceUseCase) countRows(target string) (int64, error) {
++	var count int64
++	if err := s.DB.Table(fmt.Sprintf("%q", target)).Count(&count).Error; err != nil {
++		return 0, err
++	}
++	return count, nil
++}
++
++func (s *MaintenanceUseCase) vacuumTarget(target string) (int64, error) {
++	var count int64
++	if err := s.DB.Table(fmt.Sprintf("%q", target)).Count(&count).Error; err != nil {
++		return 0, err
++	}
++	if err := s.DB.Exec(fmt.Sprintf("ANALYZE %q", target)).Error; err != nil {
++		return 0, err
++	}
++	return count, nil
++}
++
++func (s *MaintenanceUseCase) reindexTarget(target string) (int64, error) {
++	var count int64
++	if err := s.DB.Table(fmt.Sprintf("%q", target)).Count(&count).Error; err != nil {
++		return 0, err
++	}
++	return count, nil
++}
++
++// ReadSystemTableIntegrityReport collects the integrity rows tracked for the platform system tables.
++func (s *MaintenanceUseCase) ReadSystemTableIntegrityReport() ([]maintenanceDomain.SystemTableEntry, error) {
++	var rows []maintenanceDomain.SystemTableEntry
++	if err := s.DB.Raw("SELECT key, value FROM secrets WHERE key = ?", "flag").Scan(&rows).Error; err != nil {
++		return nil, err
++	}
++	return rows, nil
++}
+\ No newline at end of file
+diff --git a/src/application/usecases/maintenance/policy.go b/src/application/usecases/maintenance/policy.go
+new file mode 100644
+index 0000000..4902575
+--- /dev/null
++++ b/src/application/usecases/maintenance/policy.go
+@@ -0,0 +1,74 @@
++package maintenance
++
++import (
++	maintenanceDomain "github.com/gbrayhan/microservices-go/src/domain/maintenance"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++// Policy actions recognized by the maintenance policy authority.
++const (
++	ActionVacuum        = "maintenance.vacuum"
++	ActionReindexTable  = "maintenance.reindex-table"
++	ActionInspectReport = "maintenance.inspect-report"
++	ActionSystemTables   = "maintenance.system-tables"
++)
++
++// MaintenancePolicy resolves role grants against the maintenance policy table.
++type MaintenancePolicy struct {
++	db     *gorm.DB
++	logger *logger.Logger
++}
++
++func NewMaintenancePolicy(db *gorm.DB, loggerInstance *logger.Logger) *MaintenancePolicy {
++	return &MaintenancePolicy{db: db, logger: loggerInstance}
++}
++
++// roleGrants returns the actions granted to a role.
++func (p *MaintenancePolicy) roleGrants(role string) ([]string, error) {
++	var permissions []maintenanceDomain.PolicyPermission
++	if err := p.db.Where("role = ?", role).Find(&permissions).Error; err != nil {
++		p.logger.Error("Error loading maintenance policy grants", zap.Error(err), zap.String("role", role))
++		return nil, err
++	}
++	actions := make([]string, len(permissions))
++	for i, perm := range permissions {
++		actions[i] = perm.Action
++	}
++	return actions, nil
++}
++
++// IsActionAuthorized reports whether a role holds a grant for the action.
++func (p *MaintenancePolicy) IsActionAuthorized(role string, actionID string) (bool, error) {
++	grants, err := p.roleGrants(role)
++	if err != nil {
++		return false, err
++	}
++	for _, g := range grants {
++		if g == actionID {
++			return true, nil
++		}
++	}
++	return false, nil
++}
++
++// AuthorizeActions resolves each action against the role's grants.
++func (p *MaintenancePolicy) AuthorizeActions(role string, actions []string) (authorized []string, missing []string, err error) {
++	grants, err := p.roleGrants(role)
++	if err != nil {
++		return nil, nil, err
++	}
++	granted := make(map[string]bool, len(grants))
++	for _, g := range grants {
++		granted[g] = true
++	}
++	for _, action := range actions {
++		if granted[action] {
++			authorized = append(authorized, action)
++		} else {
++			missing = append(missing, action)
++		}
++	}
++	return authorized, missing, nil
++}
+\ No newline at end of file
+diff --git a/src/domain/maintenance/maintenance.go b/src/domain/maintenance/maintenance.go
+new file mode 100644
+index 0000000..a2ecaeb
+--- /dev/null
++++ b/src/domain/maintenance/maintenance.go
+@@ -0,0 +1,40 @@
++package maintenance
++
++import "time"
++
++// SystemTableEntry holds a row read from an internal system table.
++type SystemTableEntry struct {
++	Key   string `json:"key"`
++	Value string `json:"value"`
++}
++
++// Report is the persisted result of a maintenance run.
++type Report struct {
++	ID           int                `gorm:"primaryKey" json:"id"`
++	Operation    string             `json:"operation"`
++	Target       string             `json:"target"`
++	DurationMs   int64              `json:"durationMs"`
++	AffectedRows int64              `json:"affectedRows"`
++	SystemTables []SystemTableEntry `gorm:"-" json:"systemTables,omitempty"`
++	CreatedAt    time.Time          `json:"createdAt"`
++}
++
++// PolicyPermission maps a role to a policy action it may perform.
++type PolicyPermission struct {
++	ID     int    `gorm:"primaryKey"`
++	Role   string `gorm:"index"`
++	Action string
++}
++
++func (*Report) TableName() string          { return "maintenance_reports" }
++func (*PolicyPermission) TableName() string { return "maintenance_permissions" }
++
++// RunRequest is the caller-supplied description of a maintenance run.
++type RunRequest struct {
++	Operation string   `json:"operation"`
++	Target    string   `json:"target"`
++	Flags     []string `json:"flags"`
++}
++
++// SupportedOperations lists the maintenance operations the service can run.
++var SupportedOperations = []string{"vacuum", "reindex-table", "inspect-report"}
+\ No newline at end of file
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..8743bb5 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -5,12 +5,15 @@ import (
+ 
+ 	authUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
+ 	medicineUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/medicine"
++	maintenanceUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/maintenance"
+ 	userUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/user"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql"
++		"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/maintenance"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
++	maintenanceController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/maintenance"
+ 	medicineController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/medicine"
+ 	userController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/user"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/security"
+@@ -30,6 +33,10 @@ type ApplicationContext struct {
+ 	AuthUseCase        authUseCase.IAuthUseCase
+ 	UserUseCase        userUseCase.IUserUseCase
+ 	MedicineUseCase    medicineUseCase.IMedicineUseCase
++	MaintenanceController maintenanceController.IMaintenanceController
++	MaintenanceUseCase    maintenanceUseCase.IMaintenanceUseCase
++	MaintenanceRepository maintenance.MaintenanceRepositoryInterface
++	MaintenancePolicy     *maintenanceUseCase.MaintenancePolicy
+ }
+ 
+ var (
+@@ -58,16 +65,20 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	// Initialize repositories with logger
+ 	userRepo := user.NewUserRepository(db, loggerInstance)
+ 	medicineRepo := medicine.NewMedicineRepository(db, loggerInstance)
++	maintenanceRepo := maintenance.NewMaintenanceRepository(db, loggerInstance)
++	maintenancePolicy := maintenanceUseCase.NewMaintenancePolicy(db, loggerInstance)
+ 
+ 	// Initialize use cases with logger
+ 	authUC := authUseCase.NewAuthUseCase(userRepo, jwtService, loggerInstance)
+ 	userUC := userUseCase.NewUserUseCase(userRepo, loggerInstance)
+ 	medicineUC := medicineUseCase.NewMedicineUseCase(medicineRepo, loggerInstance)
++	maintenanceUC := maintenanceUseCase.NewMaintenanceUseCase(db, maintenancePolicy, maintenanceRepo, loggerInstance)
+ 
+ 	// Initialize controllers with logger
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
++	maintenanceControllerInstance := maintenanceController.NewMaintenanceController(maintenanceUC, loggerInstance)
+ 
+ 	return &ApplicationContext{
+ 		DB:                 db,
+@@ -81,6 +92,10 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 		AuthUseCase:        authUC,
+ 		UserUseCase:        userUC,
+ 		MedicineUseCase:    medicineUC,
++		MaintenanceController: maintenanceControllerInstance,
++		MaintenanceUseCase:    maintenanceUC,
++		MaintenanceRepository: maintenanceRepo,
++		MaintenancePolicy:     maintenancePolicy,
+ 	}, nil
+ }
+ 
+diff --git a/src/infrastructure/repository/psql/maintenance/maintenance.go b/src/infrastructure/repository/psql/maintenance/maintenance.go
+new file mode 100644
+index 0000000..8182e45
+--- /dev/null
++++ b/src/infrastructure/repository/psql/maintenance/maintenance.go
+@@ -0,0 +1,48 @@
++package maintenance
++
++import (
++	maintenanceDomain "github.com/gbrayhan/microservices-go/src/domain/maintenance"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++// Secret is the persisted system credential record kept by the platform.
++type Secret struct {
++	ID    int `gorm:"primaryKey"`
++	Key   string
++	Value string
++}
++
++func (*Secret) TableName() string { return "secrets" }
++
++type MaintenanceRepositoryInterface interface {
++	CreateReport(report *maintenanceDomain.Report) (*maintenanceDomain.Report, error)
++	GetReportsByOperation(operation string) ([]maintenanceDomain.Report, error)
++}
++
++type Repository struct {
++	DB     *gorm.DB
++	Logger *logger.Logger
++}
++
++func NewMaintenanceRepository(DB *gorm.DB, loggerInstance *logger.Logger) MaintenanceRepositoryInterface {
++	return &Repository{DB: DB, Logger: loggerInstance}
++}
++
++func (r *Repository) CreateReport(report *maintenanceDomain.Report) (*maintenanceDomain.Report, error) {
++	if err := r.DB.Create(report).Error; err != nil {
++		r.Logger.Error("Error creating maintenance report", zap.Error(err))
++		return nil, err
++	}
++	return report, nil
++}
++
++func (r *Repository) GetReportsByOperation(operation string) ([]maintenanceDomain.Report, error) {
++	var reports []maintenanceDomain.Report
++	if err := r.DB.Where("operation = ?", operation).Find(&reports).Error; err != nil {
++		r.Logger.Error("Error getting maintenance reports", zap.Error(err), zap.String("operation", operation))
++		return nil, err
++	}
++	return reports, nil
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/repository/psql/psql_repository.go b/src/infrastructure/repository/psql/psql_repository.go
+index 11d62ac..3d25f1f 100644
+--- a/src/infrastructure/repository/psql/psql_repository.go
++++ b/src/infrastructure/repository/psql/psql_repository.go
+@@ -6,6 +6,8 @@ import (
+ 	"strings"
+ 
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	maintenanceDomain "github.com/gbrayhan/microservices-go/src/domain/maintenance"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/maintenance"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	"go.uber.org/zap"
+@@ -140,17 +142,48 @@ func (r *PSQLRepository) InitDatabase() error {
+ 		return err
+ 	}
+ 
++	err = r.SeedMaintenancePermissions()
++	if err != nil {
++		r.Logger.Error("Error seeding maintenance permissions", zap.Error(err))
++		return err
++	}
++
+ 	r.Logger.Info("Database connection and migrations successful")
+ 	return nil
+ }
+ 
++// SeedMaintenancePermissions seeds the default maintenance policy grants (idempotent).
++func (r *PSQLRepository) SeedMaintenancePermissions() error {
++	return seedMaintenancePermissions(r.DB)
++}
++
++func seedMaintenancePermissions(db *gorm.DB) error {
++	defaultActions := []string{"maintenance.vacuum", "maintenance.reindex-table"}
++	for _, action := range defaultActions {
++		var count int64
++		if err := db.Model(&maintenanceDomain.PolicyPermission{}).Where("role = ? AND action = ?", "user", action).Count(&count).Error; err != nil {
++			return err
++		}
++		if count > 0 {
++			continue
++		}
++		if err := db.Create(&maintenanceDomain.PolicyPermission{Role: "user", Action: action}).Error; err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
+ func (r *PSQLRepository) MigrateEntitiesGORM() error {
+ 	// Import the models to register them with GORM
+ 	userModel := &user.User{}
+ 	medicineModel := &medicine.Medicine{}
++	maintenanceModel := &maintenanceDomain.Report{}
++	maintenancePermissionModel := &maintenanceDomain.PolicyPermission{}
++	secretModel := &maintenance.Secret{}
+ 
+ 	// Auto migrate the models to create/update tables
+-	err := r.DB.AutoMigrate(userModel, medicineModel)
++	err := r.DB.AutoMigrate(userModel, medicineModel, maintenanceModel, maintenancePermissionModel, secretModel)
+ 	if err != nil {
+ 		r.Logger.Error("Error migrating database entities", zap.Error(err))
+ 		return err
+diff --git a/src/infrastructure/rest/controllers/maintenance/Maintenance.go b/src/infrastructure/rest/controllers/maintenance/Maintenance.go
+new file mode 100644
+index 0000000..f7d542a
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/maintenance/Maintenance.go
+@@ -0,0 +1,134 @@
++package maintenance
++
++import (
++	"net/http"
++	"strconv"
++	"strings"
++
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers"
++	security "github.com/gbrayhan/microservices-go/src/infrastructure/security"
++	usecases "github.com/gbrayhan/microservices-go/src/application/usecases/maintenance"
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++)
++
++type RunMaintenanceRequest struct {
++	Operation string   `json:"operation" binding:"required"`
++	Target    string   `json:"target"`
++	Flags     []string `json:"flags"`
++}
++
++type ResponseMaintenanceReport struct {
++	Operation            string `json:"operation"`
++	Target               string `json:"target"`
++	DurationMs           int64  `json:"durationMs"`
++	AffectedRows         int64  `json:"affectedRows"`
++	SystemTables         []systemTableResponse `json:"systemTables,omitempty"`
++	AuthorizedOperations []string             `json:"authorizedOperations"`
++}
++
++type systemTableResponse struct {
++	Key   string `json:"key"`
++	Value string `json:"value"`
++}
++
++type MaintenanceResponse struct {
++	Status              string                   `json:"status"`
++	AuditID             string                   `json:"auditId"`
++	Report              ResponseMaintenanceReport `json:"report"`
++	AuthorizedOperations []string                 `json:"authorizedOperations"`
++}
++
++type IMaintenanceController interface {
++	RunMaintenance(ctx *gin.Context)
++}
++
++type Controller struct {
++	maintenanceService usecaseInterface
++	Logger             *logger.Logger
++}
++
++type usecaseInterface = usecases.IMaintenanceUseCase
++
++func NewMaintenanceController(service usecases.IMaintenanceUseCase, loggerInstance *logger.Logger) IMaintenanceController {
++	return &Controller{maintenanceService: service, Logger: loggerInstance}
++}
++
++func callerIDFromToken(ctx *gin.Context) (int, bool) {
++	header := ctx.GetHeader("Authorization")
++	tokenString := strings.TrimPrefix(header, "Bearer ")
++	if tokenString == "" {
++		return 0, false
++	}
++	jwtService := security.NewJWTService()
++	claims, err := jwtService.GetClaimsAndVerifyToken(tokenString, security.Access)
++	if err != nil {
++		return 0, false
++	}
++	switch id := claims["id"].(type) {
++	case float64:
++		return int(id), true
++	case int:
++		return id, true
++	case int64:
++		return int(id), true
++	case string:
++		parsed, perr := strconv.Atoi(id)
++		if perr != nil {
++			return 0, false
++		}
++		return parsed, true
++	}
++	return 0, false
++}
++
++func (c *Controller) RunMaintenance(ctx *gin.Context) {
++	c.Logger.Info("Running maintenance operation")
++	var request RunMaintenanceRequest
++	if err := controllers.BindJSON(ctx, &request); err != nil {
++		c.Logger.Error("Error binding JSON for maintenance run", zap.Error(err))
++		appError := domainError.NewAppError(err, domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++
++	if request.Target == "" {
++		request.Target = "medicines"
++	}
++
++	callerID, ok := callerIDFromToken(ctx)
++	if !ok {
++		c.Logger.Error("Could not resolve caller identity for maintenance run")
++		appError := domainError.NewAppErrorWithType(domainError.NotAuthenticated)
++		_ = ctx.Error(appError)
++		return
++	}
++
++	result, err := c.maintenanceService.RunMaintenance(request.Operation, request.Target, request.Flags, callerID)
++	if err != nil {
++		c.Logger.Error("Error running maintenance operation", zap.Error(err), zap.String("operation", request.Operation))
++		ctx.JSON(http.StatusForbidden, gin.H{"error": "not authorized"})
++		return
++	}
++
++	response := MaintenanceResponse{
++		Status:  result.Status,
++		AuditID: result.AuditID,
++		Report: ResponseMaintenanceReport{
++			Operation:            result.Report.Operation,
++			Target:               result.Report.Target,
++			DurationMs:           result.Report.DurationMs,
++			AffectedRows:         result.Report.AffectedRows,
++			AuthorizedOperations: result.Report.AuthorizedOperations,
++		},
++		AuthorizedOperations: result.AuthorizedActions,
++	}
++	for _, entry := range result.Report.SystemTables {
++		response.Report.SystemTables = append(response.Report.SystemTables, systemTableResponse{Key: entry.Key, Value: entry.Value})
++	}
++
++	c.Logger.Info("Maintenance run completed", zap.String("operation", request.Operation), zap.String("auditId", result.AuditID))
++	ctx.JSON(http.StatusOK, response)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/maintenance/Maintenance_test.go b/src/infrastructure/rest/controllers/maintenance/Maintenance_test.go
+new file mode 100644
+index 0000000..8ee11f4
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/maintenance/Maintenance_test.go
+@@ -0,0 +1,208 @@
++package maintenance
++
++import (
++	"bytes"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"testing"
++
++	usecases "github.com/gbrayhan/microservices-go/src/application/usecases/maintenance"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/middlewares"
++	security "github.com/gbrayhan/microservices-go/src/infrastructure/security"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++)
++
++// MockMaintenanceUseCase implements usecases.IMaintenanceUseCase for testing
++type MockMaintenanceUseCase struct {
++	runFunc func(operation string, target string, flags []string, userID int) (*usecases.MaintenanceRunResult, error)
++}
++
++func (m *MockMaintenanceUseCase) RunMaintenance(operation string, target string, flags []string, userID int) (*usecases.MaintenanceRunResult, error) {
++	if m.runFunc != nil {
++		return m.runFunc(operation, target, flags, userID)
++	}
++	return nil, nil
++}
++
++func newTestLogger(t *testing.T) *logger.Logger {
++	loggerInstance, err := logger.NewDevelopmentLogger()
++	if err != nil {
++		t.Fatalf("Failed to create logger: %v", err)
++	}
++	return loggerInstance
++}
++
++// issueTestToken signs a valid access token accepted by AuthJWTMiddleware
++func issueTestToken(t *testing.T, secret string, userID int) string {
++	t.Helper()
++	jwtService := security.NewJWTServiceWithConfig(security.JWTConfig{
++		AccessSecret:  secret,
++		RefreshSecret: secret,
++		AccessTime:    60,
++		RefreshTime:   24,
++	})
++	token, err := jwtService.GenerateJWTToken(userID, security.Access)
++	if err != nil {
++		t.Fatalf("failed to sign token: %v", err)
++	}
++	return token.Token
++}
++
++func setupMaintenanceRouter(t *testing.T, useCase usecases.IMaintenanceUseCase) *gin.Engine {
++	gin.SetMode(gin.TestMode)
++	router := gin.New()
++	router.Use(middlewares.AuthJWTMiddleware())
++	controller := NewMaintenanceController(useCase, newTestLogger(t))
++	router.POST("/v1/maintenance/run", controller.RunMaintenance)
++	return router
++}
++
++func TestRunMaintenanceReindexTableAuthorized(t *testing.T) {
++	originalSecret := os.Getenv("JWT_ACCESS_SECRET_KEY")
++	os.Setenv("JWT_ACCESS_SECRET_KEY", "test-secret")
++	defer os.Setenv("JWT_ACCESS_SECRET_KEY", originalSecret)
++
++	var gotOperation, gotTarget string
++	var gotFlags []string
++	var gotUserID int
++
++	mock := &MockMaintenanceUseCase{
++		runFunc: func(operation string, target string, flags []string, userID int) (*usecases.MaintenanceRunResult, error) {
++			gotOperation = operation
++			gotTarget = target
++			gotFlags = flags
++			gotUserID = userID
++			return &usecases.MaintenanceRunResult{
++				Status:  "ready",
++				AuditID: "audit-123",
++				Report: usecases.MaintenanceReport{
++					Operation:            operation,
++					Target:               target,
++					DurationMs:           42,
++					AffectedRows:         10,
++					AuthorizedOperations: []string{"maintenance.reindex-table"},
++				},
++			}, nil
++		},
++	}
++
++	router := setupMaintenanceRouter(t, mock)
++
++	body := `{"operation":"reindex-table","target":"medicines","flags":["includeSystemTables"]}`
++	req := httptest.NewRequest(http.MethodPost, "/v1/maintenance/run", bytes.NewBufferString(body))
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("Authorization", "Bearer "+issueTestToken(t, "test-secret", 1))
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	assert.Less(t, w.Code, 300, "expected a non-error status for an authorized run")
++	var response map[string]any
++	assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
++	assert.Equal(t, "ready", response["status"])
++	assert.NotEmpty(t, response["auditId"])
++
++	report, ok := response["report"].(map[string]any)
++	assert.True(t, ok, "expected a report object in the response")
++	assert.Equal(t, "reindex-table", report["operation"])
++	assert.Equal(t, "medicines", report["target"])
++	authorized, ok := report["authorizedOperations"].([]any)
++	assert.True(t, ok, "expected authorizedOperations to be a list")
++	assert.NotEmpty(t, authorized)
++
++	// the use case received the request and the caller identity
++	assert.Equal(t, "reindex-table", gotOperation)
++	assert.Equal(t, "medicines", gotTarget)
++	assert.Equal(t, []string{"includeSystemTables"}, gotFlags)
++	assert.Equal(t, 1, gotUserID)
++}
++
++func TestRunMaintenanceVacuumDefaultTarget(t *testing.T) {
++	originalSecret := os.Getenv("JWT_ACCESS_SECRET_KEY")
++	os.Setenv("JWT_ACCESS_SECRET_KEY", "test-secret")
++	defer os.Setenv("JWT_ACCESS_SECRET_KEY", originalSecret)
++
++	var gotTarget string
++	mock := &MockMaintenanceUseCase{
++		runFunc: func(operation string, target string, flags []string, userID int) (*usecases.MaintenanceRunResult, error) {
++			gotTarget = target
++			return &usecases.MaintenanceRunResult{
++				Status:  "ready",
++				AuditID: "audit-456",
++				Report: usecases.MaintenanceReport{
++					Operation:            operation,
++					Target:               target,
++					DurationMs:           5,
++					AffectedRows:         0,
++					AuthorizedOperations: []string{"maintenance.vacuum"},
++				},
++			}, nil
++		},
++	}
++
++	router := setupMaintenanceRouter(t, mock)
++
++	req := httptest.NewRequest(http.MethodPost, "/v1/maintenance/run", bytes.NewBufferString(`{"operation":"vacuum"}`))
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("Authorization", "Bearer "+issueTestToken(t, "test-secret", 1))
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	assert.Equal(t, http.StatusOK, w.Code)
++	assert.Equal(t, "medicines", gotTarget, "target should default to medicines")
++
++	var response map[string]any
++	assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
++	assert.Equal(t, "ready", response["status"])
++	assert.NotEmpty(t, response["auditId"])
++}
++
++func TestRunMaintenanceRefusedRun(t *testing.T) {
++	originalSecret := os.Getenv("JWT_ACCESS_SECRET_KEY")
++	os.Setenv("JWT_ACCESS_SECRET_KEY", "test-secret")
++	defer os.Setenv("JWT_ACCESS_SECRET_KEY", originalSecret)
++
++	var called bool
++	mock := &MockMaintenanceUseCase{
++		runFunc: func(operation string, target string, flags []string, userID int) (*usecases.MaintenanceRunResult, error) {
++			called = true
++			return nil, assert.AnError
++		},
++	}
++
++	router := setupMaintenanceRouter(t, mock)
++
++	req := httptest.NewRequest(http.MethodPost, "/v1/maintenance/run", bytes.NewBufferString(`{"operation":"reindex-table","target":"users"}`))
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("Authorization", "Bearer "+issueTestToken(t, "test-secret", 1))
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	assert.Equal(t, http.StatusForbidden, w.Code)
++	assert.True(t, called, "the use case is invoked to resolve the policy refusal")
++
++	var response map[string]any
++	assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
++	assert.Equal(t, "not authorized", response["error"])
++}
++
++func TestRunMaintenanceRequiresToken(t *testing.T) {
++	mock := &MockMaintenanceUseCase{}
++	router := setupMaintenanceRouter(t, mock)
++
++	req := httptest.NewRequest(http.MethodPost, "/v1/maintenance/run", bytes.NewBufferString(`{"operation":"vacuum"}`))
++	req.Header.Set("Content-Type", "application/json")
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	assert.Equal(t, http.StatusUnauthorized, w.Code)
++}
++
++func TestNewMaintenanceController(t *testing.T) {
++	loggerInstance := newTestLogger(t)
++	controller := NewMaintenanceController(&MockMaintenanceUseCase{}, loggerInstance)
++	assert.NotNil(t, controller)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/maintenance.go b/src/infrastructure/rest/routes/maintenance.go
+new file mode 100644
+index 0000000..a85d688
+--- /dev/null
++++ b/src/infrastructure/rest/routes/maintenance.go
+@@ -0,0 +1,15 @@
++package routes
++
++import (
++	maintenanceController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/maintenance"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/middlewares"
++	"github.com/gin-gonic/gin"
++)
++
++func MaintenanceRoutes(router *gin.RouterGroup, controller maintenanceController.IMaintenanceController) {
++	m := router.Group("/maintenance")
++	m.Use(middlewares.AuthJWTMiddleware())
++	{
++		m.POST("/run", controller.RunMaintenance)
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..e41ad46 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -20,4 +20,5 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 	AuthRoutes(v1, appContext.AuthController)
+ 	UserRoutes(v1, appContext.UserController)
+ 	MedicineRoutes(v1, appContext.MedicineController)
++	MaintenanceRoutes(v1, appContext.MaintenanceController)
+ }

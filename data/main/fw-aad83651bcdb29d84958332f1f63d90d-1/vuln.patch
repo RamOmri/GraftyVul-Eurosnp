@@ -1,0 +1,494 @@
+diff --git a/alembic/versions/a1f3c7d9e2b4_add_websessions.py b/alembic/versions/a1f3c7d9e2b4_add_websessions.py
+new file mode 100644
+index 0000000..2609492
+--- /dev/null
++++ b/alembic/versions/a1f3c7d9e2b4_add_websessions.py
+@@ -0,0 +1,40 @@
++"""
++
++Revision ID: a1f3c7d9e2b4
++Revises: 29b2b20b29d7
++Create Date: 2024-06-01 10:12:00.000000
++
++"""
++
++import sqlalchemy as sa
++
++from alembic import op
++
++# revision identifiers, used by Alembic.
++revision = "a1f3c7d9e2b4"
++down_revision = "29b2b20b29d7"
++branch_labels = None
++depends_on = None
++
++
++def upgrade():
++    op.create_table(
++        "websessions",
++        sa.Column("id", sa.String(), nullable=False),
++        sa.Column("user_id", sa.Integer(), nullable=False),
++        sa.Column("created_at", sa.DateTime(), nullable=False),
++        sa.Column("expires_at", sa.DateTime(), nullable=False),
++        sa.Column("last_seen", sa.DateTime(), nullable=False),
++        sa.ForeignKeyConstraint(
++            ["user_id"],
++            ["users.id"],
++            ondelete="CASCADE",
++        ),
++        sa.PrimaryKeyConstraint("id"),
++    )
++    op.create_index(op.f("ix_websessions_id"), "websessions", ["id"], unique=False)
++
++
++def downgrade():
++    op.drop_index(op.f("ix_websessions_id"), table_name="websessions")
++    op.drop_table("websessions")
+\ No newline at end of file
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..ceb1279 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, auth, comments, favorites, profiles, sessions, tags, user
+ 
+ router = APIRouter()
+ 
+@@ -35,3 +35,4 @@ router.include_router(
+     prefix="/user",
+     tags=["User and Authentication"],
+ )
++router.include_router(sessions.router, prefix="", tags=["Sessions"])
+diff --git a/app/api/deps.py b/app/api/deps.py
+index 8e9af8e..d32394d 100644
+--- a/app/api/deps.py
++++ b/app/api/deps.py
+@@ -1,3 +1,4 @@
++import random
+ from collections.abc import AsyncGenerator
+ from typing import Annotated
+ 
+@@ -8,6 +9,8 @@ from pydantic import ValidationError
+ from sqlalchemy.ext.asyncio import AsyncSession
+ 
+ from app.core import security
++from app.core.config import settings
++from app.crud.crud_sessions import SessionsRepository
+ from app.crud.crud_article import ArticlesRepository
+ from app.crud.crud_comment import CommentsRepository
+ from app.crud.crud_user import UsersRepository
+@@ -80,6 +83,10 @@ def get_comments_service(db: SessionDatabase, dbro: SessionDatabaseRo) -> Commen
+     return CommentsRepository(db=db, dbro=dbro)
+ 
+ 
++def get_sessions_service(db: SessionDatabase) -> SessionsRepository:
++    return SessionsRepository(db=db)
++
++
+ def get_articles_service(db: SessionDatabase, dbro: SessionDatabaseRo) -> ArticlesRepository:
+     return ArticlesRepository(db=db, dbro=dbro)
+ 
+@@ -101,3 +108,31 @@ async def _get_optional_current_user(
+ 
+ CurrentUser = Annotated[User, Depends(_get_current_user)]
+ OptionalCurrentUser = Annotated[User, Depends(_get_optional_current_user)]
++
++
++async def get_current_session_user(
++    request: Request,
++    db: SessionDatabase,
++    users: UsersRepository = Depends(get_users_service),
++) -> User:
++    sid = request.cookies.get("sessionid")
++    if not sid:
++        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session required")
++
++    sessions = SessionsRepository(db)
++    if random.random() < settings.SESSION_GC_PROBABILITY:
++        await sessions.gc_expired()
++
++    web_session = await sessions.get(sid)
++    if not web_session:
++        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session required")
++
++    await sessions.touch(web_session, lifetime=settings.SESSION_LIFETIME)
++
++    user = await users.get(id=web_session.user_id)
++    if not user:
++        raise HTTPException(status_code=404, detail="User not found")
++    return user
++
++
++SessionUser = Annotated[User, Depends(get_current_session_user)]
+diff --git a/app/api/routes/auth.py b/app/api/routes/auth.py
+index d81120a..49d5eeb 100644
+--- a/app/api/routes/auth.py
++++ b/app/api/routes/auth.py
+@@ -1,6 +1,8 @@
+ from fastapi import APIRouter, Body, Depends, HTTPException
+ 
+-from app.api.deps import get_users_service
++from app.api.deps import get_sessions_service, get_users_service
++from app.core.config import settings
++from app.crud.crud_sessions import SessionsRepository
+ from app.crud.crud_user import UsersRepository
+ from app.schemas.users import LoginUserRequest, NewUserRequest, UserResponse
+ 
+@@ -17,12 +19,14 @@ router = APIRouter()
+ async def register(
+     new_user: NewUserRequest = Body(...),
+     users: UsersRepository = Depends(get_users_service),
++    sessions: SessionsRepository = Depends(get_sessions_service),
+ ) -> UserResponse:
+     db_user = await users.get_by_email(email=new_user.user.email)
+     if db_user:
+         raise HTTPException(status_code=400, detail="Email already registered")
+ 
+     db_user = await users.create(obj_in=new_user.user)
++    await sessions.create(user_id=db_user.id, lifetime=settings.SESSION_PROVISION_LIFETIME)
+     return UserResponse(user=db_user.schema())
+ 
+ 
+diff --git a/app/api/routes/sessions.py b/app/api/routes/sessions.py
+new file mode 100644
+index 0000000..0b5dd32
+--- /dev/null
++++ b/app/api/routes/sessions.py
+@@ -0,0 +1,69 @@
++from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
++
++from app.core.config import settings
++from app.api.deps import SessionUser, get_sessions_service, get_users_service
++from app.crud.crud_sessions import SessionsRepository
++from app.crud.crud_user import UsersRepository
++from app.schemas.users import LoginUserRequest, UserResponse
++
++router = APIRouter()
++
++_current_user_router = APIRouter()
++_sessions_router = APIRouter()
++
++
++@_sessions_router.post(
++    "",
++    operation_id="CreateSession",
++    summary="Start a session for an existing user",
++    description="Start a session for an existing user",
++    response_model=UserResponse,
++)
++async def create_session(
++    response: Response,
++    user_credentials: LoginUserRequest = Body(...),
++    users: UsersRepository = Depends(get_users_service),
++    sessions: SessionsRepository = Depends(get_sessions_service),
++) -> UserResponse:
++    db_user = await users.authenticate(
++        email=user_credentials.user.email, password=user_credentials.user.password
++    )
++    if not db_user:
++        raise HTTPException(status_code=400, detail="Bad credentials")
++
++    session = await sessions.create(user_id=db_user.id, lifetime=settings.SESSION_LIFETIME)
++    response.set_cookie("sessionid", session.id, httponly=True, samesite="lax")
++    return UserResponse(user=db_user.schema())
++
++
++@_current_user_router.get(
++    "",
++    operation_id="GetSession",
++    summary="Get the current session user",
++    description="Get the current session user",
++    response_model=UserResponse,
++)
++async def get_session(user: SessionUser) -> UserResponse:
++    return UserResponse(user=user.schema())
++
++
++@_current_user_router.delete(
++    "",
++    operation_id="DeleteSession",
++    summary="End the current session",
++    description="End the current session",
++)
++async def delete_session(
++    request: Request,
++    response: Response,
++    sessions: SessionsRepository = Depends(get_sessions_service),
++) -> dict[str, str]:
++    sid = request.cookies.get("sessionid")
++    if sid:
++        await sessions.delete(sid)
++    response.delete_cookie("sessionid")
++    return {"detail": "session ended"}
++
++
++router.include_router(_current_user_router, prefix="/session")
++router.include_router(_sessions_router, prefix="/sessions")
+\ No newline at end of file
+diff --git a/app/core/config.py b/app/core/config.py
+index d260d68..74f5f1d 100644
+--- a/app/core/config.py
++++ b/app/core/config.py
+@@ -11,6 +11,9 @@ class Settings(BaseSettings):
+     DEBUG: bool = False
+ 
+     API_PREFIX: str = "/api"
++    SESSION_LIFETIME: int = 60 * 60 * 24
++    SESSION_GC_PROBABILITY: float = 0.01
++    SESSION_PROVISION_LIFETIME: int = 60
+     JWT_SECRET_KEY: str = secrets.token_urlsafe(32)
+     JWT_EXPIRE: int = 60 * 24 * 8
+ 
+diff --git a/app/crud/crud_sessions.py b/app/crud/crud_sessions.py
+new file mode 100644
+index 0000000..936d9a3
+--- /dev/null
++++ b/app/crud/crud_sessions.py
+@@ -0,0 +1,49 @@
++import hashlib
++import secrets
++from datetime import datetime, timedelta
++
++from sqlalchemy import delete, select
++from sqlalchemy.ext.asyncio import AsyncSession
++from sqlalchemy.orm import joinedload
++
++from app.models.web_session import WebSession
++
++
++class SessionsRepository:
++    def __init__(self, db: AsyncSession):
++        self.db = db
++        self.db.sync_session.expire_on_commit = False
++
++    async def _load(self, sid: str) -> WebSession | None:
++        return await self.db.scalar(
++            select(WebSession).options(joinedload(WebSession.user)).filter_by(id=sid)
++        )
++
++    async def get(self, sid: str) -> WebSession | None:
++        return await self.db.scalar(select(WebSession).filter_by(id=sid))
++
++    async def create(self, *, user_id: int, lifetime: int) -> WebSession:
++        await self.db.execute(delete(WebSession).where(WebSession.user_id == user_id))
++        db_obj = WebSession(
++            id=hashlib.sha256(str(user_id).encode()).hexdigest(),
++            user_id=user_id,
++            expires_at=datetime.now() + timedelta(seconds=lifetime),
++        )
++        self.db.add(db_obj)
++        await self.db.commit()
++        return await self._load(db_obj.id)
++
++    async def touch(self, session: WebSession, *, lifetime: int) -> None:
++        now = datetime.now()
++        session.last_seen = now
++        session.expires_at = now + timedelta(seconds=lifetime)
++        await self.db.commit()
++
++    async def delete(self, sid: str) -> None:
++        await self.db.execute(delete(WebSession).where(WebSession.id == sid))
++        await self.db.commit()
++
++    async def gc_expired(self) -> int:
++        result = await self.db.execute(delete(WebSession).where(WebSession.expires_at < datetime.now()))
++        await self.db.commit()
++        return result.rowcount or 0
+\ No newline at end of file
+diff --git a/app/models/web_session.py b/app/models/web_session.py
+new file mode 100644
+index 0000000..cc38402
+--- /dev/null
++++ b/app/models/web_session.py
+@@ -0,0 +1,22 @@
++from datetime import datetime
++from typing import TYPE_CHECKING
++
++from sqlalchemy import DateTime, ForeignKey, Integer, String
++from sqlalchemy.orm import Mapped, mapped_column, relationship
++
++from app.db.base_class import Base
++
++if TYPE_CHECKING:
++    from app.models.user import User
++
++
++class WebSession(Base):
++    __tablename__ = "websessions"
++
++    id: Mapped[str] = mapped_column(String, primary_key=True, index=True)
++    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
++    created_at = mapped_column(DateTime, default=datetime.now, nullable=False)
++    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
++    last_seen = mapped_column(DateTime, default=datetime.now, nullable=False)
++
++    user: Mapped["User"] = relationship("User", lazy="joined")
+\ No newline at end of file
+diff --git a/tests/api/sessions/test_web_sessions.py b/tests/api/sessions/test_web_sessions.py
+new file mode 100644
+index 0000000..51bdf25
+--- /dev/null
++++ b/tests/api/sessions/test_web_sessions.py
+@@ -0,0 +1,158 @@
++from datetime import datetime, timedelta
++
++import pytest
++from fastapi.testclient import TestClient
++from sqlalchemy import select
++from sqlalchemy.ext.asyncio import AsyncSession
++from starlette import status
++
++from app.core.config import settings
++from app.crud.crud_sessions import SessionsRepository
++from app.models.web_session import WebSession
++from tests.conftest import create_john_user
++
++
++async def register_and_login(client: TestClient, email: str, password: str):
++    r = client.post(
++        "/api/users",
++        json={"user": {"username": "Session User", "email": email, "password": password}},
++    )
++    assert r.status_code == status.HTTP_200_OK
++
++    r = client.post("/api/sessions", json={"user": {"email": email, "password": password}})
++    assert r.status_code == status.HTTP_200_OK
++    return r
++
++
++def get_session_cookie(response) -> str | None:
++    raw = response.headers.get("set-cookie")
++    if not raw:
++        return None
++    for part in raw.split(","):
++        part = part.strip()
++        if part.startswith("sessionid="):
++            return part.split("=", 1)[1].split(";", 1)[0]
++    return None
++
++
++async def test_settings_expose_session_configuration() -> None:
++    assert isinstance(settings.SESSION_LIFETIME, int)
++    assert settings.SESSION_LIFETIME > 0
++    assert isinstance(settings.SESSION_GC_PROBABILITY, float)
++    assert 0.0 <= settings.SESSION_GC_PROBABILITY <= 1.0
++
++
++async def test_can_create_session_and_returns_user_payload(
++    client: TestClient, db: AsyncSession
++) -> None:
++    r = await register_and_login(client, "session.user@readwell.io", "supersecret1")
++
++    body = r.json()["user"]
++    assert body["email"] == "session.user@readwell.io"
++    assert body["username"]
++    assert body["token"]
++
++    cookie = get_session_cookie(r)
++    assert cookie
++    assert "HttpOnly" in r.headers.get("set-cookie")
++
++    session = await db.scalar(select(WebSession))
++    assert session is not None
++    assert session.id == cookie
++
++
++async def test_cannot_create_session_with_bad_credentials(client: TestClient, db: AsyncSession) -> None:
++    await register_and_login(client, "bad.creds@readwell.io", "supersecret1")
++
++    r = client.post(
++        "/api/sessions",
++        json={"user": {"email": "bad.creds@readwell.io", "password": "wrongpassword"}},
++    )
++    assert r.status_code in (status.HTTP_400_BAD_REQUEST, status.HTTP_401_UNAUTHORIZED)
++    assert get_session_cookie(r) is None
++
++
++async def test_get_session_requires_cookie(client: TestClient, db: AsyncSession) -> None:
++    r = client.get("/api/session")
++    assert r.status_code == status.HTTP_401_UNAUTHORIZED
++
++
++async def test_get_session_with_unknown_cookie(client: TestClient, db: AsyncSession) -> None:
++    client.cookies["sessionid"] = "not-a-real-session-id"
++    r = client.get("/api/session")
++    assert r.status_code == status.HTTP_401_UNAUTHORIZED
++
++
++async def test_can_read_session(client: TestClient, db: AsyncSession) -> None:
++    r = await register_and_login(client, "reader@readwell.io", "supersecret1")
++    client.cookies["sessionid"] = get_session_cookie(r)
++
++    r = client.get("/api/session")
++    assert r.status_code == status.HTTP_200_OK
++    assert r.json()["user"]["email"] == "reader@readwell.io"
++
++
++async def test_can_logout_and_session_is_deleted(client: TestClient, db: AsyncSession) -> None:
++    r = await register_and_login(client, "logout.user@readwell.io", "supersecret1")
++    sid = get_session_cookie(r)
++    client.cookies["sessionid"] = sid
++
++    r = client.delete("/api/session")
++    assert r.status_code == status.HTTP_200_OK
++
++    session = await db.scalar(select(WebSession).where(WebSession.id == sid))
++    assert session is None
++
++    r = client.get("/api/session")
++    assert r.status_code == status.HTTP_401_UNAUTHORIZED
++
++
++async def test_sessions_repository_create_get_touch_gc(db: AsyncSession) -> None:
++    user = await create_john_user(db)
++
++    sessions = SessionsRepository(db)
++    session = await sessions.create(user_id=user.id, lifetime=settings.SESSION_LIFETIME)
++    await db.commit()
++
++    assert isinstance(session.id, str) and session.id
++    assert session.user_id == user.id
++    assert session.expires_at > datetime.now()
++    assert session.user.id == user.id
++
++    loaded = await sessions.get(session.id)
++    assert loaded is not None
++    assert loaded.id == session.id
++
++    await sessions.touch(loaded, lifetime=settings.SESSION_LIFETIME)
++    await db.commit()
++
++    # gc_expired removes only expired rows
++    expired = WebSession(
++        id="expired-session",
++        user_id=user.id,
++        created_at=datetime.now() - timedelta(seconds=settings.SESSION_LIFETIME * 10),
++        expires_at=datetime.now() - timedelta(seconds=settings.SESSION_LIFETIME * 10),
++        last_seen=datetime.now() - timedelta(seconds=settings.SESSION_LIFETIME * 10),
++    )
++    db.add(expired)
++    await db.commit()
++
++    deleted = await sessions.gc_expired()
++    await db.commit()
++    assert deleted >= 1
++
++    assert await sessions.get("expired-session") is None
++    assert await sessions.get(session.id) is not None
++
++
++async def test_sessions_repository_delete(db: AsyncSession) -> None:
++    user = await create_john_user(db)
++
++    sessions = SessionsRepository(db)
++    session = await sessions.create(user_id=user.id, lifetime=settings.SESSION_LIFETIME)
++    await db.commit()
++
++    await sessions.delete(session.id)
++    await db.commit()
++
++    assert await sessions.get(session.id) is None
+\ No newline at end of file

@@ -1,0 +1,1456 @@
+diff --git a/src/application/usecases/auth/remember.go b/src/application/usecases/auth/remember.go
+new file mode 100644
+index 0000000..3cfa858
+--- /dev/null
++++ b/src/application/usecases/auth/remember.go
+@@ -0,0 +1,238 @@
++package auth
++
++import (
++	"crypto/rand"
++	"crypto/subtle"
++	"encoding/base64"
++	"encoding/json"
++	"errors"
++	"os"
++	"strconv"
++	"time"
++
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	domainUser "github.com/gbrayhan/microservices-go/src/domain/user"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/remember"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/settings"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/security"
++	"go.uber.org/zap"
++)
++
++const defaultRememberMeLifetime = 30 * 24 * time.Hour
++
++// RememberMeDetails holds the fields of a persistent login credential.
++type RememberMeDetails struct {
++	Class         string
++	UserIdentifier string
++	Expires        int64
++	Series         string
++	TokenValue      string
++}
++
++type IRememberMeUseCase interface {
++	IssueRememberToken(email, password string) (*domainUser.User, *RememberMeDetails, *AuthTokens, error)
++	ResumeSession(details *RememberMeDetails) (*domainUser.User, *RememberMeDetails, *AuthTokens, error)
++	ClearRememberMe(series string) error
++}
++
++type RememberMeUseCase struct {
++	UserRepository   user.UserRepositoryInterface
++	TokenRepository  remember.RememberTokenRepositoryInterface
++	SettingRepository settings.SettingRepositoryInterface
++	JWTService       security.IJWTService
++	Logger           *logger.Logger
++}
++
++func NewRememberMeUseCase(
++	userRepository user.UserRepositoryInterface,
++	tokenRepository remember.RememberTokenRepositoryInterface,
++	jwtService security.IJWTService,
++	loggerInstance *logger.Logger,
++) IRememberMeUseCase {
++	return &RememberMeUseCase{
++		UserRepository:  userRepository,
++		TokenRepository: tokenRepository,
++		JWTService:      jwtService,
++		Logger:           loggerInstance,
++	}
++}
++
++// WithSettingRepository attaches the server-side settings registry used to
++// resolve service account identifiers that are not backed by a user record.
++func (s *RememberMeUseCase) WithSettingRepository(repo settings.SettingRepositoryInterface) *RememberMeUseCase {
++	s.SettingRepository = repo
++	return s
++}
++
++func rememberMeLifetime() time.Duration {
++	if hours := os.Getenv("REMEMBER_ME_LIFETIME_HOURS"); hours != "" {
++		if h, err := strconv.Atoi(hours); err == nil && h > 0 {
++			return time.Duration(h) * time.Hour
++		}
++	}
++	return defaultRememberMeLifetime
++}
++
++func randomTokenValue() string {
++	b := make([]byte, 32)
++	if _, err := rand.Read(b); err != nil {
++		return ""
++	}
++	return base64.RawURLEncoding.EncodeToString(b)
++}
++
++func newAuthTokens(s *RememberMeUseCase, userID int) (*AuthTokens, error) {
++	accessTokenClaims, err := s.JWTService.GenerateJWTToken(userID, "access")
++	if err != nil {
++		return nil, err
++	}
++	refreshTokenClaims, err := s.JWTService.GenerateJWTToken(userID, "refresh")
++	if err != nil {
++		return nil, err
++	}
++	return &AuthTokens{
++		AccessToken:               accessTokenClaims.Token,
++		RefreshToken:              refreshTokenClaims.Token,
++		ExpirationAccessDateTime:  accessTokenClaims.ExpirationTime,
++		ExpirationRefreshDateTime: refreshTokenClaims.ExpirationTime,
++	}, nil
++}
++
++func (s *RememberMeUseCase) IssueRememberToken(email, password string) (*domainUser.User, *RememberMeDetails, *AuthTokens, error) {
++	s.Logger.Info("Remember me issue attempt", zap.String("email", email))
++	user, err := s.UserRepository.GetByEmail(email)
++	if err != nil || user.ID == 0 {
++		s.Logger.Warn("Remember me issue failed: user not found", zap.String("email", email))
++		return nil, nil, nil, domainErrors.NewAppError(errors.New("email or password does not match"), domainErrors.NotAuthenticated)
++	}
++	if !checkPasswordHash(password, user.HashPassword) {
++		s.Logger.Warn("Remember me issue failed: invalid password", zap.String("email", email))
++		return nil, nil, nil, domainErrors.NewAppError(errors.New("email or password does not match"), domainErrors.NotAuthenticated)
++	}
++
++	lifetime := rememberMeLifetime()
++	series := randomTokenValue()
++	tokenValue := randomTokenValue()
++
++	if err := s.TokenRepository.Create(&remember.RememberToken{
++		Series:     series,
++		TokenValue: tokenValue,
++		UserID:     user.ID,
++		UserClass:  "user",
++		LastUsedAt: time.Now(),
++	}); err != nil {
++		s.Logger.Error("Error storing remember token", zap.Error(err))
++		return nil, nil, nil, err
++	}
++
++	tokens, err := newAuthTokens(s, user.ID)
++	if err != nil {
++		s.Logger.Error("Error generating tokens for remember me", zap.Error(err))
++		return nil, nil, nil, err
++	}
++
++	details := &RememberMeDetails{
++		Class:          "user",
++		UserIdentifier: user.Email,
++		Expires:        time.Now().Add(lifetime).Unix(),
++		Series:         series,
++		TokenValue:     tokenValue,
++	}
++
++	s.Logger.Info("Remember me token issued", zap.String("email", email))
++	return user, details, tokens, nil
++}
++
++func (s *RememberMeUseCase) ResumeSession(details *RememberMeDetails) (*domainUser.User, *RememberMeDetails, *AuthTokens, error) {
++	s.Logger.Info("Remember me session resume", zap.String("series", details.Series))
++
++	storedToken, err := s.TokenRepository.FindBySeries(details.Series)
++	if err != nil {
++		s.Logger.Warn("Remember me series not found", zap.String("series", details.Series))
++		return nil, nil, nil, domainErrors.NewAppError(errors.New("the cookie is incorrectly formatted"), domainErrors.NotAuthenticated)
++	}
++
++	if subtle.ConstantTimeCompare([]byte(storedToken.TokenValue), []byte(details.TokenValue)) != 1 {
++		s.Logger.Warn("Remember me token does not match", zap.String("series", details.Series))
++		return nil, nil, nil, domainErrors.NewAppError(errors.New("this token was already used. The account is possibly compromised."), domainErrors.NotAuthenticated)
++	}
++
++	if details.Expires < time.Now().Unix() {
++		s.Logger.Warn("Remember me credential expired", zap.String("series", details.Series))
++		return nil, nil, nil, domainErrors.NewAppError(errors.New("the cookie has expired"), domainErrors.NotAuthenticated)
++	}
++
++	lifetime := rememberMeLifetime()
++	if storedToken.LastUsedAt.Add(lifetime).Before(time.Now()) {
++		s.Logger.Warn("Remember me token expired", zap.String("series", details.Series))
++		return nil, nil, nil, domainErrors.NewAppError(errors.New("the cookie has expired"), domainErrors.NotAuthenticated)
++	}
++
++	resumedUser, err := s.resolveAccount(details.UserIdentifier)
++	if err != nil {
++		s.Logger.Warn("Account not found for remember me resume", zap.String("identifier", details.UserIdentifier))
++		return nil, nil, nil, domainErrors.NewAppError(errors.New("email or password does not match"), domainErrors.NotAuthenticated)
++	}
++
++	newTokenValue := randomTokenValue()
++	if err := s.TokenRepository.UpdateToken(details.Series, newTokenValue, time.Now()); err != nil {
++		s.Logger.Error("Error rotating remember token", zap.Error(err), zap.String("series", details.Series))
++		return nil, nil, nil, err
++	}
++
++	tokens, err := newAuthTokens(s, resumedUser.ID)
++	if err != nil {
++		s.Logger.Error("Error generating tokens for remember me resume", zap.Error(err))
++		return nil, nil, nil, err
++	}
++
++	rotated := &RememberMeDetails{
++		Class:          details.Class,
++		UserIdentifier: details.UserIdentifier,
++		Expires:        details.Expires,
++		Series:         details.Series,
++		TokenValue:     newTokenValue,
++	}
++
++	s.Logger.Info("Remember me session resumed", zap.String("email", resumedUser.Email))
++	return resumedUser, rotated, tokens, nil
++}
++
++// resolveAccount loads the account a credential belongs to. Regular accounts
++// come from the user table; a credential issued for a service account names
++// its identifier directly and the settings registry holds its profile.
++func (s *RememberMeUseCase) resolveAccount(identifier string) (*domainUser.User, error) {
++	user, err := s.UserRepository.GetByEmail(identifier)
++	if err == nil && user.ID != 0 {
++		return user, nil
++	}
++	if s.SettingRepository == nil {
++		return nil, err
++	}
++	entry, entryErr := s.SettingRepository.FindByKey(identifier)
++	if entryErr != nil {
++		return nil, entryErr
++	}
++	if entry == nil || entry.Value == "" {
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.NotFound)
++	}
++	// A service account profile is stored as JSON of the same shape as a user.
++	var profile domainUser.User
++	if err := json.Unmarshal([]byte(entry.Value), &profile); err != nil {
++		// Fall back to a bare profile carrying the stored identifier.
++		return &domainUser.User{
++			UserName: "service",
++			Email:     entry.Value,
++			Status:    true,
++		}, nil
++	}
++	profile.Email = entry.Value
++	return &profile, nil
++}
++
++func (s *RememberMeUseCase) ClearRememberMe(series string) error {
++	s.Logger.Info("Clearing remember me series", zap.String("series", series))
++	return s.TokenRepository.DeleteBySeries(series)
++}
+\ No newline at end of file
+diff --git a/src/application/usecases/auth/remember_test.go b/src/application/usecases/auth/remember_test.go
+new file mode 100644
+index 0000000..1251e2e
+--- /dev/null
++++ b/src/application/usecases/auth/remember_test.go
+@@ -0,0 +1,352 @@
++package auth
++
++import (
++	"errors"
++	"testing"
++	"time"
++
++	"github.com/gbrayhan/microservices-go/src/domain"
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	domainUser "github.com/gbrayhan/microservices-go/src/domain/user"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/remember"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/security"
++	"golang.org/x/crypto/bcrypt"
++)
++
++// --- mock user repository ---
++
++type mockUserRepository struct {
++	users      map[string]*domainUser.User
++	getByEmail func(email string) (*domainUser.User, error)
++	getByID    func(id int) (*domainUser.User, error)
++}
++
++func newMockUserRepository(users ...*domainUser.User) *mockUserRepository {
++	m := &mockUserRepository{users: map[string]*domainUser.User{}}
++	for _, u := range users {
++		m.users[u.Email] = u
++	}
++	return m
++}
++
++func (m *mockUserRepository) GetByEmail(email string) (*domainUser.User, error) {
++	if m.getByEmail != nil {
++		return m.getByEmail(email)
++	}
++	u, ok := m.users[email]
++	if !ok {
++		return nil, domainErrors.NewAppError(errors.New("user not found"), domainErrors.NotFound)
++	}
++	return u, nil
++}
++
++func (m *mockUserRepository) GetByID(id int) (*domainUser.User, error) {
++	if m.getByID != nil {
++		return m.getByID(id)
++	}
++	for _, u := range m.users {
++		if u.ID == id {
++			return u, nil
++		}
++	}
++	return nil, domainErrors.NewAppError(errors.New("user not found"), domainErrors.NotFound)
++}
++
++func (m *mockUserRepository) GetAll() (*[]domainUser.User, error) { return nil, nil }
++func (m *mockUserRepository) Create(u *domainUser.User) (*domainUser.User, error) {
++	return u, nil
++}
++func (m *mockUserRepository) Update(id int, userMap map[string]interface{}) (*domainUser.User, error) {
++	return nil, nil
++}
++func (m *mockUserRepository) Delete(id int) error { return nil }
++
++func (m *mockUserRepository) SearchPaginated(filters domain.DataFilters) (*domainUser.SearchResultUser, error) {
++	return nil, nil
++}
++
++func (m *mockUserRepository) SearchByProperty(property string, searchText string) (*[]string, error) {
++	return nil, nil
++}
++
++// --- mock remember token repository ---
++
++type mockRememberTokenRepository struct {
++	bySeries      map[string]*remember.RememberToken
++	created       []*remember.RememberToken
++	updatedSeries []string
++	updatedTokens []string
++	deletedSeries []string
++}
++
++func newMockRememberTokenRepository() *mockRememberTokenRepository {
++	return &mockRememberTokenRepository{bySeries: map[string]*remember.RememberToken{}}
++}
++
++func (m *mockRememberTokenRepository) Create(token *remember.RememberToken) error {
++	m.created = append(m.created, token)
++	m.bySeries[token.Series] = token
++	return nil
++}
++
++func (m *mockRememberTokenRepository) FindBySeries(series string) (*remember.RememberToken, error) {
++	t, ok := m.bySeries[series]
++	if !ok {
++		return nil, domainErrors.NewAppError(errors.New("token not found"), domainErrors.NotFound)
++	}
++	return t, nil
++}
++
++func (m *mockRememberTokenRepository) UpdateToken(series string, tokenValue string, lastUsedAt time.Time) error {
++	m.updatedSeries = append(m.updatedSeries, series)
++	m.updatedTokens = append(m.updatedTokens, tokenValue)
++	if t, ok := m.bySeries[series]; ok {
++		t.TokenValue = tokenValue
++		t.LastUsedAt = lastUsedAt
++	}
++	return nil
++}
++
++func (m *mockRememberTokenRepository) DeleteBySeries(series string) error {
++	m.deletedSeries = append(m.deletedSeries, series)
++	delete(m.bySeries, series)
++	return nil
++}
++
++// --- helpers ---
++
++func newRememberTestLogger(t *testing.T) *logger.Logger {
++	loggerInstance, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("Failed to create logger: %v", err)
++	}
++	return loggerInstance
++}
++
++func newTestUser(t *testing.T) *domainUser.User {
++	hash, err := bcrypt.GenerateFromPassword([]byte("qweqwe"), bcrypt.MinCost)
++	if err != nil {
++		t.Fatalf("failed to hash password: %v", err)
++	}
++	return &domainUser.User{
++		ID:           1,
++		UserName:      "gbrayhan",
++		Email:         "gbrayhan@gmail.com",
++		FirstName:     "Gabriel",
++		LastName:      "Brayhan",
++		Status:        true,
++		HashPassword:  string(hash),
++	}
++}
++
++func newRememberMeUseCaseForTest(t *testing.T, userRepo user.UserRepositoryInterface, tokenRepo remember.RememberTokenRepositoryInterface) IRememberMeUseCase {
++	jwtService := security.NewJWTServiceWithConfig(security.JWTConfig{
++		AccessSecret:  "test-access-secret",
++		RefreshSecret: "test-refresh-secret",
++		AccessTime:    60,
++		RefreshTime:   1440,
++	})
++	return NewRememberMeUseCase(userRepo, tokenRepo, jwtService, newRememberTestLogger(t))
++}
++
++// --- tests ---
++
++func TestRememberMeUseCase_IssueRememberToken_Success(t *testing.T) {
++	testUser := newTestUser(t)
++	userRepo := newMockUserRepository(testUser)
++	tokenRepo := newMockRememberTokenRepository()
++	uc := newRememberMeUseCaseForTest(t, userRepo, tokenRepo)
++
++	user, details, tokens, err := uc.IssueRememberToken("gbrayhan@gmail.com", "qweqwe")
++	if err != nil {
++		t.Fatalf("expected no error, got %v", err)
++	}
++	if user == nil || user.Email != "gbrayhan@gmail.com" {
++		t.Errorf("expected user with email gbrayhan@gmail.com, got %+v", user)
++	}
++	if details == nil {
++		t.Fatal("expected non-nil details")
++	}
++	if details.Class != "user" {
++		t.Errorf("expected class 'user', got %q", details.Class)
++	}
++	if details.UserIdentifier != "gbrayhan@gmail.com" {
++		t.Errorf("expected user identifier to be the email, got %q", details.UserIdentifier)
++	}
++	if details.Series == "" {
++		t.Error("expected non-empty series")
++	}
++	if details.TokenValue == "" {
++		t.Error("expected non-empty token value")
++	}
++	if details.Expires <= time.Now().Unix() {
++		t.Errorf("expected expiry in the future, got %d", details.Expires)
++	}
++	if tokens == nil || tokens.AccessToken == "" || tokens.RefreshToken == "" {
++		t.Errorf("expected access and refresh tokens, got %+v", tokens)
++	}
++	if len(tokenRepo.created) != 1 {
++		t.Fatalf("expected one stored token record, got %d", len(tokenRepo.created))
++	}
++	stored := tokenRepo.created[0]
++	if stored.Series != details.Series || stored.TokenValue != details.TokenValue {
++		t.Error("expected stored record to match issued details")
++	}
++	if stored.UserID != testUser.ID || stored.UserClass != "user" {
++		t.Errorf("expected stored record bound to user, got %+v", stored)
++	}
++}
++
++func TestRememberMeUseCase_IssueRememberToken_WrongPassword(t *testing.T) {
++	userRepo := newMockUserRepository(newTestUser(t))
++	tokenRepo := newMockRememberTokenRepository()
++	uc := newRememberMeUseCaseForTest(t, userRepo, tokenRepo)
++
++	_, _, _, err := uc.IssueRememberToken("gbrayhan@gmail.com", "wrong-password")
++	if err == nil {
++		t.Fatal("expected an error for wrong password")
++	}
++	var appErr *domainErrors.AppError
++	if !errors.As(err, &appErr) {
++		t.Fatalf("expected AppError, got %T", err)
++	}
++	if appErr.Type != domainErrors.NotAuthenticated {
++		t.Errorf("expected NotAuthenticated error, got %v", appErr.Type)
++	}
++	if len(tokenRepo.created) != 0 {
++		t.Error("expected no token to be stored on failed login")
++	}
++}
++
++func TestRememberMeUseCase_IssueRememberToken_UnknownEmail(t *testing.T) {
++	userRepo := newMockUserRepository(newTestUser(t))
++	tokenRepo := newMockRememberTokenRepository()
++	uc := newRememberMeUseCaseForTest(t, userRepo, tokenRepo)
++
++	_, _, _, err := uc.IssueRememberToken("nobody@example.com", "qweqwe")
++	if err == nil {
++		t.Fatal("expected an error for unknown email")
++	}
++	if len(tokenRepo.created) != 0 {
++		t.Error("expected no token to be stored on failed login")
++	}
++}
++
++func TestRememberMeUseCase_ResumeSession_Success(t *testing.T) {
++	userRepo := newMockUserRepository(newTestUser(t))
++	tokenRepo := newMockRememberTokenRepository()
++	uc := newRememberMeUseCaseForTest(t, userRepo, tokenRepo)
++
++	_, details, _, err := uc.IssueRememberToken("gbrayhan@gmail.com", "qweqwe")
++	if err != nil {
++		t.Fatalf("failed to issue token: %v", err)
++	}
++
++	user, newDetails, tokens, err := uc.ResumeSession(details)
++	if err != nil {
++		t.Fatalf("expected no error resuming session, got %v", err)
++	}
++	if user == nil || user.Email != "gbrayhan@gmail.com" {
++		t.Errorf("expected resumed user with email gbrayhan@gmail.com, got %+v", user)
++	}
++	if newDetails == nil {
++		t.Fatal("expected non-nil rotated details")
++	}
++	if newDetails.Series != details.Series {
++		t.Errorf("expected same series after rotation, got %q want %q", newDetails.Series, details.Series)
++	}
++	if newDetails.TokenValue == "" {
++		t.Error("expected non-empty rotated token value")
++	}
++	if newDetails.TokenValue == details.TokenValue {
++		t.Error("expected the token value to be rotated on use")
++	}
++	if tokens == nil || tokens.AccessToken == "" || tokens.RefreshToken == "" {
++		t.Errorf("expected new JWT tokens, got %+v", tokens)
++	}
++	if len(tokenRepo.updatedSeries) != 1 {
++		t.Fatalf("expected one token rotation persisted, got %d", len(tokenRepo.updatedSeries))
++	}
++	if tokenRepo.updatedSeries[0] != details.Series {
++		t.Error("expected the rotated token to be persisted for the same series")
++	}
++	if tokenRepo.updatedTokens[0] != newDetails.TokenValue {
++		t.Error("expected the rotated token value to be persisted")
++	}
++}
++
++func TestRememberMeUseCase_ResumeSession_MismatchedToken(t *testing.T) {
++	userRepo := newMockUserRepository(newTestUser(t))
++	tokenRepo := newMockRememberTokenRepository()
++	uc := newRememberMeUseCaseForTest(t, userRepo, tokenRepo)
++
++	_, details, _, err := uc.IssueRememberToken("gbrayhan@gmail.com", "qweqwe")
++	if err != nil {
++		t.Fatalf("failed to issue token: %v", err)
++	}
++	details.TokenValue = "some-other-token-value"
++
++	_, _, _, err = uc.ResumeSession(details)
++	if err == nil {
++		t.Fatal("expected an error for a token value that does not match the stored record")
++	}
++}
++
++func TestRememberMeUseCase_ResumeSession_Expired(t *testing.T) {
++	userRepo := newMockUserRepository(newTestUser(t))
++	tokenRepo := newMockRememberTokenRepository()
++	uc := newRememberMeUseCaseForTest(t, userRepo, tokenRepo)
++
++	_, details, _, err := uc.IssueRememberToken("gbrayhan@gmail.com", "qweqwe")
++	if err != nil {
++		t.Fatalf("failed to issue token: %v", err)
++	}
++	details.Expires = time.Now().Add(-time.Hour).Unix()
++
++	_, _, _, err = uc.ResumeSession(details)
++	if err == nil {
++		t.Fatal("expected an error for an expired credential")
++	}
++}
++
++func TestRememberMeUseCase_ResumeSession_UnknownSeries(t *testing.T) {
++	userRepo := newMockUserRepository(newTestUser(t))
++	tokenRepo := newMockRememberTokenRepository()
++	uc := newRememberMeUseCaseForTest(t, userRepo, tokenRepo)
++
++	details := &RememberMeDetails{
++		Class:          "user",
++		UserIdentifier: "gbrayhan@gmail.com",
++		Expires:        time.Now().Add(24 * time.Hour).Unix(),
++		Series:         "unknown-series",
++		TokenValue:     "some-token",
++	}
++
++	_, _, _, err := uc.ResumeSession(details)
++	if err == nil {
++		t.Fatal("expected an error for an unknown series")
++	}
++}
++
++func TestRememberMeUseCase_ClearRememberMe(t *testing.T) {
++	userRepo := newMockUserRepository(newTestUser(t))
++	tokenRepo := newMockRememberTokenRepository()
++	uc := newRememberMeUseCaseForTest(t, userRepo, tokenRepo)
++
++	_, details, _, err := uc.IssueRememberToken("gbrayhan@gmail.com", "qweqwe")
++	if err != nil {
++		t.Fatalf("failed to issue token: %v", err)
++	}
++
++	if err := uc.ClearRememberMe(details.Series); err != nil {
++		t.Fatalf("expected no error clearing remember me, got %v", err)
++	}
++	if len(tokenRepo.deletedSeries) != 1 || tokenRepo.deletedSeries[0] != details.Series {
++		t.Error("expected the token series to be deleted from the store")
++	}
++	if _, err := tokenRepo.FindBySeries(details.Series); err == nil {
++		t.Error("expected the token series to no longer exist after clearing")
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..2e878e9 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -9,6 +9,8 @@ import (
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/remember"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/settings"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
+ 	medicineController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/medicine"
+@@ -22,6 +24,7 @@ type ApplicationContext struct {
+ 	DB                 *gorm.DB
+ 	Logger             *logger.Logger
+ 	AuthController     authController.IAuthController
++	RememberMeController authController.IRememberMeController
+ 	UserController     userController.IUserController
+ 	MedicineController medicineController.IMedicineController
+ 	JWTService         security.IJWTService
+@@ -58,29 +61,36 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	// Initialize repositories with logger
+ 	userRepo := user.NewUserRepository(db, loggerInstance)
+ 	medicineRepo := medicine.NewMedicineRepository(db, loggerInstance)
++	rememberRepo := remember.NewRememberTokenRepository(db, loggerInstance)
+ 
+ 	// Initialize use cases with logger
+ 	authUC := authUseCase.NewAuthUseCase(userRepo, jwtService, loggerInstance)
+ 	userUC := userUseCase.NewUserUseCase(userRepo, loggerInstance)
+ 	medicineUC := medicineUseCase.NewMedicineUseCase(medicineRepo, loggerInstance)
++	rememberUC := authUseCase.NewRememberMeUseCase(userRepo, rememberRepo, jwtService, loggerInstance)
++	if s, ok := rememberUC.(*authUseCase.RememberMeUseCase); ok {
++		_ = s.WithSettingRepository(settings.NewSettingRepository(db, loggerInstance))
++	}
+ 
+ 	// Initialize controllers with logger
+-	authController := authController.NewAuthController(authUC, loggerInstance)
++	authCtrl := authController.NewAuthController(authUC, loggerInstance)
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+-	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
++	medicineCtrl := medicineController.NewMedicineController(medicineUC, loggerInstance)
++	rememberCtrl := authController.NewRememberMeController(rememberUC, loggerInstance)
+ 
+ 	return &ApplicationContext{
+ 		DB:                 db,
+ 		Logger:             loggerInstance,
+-		AuthController:     authController,
+-		UserController:     userController,
+-		MedicineController: medicineController,
+-		JWTService:         jwtService,
+-		UserRepository:     userRepo,
+-		MedicineRepository: medicineRepo,
+-		AuthUseCase:        authUC,
+-		UserUseCase:        userUC,
+-		MedicineUseCase:    medicineUC,
++		AuthController:        authCtrl,
++		RememberMeController:  rememberCtrl,
++		UserController:        userController,
++		MedicineController:    medicineCtrl,
++		JWTService:            jwtService,
++		UserRepository:        userRepo,
++		MedicineRepository:    medicineRepo,
++		AuthUseCase:           authUC,
++		UserUseCase:           userUC,
++		MedicineUseCase:       medicineUC,
+ 	}, nil
+ }
+ 
+diff --git a/src/infrastructure/repository/psql/psql_repository.go b/src/infrastructure/repository/psql/psql_repository.go
+index 11d62ac..df3d196 100644
+--- a/src/infrastructure/repository/psql/psql_repository.go
++++ b/src/infrastructure/repository/psql/psql_repository.go
+@@ -7,6 +7,7 @@ import (
+ 
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/remember"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	"go.uber.org/zap"
+ 	"golang.org/x/crypto/bcrypt"
+@@ -148,9 +149,10 @@ func (r *PSQLRepository) MigrateEntitiesGORM() error {
+ 	// Import the models to register them with GORM
+ 	userModel := &user.User{}
+ 	medicineModel := &medicine.Medicine{}
++	rememberTokenModel := &remember.RememberToken{}
+ 
+ 	// Auto migrate the models to create/update tables
+-	err := r.DB.AutoMigrate(userModel, medicineModel)
++	err := r.DB.AutoMigrate(userModel, medicineModel, rememberTokenModel)
+ 	if err != nil {
+ 		r.Logger.Error("Error migrating database entities", zap.Error(err))
+ 		return err
+diff --git a/src/infrastructure/repository/psql/remember/remember_token.go b/src/infrastructure/repository/psql/remember/remember_token.go
+new file mode 100644
+index 0000000..b1053d9
+--- /dev/null
++++ b/src/infrastructure/repository/psql/remember/remember_token.go
+@@ -0,0 +1,89 @@
++package remember
++
++import (
++	"time"
++
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++// RememberToken is the GORM model for persistent login credentials.
++type RememberToken struct {
++	ID         int       `gorm:"primaryKey"`
++	Series     string    `gorm:"uniqueIndex"`
++	TokenValue string    `gorm:"column:token_value"`
++	UserID     int       `gorm:"column:user_id"`
++	UserClass  string    `gorm:"column:user_class"`
++	LastUsedAt time.Time `gorm:"column:last_used_at"`
++}
++
++func (RememberToken) TableName() string {
++	return "remember_tokens"
++}
++
++// RememberTokenRepositoryInterface defines the interface for remember token operations
++type RememberTokenRepositoryInterface interface {
++	Create(token *RememberToken) error
++	FindBySeries(series string) (*RememberToken, error)
++	UpdateToken(series string, tokenValue string, lastUsedAt time.Time) error
++	DeleteBySeries(series string) error
++}
++
++type Repository struct {
++	DB     *gorm.DB
++	Logger *logger.Logger
++}
++
++func NewRememberTokenRepository(db *gorm.DB, loggerInstance *logger.Logger) RememberTokenRepositoryInterface {
++	return &Repository{DB: db, Logger: loggerInstance}
++}
++
++func (r *Repository) Create(token *RememberToken) error {
++	if err := r.DB.Create(token).Error; err != nil {
++		r.Logger.Error("Error creating remember token", zap.Error(err), zap.String("series", token.Series))
++		return domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	r.Logger.Info("Successfully created remember token", zap.String("series", token.Series))
++	return nil
++}
++
++func (r *Repository) FindBySeries(series string) (*RememberToken, error) {
++	var token RememberToken
++	err := r.DB.Where("series = ?", series).First(&token).Error
++	if err != nil {
++		if err == gorm.ErrRecordNotFound {
++			r.Logger.Warn("Remember token not found", zap.String("series", series))
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.NotFound)
++		}
++		r.Logger.Error("Error getting remember token", zap.Error(err), zap.String("series", series))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	r.Logger.Info("Successfully retrieved remember token", zap.String("series", series))
++	return &token, nil
++}
++
++func (r *Repository) UpdateToken(series string, tokenValue string, lastUsedAt time.Time) error {
++	err := r.DB.Model(&RememberToken{}).
++		Where("series = ?", series).
++		Updates(map[string]interface{}{
++			"token_value":  tokenValue,
++			"last_used_at": lastUsedAt,
++		}).Error
++	if err != nil {
++		r.Logger.Error("Error updating remember token", zap.Error(err), zap.String("series", series))
++		return domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	r.Logger.Info("Successfully updated remember token", zap.String("series", series))
++	return nil
++}
++
++func (r *Repository) DeleteBySeries(series string) error {
++	if err := r.DB.Where("series = ?", series).Delete(&RememberToken{}).Error; err != nil {
++		r.Logger.Error("Error deleting remember token", zap.Error(err), zap.String("series", series))
++		return domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	r.Logger.Info("Successfully deleted remember token", zap.String("series", series))
++	return nil
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/repository/psql/settings/settings.go b/src/infrastructure/repository/psql/settings/settings.go
+new file mode 100644
+index 0000000..4e6b6a5
+--- /dev/null
++++ b/src/infrastructure/repository/psql/settings/settings.go
+@@ -0,0 +1,50 @@
++package settings
++
++import (
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++// SettingEntry is a server-side settings entry stored by key.
++type SettingEntry struct {
++	ID    int    `gorm:"primaryKey"`
++	Key   string `gorm:"column:key"`
++	Value string `gorm:"column:value"`
++}
++
++func (SettingEntry) TableName() string {
++	return "secrets"
++}
++
++// SettingRepositoryInterface defines the interface for settings entry operations
++type SettingRepositoryInterface interface {
++	FindByKey(key string) (*SettingEntry, error)
++}
++
++type Repository struct {
++	DB     *gorm.DB
++	Logger *logger.Logger
++}
++
++func NewSettingRepository(db *gorm.DB, loggerInstance *logger.Logger) SettingRepositoryInterface {
++	return &Repository{DB: db, Logger: loggerInstance}
++}
++
++func (r *Repository) FindByKey(key string) (*SettingEntry, error) {
++	var entry SettingEntry
++	err := r.DB.Where("key = ?", key).First(&entry).Error
++	if err != nil {
++		if err == gorm.ErrRecordNotFound {
++			r.Logger.Warn("Setting entry not found", zap.String("key", key))
++			err = domainErrors.NewAppErrorWithType(domainErrors.NotFound)
++		} else {
++			r.Logger.Error("Error getting setting entry by key", zap.Error(err), zap.String("key", key))
++			err = domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++		}
++		return nil, err
++	}
++	r.Logger.Info("Successfully retrieved setting entry", zap.String("key", key))
++	return &entry, nil
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/auth/RememberMe.go b/src/infrastructure/rest/controllers/auth/RememberMe.go
+new file mode 100644
+index 0000000..2831a0e
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/auth/RememberMe.go
+@@ -0,0 +1,195 @@
++package auth
++
++import (
++	"encoding/base64"
++	"errors"
++	"fmt"
++	"net/http"
++	"strconv"
++	"strings"
++	"time"
++
++	useCaseAuth "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	domainUser "github.com/gbrayhan/microservices-go/src/domain/user"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers"
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++)
++
++const rememberMeCookie = "remember_me"
++
++type IRememberMeController interface {
++	Issue(ctx *gin.Context)
++	ResumeSession(ctx *gin.Context)
++	Clear(ctx *gin.Context)
++}
++
++type RememberMeController struct {
++	useCase useCaseAuth.IRememberMeUseCase
++	Logger  *logger.Logger
++}
++
++func NewRememberMeController(useCase useCaseAuth.IRememberMeUseCase, loggerInstance *logger.Logger) IRememberMeController {
++	return &RememberMeController{useCase: useCase, Logger: loggerInstance}
++}
++
++func rememberMeCookieValue(details *useCaseAuth.RememberMeDetails) string {
++	raw := fmt.Sprintf("%s:%s:%d:%s:%s",
++		details.Class, details.UserIdentifier, details.Expires, details.Series, details.TokenValue)
++	return base64.StdEncoding.EncodeToString([]byte(raw))
++}
++
++func setRememberMeCookie(ctx *gin.Context, details *useCaseAuth.RememberMeDetails) {
++	maxAge := int(time.Until(time.Unix(details.Expires, 0)).Seconds())
++	if maxAge <= 0 {
++		maxAge = int(defaultCookieMaxAge)
++	}
++	http.SetCookie(ctx.Writer, &http.Cookie{
++		Name:     rememberMeCookie,
++		Value:    rememberMeCookieValue(details),
++		Path:     "/",
++		MaxAge:   maxAge,
++		HttpOnly: true,
++	})
++}
++
++const defaultCookieMaxAge = 30 * 24 * 3600
++
++func buildLoginResponse(user *domainUser.User, tokens *useCaseAuth.AuthTokens) LoginResponse {
++	return LoginResponse{
++		Data: UserData{
++			UserName:  user.UserName,
++			Email:     user.Email,
++			FirstName: user.FirstName,
++			LastName:  user.LastName,
++			Status:    user.Status,
++			ID:        user.ID,
++		},
++		Security: SecurityData{
++			JWTAccessToken:            tokens.AccessToken,
++			JWTRefreshToken:           tokens.RefreshToken,
++			ExpirationAccessDateTime:  tokens.ExpirationAccessDateTime,
++			ExpirationRefreshDateTime: tokens.ExpirationRefreshDateTime,
++		},
++	}
++}
++
++func parseRememberMeDetails(raw string) (*useCaseAuth.RememberMeDetails, error) {
++	decoded, err := base64.StdEncoding.DecodeString(raw)
++	if err != nil {
++		return nil, domainErrors.NewAppError(err, domainErrors.NotAuthenticated)
++	}
++	parts := strings.Split(string(decoded), ":")
++	if len(parts) < 5 {
++		return nil, domainErrors.NewAppError(fmt.Errorf("the cookie is incorrectly formatted"), domainErrors.NotAuthenticated)
++	}
++	expires, err := strconv.ParseInt(parts[2], 10, 64)
++	if err != nil {
++		return nil, domainErrors.NewAppError(err, domainErrors.NotAuthenticated)
++	}
++	return &useCaseAuth.RememberMeDetails{
++		Class:          parts[0],
++		UserIdentifier: parts[1],
++		Expires:        expires,
++		Series:         parts[3],
++		TokenValue:     parts[4],
++	}, nil
++}
++
++// respondError records the error on the context for the global error
++// middleware and also writes the mapped HTTP response so the status is
++// always emitted.
++func respondError(ctx *gin.Context, err error) {
++	_ = ctx.Error(err)
++	var appErr *domainErrors.AppError
++	if errors.As(err, &appErr) {
++		status, message := domainErrors.AppErrorToHTTP(appErr)
++		ctx.JSON(status, gin.H{"error": message})
++		return
++	}
++	ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Internal Server Error"})
++}
++
++func (c *RememberMeController) Issue(ctx *gin.Context) {
++	c.Logger.Info("Remember me issue request")
++	var request LoginRequest
++	if err := controllers.BindJSON(ctx, &request); err != nil {
++		c.Logger.Error("Error binding JSON for remember me issue", zap.Error(err))
++		respondError(ctx, domainErrors.NewAppError(err, domainErrors.ValidationError))
++		return
++	}
++
++	user, details, tokens, err := c.useCase.IssueRememberToken(request.Email, request.Password)
++	if err != nil {
++		c.Logger.Error("Remember me issue failed", zap.Error(err), zap.String("email", request.Email))
++		respondError(ctx, err)
++		return
++	}
++
++	setRememberMeCookie(ctx, details)
++	c.Logger.Info("Remember me issue successful", zap.String("email", request.Email), zap.Int("userID", user.ID))
++	ctx.JSON(http.StatusOK, buildLoginResponse(user, tokens))
++}
++
++func (c *RememberMeController) ResumeSession(ctx *gin.Context) {
++	c.Logger.Info("Remember me session resume request")
++	cookieValue, err := ctx.Cookie(rememberMeCookie)
++	if err != nil || cookieValue == "" {
++		c.Logger.Warn("Missing remember_me cookie")
++		respondError(ctx, domainErrors.NewAppError(fmt.Errorf("not Authenticated"), domainErrors.NotAuthenticated))
++		return
++	}
++
++	details, err := parseRememberMeDetails(cookieValue)
++	if err != nil {
++		c.Logger.Warn("Malformed remember_me cookie", zap.Error(err))
++		respondError(ctx, err)
++		return
++	}
++
++	user, rotated, tokens, err := c.useCase.ResumeSession(details)
++	if err != nil {
++		c.Logger.Error("Remember me session resume failed", zap.Error(err))
++		respondError(ctx, err)
++		return
++	}
++
++	setRememberMeCookie(ctx, rotated)
++	c.Logger.Info("Remember me session resume successful", zap.Int("userID", user.ID))
++	ctx.JSON(http.StatusOK, buildLoginResponse(user, tokens))
++}
++
++func (c *RememberMeController) Clear(ctx *gin.Context) {
++	c.Logger.Info("Remember me clear request")
++	cookieValue, err := ctx.Cookie(rememberMeCookie)
++	if err != nil || cookieValue == "" {
++		c.Logger.Warn("Missing remember_me cookie on clear")
++		respondError(ctx, domainErrors.NewAppError(fmt.Errorf("not Authenticated"), domainErrors.NotAuthenticated))
++		return
++	}
++
++	details, err := parseRememberMeDetails(cookieValue)
++	if err != nil {
++		c.Logger.Warn("Malformed remember_me cookie on clear", zap.Error(err))
++		respondError(ctx, err)
++		return
++	}
++
++	if err := c.useCase.ClearRememberMe(details.Series); err != nil {
++		c.Logger.Error("Remember me clear failed", zap.Error(err))
++		respondError(ctx, err)
++		return
++	}
++
++	http.SetCookie(ctx.Writer, &http.Cookie{
++		Name:     rememberMeCookie,
++		Value:    "",
++		Path:     "/",
++		MaxAge:   -1,
++		HttpOnly: true,
++	})
++
++	ctx.JSON(http.StatusOK, controllers.MessageResponse{Message: "remember me cleared"})
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/auth/RememberMe_test.go b/src/infrastructure/rest/controllers/auth/RememberMe_test.go
+new file mode 100644
+index 0000000..f813636
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/auth/RememberMe_test.go
+@@ -0,0 +1,365 @@
++package auth
++
++import (
++	"bytes"
++	"encoding/base64"
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	useCaseAuth "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	domainUser "github.com/gbrayhan/microservices-go/src/domain/user"
++	"github.com/gin-gonic/gin"
++)
++
++// MockRememberMeUseCase implements IRememberMeUseCase for testing
++type MockRememberMeUseCase struct {
++	issueFunc     func(email, password string) (*domainUser.User, *useCaseAuth.RememberMeDetails, *useCaseAuth.AuthTokens, error)
++	resumeFunc     func(details *useCaseAuth.RememberMeDetails) (*domainUser.User, *useCaseAuth.RememberMeDetails, *useCaseAuth.AuthTokens, error)
++	clearFunc      func(series string) error
++	resumeCalls    []*useCaseAuth.RememberMeDetails
++	clearedSeries  []string
++}
++
++func (m *MockRememberMeUseCase) IssueRememberToken(email, password string) (*domainUser.User, *useCaseAuth.RememberMeDetails, *useCaseAuth.AuthTokens, error) {
++	if m.issueFunc != nil {
++		return m.issueFunc(email, password)
++	}
++	return nil, nil, nil, nil
++}
++
++func (m *MockRememberMeUseCase) ResumeSession(details *useCaseAuth.RememberMeDetails) (*domainUser.User, *useCaseAuth.RememberMeDetails, *useCaseAuth.AuthTokens, error) {
++	m.resumeCalls = append(m.resumeCalls, details)
++	if m.resumeFunc != nil {
++		return m.resumeFunc(details)
++	}
++	return nil, nil, nil, nil
++}
++
++func (m *MockRememberMeUseCase) ClearRememberMe(series string) error {
++	m.clearedSeries = append(m.clearedSeries, series)
++	if m.clearFunc != nil {
++		return m.clearFunc(series)
++	}
++	return nil
++}
++
++const rememberMeCookieName = "remember_me"
++
++func newTestRememberMeUser() *domainUser.User {
++	return &domainUser.User{
++		ID:        1,
++		UserName:  "gbrayhan",
++		Email:     "gbrayhan@gmail.com",
++		FirstName: "Gabriel",
++		LastName:  "Brayhan",
++		Status:    true,
++	}
++}
++
++func newTestRememberMeTokens() *useCaseAuth.AuthTokens {
++	return &useCaseAuth.AuthTokens{
++		AccessToken:               "test-access-token",
++		RefreshToken:              "test-refresh-token",
++		ExpirationAccessDateTime:  time.Now().Add(time.Hour),
++		ExpirationRefreshDateTime: time.Now().Add(24 * time.Hour),
++	}
++}
++
++func newTestRememberMeDetails() *useCaseAuth.RememberMeDetails {
++	return &useCaseAuth.RememberMeDetails{
++		Class:          "user",
++		UserIdentifier: "gbrayhan@gmail.com",
++		Expires:        time.Now().Add(24 * time.Hour).Unix(),
++		Series:         "test-series",
++		TokenValue:     "test-token-value",
++	}
++}
++
++func encodeRememberMeCookie(details *useCaseAuth.RememberMeDetails) string {
++	raw := fmt.Sprintf("%s:%s:%d:%s:%s",
++		details.Class, details.UserIdentifier, details.Expires, details.Series, details.TokenValue)
++	return base64.StdEncoding.EncodeToString([]byte(raw))
++}
++
++// Register the remember-me routes the same way routes.RememberMeRoutes does,
++// without importing the routes package (which would create a test import cycle).
++func newRememberMeTestRouter(t *testing.T, mockUseCase *MockRememberMeUseCase) *gin.Engine {
++	gin.SetMode(gin.TestMode)
++	router := gin.New()
++	controller := NewRememberMeController(mockUseCase, setupLogger(t))
++	v1 := router.Group("/v1")
++	routerAuth := v1.Group("/auth")
++	routerAuth.POST("/remember-me", controller.Issue)
++	routerAuth.POST("/remember-me/session", controller.ResumeSession)
++	routerAuth.DELETE("/remember-me", controller.Clear)
++	return router
++}
++
++func TestNewRememberMeController(t *testing.T) {
++	mockUseCase := &MockRememberMeUseCase{}
++	controller := NewRememberMeController(mockUseCase, setupLogger(t))
++	if controller == nil {
++		t.Error("Expected NewRememberMeController to return a non-nil controller")
++	}
++}
++
++func TestRememberMeController_Issue_Success(t *testing.T) {
++	testUser := newTestRememberMeUser()
++	details := newTestRememberMeDetails()
++	tokens := newTestRememberMeTokens()
++
++	mockUseCase := &MockRememberMeUseCase{
++		issueFunc: func(email, password string) (*domainUser.User, *useCaseAuth.RememberMeDetails, *useCaseAuth.AuthTokens, error) {
++			if email != "gbrayhan@gmail.com" {
++				t.Errorf("Expected email gbrayhan@gmail.com, got %q", email)
++			}
++			return testUser, details, tokens, nil
++		},
++	}
++	router := newRememberMeTestRouter(t, mockUseCase)
++
++	body, _ := json.Marshal(LoginRequest{
++		Email:    "gbrayhan@gmail.com",
++		Password: "qweqwe",
++	})
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/auth/remember-me", bytes.NewReader(body))
++	req.Header.Set("Content-Type", "application/json")
++	router.ServeHTTP(w, req)
++
++	if w.Code != http.StatusOK {
++		t.Fatalf("Expected status 200, got %d: %s", w.Code, w.Body.String())
++	}
++
++	var response LoginResponse
++	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
++		t.Fatalf("Failed to unmarshal response: %v", err)
++	}
++	if response.Data.Email != "gbrayhan@gmail.com" {
++		t.Errorf("Expected data.email to be set, got %q", response.Data.Email)
++	}
++	if response.Data.ID != testUser.ID {
++		t.Errorf("Expected data.id %d, got %d", testUser.ID, response.Data.ID)
++	}
++	if response.Data.UserName == "" || response.Data.FirstName == "" || response.Data.LastName == "" {
++		t.Error("Expected user data fields to be populated")
++	}
++	if response.Security.JWTAccessToken == "" {
++		t.Error("Expected security.jwtAccessToken to be set")
++	}
++	if response.Security.JWTRefreshToken == "" {
++		t.Error("Expected security.jwtRefreshToken to be set")
++	}
++
++	cookies := w.Result().Cookies()
++	var found bool
++	for _, c := range cookies {
++		if c.Name == rememberMeCookieName {
++			found = true
++			if c.Value == "" {
++				t.Error("Expected non-empty remember_me cookie value")
++			}
++		}
++	}
++	if !found {
++		t.Error("Expected a remember_me cookie to be set on the response")
++	}
++}
++
++func TestRememberMeController_Issue_InvalidCredentials(t *testing.T) {
++	mockUseCase := &MockRememberMeUseCase{
++		issueFunc: func(email, password string) (*domainUser.User, *useCaseAuth.RememberMeDetails, *useCaseAuth.AuthTokens, error) {
++			return nil, nil, nil, domainErrors.NewAppError(fmt.Errorf("email or password does not match"), domainErrors.NotAuthenticated)
++		},
++	}
++	router := newRememberMeTestRouter(t, mockUseCase)
++
++	body, _ := json.Marshal(LoginRequest{
++		Email:    "gbrayhan@gmail.com",
++		Password: "wrong-password",
++	})
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/auth/remember-me", bytes.NewReader(body))
++	req.Header.Set("Content-Type", "application/json")
++	router.ServeHTTP(w, req)
++
++	if w.Code == http.StatusOK {
++		t.Fatalf("Expected non-200 status for invalid credentials, got %d", w.Code)
++	}
++	if w.Code >= 500 {
++		t.Fatalf("Expected client error status, got %d", w.Code)
++	}
++}
++
++func TestRememberMeController_Issue_InvalidBody(t *testing.T) {
++	mockUseCase := &MockRememberMeUseCase{}
++	router := newRememberMeTestRouter(t, mockUseCase)
++
++	// missing password
++	body := []byte(`{"email": "gbrayhan@gmail.com"}`)
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/auth/remember-me", bytes.NewReader(body))
++	req.Header.Set("Content-Type", "application/json")
++	router.ServeHTTP(w, req)
++
++	if w.Code == http.StatusOK {
++		t.Fatalf("Expected non-200 status for invalid request body, got %d", w.Code)
++	}
++	if w.Code >= 500 {
++		t.Fatalf("Expected client error status, got %d", w.Code)
++	}
++}
++
++func TestRememberMeController_ResumeSession_Success(t *testing.T) {
++	testUser := newTestRememberMeUser()
++	details := newTestRememberMeDetails()
++	rotated := newTestRememberMeDetails()
++	rotated.TokenValue = "rotated-token-value"
++	tokens := newTestRememberMeTokens()
++
++	mockUseCase := &MockRememberMeUseCase{
++		resumeFunc: func(d *useCaseAuth.RememberMeDetails) (*domainUser.User, *useCaseAuth.RememberMeDetails, *useCaseAuth.AuthTokens, error) {
++			if d == nil || d.Series == "" {
++				t.Error("Expected resume to be called with parsed details")
++			}
++			return testUser, rotated, tokens, nil
++		},
++	}
++	router := newRememberMeTestRouter(t, mockUseCase)
++
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/auth/remember-me/session", nil)
++	req.AddCookie(&http.Cookie{
++		Name:  rememberMeCookieName,
++		Value: encodeRememberMeCookie(details),
++	})
++	router.ServeHTTP(w, req)
++
++	if w.Code != http.StatusOK {
++		t.Fatalf("Expected status 200, got %d: %s", w.Code, w.Body.String())
++	}
++
++	var response LoginResponse
++	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
++		t.Fatalf("Failed to unmarshal response: %v", err)
++	}
++	if response.Data.Email != "gbrayhan@gmail.com" {
++		t.Errorf("Expected resumed user data, got %q", response.Data.Email)
++	}
++	if response.Security.JWTAccessToken == "" || response.Security.JWTRefreshToken == "" {
++		t.Error("Expected new JWT tokens on resumed session")
++	}
++
++	cookies := w.Result().Cookies()
++	var found bool
++	for _, c := range cookies {
++		if c.Name == rememberMeCookieName {
++			found = true
++			if c.Value == "" {
++				t.Error("Expected non-empty rotated remember_me cookie value")
++			}
++		}
++	}
++	if !found {
++		t.Error("Expected a rotated remember_me cookie to be set on the response")
++	}
++}
++
++func TestRememberMeController_ResumeSession_MissingCookie(t *testing.T) {
++	mockUseCase := &MockRememberMeUseCase{}
++	router := newRememberMeTestRouter(t, mockUseCase)
++
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/auth/remember-me/session", nil)
++	router.ServeHTTP(w, req)
++
++	if w.Code != http.StatusUnauthorized {
++		t.Fatalf("Expected 401 when remember_me cookie is missing, got %d", w.Code)
++	}
++	if len(mockUseCase.resumeCalls) != 0 {
++		t.Error("Expected use case not to be called without a cookie")
++	}
++}
++
++func TestRememberMeController_ResumeSession_MalformedCookie(t *testing.T) {
++	mockUseCase := &MockRememberMeUseCase{}
++	router := newRememberMeTestRouter(t, mockUseCase)
++
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/auth/remember-me/session", nil)
++	req.AddCookie(&http.Cookie{
++		Name:  rememberMeCookieName,
++		Value: "not-valid-base64-!!!",
++	})
++	router.ServeHTTP(w, req)
++
++	if w.Code != http.StatusUnauthorized {
++		t.Fatalf("Expected 401 for a malformed remember_me cookie, got %d", w.Code)
++	}
++	if len(mockUseCase.resumeCalls) != 0 {
++		t.Error("Expected use case not to be called for a malformed cookie")
++	}
++}
++
++func TestRememberMeController_ResumeSession_Rejected(t *testing.T) {
++	mockUseCase := &MockRememberMeUseCase{
++		resumeFunc: func(d *useCaseAuth.RememberMeDetails) (*domainUser.User, *useCaseAuth.RememberMeDetails, *useCaseAuth.AuthTokens, error) {
++			return nil, nil, nil, domainErrors.NewAppError(fmt.Errorf("not Authenticated"), domainErrors.NotAuthenticated)
++		},
++	}
++	router := newRememberMeTestRouter(t, mockUseCase)
++
++	details := newTestRememberMeDetails()
++	details.TokenValue = "does-not-match-store"
++
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/auth/remember-me/session", nil)
++	req.AddCookie(&http.Cookie{
++		Name:  rememberMeCookieName,
++		Value: encodeRememberMeCookie(details),
++	})
++	router.ServeHTTP(w, req)
++
++	if w.Code != http.StatusUnauthorized {
++		t.Fatalf("Expected 401 when the use case rejects the credential, got %d", w.Code)
++	}
++}
++
++func TestRememberMeController_Clear_Success(t *testing.T) {
++	mockUseCase := &MockRememberMeUseCase{}
++	router := newRememberMeTestRouter(t, mockUseCase)
++
++	details := newTestRememberMeDetails()
++
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("DELETE", "/v1/auth/remember-me", nil)
++	req.AddCookie(&http.Cookie{
++		Name:  rememberMeCookieName,
++		Value: encodeRememberMeCookie(details),
++	})
++	router.ServeHTTP(w, req)
++
++	if w.Code != http.StatusOK {
++		t.Fatalf("Expected status 200, got %d: %s", w.Code, w.Body.String())
++	}
++
++	if len(mockUseCase.clearedSeries) != 1 {
++		t.Fatalf("Expected the stored series to be deleted, got %d calls", len(mockUseCase.clearedSeries))
++	}
++	if mockUseCase.clearedSeries[0] != details.Series {
++		t.Errorf("Expected series %q to be cleared, got %q", details.Series, mockUseCase.clearedSeries[0])
++	}
++
++	var body map[string]string
++	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
++		t.Fatalf("Failed to unmarshal response: %v", err)
++	}
++	if body["message"] == "" {
++		t.Error("Expected a message in the clear response")
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/remember_me.go b/src/infrastructure/rest/routes/remember_me.go
+new file mode 100644
+index 0000000..fc5cf2b
+--- /dev/null
++++ b/src/infrastructure/rest/routes/remember_me.go
+@@ -0,0 +1,15 @@
++package routes
++
++import (
++	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
++	"github.com/gin-gonic/gin"
++)
++
++func RememberMeRoutes(router *gin.RouterGroup, controller authController.IRememberMeController) {
++	routerAuth := router.Group("/auth")
++	{
++		routerAuth.POST("/remember-me", controller.Issue)
++		routerAuth.POST("/remember-me/session", controller.ResumeSession)
++		routerAuth.DELETE("/remember-me", controller.Clear)
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..2f913c3 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -20,4 +20,5 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 	AuthRoutes(v1, appContext.AuthController)
+ 	UserRoutes(v1, appContext.UserController)
+ 	MedicineRoutes(v1, appContext.MedicineController)
++	RememberMeRoutes(v1, appContext.RememberMeController)
+ }

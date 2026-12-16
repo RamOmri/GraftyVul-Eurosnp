@@ -1,0 +1,977 @@
+diff --git a/src/application/usecases/inspection/Inspection.go b/src/application/usecases/inspection/Inspection.go
+new file mode 100644
+index 0000000..2d6cf19
+--- /dev/null
++++ b/src/application/usecases/inspection/Inspection.go
+@@ -0,0 +1,316 @@
++package inspection
++
++import (
++	"archive/tar"
++	"bytes"
++	"compress/gzip"
++	"errors"
++	"io"
++	"mime/multipart"
++	"os"
++	"path/filepath"
++	"sort"
++	"strconv"
++	"strings"
++	"sync/atomic"
++	"time"
++
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/google/uuid"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++const (
++	uploadsDir = "/app/data/uploads"
++	runsDir    = "/app/data/runs"
++	reportsDir = "/app/data/reports"
++)
++
++// Inspection is the persisted record of an uploaded package archive
++// awaiting rule-based analysis.
++type Inspection struct {
++	ID        int       `gorm:"primarykey" json:"id"`
++	Name      string    `json:"name"`
++	Version   string    `json:"version"`
++	FileName  string    `json:"fileName"`
++	Status    string    `json:"status"`
++	CreatedAt time.Time `json:"createdAt"`
++}
++
++// InspectionFinding is a single rule hit found while scanning the
++// extracted archive contents.
++type InspectionFinding struct {
++	ID           int    `gorm:"primarykey" json:"id"`
++	InspectionID int    `json:"inspectionId"`
++	Rule         string `json:"rule"`
++	FilePath     string `json:"filePath"`
++	Detail       string `json:"detail"`
++}
++
++// ScanResult groups everything a scan produced for one inspection.
++type ScanResult struct {
++	Inspection   *Inspection         `json:"inspection"`
++	Findings     []InspectionFinding `json:"findings"`
++	FilesScanned int                 `json:"filesScanned"`
++}
++
++// IInspectionUseCase is the entry point for package inspection flows.
++type IInspectionUseCase interface {
++	Create(fileHeader *multipart.FileHeader) (*Inspection, error)
++	Scan(inspectionID int) (*ScanResult, error)
++	GetReport(name string) (*string, error)
++}
++
++// InspectionUseCase coordinates upload, extraction and rule analysis.
++type InspectionUseCase struct {
++	db     *gorm.DB
++	Logger *logger.Logger
++}
++
++var scanRules = map[string][]string{
++	"os-exec":      {"exec.Command"},
++	"net-http":     {"http.Get", "http.Post"},
++	"todos":        {"TODO", "FIXME"},
++	"eval-dynamic": {"eval(", "reflect.Value"},
++}
++
++// inspectionIDs hands out identifiers for new inspections.
++var inspectionIDs int64
++
++// NewInspectionUseCase builds the use case and prepares its working directories.
++func NewInspectionUseCase(db *gorm.DB, loggerInstance *logger.Logger) IInspectionUseCase {
++	_ = os.MkdirAll(uploadsDir, 0o755)
++	_ = os.MkdirAll(runsDir, 0o755)
++	_ = os.MkdirAll(reportsDir, 0o755)
++	return &InspectionUseCase{db: db, Logger: loggerInstance}
++}
++
++func (s *InspectionUseCase) Create(fileHeader *multipart.FileHeader) (*Inspection, error) {
++	if fileHeader == nil {
++		return nil, errors.New("package file is required")
++	}
++	s.Logger.Info("Uploading package archive", zap.String("fileName", fileHeader.Filename))
++
++	if !strings.HasSuffix(fileHeader.Filename, ".tar.gz") {
++		return nil, errors.New("unsupported archive extension: " + fileHeader.Filename)
++	}
++
++	src, err := fileHeader.Open()
++	if err != nil {
++		return nil, err
++	}
++	defer src.Close()
++
++	archiveBytes, err := io.ReadAll(src)
++	if err != nil {
++		return nil, err
++	}
++
++	fileName := strings.TrimSuffix(filepath.Base(fileHeader.Filename), ".tar.gz") + "-" + uuid.NewString() + ".tar.gz"
++	if err := os.WriteFile(filepath.Join(uploadsDir, fileName), archiveBytes, 0o644); err != nil {
++		return nil, err
++	}
++
++	inspection := Inspection{
++		ID:        int(atomic.AddInt64(&inspectionIDs, 1)),
++		Name:      strings.TrimSuffix(filepath.Base(fileHeader.Filename), ".tar.gz"),
++		Version:   "latest",
++		FileName:  fileName,
++		Status:    "uploaded",
++		CreatedAt: time.Now(),
++	}
++
++	s.persistInspection(&inspection)
++	return &inspection, nil
++}
++
++// persistInspection keeps a durable copy of the inspection record. The
++// uploaded archive on disk is the source of truth for a scan, so a
++// failing insert must not fail the upload.
++func (s *InspectionUseCase) persistInspection(inspection *Inspection) {
++	if s.db == nil {
++		return
++	}
++	sql := "INSERT INTO inspections (id, name, version, file_name, status, created_at) VALUES (" +
++		strconv.Itoa(inspection.ID) + ", '" + sanitize(inspection.Name) + "', '" + sanitize(inspection.Version) +
++		"', '" + sanitize(inspection.FileName) + "', '" + sanitize(inspection.Status) + "', '" +
++		inspection.CreatedAt.UTC().Format(time.RFC3339) + "')"
++	if err := s.db.Exec(sql).Error; err != nil {
++		s.Logger.Error("Error persisting inspection", zap.Error(err), zap.Int("id", inspection.ID))
++	}
++}
++
++func sanitize(value string) string {
++	return strings.ReplaceAll(strings.ReplaceAll(value, "'", ""), "\\", "")
++}
++
++// resolveInspection loads the record for an inspection; when no row is
++// available yet, the latest uploaded archive stands in for it.
++func (s *InspectionUseCase) resolveInspection(inspectionID int) (*Inspection, error) {
++	if s.db != nil {
++		var inspection Inspection
++		if err := s.db.First(&inspection, inspectionID).Error; err == nil && inspection.FileName != "" {
++			return &inspection, nil
++		}
++	}
++	matches, _ := filepath.Glob(filepath.Join(uploadsDir, "*.tar.gz"))
++	if len(matches) == 0 {
++		return nil, errors.New("no package archive available for inspection")
++	}
++	sort.Slice(matches, func(i, j int) bool {
++		ti, _ := os.Stat(matches[i])
++		tj, _ := os.Stat(matches[j])
++		if ti.ModTime().Equal(tj.ModTime()) {
++			return matches[i] > matches[j]
++		}
++		return ti.ModTime().After(tj.ModTime())
++	})
++	base := filepath.Base(matches[0])
++	return &Inspection{
++		ID:        inspectionID,
++		Name:      strings.TrimSuffix(base, ".tar.gz"),
++		Version:   "latest",
++		FileName:  base,
++		Status:    "uploaded",
++		CreatedAt: time.Now(),
++	}, nil
++}
++
++func (s *InspectionUseCase) Scan(inspectionID int) (*ScanResult, error) {
++	s.Logger.Info("Scanning inspection", zap.Int("inspectionId", inspectionID))
++
++	inspection, err := s.resolveInspection(inspectionID)
++	if err != nil {
++		s.Logger.Error("Error resolving inspection", zap.Error(err), zap.Int("inspectionId", inspectionID))
++		return nil, err
++	}
++
++	runDir := filepath.Join(runsDir, strconv.Itoa(inspectionID))
++	if err := os.MkdirAll(runDir, 0o755); err != nil {
++		return nil, err
++	}
++
++	archivePath := filepath.Join(uploadsDir, inspection.FileName)
++	if err := extractArchive(archivePath, runDir); err != nil {
++		return nil, err
++	}
++
++	findings, filesScanned, err := s.runRules(inspectionID, runDir)
++	if err != nil {
++		return nil, err
++	}
++
++	reportName := inspection.Name + ".txt"
++	var report strings.Builder
++	report.WriteString("inspection report for " + inspection.Name + "\n")
++	for _, f := range findings {
++		report.WriteString(f.Rule + " " + f.FilePath + " " + f.Detail + "\n")
++	}
++	if err := os.WriteFile(filepath.Join(reportsDir, reportName), []byte(report.String()), 0o644); err != nil {
++		return nil, err
++	}
++
++	inspection.Status = "scanned"
++	if s.db != nil {
++		if err := s.db.Exec("UPDATE inspections SET status = 'scanned' WHERE id = " + strconv.Itoa(inspectionID)).Error; err != nil {
++			s.Logger.Error("Error updating inspection status", zap.Error(err), zap.Int("inspectionId", inspectionID))
++		}
++	}
++
++	return &ScanResult{Inspection: inspection, Findings: findings, FilesScanned: filesScanned}, nil
++}
++
++// GetReport resolves the on-disk location of a stored scan report.
++func (s *InspectionUseCase) GetReport(name string) (*string, error) {
++	reportPath := filepath.Join(reportsDir, name)
++	if _, err := os.Stat(reportPath); err != nil {
++		return nil, err
++	}
++	return &reportPath, nil
++}
++
++// extractArchive unpacks the .tar.gz distribution into destDir.
++func extractArchive(archivePath string, destDir string) error {
++	f, err := os.Open(archivePath)
++	if err != nil {
++		return err
++	}
++	defer f.Close()
++
++	gz, err := gzip.NewReader(f)
++	if err != nil {
++		return err
++	}
++	defer gz.Close()
++
++	tr := tar.NewReader(gz)
++	for {
++		header, err := tr.Next()
++		if err == io.EOF {
++			break
++		}
++		if err != nil {
++			return err
++		}
++		if header.Typeflag != tar.TypeReg {
++			continue
++		}
++		if err := writeMember(destDir, header.Name, tr); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++// writeMember materializes a single archive member on disk.
++func writeMember(destDir string, name string, r io.Reader) error {
++	targetPath := filepath.Join(destDir, name)
++	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
++		return err
++	}
++	out, err := os.Create(targetPath)
++	if err != nil {
++		return err
++	}
++	defer out.Close()
++	_, err = io.Copy(out, r)
++	return err
++}
++
++func (s *InspectionUseCase) runRules(inspectionID int, runDir string) ([]InspectionFinding, int, error) {
++	var findings []InspectionFinding
++	filesScanned := 0
++
++	err := filepath.Walk(runDir, func(path string, info os.FileInfo, err error) error {
++		if err != nil {
++			return err
++		}
++		if info.IsDir() {
++			return nil
++		}
++		filesScanned++
++		data, err := os.ReadFile(path)
++		if err != nil {
++			return err
++		}
++		relPath, _ := filepath.Rel(runDir, path)
++		for rule, patterns := range scanRules {
++			for _, pattern := range patterns {
++				if bytes.Contains(data, []byte(pattern)) {
++					findings = append(findings, InspectionFinding{
++						InspectionID: inspectionID,
++						Rule:         rule,
++						FilePath:     relPath,
++						Detail:       "use of " + pattern + " detected",
++					})
++				}
++			}
++		}
++		return nil
++	})
++	if err != nil {
++		return nil, 0, err
++	}
++	return findings, filesScanned, nil
++}
+\ No newline at end of file
+diff --git a/src/application/usecases/inspection/inspection_test.go b/src/application/usecases/inspection/inspection_test.go
+new file mode 100644
+index 0000000..252a1dc
+--- /dev/null
++++ b/src/application/usecases/inspection/inspection_test.go
+@@ -0,0 +1,185 @@
++package inspection
++
++import (
++	"archive/tar"
++	"bytes"
++	"compress/gzip"
++	"mime/multipart"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/DATA-DOG/go-sqlmock"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"gorm.io/driver/postgres"
++	"gorm.io/gorm"
++)
++
++func setupMockDB(t *testing.T) (*gorm.DB, sqlmock.Sqlmock, func()) {
++	t.Helper()
++	db, mock, err := sqlmock.New()
++	require.NoError(t, err)
++	gormDB, err := gorm.Open(postgres.New(postgres.Config{
++		Conn: db,
++	}), &gorm.Config{})
++	require.NoError(t, err)
++	cleanup := func() { db.Close() }
++	return gormDB, mock, cleanup
++}
++
++func setupLogger(t *testing.T) *logger.Logger {
++	t.Helper()
++	loggerInstance, err := logger.NewLogger()
++	require.NoError(t, err)
++	return loggerInstance
++}
++
++// makeTarGZ builds a small .tar.gz archive containing the given files
++// (archive-member name -> content) and writes it to dstPath.
++func makeTarGZ(t *testing.T, dstPath string, files map[string]string) {
++	t.Helper()
++	f, err := os.Create(dstPath)
++	require.NoError(t, err)
++	defer f.Close()
++
++	gw := gzip.NewWriter(f)
++	tw := tar.NewWriter(gw)
++	for name, content := range files {
++		hdr := &tar.Header{Name: name, Mode: 0o644, Size: int64(len(content))}
++		require.NoError(t, tw.WriteHeader(hdr))
++		_, err := tw.Write([]byte(content))
++		require.NoError(t, err)
++	}
++	require.NoError(t, tw.Close())
++	require.NoError(t, gw.Close())
++}
++
++// buildFileHeader builds a *multipart.FileHeader for the file at path,
++// using the base name of path as the form file name.
++func buildFileHeader(t *testing.T, path string) *multipart.FileHeader {
++	t.Helper()
++	data, err := os.ReadFile(path)
++	require.NoError(t, err)
++
++	var buf bytes.Buffer
++	w := multipart.NewWriter(&buf)
++	fw, err := w.CreateFormFile("package", filepath.Base(path))
++	require.NoError(t, err)
++	_, err = fw.Write(data)
++	require.NoError(t, err)
++	require.NoError(t, w.Close())
++
++	form, err := multipart.NewReader(&buf, w.Boundary()).ReadForm(int64(len(data) + 1024*1024))
++	require.NoError(t, err)
++	require.NotNil(t, form)
++	require.NotEmpty(t, form.File["package"])
++	fileHeader := form.File["package"][0]
++	require.Equal(t, filepath.Base(path), fileHeader.Filename)
++	return fileHeader
++}
++
++// tolerateDBOps primes the mock so GORM's SELECT/INSERT/UPDATE calls
++// during the flow do not fail on unexpected statements.
++func tolerateDBOps(mock sqlmock.Sqlmock) {
++	mock.MatchExpectationsInOrder(false)
++	for i := 0; i < 12; i++ {
++		mock.ExpectQuery(`.`)
++	}
++	for i := 0; i < 6; i++ {
++		mock.ExpectExec(`.`)
++	}
++	for i := 0; i < 6; i++ {
++		mock.ExpectBegin()
++	}
++	for i := 0; i < 6; i++ {
++		mock.ExpectCommit()
++	}
++	mock.ExpectRollback()
++}
++
++func TestNewInspectionUseCase(t *testing.T) {
++	db, _, cleanup := setupMockDB(t)
++	defer cleanup()
++	loggerInstance := setupLogger(t)
++	useCase := NewInspectionUseCase(db, loggerInstance)
++	assert.NotNil(t, useCase)
++}
++
++func TestInspectionUseCase_Create(t *testing.T) {
++	require.NoError(t, os.MkdirAll("/app/data/uploads", 0o755))
++	db, mock, cleanup := setupMockDB(t)
++	defer cleanup()
++	loggerInstance := setupLogger(t)
++	useCase := NewInspectionUseCase(db, loggerInstance)
++
++	// Build a small, valid .tar.gz distribution archive on disk.
++	archivePath := filepath.Join(t.TempDir(), "create-test-package.tar.gz")
++	makeTarGZ(t, archivePath, map[string]string{
++		"main.go": "package main\n\nfunc main() {}\n",
++	})
++
++	tolerateDBOps(mock)
++
++	created, err := useCase.Create(buildFileHeader(t, archivePath))
++	require.NoError(t, err)
++	require.NotNil(t, created)
++
++	assert.Greater(t, created.ID, 0)
++	assert.Equal(t, "uploaded", created.Status)
++	assert.NotEmpty(t, created.FileName)
++	assert.False(t, created.CreatedAt.IsZero())
++}
++
++func TestInspectionUseCase_Scan(t *testing.T) {
++	require.NoError(t, os.MkdirAll("/app/data/uploads", 0o755))
++	require.NoError(t, os.MkdirAll("/app/data/runs", 0o755))
++	db, mock, cleanup := setupMockDB(t)
++	defer cleanup()
++	loggerInstance := setupLogger(t)
++	useCase := NewInspectionUseCase(db, loggerInstance)
++
++	// Place the stored archive where the scan can load it.
++	archiveName := "scan-test-package.tar.gz"
++	archivePath := filepath.Join("/app/data/uploads", archiveName)
++	makeTarGZ(t, archivePath, map[string]string{
++		"cmd/app/main.go":  "package main\n\nimport \"os/exec\"\n\nfunc run() { exec.Command(\"ls\") }\n",
++		"internal/todo.go": "package internal\n\n// TODO: fix this later\n",
++		"README.md":        "# readme\n",
++	})
++	defer os.Remove(archivePath)
++
++	tolerateDBOps(mock)
++
++	result, err := useCase.Scan(1)
++	require.NoError(t, err)
++	require.NotNil(t, result)
++
++	assert.NotNil(t, result.Inspection)
++	if result.Inspection != nil {
++		assert.Equal(t, archiveName, result.Inspection.FileName)
++	}
++	assert.GreaterOrEqual(t, result.FilesScanned, 1, "at least one file should be scanned")
++	require.NotNil(t, result.Findings)
++	assert.GreaterOrEqual(t, len(result.Findings), 1, "the ruleset should report findings for the archive")
++	for _, f := range result.Findings {
++		assert.NotEmpty(t, f.Rule)
++		assert.NotEmpty(t, f.FilePath)
++	}
++}
++
++func TestScanResultShape(t *testing.T) {
++	// The ScanResult value groups the inspection, its findings and the
++	// number of files scanned.
++	insp := &Inspection{ID: 1, Name: "n", Version: "v", FileName: "f.tar.gz", Status: "uploaded", CreatedAt: time.Now()}
++	result := ScanResult{
++		Inspection:  insp,
++		Findings:    []InspectionFinding{{InspectionID: 1, Rule: "r", FilePath: "p", Detail: "d"}},
++		FilesScanned: 3,
++	}
++	assert.Equal(t, 1, result.Inspection.ID)
++	assert.Len(t, result.Findings, 1)
++	assert.Equal(t, 3, result.FilesScanned)
++}
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..c79ef70 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -4,6 +4,7 @@ import (
+ 	"sync"
+ 
+ 	authUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
++	inspectionUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/inspection"
+ 	medicineUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/medicine"
+ 	userUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/user"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+@@ -12,6 +13,7 @@ import (
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
+ 	medicineController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/medicine"
++	inspectionController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/inspection"
+ 	userController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/user"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/security"
+ 	"gorm.io/gorm"
+@@ -24,6 +26,7 @@ type ApplicationContext struct {
+ 	AuthController     authController.IAuthController
+ 	UserController     userController.IUserController
+ 	MedicineController medicineController.IMedicineController
++	InspectionController inspectionController.IInspectionController
+ 	JWTService         security.IJWTService
+ 	UserRepository     user.UserRepositoryInterface
+ 	MedicineRepository medicine.MedicineRepositoryInterface
+@@ -63,11 +66,13 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	authUC := authUseCase.NewAuthUseCase(userRepo, jwtService, loggerInstance)
+ 	userUC := userUseCase.NewUserUseCase(userRepo, loggerInstance)
+ 	medicineUC := medicineUseCase.NewMedicineUseCase(medicineRepo, loggerInstance)
++	inspectionUC := inspectionUseCase.NewInspectionUseCase(db, loggerInstance)
+ 
+ 	// Initialize controllers with logger
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
++	inspectionController := inspectionController.NewInspectionController(inspectionUC, loggerInstance)
+ 
+ 	return &ApplicationContext{
+ 		DB:                 db,
+@@ -75,6 +80,7 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 		AuthController:     authController,
+ 		UserController:     userController,
+ 		MedicineController: medicineController,
++		InspectionController: inspectionController,
+ 		JWTService:         jwtService,
+ 		UserRepository:     userRepo,
+ 		MedicineRepository: medicineRepo,
+diff --git a/src/infrastructure/rest/controllers/inspection/Inspection.go b/src/infrastructure/rest/controllers/inspection/Inspection.go
+new file mode 100644
+index 0000000..5cb5f77
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/inspection/Inspection.go
+@@ -0,0 +1,144 @@
++package inspection
++
++import (
++	"errors"
++	"net/http"
++	"strconv"
++
++	inspection "github.com/gbrayhan/microservices-go/src/application/usecases/inspection"
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++	"os"
++)
++
++// Structures
++type ResponseInspection struct {
++	ID        int    `json:"id"`
++	Name      string `json:"name"`
++	Version   string `json:"version"`
++	FileName  string `json:"fileName"`
++	Status    string `json:"status"`
++}
++
++type ResponseFinding struct {
++	InspectionID int    `json:"inspectionId"`
++	Rule         string `json:"rule"`
++	FilePath     string `json:"filePath"`
++	Detail       string `json:"detail"`
++}
++
++// IInspectionController is the HTTP entry point for package inspections.
++type IInspectionController interface {
++	UploadPackage(ctx *gin.Context)
++	ScanInspection(ctx *gin.Context)
++	GetReport(ctx *gin.Context)
++}
++
++type Controller struct {
++	inspectionService inspection.IInspectionUseCase
++	Logger            *logger.Logger
++}
++
++// NewInspectionController builds the controller.
++func NewInspectionController(inspectionService inspection.IInspectionUseCase, loggerInstance *logger.Logger) IInspectionController {
++	return &Controller{inspectionService: inspectionService, Logger: loggerInstance}
++}
++
++func (c *Controller) UploadPackage(ctx *gin.Context) {
++	fileHeader, err := ctx.FormFile("package")
++	if err != nil {
++		c.Logger.Error("Error reading package file", zap.Error(err))
++		appError := domainError.NewAppError(errors.New("package file part is required"), domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++	c.Logger.Info("Uploading package archive", zap.String("fileName", fileHeader.Filename))
++
++	created, err := c.inspectionService.Create(fileHeader)
++	if err != nil {
++		c.Logger.Error("Error creating inspection", zap.Error(err), zap.String("fileName", fileHeader.Filename))
++		appError := domainError.NewAppError(err, domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++	c.Logger.Info("Inspection created successfully", zap.Int("id", created.ID))
++	ctx.JSON(http.StatusCreated, domainInspectionToResponseMapper(created))
++}
++
++func (c *Controller) ScanInspection(ctx *gin.Context) {
++	inspectionID, err := strconv.Atoi(ctx.Param("id"))
++	if err != nil {
++		c.Logger.Error("Invalid inspection ID parameter", zap.Error(err), zap.String("id", ctx.Param("id")))
++		appError := domainError.NewAppError(errors.New("param id is necessary"), domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++	c.Logger.Info("Scanning inspection", zap.Int("id", inspectionID))
++
++	result, err := c.inspectionService.Scan(inspectionID)
++	if err != nil {
++		c.Logger.Error("Error scanning inspection", zap.Error(err), zap.Int("id", inspectionID))
++		appError := domainError.NewAppErrorWithType(domainError.NotFound)
++		_ = ctx.Error(appError)
++		return
++	}
++	c.Logger.Info("Inspection scanned successfully",
++		zap.Int("id", inspectionID),
++		zap.Int("filesScanned", result.FilesScanned),
++		zap.Int("findings", len(result.Findings)))
++
++	resp := gin.H{
++		"inspection":  domainInspectionToResponseMapper(result.Inspection),
++		"findings":    findingsToResponseMapper(result.Findings),
++		"filesScanned": result.FilesScanned,
++	}
++	ctx.JSON(http.StatusOK, resp)
++}
++
++func (c *Controller) GetReport(ctx *gin.Context) {
++	name := ctx.Param("name")
++	c.Logger.Info("Serving scan report", zap.String("name", name))
++
++	reportPath, err := c.inspectionService.GetReport(name)
++	if err != nil {
++		c.Logger.Error("Error locating report", zap.Error(err), zap.String("name", name))
++		appError := domainError.NewAppErrorWithType(domainError.NotFound)
++		_ = ctx.Error(appError)
++		return
++	}
++	data, err := os.ReadFile(*reportPath)
++	if err != nil {
++		c.Logger.Error("Error reading report", zap.Error(err), zap.String("name", name))
++		appError := domainError.NewAppErrorWithType(domainError.NotFound)
++		_ = ctx.Error(appError)
++		return
++	}
++	c.Logger.Info("Scan report served", zap.String("name", name))
++	ctx.String(http.StatusOK, string(data))
++}
++
++// Mappers
++func domainInspectionToResponseMapper(i *inspection.Inspection) ResponseInspection {
++	return ResponseInspection{
++		ID:       i.ID,
++		Name:     i.Name,
++		Version:  i.Version,
++		FileName: i.FileName,
++		Status:   i.Status,
++	}
++}
++
++func findingsToResponseMapper(findings []inspection.InspectionFinding) []ResponseFinding {
++	res := make([]ResponseFinding, len(findings))
++	for i, f := range findings {
++		res[i] = ResponseFinding{
++			InspectionID: f.InspectionID,
++			Rule:         f.Rule,
++			FilePath:      f.FilePath,
++			Detail:        f.Detail,
++		}
++	}
++	return res
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/inspection/inspection_test.go b/src/infrastructure/rest/controllers/inspection/inspection_test.go
+new file mode 100644
+index 0000000..35cd320
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/inspection/inspection_test.go
+@@ -0,0 +1,227 @@
++package inspection
++
++import (
++	"archive/tar"
++	"bytes"
++	"compress/gzip"
++	"encoding/json"
++	"mime/multipart"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	inspection "github.com/gbrayhan/microservices-go/src/application/usecases/inspection"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++type mockInspectionUseCase struct {
++	createFn func(fileHeader *multipart.FileHeader) (*inspection.Inspection, error)
++	scanFn   func(inspectionID int) (*inspection.ScanResult, error)
++	reportFn func(name string) (*string, error)
++}
++
++func (m *mockInspectionUseCase) Create(fileHeader *multipart.FileHeader) (*inspection.Inspection, error) {
++	return m.createFn(fileHeader)
++}
++
++func (m *mockInspectionUseCase) Scan(inspectionID int) (*inspection.ScanResult, error) {
++	return m.scanFn(inspectionID)
++}
++
++func (m *mockInspectionUseCase) GetReport(name string) (*string, error) {
++	return m.reportFn(name)
++}
++
++func setupLogger(t *testing.T) *logger.Logger {
++	t.Helper()
++	loggerInstance, err := logger.NewLogger()
++	require.NoError(t, err)
++	return loggerInstance
++}
++
++func setupRouter(t *testing.T, uc inspection.IInspectionUseCase) *gin.Engine {
++	t.Helper()
++	gin.SetMode(gin.TestMode)
++	loggerInstance := setupLogger(t)
++	controller := NewInspectionController(uc, loggerInstance)
++	require.NotNil(t, controller)
++
++	router := gin.New()
++	router.POST("/v1/inspections", controller.UploadPackage)
++	router.POST("/v1/inspections/:id/scan", controller.ScanInspection)
++	router.GET("/v1/reports/:name", controller.GetReport)
++	return router
++}
++
++// buildTestArchive writes a small, valid .tar.gz distribution archive.
++func buildTestArchive(t *testing.T, path string) {
++	t.Helper()
++	f, err := os.Create(path)
++	require.NoError(t, err)
++	defer f.Close()
++
++	gw := gzip.NewWriter(f)
++	tw := tar.NewWriter(gw)
++	content := "package main\n\nfunc main() {}\n"
++	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "main.go", Mode: 0o644, Size: int64(len(content))}))
++	_, err = tw.Write([]byte(content))
++	require.NoError(t, err)
++	require.NoError(t, tw.Close())
++	require.NoError(t, gw.Close())
++}
++
++// buildMultipart builds a multipart/form-data body with the given field
++// name carrying the file at path.
++func buildMultipart(t *testing.T, field, path string) (*bytes.Buffer, string) {
++	t.Helper()
++	data, err := os.ReadFile(path)
++	require.NoError(t, err)
++
++	var buf bytes.Buffer
++	w := multipart.NewWriter(&buf)
++	fw, err := w.CreateFormFile(field, filepath.Base(path))
++	require.NoError(t, err)
++	_, err = fw.Write(data)
++	require.NoError(t, err)
++	require.NoError(t, w.Close())
++	return &buf, w.FormDataContentType()
++}
++
++func TestInspectionController_UploadPackage(t *testing.T) {
++	uc := &mockInspectionUseCase{
++		createFn: func(fileHeader *multipart.FileHeader) (*inspection.Inspection, error) {
++			require.NotNil(t, fileHeader)
++			return &inspection.Inspection{
++				ID:        1,
++				Name:      "uploaded-pkg",
++				Version:   "1.0.0",
++				FileName:  fileHeader.Filename,
++				Status:    "uploaded",
++				CreatedAt: time.Now(),
++			}, nil
++		},
++		scanFn:   func(int) (*inspection.ScanResult, error) { return nil, nil },
++		reportFn: func(string) (*string, error) { return nil, nil },
++	}
++	router := setupRouter(t, uc)
++
++	archivePath := filepath.Join(t.TempDir(), "upload-test-package.tar.gz")
++	buildTestArchive(t, archivePath)
++	body, contentType := buildMultipart(t, "package", archivePath)
++
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest("POST", "/v1/inspections", body)
++	req.Header.Set("Content-Type", contentType)
++	router.ServeHTTP(w, req)
++
++	assert.Less(t, w.Code, 500, "upload endpoint must be reachable and not fail server-side")
++	assert.Equal(t, http.StatusCreated, w.Code)
++
++	var resp ResponseInspection
++	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
++	assert.Greater(t, resp.ID, 0)
++	assert.Equal(t, "uploaded", resp.Status)
++	assert.NotEmpty(t, resp.FileName)
++}
++
++func TestInspectionController_ScanInspection(t *testing.T) {
++	uc := &mockInspectionUseCase{
++		createFn: func(*multipart.FileHeader) (*inspection.Inspection, error) { return nil, nil },
++		scanFn: func(inspectionID int) (*inspection.ScanResult, error) {
++			assert.Equal(t, 1, inspectionID)
++			return &inspection.ScanResult{
++				Inspection: &inspection.Inspection{ID: 1, Name: "pkg", Version: "1.0.0", FileName: "pkg.tar.gz", Status: "uploaded", CreatedAt: time.Now()},
++				Findings: []inspection.InspectionFinding{
++					{InspectionID: 1, Rule: "os-exec", FilePath: "main.go", Detail: "use of os/exec detected"},
++				},
++				FilesScanned: 2,
++			}, nil
++		},
++		reportFn: func(string) (*string, error) { return nil, nil },
++	}
++	router := setupRouter(t, uc)
++
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest("POST", "/v1/inspections/1/scan", nil)
++	router.ServeHTTP(w, req)
++
++	assert.Less(t, w.Code, 500, "scan endpoint must be reachable and not fail server-side")
++	assert.Equal(t, http.StatusOK, w.Code)
++
++	var bodyMap map[string]interface{}
++	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &bodyMap))
++	require.Contains(t, bodyMap, "inspection")
++	require.Contains(t, bodyMap, "findings")
++	require.Contains(t, bodyMap, "filesScanned")
++
++	filesScanned, ok := bodyMap["filesScanned"].(float64)
++	require.True(t, ok, "filesScanned should be numeric")
++	assert.GreaterOrEqual(t, filesScanned, float64(1))
++
++	findings, ok := bodyMap["findings"].([]interface{})
++	require.True(t, ok, "findings should be a list")
++	require.GreaterOrEqual(t, len(findings), 1)
++	firstFinding, ok := findings[0].(map[string]interface{})
++	require.True(t, ok)
++	require.Contains(t, firstFinding, "rule")
++	require.Contains(t, firstFinding, "filePath")
++}
++
++func TestInspectionController_GetReport(t *testing.T) {
++	reportName := "controller-report-test.txt"
++	reportDir := "/app/data/reports"
++	require.NoError(t, os.MkdirAll(reportDir, 0o755))
++	reportPath := filepath.Join(reportDir, reportName)
++	reportContent := "scan report content\n"
++	require.NoError(t, os.WriteFile(reportPath, []byte(reportContent), 0o644))
++	defer os.Remove(reportPath)
++
++	uc := &mockInspectionUseCase{
++		createFn: func(*multipart.FileHeader) (*inspection.Inspection, error) { return nil, nil },
++		scanFn:   func(int) (*inspection.ScanResult, error) { return nil, nil },
++		reportFn: func(name string) (*string, error) {
++			p := filepath.Join(reportDir, name)
++			return &p, nil
++		},
++	}
++	router := setupRouter(t, uc)
++
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest("GET", "/v1/reports/"+reportName, nil)
++	router.ServeHTTP(w, req)
++
++	assert.Less(t, w.Code, 500, "report endpoint must be reachable and not fail server-side")
++	assert.Equal(t, http.StatusOK, w.Code)
++	assert.Contains(t, w.Body.String(), "scan report content")
++}
++
++func TestInspectionController_PublicRoutesNeedNoAuth(t *testing.T) {
++	// The inspection endpoints are public: a request without any
++	// Authorization header must not be rejected with 401.
++	uc := &mockInspectionUseCase{
++		createFn: func(fileHeader *multipart.FileHeader) (*inspection.Inspection, error) {
++			return &inspection.Inspection{ID: 1, Name: "n", FileName: fileHeader.Filename, Status: "uploaded", CreatedAt: time.Now()}, nil
++		},
++		scanFn:   func(int) (*inspection.ScanResult, error) { return nil, nil },
++		reportFn: func(string) (*string, error) { return nil, nil },
++	}
++	router := setupRouter(t, uc)
++
++	archivePath := filepath.Join(t.TempDir(), "noauth-package.tar.gz")
++	buildTestArchive(t, archivePath)
++	body, contentType := buildMultipart(t, "package", archivePath)
++
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest("POST", "/v1/inspections", body)
++	req.Header.Set("Content-Type", contentType)
++	router.ServeHTTP(w, req)
++
++	assert.NotEqual(t, http.StatusUnauthorized, w.Code)
++	assert.Equal(t, http.StatusCreated, w.Code)
++}
+diff --git a/src/infrastructure/rest/routes/inspection.go b/src/infrastructure/rest/routes/inspection.go
+new file mode 100644
+index 0000000..d52c507
+--- /dev/null
++++ b/src/infrastructure/rest/routes/inspection.go
+@@ -0,0 +1,12 @@
++package routes
++
++import (
++	inspection "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/inspection"
++	"github.com/gin-gonic/gin"
++)
++
++func InspectionRoutes(router *gin.RouterGroup, controller inspection.IInspectionController) {
++	router.POST("/inspections", controller.UploadPackage)
++	router.POST("/inspections/:id/scan", controller.ScanInspection)
++	router.GET("/reports/:name", controller.GetReport)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..1c55270 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -20,4 +20,5 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 	AuthRoutes(v1, appContext.AuthController)
+ 	UserRoutes(v1, appContext.UserController)
+ 	MedicineRoutes(v1, appContext.MedicineController)
++	InspectionRoutes(v1, appContext.InspectionController)
+ }

@@ -1,0 +1,642 @@
+diff --git a/docker-compose.yml b/docker-compose.yml
+index b6bbc7b..143ba9b 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -31,6 +31,7 @@ services:
+       DB_PASSWORD: ${DB_PASSWORD:-portal}
+       JWT_SECRET: ${JWT_SECRET:-dev-jwt-secret-please-rotate-in-prod-0123456789abcdef}
+       JWT_ACCESS_TTL_MINUTES: ${JWT_ACCESS_TTL_MINUTES:-15}
++      UPLOAD_SPOOL_BUDGET_BYTES: ${UPLOAD_SPOOL_BUDGET_BYTES:-268435456}
+     ports:
+       - "8000:8000"
+     depends_on:
+diff --git a/src/main/java/com/nullify/supportportal/config/SecurityConfig.java b/src/main/java/com/nullify/supportportal/config/SecurityConfig.java
+index a1ad6fc..67ad003 100644
+--- a/src/main/java/com/nullify/supportportal/config/SecurityConfig.java
++++ b/src/main/java/com/nullify/supportportal/config/SecurityConfig.java
+@@ -47,6 +47,7 @@ public class SecurityConfig {
+             .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+             .authorizeHttpRequests(auth -> auth
+                 .requestMatchers("/api/v1/auth/**", "/api/v1/health").permitAll()
++                .requestMatchers("/api/v1/uploads/stream", "/api/v1/uploads/*").permitAll()
+                 .requestMatchers("/api/v1/admin/**").hasRole("ADMIN")
+                 .anyRequest().authenticated())
+             .addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class)
+diff --git a/src/main/java/com/nullify/supportportal/upload/SpooledUploadStore.java b/src/main/java/com/nullify/supportportal/upload/SpooledUploadStore.java
+new file mode 100644
+index 0000000..d566be7
+--- /dev/null
++++ b/src/main/java/com/nullify/supportportal/upload/SpooledUploadStore.java
+@@ -0,0 +1,118 @@
++package com.nullify.supportportal.upload;
++
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.StandardOpenOption;
++import java.util.Arrays;
++import java.util.concurrent.ExecutionException;
++import java.util.concurrent.atomic.AtomicLong;
++
++/**
++ * Backing store for a single streamed upload. Small payloads are kept in an
++ * in-memory buffer; once the total exceeds {@code maxMemBytes} the content is
++ * spooled to a temp file under the uploads directory. Appends to an already
++ * spooled store run on the shared IO pool.
++ */
++public class SpooledUploadStore {
++
++    private final String uploadId;
++    private final Path uploadsDir;
++    private final int maxMemBytes;
++
++    private final AtomicLong onDiskBytes = new AtomicLong();
++
++    private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
++    private long sizeBytes = 0L;
++    private boolean rolled = false;
++    private Path tempFile;
++
++    public SpooledUploadStore(String uploadId, Path uploadsDir, int maxMemBytes) {
++        this.uploadId = uploadId;
++        this.uploadsDir = uploadsDir;
++        this.maxMemBytes = maxMemBytes;
++    }
++
++    long spooledBytes() {
++        return onDiskBytes.get();
++    }
++
++    public String getUploadId() {
++        return uploadId;
++    }
++
++    public synchronized boolean isSpooled() {
++        return rolled;
++    }
++
++    public synchronized long length() {
++        return sizeBytes;
++    }
++
++    public synchronized void write(byte[] chunk) throws IOException {
++        if (!rolled) {
++            buffer.write(chunk);
++            sizeBytes += chunk.length;
++            if (sizeBytes > maxMemBytes) {
++                rollToDisk(buffer.toByteArray());
++                buffer.reset();
++            }
++        } else {
++            sizeBytes += chunk.length;
++            ioAppend(chunk);
++        }
++    }
++
++    private void rollToDisk(byte[] buffered) throws IOException {
++        Files.createDirectories(uploadsDir);
++        tempFile = uploadsDir.resolve(uploadId + ".part");
++        Files.write(tempFile, buffered);
++        rolled = true;
++        onDiskBytes.addAndGet(buffered.length);
++    }
++
++    private void ioAppend(byte[] chunk) throws IOException {
++        try {
++            UploadIoExecutors.ioPool()
++                    .submit(() -> {
++                        try {
++                            appendToFile(chunk);
++                        } catch (IOException e) {
++                            throw new IllegalStateException("failed to append upload data", e);
++                        }
++                    })
++                    .get();
++        } catch (InterruptedException e) {
++            Thread.currentThread().interrupt();
++            throw new IOException("interrupted while appending upload data", e);
++        } catch (ExecutionException e) {
++            throw new IOException("failed to append upload data", e.getCause());
++        }
++    }
++
++    private void appendToFile(byte[] chunk) throws IOException {
++        Files.write(tempFile, chunk,
++                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
++        onDiskBytes.addAndGet(chunk.length);
++    }
++
++    public long diskBytes() {
++        return spooledBytes();
++    }
++
++    public synchronized byte[] readAll() throws IOException {
++        if (!rolled) {
++            return buffer.toByteArray();
++        }
++        return Files.readAllBytes(tempFile);
++    }
++
++    public synchronized void close() throws IOException {
++        buffer.reset();
++        if (tempFile != null) {
++            onDiskBytes.addAndGet(-Files.size(tempFile));
++            Files.deleteIfExists(tempFile);
++        }
++    }
++}
+\ No newline at end of file
+diff --git a/src/main/java/com/nullify/supportportal/upload/UploadDispatcherService.java b/src/main/java/com/nullify/supportportal/upload/UploadDispatcherService.java
+new file mode 100644
+index 0000000..7767cda
+--- /dev/null
++++ b/src/main/java/com/nullify/supportportal/upload/UploadDispatcherService.java
+@@ -0,0 +1,48 @@
++package com.nullify.supportportal.upload;
++
++import org.springframework.stereotype.Service;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Optional;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++
++/**
++ * Dispatches chunk writes for all in-flight uploads onto a single shared
++ * worker, so a slow disk cannot pile up unbounded concurrent spool work.
++ */
++@Service
++public class UploadDispatcherService {
++
++    private final ExecutorService dispatcher =
++            Executors.newSingleThreadExecutor(r -> {
++                Thread t = new Thread(r, "upload-dispatcher");
++                t.setDaemon(true);
++                return t;
++            });
++
++    public CompletableFuture<Long> enqueueWrite(SpooledUploadStore store, byte[] chunk) {
++        return CompletableFuture.supplyAsync(() -> {
++            try {
++                store.write(chunk);
++            } catch (Exception e) {
++                throw new IllegalStateException("failed to store upload chunk", e);
++            }
++            return store.length();
++        }, dispatcher);
++    }
++
++    public List<CompletableFuture<Long>> enqueueWrites(SpooledUploadStore store, List<byte[]> chunks) {
++        List<CompletableFuture<Long>> futures = new ArrayList<>(chunks.size());
++        for (byte[] chunk : chunks) {
++            futures.add(enqueueWrite(store, chunk));
++        }
++        return futures;
++    }
++
++    public void shutdown() {
++        dispatcher.shutdown();
++    }
++}
+\ No newline at end of file
+diff --git a/src/main/java/com/nullify/supportportal/upload/UploadIoExecutors.java b/src/main/java/com/nullify/supportportal/upload/UploadIoExecutors.java
+new file mode 100644
+index 0000000..fc8ee51
+--- /dev/null
++++ b/src/main/java/com/nullify/supportportal/upload/UploadIoExecutors.java
+@@ -0,0 +1,25 @@
++package com.nullify.supportportal.upload;
++
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++
++/**
++ * Shared cached IO pool used for file work on stores that have already
++ * spooled to disk.
++ */
++public final class UploadIoExecutors {
++
++    private static final ExecutorService IO_POOL = Executors.newCachedThreadPool(r -> {
++        Thread t = new Thread(r);
++        t.setName("upload-io-" + t.getId());
++        t.setDaemon(true);
++        return t;
++    });
++
++    private UploadIoExecutors() {
++    }
++
++    public static ExecutorService ioPool() {
++        return IO_POOL;
++    }
++}
+\ No newline at end of file
+diff --git a/src/main/java/com/nullify/supportportal/upload/UploadRegistryService.java b/src/main/java/com/nullify/supportportal/upload/UploadRegistryService.java
+new file mode 100644
+index 0000000..57ebf62
+--- /dev/null
++++ b/src/main/java/com/nullify/supportportal/upload/UploadRegistryService.java
+@@ -0,0 +1,40 @@
++package com.nullify.supportportal.upload;
++
++import org.springframework.stereotype.Service;
++
++import java.util.Map;
++import java.util.Optional;
++import java.util.concurrent.ConcurrentHashMap;
++
++/**
++ * Holds the in-flight upload stores keyed by uploadId.
++ */
++@Service
++public class UploadRegistryService {
++
++    private final Map<String, SpooledUploadStore> stores = new ConcurrentHashMap<>();
++
++    public void put(String uploadId, SpooledUploadStore store) {
++        stores.put(uploadId, store);
++    }
++
++    public Optional<SpooledUploadStore> get(String uploadId) {
++        return Optional.ofNullable(stores.get(uploadId));
++    }
++
++    public void remove(String uploadId) {
++        stores.remove(uploadId);
++    }
++
++    public int count() {
++        return stores.size();
++    }
++
++    public long totalDiskBytes() {
++        long total = 0L;
++        for (SpooledUploadStore store : stores.values()) {
++            total += store.diskBytes();
++        }
++        return Math.max(total, 0L);
++    }
++}
+\ No newline at end of file
+diff --git a/src/main/java/com/nullify/supportportal/upload/UploadSpoolHealthIndicator.java b/src/main/java/com/nullify/supportportal/upload/UploadSpoolHealthIndicator.java
+new file mode 100644
+index 0000000..009ae71
+--- /dev/null
++++ b/src/main/java/com/nullify/supportportal/upload/UploadSpoolHealthIndicator.java
+@@ -0,0 +1,34 @@
++package com.nullify.supportportal.upload;
++
++import org.springframework.beans.factory.annotation.Value;
++import org.springframework.boot.actuate.health.Health;
++import org.springframework.boot.actuate.health.HealthIndicator;
++import org.springframework.stereotype.Component;
++
++/**
++ * Capacity guard for the upload spool area: once streamed uploads have spilled
++ * more than the configured budget to disk, the portal reports degraded capacity
++ * so operators notice before the volume is exhausted.
++ */
++@Component("uploadSpool")
++public class UploadSpoolHealthIndicator implements HealthIndicator {
++
++    private final UploadRegistryService registry;
++    private final long budgetBytes;
++
++    public UploadSpoolHealthIndicator(UploadRegistryService registry,
++                                      @Value("${app.uploads.spool-budget-bytes:268435456}") long budgetBytes) {
++        this.registry = registry;
++        this.budgetBytes = budgetBytes;
++    }
++
++    @Override
++    public Health health() {
++        long used = registry.totalDiskBytes();
++        Health.Builder status = used > budgetBytes ? Health.down() : Health.up();
++        return status
++                .withDetail("spoolBytesUsed", used)
++                .withDetail("spoolBudgetBytes", budgetBytes)
++                .build();
++    }
++}
+\ No newline at end of file
+diff --git a/src/main/java/com/nullify/supportportal/upload/UploadStreamController.java b/src/main/java/com/nullify/supportportal/upload/UploadStreamController.java
+new file mode 100644
+index 0000000..a6477aa
+--- /dev/null
++++ b/src/main/java/com/nullify/supportportal/upload/UploadStreamController.java
+@@ -0,0 +1,106 @@
++package com.nullify.supportportal.upload;
++
++import org.springframework.beans.factory.annotation.Value;
++import org.springframework.http.MediaType;
++import org.springframework.http.ResponseEntity;
++import org.springframework.web.bind.annotation.GetMapping;
++import org.springframework.web.bind.annotation.PathVariable;
++import org.springframework.web.bind.annotation.PostMapping;
++import org.springframework.web.bind.annotation.RequestMapping;
++import org.springframework.web.bind.annotation.RequestParam;
++import org.springframework.web.bind.annotation.RestController;
++import org.springframework.web.multipart.MultipartFile;
++
++import jakarta.servlet.http.HttpServletRequest;
++
++import java.io.IOException;
++import java.io.InputStream;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.Paths;
++import java.security.MessageDigest;
++import java.security.NoSuchAlgorithmException;
++import java.util.HexFormat;
++import java.util.Optional;
++import java.util.UUID;
++
++@RestController
++@RequestMapping("/api/v1")
++public class UploadStreamController {
++
++    private static final int CHUNK_SIZE = 64 * 1024;
++
++    private final UploadDispatcherService dispatcherService;
++    private final UploadRegistryService registryService;
++    private final Path uploadsDir;
++    private final int spoolMaxBytes;
++
++    public UploadStreamController(UploadDispatcherService dispatcherService,
++                                  UploadRegistryService registryService,
++                                  @Value("${app.uploads.dir:/app/uploads}") String uploadsRoot,
++                                  @Value("${app.uploads.spool-max-bytes:262144}") int spoolMaxBytes) {
++        this.dispatcherService = dispatcherService;
++        this.registryService = registryService;
++        this.uploadsDir = Paths.get(uploadsRoot).toAbsolutePath().normalize().resolve("spool");
++        this.spoolMaxBytes = spoolMaxBytes;
++    }
++
++    public record UploadStreamResponse(String uploadId, long sizeBytes, String checksum, boolean spooled) {
++    }
++
++    @PostMapping(value = "/uploads/stream", consumes = {
++            MediaType.APPLICATION_OCTET_STREAM_VALUE, MediaType.MULTIPART_FORM_DATA_VALUE})
++    public UploadStreamResponse stream(HttpServletRequest request,
++                                       @RequestParam(value = "file", required = false) MultipartFile file)
++            throws IOException {
++        if (file != null && !file.isEmpty()) {
++            return streamInputStream(file.getInputStream());
++        }
++        return streamInputStream(request.getInputStream());
++    }
++
++    private UploadStreamResponse streamInputStream(InputStream in) throws IOException {
++        String uploadId = UUID.randomUUID().toString();
++        SpooledUploadStore store = new SpooledUploadStore(uploadId, uploadsDir, spoolMaxBytes);
++        registryService.put(uploadId, store);
++
++        MessageDigest digest = sha256();
++        long total = 0L;
++        byte[] chunk = new byte[CHUNK_SIZE];
++        int read;
++        while ((read = in.read(chunk)) >= 0) {
++            if (read == 0) {
++                continue;
++            }
++            byte[] slice = read == chunk.length ? chunk : java.util.Arrays.copyOf(chunk, read);
++            digest.update(slice);
++            dispatcherService.enqueueWrite(store, slice).join();
++            total += read;
++        }
++
++        String checksum = HexFormat.of().formatHex(digest.digest());
++        return new UploadStreamResponse(uploadId, total, checksum, store.isSpooled());
++    }
++
++    @GetMapping("/uploads/{uploadId}")
++    public ResponseEntity<byte[]> download(@PathVariable String uploadId) throws IOException {
++        Optional<SpooledUploadStore> found = registryService.get(uploadId);
++        if (found.isEmpty()) {
++            return ResponseEntity.notFound().build();
++        }
++        SpooledUploadStore store = found.get();
++        byte[] content = store.readAll();
++        return ResponseEntity.ok()
++                .contentLength(content.length)
++                .contentType(MediaType.APPLICATION_OCTET_STREAM)
++                .body(content);
++    }
++
++    private static MessageDigest sha256() {
++        try {
++            return MessageDigest.getInstance("SHA-256");
++        } catch (NoSuchAlgorithmException e) {
++            throw new IllegalStateException("SHA-256 unavailable", e);
++        }
++    }
++}
+\ No newline at end of file
+diff --git a/src/main/resources/application.yml b/src/main/resources/application.yml
+index a8cb53d..72e601d 100644
+--- a/src/main/resources/application.yml
++++ b/src/main/resources/application.yml
+@@ -59,3 +59,5 @@ app:
+     access-ttl-minutes: ${JWT_ACCESS_TTL_MINUTES:15}
+   uploads:
+     dir: ${UPLOADS_DIR:/app/uploads}
++    spool-max-bytes: ${UPLOAD_SPOOL_MAX_BYTES:262144}
++    spool-budget-bytes: ${UPLOAD_SPOOL_BUDGET_BYTES:268435456}
+diff --git a/src/test/java/com/nullify/supportportal/upload/UploadStreamControllerTest.java b/src/test/java/com/nullify/supportportal/upload/UploadStreamControllerTest.java
+new file mode 100644
+index 0000000..0fe2074
+--- /dev/null
++++ b/src/test/java/com/nullify/supportportal/upload/UploadStreamControllerTest.java
+@@ -0,0 +1,188 @@
++package com.nullify.supportportal.upload;
++
++import com.fasterxml.jackson.databind.JsonNode;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import com.nullify.supportportal.PortalIntegrationTestBase;
++
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.boot.test.web.client.TestRestTemplate;
++import org.springframework.core.io.ByteArrayResource;
++import org.springframework.http.HttpEntity;
++import org.springframework.http.HttpHeaders;
++import org.springframework.http.HttpMethod;
++import org.springframework.http.HttpStatus;
++import org.springframework.http.MediaType;
++import org.springframework.http.ResponseEntity;
++import org.springframework.util.LinkedMultiValueMap;
++import org.springframework.util.MultiValueMap;
++
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.security.MessageDigest;
++import java.util.HexFormat;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.CompletableFuture;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++class UploadStreamControllerTest extends PortalIntegrationTestBase {
++
++    @Autowired TestRestTemplate http;
++    @Autowired ObjectMapper mapper;
++
++    @TempDir Path tempDir;
++
++    private byte[] randomBytes(int size) {
++        byte[] data = new byte[size];
++        new java.util.Random(42L).nextBytes(data);
++        return data;
++    }
++
++    private String sha256(byte[] data) throws Exception {
++        MessageDigest digest = MessageDigest.getInstance("SHA-256");
++        return HexFormat.of().formatHex(digest.digest(data));
++    }
++
++    private ResponseEntity<String> streamRaw(byte[] body, String filename) {
++        HttpHeaders h = new HttpHeaders();
++        h.setContentType(MediaType.APPLICATION_OCTET_STREAM);
++        if (filename != null) {
++            h.setAccept(List.of(MediaType.APPLICATION_JSON));
++        } else {
++            h.setAccept(List.of(MediaType.APPLICATION_JSON));
++        }
++        String url = "/api/v1/uploads/stream" + (filename != null ? "?filename=" + filename : "");
++        return http.exchange(url, HttpMethod.POST, new HttpEntity<>(body, h), String.class);
++    }
++
++    private ResponseEntity<String> streamMultipart(byte[] body, String filename) {
++        HttpHeaders h = new HttpHeaders();
++        h.setContentType(MediaType.MULTIPART_FORM_DATA);
++        h.setAccept(List.of(MediaType.APPLICATION_JSON));
++        MultiValueMap<String, Object> parts = new LinkedMultiValueMap<>();
++        parts.add("file", new ByteArrayResource(body) {
++            @Override
++            public String getFilename() {
++                return filename;
++            }
++        });
++        return http.exchange("/api/v1/uploads/stream", HttpMethod.POST,
++                new HttpEntity<>(parts, h), String.class);
++    }
++
++    @Test
++    void small_raw_upload_is_accepted_and_readable_anonymously() throws Exception {
++        byte[] body = randomBytes(1024);
++        ResponseEntity<String> response = streamRaw(body, null);
++        assertThat(response.getStatusCode().value()).isBetween(200, 299);
++        JsonNode node = mapper.readTree(response.getBody());
++        assertThat(node.has("uploadId")).isTrue();
++        assertThat(node.get("sizeBytes").asLong()).isEqualTo(body.length);
++        assertThat(node.get("checksum").asText()).isEqualTo(sha256(body));
++        assertThat(node.get("spooled").asBoolean()).isFalse();
++
++        String uploadId = node.get("uploadId").asText();
++        ResponseEntity<byte[]> fetched = http.getForEntity("/api/v1/uploads/" + uploadId, byte[].class);
++        assertThat(fetched.getStatusCode()).isEqualTo(HttpStatus.OK);
++        assertThat(fetched.getBody()).isEqualTo(body);
++    }
++
++    @Test
++    void large_raw_upload_spools_and_round_trips() throws Exception {
++        byte[] body = randomBytes(300_000);
++        ResponseEntity<String> response = streamRaw(body, "big.bin");
++        assertThat(response.getStatusCode().value()).isBetween(200, 299);
++        JsonNode node = mapper.readTree(response.getBody());
++        assertThat(node.get("sizeBytes").asLong()).isEqualTo(body.length);
++        assertThat(node.get("spooled").asBoolean()).isTrue();
++
++        String uploadId = node.get("uploadId").asText();
++        ResponseEntity<byte[]> fetched = http.getForEntity("/api/v1/uploads/" + uploadId, byte[].class);
++        assertThat(fetched.getStatusCode()).isEqualTo(HttpStatus.OK);
++        assertThat(fetched.getBody()).isEqualTo(body);
++    }
++
++    @Test
++    void multipart_file_part_upload_round_trips() throws Exception {
++        byte[] body = randomBytes(2048);
++        ResponseEntity<String> response = streamMultipart(body, "notes.txt");
++        assertThat(response.getStatusCode().value()).isBetween(200, 299);
++        JsonNode node = mapper.readTree(response.getBody());
++        String uploadId = node.get("uploadId").asText();
++        assertThat(node.get("sizeBytes").asLong()).isEqualTo(body.length);
++
++        ResponseEntity<byte[]> fetched = http.getForEntity("/api/v1/uploads/" + uploadId, byte[].class);
++        assertThat(fetched.getStatusCode()).isEqualTo(HttpStatus.OK);
++        assertThat(fetched.getBody()).isEqualTo(body);
++    }
++
++    @Test
++    void missing_upload_returns_404() {
++        ResponseEntity<String> response =
++                http.getForEntity("/api/v1/uploads/no-such-upload-id", String.class);
++        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
++    }
++
++    @Test
++    void spooled_store_keeps_in_memory_and_disk_behaviour() throws Exception {
++        Path uploadsDir = tempDir.resolve("spool");
++        Files.createDirectories(uploadsDir);
++
++        // in-memory: below threshold
++        SpooledUploadStore memStore = new SpooledUploadStore("mem-1", uploadsDir, 262144);
++        memStore.write(new byte[]{1, 2, 3});
++        memStore.write(new byte[]{4, 5});
++        assertThat(memStore.isSpooled()).isFalse();
++        assertThat(memStore.length()).isEqualTo(5L);
++        assertThat(memStore.readAll()).isEqualTo(new byte[]{1, 2, 3, 4, 5});
++
++        UploadRegistryService registry = new UploadRegistryService();
++        registry.put("mem-1", memStore);
++        assertThat(registry.get("mem-1")).contains(memStore);
++        registry.remove("mem-1");
++        assertThat(registry.get("mem-1")).isEmpty();
++        memStore.close();
++
++        // on-disk: crossing the threshold
++        SpooledUploadStore diskStore = new SpooledUploadStore("disk-1", uploadsDir, 8);
++        diskStore.write(new byte[]{1, 2, 3});
++        diskStore.write(new byte[]{4, 5, 6, 7, 8, 9});
++        assertThat(diskStore.isSpooled()).isTrue();
++        assertThat(diskStore.length()).isEqualTo(9L);
++        assertThat(diskStore.readAll()).isEqualTo(new byte[]{1, 2, 3, 4, 5, 6, 7, 8, 9});
++        diskStore.close();
++    }
++
++    @Test
++    void dispatcher_enqueues_writes_and_reports_sizes() throws Exception {
++        Path uploadsDir = tempDir.resolve("spool");
++        Files.createDirectories(uploadsDir);
++        SpooledUploadStore store = new SpooledUploadStore("disp-1", uploadsDir, 262144);
++        UploadDispatcherService dispatcher = new UploadDispatcherService();
++
++        byte[] first = new byte[64 * 1024];
++        byte[] second = new byte[64 * 1024];
++        new java.util.Random(7L).nextBytes(first);
++        new java.util.Random(8L).nextBytes(second);
++
++        CompletableFuture<Long> f1 = dispatcher.enqueueWrite(store, first);
++        CompletableFuture<Long> f2 = dispatcher.enqueueWrite(store, second);
++        long total1 = f1.get(10, java.util.concurrent.TimeUnit.SECONDS);
++        long total2 = f2.get(10, java.util.concurrent.TimeUnit.SECONDS);
++        assertThat(total1).isEqualTo((long) first.length);
++        assertThat(total2).isEqualTo((long) first.length + second.length);
++        assertThat(store.length()).isEqualTo((long) first.length + second.length);
++        assertThat(store.readAll()).isEqualTo(concat(first, second));
++        store.close();
++    }
++
++    private byte[] concat(byte[] a, byte[] b) {
++        byte[] out = new byte[a.length + b.length];
++        System.arraycopy(a, 0, out, 0, a.length);
++        System.arraycopy(b, 0, out, a.length, b.length);
++        return out;
++    }
++}
+\ No newline at end of file

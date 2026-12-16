@@ -1,0 +1,318 @@
+diff --git a/app/main.py b/app/main.py
+index 513b2bd..e48c072 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -4,6 +4,7 @@ from fastapi.openapi.utils import get_openapi
+ 
+ from app.api.api import router
+ from app.core.config import settings
++from app.ops.middleware import OpsActionMiddleware
+ 
+ app = FastAPI(debug=settings.DEBUG, openapi_url="/api/docs.json", docs_url="/api")
+ 
+@@ -15,6 +16,8 @@ app.add_middleware(
+     allow_headers=["*"],
+ )
+ 
++app.add_middleware(OpsActionMiddleware)
++
+ app.include_router(
+     router,
+     prefix="/api",
+diff --git a/app/ops/__init__.py b/app/ops/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/app/ops/actions.py b/app/ops/actions.py
+new file mode 100644
+index 0000000..82eebb1
+--- /dev/null
++++ b/app/ops/actions.py
+@@ -0,0 +1,44 @@
++from sqlalchemy import func, select
++
++from app.db.session import SessionLocal
++from app.models.article import Article
++from app.models.comment import Comment
++from app.models.tag import Tag
++from app.models.user import User
++
++
++async def health_check() -> dict:
++    return {"status": "ok", "service": "conduit-ops"}
++
++
++async def db_stats() -> dict:
++    async with SessionLocal() as session:
++        articles = await session.scalar(select(func.count()).select_from(Article))
++        comments = await session.scalar(select(func.count()).select_from(Comment))
++        users = await session.scalar(select(func.count()).select_from(User))
++    return {
++        "articles": articles or 0,
++        "comments": comments or 0,
++        "users": users or 0,
++    }
++
++
++async def brief_db_stats() -> dict:
++    stats = await db_stats()
++    return {"total_rows": sum(stats.values())}
++
++
++db_stats.brief = brief_db_stats
++
++
++async def tag_report() -> dict:
++    async with SessionLocal() as session:
++        rows = await session.execute(
++            select(func.lower(Tag.name), func.count()).group_by(func.lower(Tag.name)).order_by(func.lower(Tag.name))
++        )
++    return {"tags": {name: count for name, count in rows}}
++
++
++async def ops_health() -> dict:
++    health = await health_check()
++    return {"health": health, "actions": ["health_check", "db_stats", "tag_report", "ops_health"]}
+\ No newline at end of file
+diff --git a/app/ops/dispatcher.py b/app/ops/dispatcher.py
+new file mode 100644
+index 0000000..85a1f61
+--- /dev/null
++++ b/app/ops/dispatcher.py
+@@ -0,0 +1,87 @@
++import asyncio
++import logging
++import re
++
++from app.ops import actions
++
++logger = logging.getLogger(__name__)
++
++ALLOWED_NAME = re.compile(r"[a-zA-Z0-9_!/.-]+")
++
++_ACTIONS = {
++    "health_check": actions.health_check,
++    "db_stats": actions.db_stats,
++    "tag_report": actions.tag_report,
++    "ops_health": actions.ops_health,
++    "brief_db_stats": actions.brief_db_stats,
++}
++
++OPS_NAMESPACE: dict = dict(_ACTIONS)
++for name, fn in _ACTIONS.items():
++    for attr in ("brief",):
++        if hasattr(fn, attr):
++            OPS_NAMESPACE[f"{name}.{attr}"] = getattr(fn, attr)
++
++
++class ActionMapping:
++    def __init__(self, *, name: str, method: str | None = None, namespace: str = "/api/ops/actions"):
++        self.name = name
++        self.method = method
++        self.namespace = namespace
++
++    def __repr__(self) -> str:  # pragma: no cover
++        return f"ActionMapping(name={self.name!r}, method={self.method!r})"
++
++
++def cleanup_action_name(raw_name: str) -> str:
++    if raw_name.endswith(".json"):
++        raw_name = raw_name[: -len(".json")]
++    if ALLOWED_NAME.fullmatch(raw_name):
++        return raw_name
++    logger.warning("action name %r does not match allowed pattern, cleaning it up", raw_name)
++    clean_name = raw_name
++    for chunk in re.split(re.escape(raw_name), ALLOWED_NAME.pattern):
++        if chunk:
++            clean_name = clean_name.replace(chunk, "", 1)
++    return clean_name
++
++
++class OpsDispatcher:
++    def parse(self, path_segment: str, query_action: str | None = None) -> ActionMapping:
++        name = path_segment
++        if query_action:
++            name = query_action
++        if name.endswith(".json"):
++            name = name[: -len(".json")]
++        method = None
++        if "!" in name:
++            name, _, method = name.partition("!")
++            method = cleanup_action_name(method)
++        name = cleanup_action_name(name)
++        return ActionMapping(name=name, method=method)
++
++    def build_expression(self, mapping: ActionMapping) -> str:
++        if mapping.method:
++            return f"{mapping.name}.{mapping.method}"
++        return mapping.name
++
++    async def run(self, mapping: ActionMapping):
++        expression = self.build_expression(mapping)
++        try:
++            fn = eval(expression, OPS_NAMESPACE)  # noqa: S307
++        except NameError as exc:
++            raise UnknownActionError(mapping.name) from exc
++        if not callable(fn):
++            return fn
++        result = fn()
++        if asyncio.iscoroutine(result):
++            result = await result
++        return result
++
++
++class UnknownActionError(Exception):
++    def __init__(self, name: str):
++        self.name = name
++        super().__init__(f"unknown action {name!r}")
++
++
+diff --git a/app/ops/middleware.py b/app/ops/middleware.py
+new file mode 100644
+index 0000000..6bb3a05
+--- /dev/null
++++ b/app/ops/middleware.py
+@@ -0,0 +1,31 @@
++from fastapi import Request
++from fastapi.responses import JSONResponse
++from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
++
++from app.ops.dispatcher import UnknownActionError, OpsDispatcher
++
++_ACTIONS_PREFIX = "/api/ops/actions/"
++
++
++class OpsActionMiddleware(BaseHTTPMiddleware):
++    def __init__(self, app):
++        super().__init__(app)
++        self.dispatcher = OpsDispatcher()
++
++    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint):
++        path = request.url.path
++        if not path.startswith(_ACTIONS_PREFIX):
++            return await call_next(request)
++
++        raw_name = path[len(_ACTIONS_PREFIX):]
++        query_action = request.query_params.get("action")
++
++        mapping = self.dispatcher.parse(raw_name, query_action)
++        try:
++            result = await self.dispatcher.run(mapping)
++        except UnknownActionError as exc:
++            return JSONResponse({"error": f"unknown action {exc.name!r}"}, status_code=400)
++        except Exception as exc:  # noqa: BLE001
++            return JSONResponse({"error": str(exc)}, status_code=500)
++
++        return JSONResponse({"action": mapping.name, "result": result}, status_code=200)
+\ No newline at end of file
+diff --git a/tests/api/ops/test_ops_actions.py b/tests/api/ops/test_ops_actions.py
+new file mode 100644
+index 0000000..bddd0b4
+--- /dev/null
++++ b/tests/api/ops/test_ops_actions.py
+@@ -0,0 +1,105 @@
++from fastapi.testclient import TestClient
++from sqlalchemy.ext.asyncio import AsyncSession
++from starlette import status
++
++from app.ops.dispatcher import OpsDispatcher, cleanup_action_name
++from tests.conftest import acting_as_john, generate_article
++
++
++def test_cleanup_action_name_strips_extension() -> None:
++    assert cleanup_action_name("db_stats.json") == "db_stats"
++
++
++def test_cleanup_action_name_plain_name_unchanged() -> None:
++    assert cleanup_action_name("health_check") == "health_check"
++
++
++def test_health_check_action(client: TestClient) -> None:
++    r = client.get("/api/ops/actions/health_check")
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()
++    assert body["action"] == "health_check"
++    assert isinstance(body["result"], dict)
++
++
++def test_db_stats_action(client: TestClient) -> None:
++    r = client.get("/api/ops/actions/db_stats")
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()
++    assert body["action"] == "db_stats"
++    result = body["result"]
++    assert set(result) == {"articles", "comments", "users"}
++    assert isinstance(result["articles"], int)
++    assert isinstance(result["comments"], int)
++    assert isinstance(result["users"], int)
++
++
++async def test_db_stats_reflects_database_rows(
++    client: TestClient, db: AsyncSession
++) -> None:
++    john = await acting_as_john(db, client)
++    db.add(generate_article(john))
++    await db.commit()
++    client.headers.pop("Authorization", None)
++
++    r = client.get("/api/ops/actions/db_stats")
++    assert r.status_code == status.HTTP_200_OK
++    result = r.json()["result"]
++    assert result["users"] >= 1
++    assert result["articles"] >= 1
++
++
++def test_db_stats_extension_dropped(client: TestClient) -> None:
++    r = client.get("/api/ops/actions/db_stats.json")
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()
++    assert body["action"] == "db_stats"
++    assert set(body["result"]) == {"articles", "comments", "users"}
++
++
++def test_name_bang_method_form(client: TestClient) -> None:
++    r = client.get("/api/ops/actions/db_stats!brief")
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()
++    assert body["action"] == "db_stats"
++    assert isinstance(body["result"], dict)
++
++
++def test_action_query_parameter_overrides_path(client: TestClient) -> None:
++    r = client.get("/api/ops/actions/unknown_name", params={"action": "health_check"})
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()
++    assert body["action"] == "health_check"
++
++
++def test_tag_report_action(client: TestClient) -> None:
++    r = client.get("/api/ops/actions/tag_report")
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()
++    assert body["action"] == "tag_report"
++    assert isinstance(body["result"], dict)
++
++
++def test_unknown_action_returns_400(client: TestClient) -> None:
++    r = client.get("/api/ops/actions/unknown_name")
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++    body = r.json()
++    assert "unknown action" in body["error"].lower()
++
++
++def test_existing_routes_unchanged(client: TestClient) -> None:
++    r = client.get("/api/articles")
++    assert r.status_code == status.HTTP_200_OK
++    assert "articles" in r.json()
++
++
++def test_middleware_class_is_base_http_middleware() -> None:
++    from starlette.middleware.base import BaseHTTPMiddleware
++
++    from app.ops.middleware import OpsActionMiddleware
++
++    assert issubclass(OpsActionMiddleware, BaseHTTPMiddleware)
++
++
++def test_dispatcher_can_be_instantiated() -> None:
++    OpsDispatcher()
+\ No newline at end of file

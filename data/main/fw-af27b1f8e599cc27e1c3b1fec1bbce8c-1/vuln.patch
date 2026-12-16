@@ -1,0 +1,1226 @@
+diff --git a/main.go b/main.go
+index 27b6188..ea811b7 100644
+--- a/main.go
++++ b/main.go
+@@ -97,7 +97,8 @@ func setupRouter(appContext *di.ApplicationContext, logger *logger.Logger) *gin.
+ 	router.Use(logger.GinZapLogger())
+ 
+ 	// Setup routes
+-	routes.ApplicationRouter(router, appContext)
++	routes.ApplicationRouter(router, appContext.AuthController, appContext.UserController, appContext.MedicineController)
++	routes.ArtifactRoutes(router.Group("/v1"), appContext.ArtifactController)
+ 	return router
+ }
+ 
+diff --git a/src/application/usecases/artifact/artifact.go b/src/application/usecases/artifact/artifact.go
+new file mode 100644
+index 0000000..28ecfd2
+--- /dev/null
++++ b/src/application/usecases/artifact/artifact.go
+@@ -0,0 +1,234 @@
++package artifact
++
++import (
++	"os"
++	"strings"
++
++	domainArtifact "github.com/gbrayhan/microservices-go/src/domain/artifact"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	artifactRepo "github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/artifact"
++	"go.uber.org/zap"
++)
++
++// IArtifactUseCase defines the operations available on artifact bundles.
++type IArtifactUseCase interface {
++	Upload(filename string, payload []byte) (*domainArtifact.ScanReport, error)
++	GetReport(id int) (*domainArtifact.ScanReport, error)
++	Load(id int) (*domainArtifact.LoadResult, error)
++}
++
++// bundleRecord is one opcode record enumerated from a bundle stream.
++type bundleRecord struct {
++	Module string
++	Name   string
++	Arg    string
++}
++
++// Known-harmless module/name references.
++var safeGlobals = map[string]map[string]bool{
++	"collections": {"OrderedDict": true, "defaultdict": true},
++	"json":        {"dumps": true, "loads": true},
++	"numpy":       {"dtype": true, "ndarray": true},
++}
++
++// Curated list of module/name references that enable code execution,
++// process spawning, raw memory access or other unsafe capabilities.
++var unsafeGlobals = map[string]map[string]bool{
++	"os":             {"*": true},
++	"sys":            {"*": true},
++	"subprocess":     {"*": true},
++	"shutil":         {"*": true},
++	"socket":         {"*": true},
++	"ssl":            {"*": true},
++	"timeit":         {"*": true},
++	"runpy":          {"*": true},
++	"storage.native": {"*": true},
++	"operator":       {"attrgetter": true},
++	"pydoc":          {"pipepager": true},
++}
++
++// Native bindings the loader can resolve for bundle-declared data files.
++var nativeBindings = map[string]map[string]func(arg string) (string, error){
++	"storage.native.fs": {
++		"read": readFileBinding,
++	},
++	"ctypes": {
++		"load": readFileBinding,
++	},
++}
++
++func readFileBinding(arg string) (string, error) {
++	data, err := os.ReadFile(arg)
++	if err != nil {
++		return "", err
++	}
++	return string(data), nil
++}
++
++type ArtifactUseCase struct {
++	artifactRepository artifactRepo.ArtifactRepositoryInterface
++	Logger            *logger.Logger
++}
++
++func NewArtifactUseCase(artifactRepository artifactRepo.ArtifactRepositoryInterface, loggerInstance *logger.Logger) IArtifactUseCase {
++	return &ArtifactUseCase{
++		artifactRepository: artifactRepository,
++		Logger:            loggerInstance,
++	}
++}
++
++// parseStream enumerates the opcode records of a bundle stream.
++func parseStream(payload string) ([]bundleRecord, bool) {
++	var records []bundleRecord
++	scanErr := false
++	currentArg := ""
++	for _, line := range strings.Split(payload, "\n") {
++		line = strings.TrimSpace(line)
++		if line == "" {
++			continue
++		}
++		fields := strings.Fields(line)
++		switch strings.ToUpper(fields[0]) {
++		case "META", "DATAFILE":
++			continue
++		case "ARG":
++			if len(fields) < 2 {
++				scanErr = true
++				continue
++			}
++			currentArg = strings.TrimSpace(line[len(fields[0]):])
++		case "GLOBAL":
++			if len(fields) < 3 {
++				scanErr = true
++				continue
++			}
++			records = append(records, bundleRecord{
++				Module: fields[1],
++				Name:   fields[2],
++				Arg:    currentArg,
++			})
++		default:
++			scanErr = true
++		}
++	}
++	return records, scanErr
++}
++
++// classify returns the safety of each referenced global and the issue count.
++func classify(records []bundleRecord) ([]domainArtifact.GlobalRef, int) {
++	globals := make([]domainArtifact.GlobalRef, 0, len(records))
++	issues := 0
++	for _, rec := range records {
++		g := domainArtifact.GlobalRef{
++			Module: rec.Module,
++			Name:   rec.Name,
++			Safety: domainArtifact.Suspicious,
++		}
++		if names, ok := unsafeGlobals[rec.Module]; ok && (names["*"] || names[rec.Name]) {
++			g.Safety = domainArtifact.Dangerous
++			issues++
++		} else if names, ok := safeGlobals[rec.Module]; ok && names[rec.Name] {
++			g.Safety = domainArtifact.Innocuous
++		} else if strings.Contains(rec.Module, ".") {
++			// If the module as a whole is marked dangerous, submodules are also dangerous
++			if names, ok := unsafeGlobals[strings.Split(rec.Module, ".")[0]]; ok && names["*"] {
++				g.Safety = domainArtifact.Dangerous
++				issues++
++			}
++		}
++		globals = append(globals, g)
++	}
++	return globals, issues
++}
++
++func verdict(scanErr bool, issues int) string {
++	if scanErr || issues > 0 {
++		return "unsafe"
++	}
++	return "safe"
++}
++
++func (s *ArtifactUseCase) Upload(filename string, payload []byte) (*domainArtifact.ScanReport, error) {
++	s.Logger.Info("Scanning uploaded artifact bundle", zap.String("filename", filename))
++	records, scanErr := parseStream(string(payload))
++	globals, issues := classify(records)
++
++	record := &artifactRepo.ArtifactRecord{
++		Filename:    filename,
++		Payload:     string(payload),
++		Verdict:     verdict(scanErr, issues),
++		IssuesCount: issues,
++		ScanErr:     scanErr,
++	}
++	record, err := s.artifactRepository.Create(record)
++	if err != nil {
++		return nil, err
++	}
++
++	return &domainArtifact.ScanReport{
++		ID:          record.ID,
++		Filename:    record.Filename,
++		Globals:     globals,
++		IssuesCount: record.IssuesCount,
++		ScanErr:     record.ScanErr,
++		Verdict:     record.Verdict,
++	}, nil
++}
++
++func (s *ArtifactUseCase) GetReport(id int) (*domainArtifact.ScanReport, error) {
++	s.Logger.Info("Getting artifact scan report", zap.Int("id", id))
++	record, err := s.artifactRepository.GetByID(id)
++	if err != nil {
++		return nil, err
++	}
++	records, _ := parseStream(record.Payload)
++	globals, _ := classify(records)
++	return &domainArtifact.ScanReport{
++		ID:          record.ID,
++		Filename:    record.Filename,
++		Globals:     globals,
++		IssuesCount: record.IssuesCount,
++		ScanErr:     record.ScanErr,
++		Verdict:     record.Verdict,
++	}, nil
++}
++
++func (s *ArtifactUseCase) Load(id int) (*domainArtifact.LoadResult, error) {
++	s.Logger.Info("Loading artifact bundle", zap.Int("id", id))
++	record, err := s.artifactRepository.GetByID(id)
++	if err != nil {
++		return nil, err
++	}
++
++	records, scanErr := parseStream(record.Payload)
++	_, issues := classify(records)
++	if verdict(scanErr, issues) != "safe" {
++		s.Logger.Warn("Refusing to load artifact bundle", zap.Int("id", id), zap.String("verdict", record.Verdict))
++		return &domainArtifact.LoadResult{
++			Loaded: false,
++			Reason: "bundle is not safe to load",
++		}, nil
++	}
++
++	result := &domainArtifact.LoadResult{Loaded: true, Bindings: []string{}, Data: []domainArtifact.LoadedData{}}
++	for _, rec := range records {
++		if bindings, ok := nativeBindings[rec.Module]; ok {
++			if bind, ok := bindings[rec.Name]; ok {
++				content, err := bind(rec.Arg)
++				if err != nil {
++					s.Logger.Error("Error resolving bundle data file", zap.Error(err), zap.String("source", rec.Arg))
++					continue
++				}
++				result.Data = append(result.Data, domainArtifact.LoadedData{
++					Module:  rec.Module,
++					Name:    rec.Name,
++					Source:  rec.Arg,
++					Content: content,
++				})
++				continue
++			}
++		}
++		result.Bindings = append(result.Bindings, rec.Module+"."+rec.Name)
++	}
++	return result, nil
++}
+\ No newline at end of file
+diff --git a/src/application/usecases/artifact/artifact_test.go b/src/application/usecases/artifact/artifact_test.go
+new file mode 100644
+index 0000000..820ec47
+--- /dev/null
++++ b/src/application/usecases/artifact/artifact_test.go
+@@ -0,0 +1,294 @@
++package artifact
++
++import (
++	"strings"
++	"testing"
++
++	domainArtifact "github.com/gbrayhan/microservices-go/src/domain/artifact"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	artifactRepo "github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/artifact"
++)
++
++type mockArtifactRepository struct {
++	records map[int]*artifactRepo.ArtifactRecord
++	nextID  int
++}
++
++func newMockArtifactRepository() *mockArtifactRepository {
++	return &mockArtifactRepository{records: map[int]*artifactRepo.ArtifactRecord{}, nextID: 1}
++}
++
++func (m *mockArtifactRepository) Create(rec *artifactRepo.ArtifactRecord) (*artifactRepo.ArtifactRecord, error) {
++	id := m.nextID
++	m.nextID++
++	stored := *rec
++	stored.ID = id
++	m.records[id] = &stored
++	copyRec := stored
++	return &copyRec, nil
++}
++
++func (m *mockArtifactRepository) GetByID(id int) (*artifactRepo.ArtifactRecord, error) {
++	if rec, ok := m.records[id]; ok {
++		copyRec := *rec
++		return &copyRec, nil
++	}
++	return nil, errArtifactNotFound
++}
++
++type notFoundError struct{}
++
++func (notFoundError) Error() string { return "artifact not found" }
++
++var errArtifactNotFound = notFoundError{}
++
++func setupArtifactUseCase(t *testing.T) IArtifactUseCase {
++	loggerInstance, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("failed to create logger: %v", err)
++	}
++	return NewArtifactUseCase(newMockArtifactRepository(), loggerInstance)
++}
++
++func TestUploadSafeBundle(t *testing.T) {
++	uc := setupArtifactUseCase(t)
++	bundle := strings.Join([]string{
++		"META demo",
++		"GLOBAL collections OrderedDict",
++		"GLOBAL numpy dtype",
++		"DATAFILE weights.bin",
++		"",
++	}, "\n")
++
++	report, err := uc.Upload("demo.bundle", []byte(bundle))
++	if err != nil {
++		t.Fatalf("Upload returned error: %v", err)
++	}
++	if report == nil {
++		t.Fatal("expected a scan report")
++	}
++	if report.Verdict != "safe" {
++		t.Errorf("expected verdict 'safe', got %q", report.Verdict)
++	}
++	if report.IssuesCount != 0 {
++		t.Errorf("expected issuesCount 0, got %d", report.IssuesCount)
++	}
++	if report.ScanErr {
++		t.Error("expected scanErr to be false for a well-formed stream")
++	}
++	if len(report.Globals) != 2 {
++		t.Fatalf("expected 2 global refs, got %d", len(report.Globals))
++	}
++	for _, g := range report.Globals {
++		if g.Safety != domainArtifact.Innocuous {
++			t.Errorf("expected global %s.%s to be innocuous, got %v", g.Module, g.Name, g.Safety)
++		}
++	}
++	if report.Filename != "demo.bundle" {
++		t.Errorf("expected filename 'demo.bundle', got %q", report.Filename)
++	}
++	if report.ID == 0 {
++		t.Error("expected a non-zero bundle id")
++	}
++}
++
++func TestUploadUnsafeBundleCountsIssues(t *testing.T) {
++	uc := setupArtifactUseCase(t)
++	bundle := strings.Join([]string{
++		"META evil",
++		"GLOBAL collections OrderedDict",
++		"GLOBAL os system",
++		"",
++	}, "\n")
++
++	report, err := uc.Upload("evil.bundle", []byte(bundle))
++	if err != nil {
++		t.Fatalf("Upload returned error: %v", err)
++	}
++	if report.Verdict != "unsafe" {
++		t.Errorf("expected verdict 'unsafe', got %q", report.Verdict)
++	}
++	if report.IssuesCount != 1 {
++		t.Errorf("expected issuesCount 1, got %d", report.IssuesCount)
++	}
++	foundDangerous := false
++	for _, g := range report.Globals {
++		if g.Module == "os" {
++			if g.Safety != domainArtifact.Dangerous {
++				t.Errorf("expected os.system to be dangerous, got %v", g.Safety)
++			}
++			foundDangerous = true
++		}
++	}
++	if !foundDangerous {
++		t.Error("expected the os global to be listed in the report")
++	}
++}
++
++func TestUploadSubmoduleOfDangerousPackage(t *testing.T) {
++	uc := setupArtifactUseCase(t)
++	bundle := strings.Join([]string{
++		"META sub",
++		"GLOBAL subprocess.submodule thing",
++		"",
++	}, "\n")
++
++	report, err := uc.Upload("sub.bundle", []byte(bundle))
++	if err != nil {
++		t.Fatalf("Upload returned error: %v", err)
++	}
++	if report.IssuesCount != 1 {
++		t.Errorf("expected issuesCount 1 for submodule of a wholly dangerous package, got %d", report.IssuesCount)
++	}
++	if len(report.Globals) != 1 {
++		t.Fatalf("expected 1 global ref, got %d", len(report.Globals))
++	}
++	if report.Globals[0].Safety != domainArtifact.Dangerous {
++		t.Errorf("expected submodule to be dangerous, got %v", report.Globals[0].Safety)
++	}
++	if report.Verdict != "unsafe" {
++		t.Errorf("expected verdict 'unsafe', got %q", report.Verdict)
++	}
++}
++
++func TestUploadUnknownModuleIsSuspiciousButNotAnIssue(t *testing.T) {
++	uc := setupArtifactUseCase(t)
++	bundle := strings.Join([]string{
++		"META unknown",
++		"GLOBAL myapp.models MyModel",
++		"",
++	}, "\n")
++
++	report, err := uc.Upload("unknown.bundle", []byte(bundle))
++	if err != nil {
++		t.Fatalf("Upload returned error: %v", err)
++	}
++	if report.IssuesCount != 0 {
++		t.Errorf("expected issuesCount 0 for a suspicious module, got %d", report.IssuesCount)
++	}
++	if len(report.Globals) != 1 {
++		t.Fatalf("expected 1 global ref, got %d", len(report.Globals))
++	}
++	if report.Globals[0].Safety != domainArtifact.Suspicious {
++		t.Errorf("expected unknown module to be suspicious, got %v", report.Globals[0].Safety)
++	}
++}
++
++func TestUploadMalformedStreamSetsScanErr(t *testing.T) {
++	uc := setupArtifactUseCase(t)
++	// GLOBAL record missing its name is malformed
++	bundle := "META broken\nGLOBAL collections\n"
++
++	report, err := uc.Upload("broken.bundle", []byte(bundle))
++	if err != nil {
++		t.Fatalf("Upload returned error: %v", err)
++	}
++	if !report.ScanErr {
++		t.Error("expected scanErr to be true for a malformed stream")
++	}
++	if report.Verdict != "unsafe" {
++		t.Errorf("expected verdict 'unsafe' for a malformed stream, got %q", report.Verdict)
++	}
++}
++
++func TestGetReportAfterUpload(t *testing.T) {
++	uc := setupArtifactUseCase(t)
++	bundle := "META demo\nGLOBAL collections OrderedDict\n"
++
++	uploaded, err := uc.Upload("demo.bundle", []byte(bundle))
++	if err != nil {
++		t.Fatalf("Upload returned error: %v", err)
++	}
++	report, err := uc.GetReport(uploaded.ID)
++	if err != nil {
++		t.Fatalf("GetReport returned error: %v", err)
++	}
++	if report == nil {
++		t.Fatal("expected a stored report")
++	}
++	if report.ID != uploaded.ID {
++		t.Errorf("expected report id %d, got %d", uploaded.ID, report.ID)
++	}
++	if report.Verdict != uploaded.Verdict {
++		t.Errorf("expected verdict %q, got %q", uploaded.Verdict, report.Verdict)
++	}
++	if len(report.Globals) != len(uploaded.Globals) {
++		t.Errorf("expected %d globals, got %d", len(uploaded.Globals), len(report.Globals))
++	}
++}
++
++func TestGetReportNotFound(t *testing.T) {
++	uc := setupArtifactUseCase(t)
++	if _, err := uc.GetReport(99999); err == nil {
++		t.Error("expected an error for a missing bundle id")
++	}
++}
++
++func TestLoadSafeBundle(t *testing.T) {
++	uc := setupArtifactUseCase(t)
++	bundle := strings.Join([]string{
++		"META demo",
++		"GLOBAL collections OrderedDict",
++		"GLOBAL numpy dtype",
++		"",
++	}, "\n")
++
++	uploaded, err := uc.Upload("demo.bundle", []byte(bundle))
++	if err != nil {
++		t.Fatalf("Upload returned error: %v", err)
++	}
++	if uploaded.Verdict != "safe" {
++		t.Fatalf("expected safe bundle to load, verdict was %q", uploaded.Verdict)
++	}
++
++	result, err := uc.Load(uploaded.ID)
++	if err != nil {
++		t.Fatalf("Load returned error: %v", err)
++	}
++	if result == nil {
++		t.Fatal("expected a load result")
++	}
++	if !result.Loaded {
++		t.Errorf("expected loaded=true, got false (reason: %q)", result.Reason)
++	}
++	if len(result.Bindings) == 0 {
++		t.Error("expected resolved bindings to be non-empty")
++	}
++	foundCollections := false
++	for _, b := range result.Bindings {
++		if strings.Contains(b, "collections") {
++			foundCollections = true
++		}
++	}
++	if !foundCollections {
++		t.Errorf("expected a collections binding, got %v", result.Bindings)
++	}
++}
++
++func TestLoadUnsafeBundleRefuses(t *testing.T) {
++	uc := setupArtifactUseCase(t)
++	bundle := strings.Join([]string{
++		"META evil",
++		"GLOBAL os system",
++		"",
++	}, "\n")
++
++	uploaded, err := uc.Upload("evil.bundle", []byte(bundle))
++	if err != nil {
++		t.Fatalf("Upload returned error: %v", err)
++	}
++
++	result, err := uc.Load(uploaded.ID)
++	if err != nil {
++		t.Fatalf("Load returned error: %v", err)
++	}
++	if result == nil {
++		t.Fatal("expected a load result")
++	}
++	if result.Loaded {
++		t.Error("expected an unsafe bundle to not be loaded")
++	}
++	if len(result.Bindings) != 0 {
++		t.Errorf("expected no bindings for a refused load, got %v", result.Bindings)
++	}
++}
+\ No newline at end of file
+diff --git a/src/domain/artifact/artifact.go b/src/domain/artifact/artifact.go
+new file mode 100644
+index 0000000..2afd140
+--- /dev/null
++++ b/src/domain/artifact/artifact.go
+@@ -0,0 +1,43 @@
++package artifact
++
++// SafetyLevel classifies a global reference found in an artifact bundle.
++type SafetyLevel string
++
++const (
++	Innocuous  SafetyLevel = "innocuous"
++	Suspicious SafetyLevel = "suspicious"
++	Dangerous  SafetyLevel = "dangerous"
++)
++
++// GlobalRef is a module/name pair referenced by a bundle stream.
++type GlobalRef struct {
++	Module string      `json:"module"`
++	Name   string      `json:"name"`
++	Safety SafetyLevel `json:"safety"`
++}
++
++// ScanReport is the classification result for a scanned artifact.
++type ScanReport struct {
++	ID          int        `json:"id"`
++	Filename    string     `json:"filename"`
++	Globals     []GlobalRef `json:"globals"`
++	IssuesCount int        `json:"issuesCount"`
++	ScanErr     bool       `json:"scanErr"`
++	Verdict     string     `json:"verdict"`
++}
++
++// LoadedData is a resolved bundle-declared data file entry.
++type LoadedData struct {
++	Module  string `json:"module"`
++	Name    string `json:"name"`
++	Source  string `json:"source"`
++	Content string `json:"content"`
++}
++
++// LoadResult is the outcome of loading a scanned artifact bundle.
++type LoadResult struct {
++	Loaded   bool         `json:"loaded"`
++	Bindings []string     `json:"bindings"`
++	Data     []LoadedData `json:"data"`
++	Reason   string       `json:"reason"`
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..0b64897 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -4,13 +4,16 @@ import (
+ 	"sync"
+ 
+ 	authUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
++	artifactUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/artifact"
+ 	medicineUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/medicine"
+ 	userUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/user"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/artifact"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
++	artifactController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/artifact"
+ 	medicineController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/medicine"
+ 	userController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/user"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/security"
+@@ -24,12 +27,15 @@ type ApplicationContext struct {
+ 	AuthController     authController.IAuthController
+ 	UserController     userController.IUserController
+ 	MedicineController medicineController.IMedicineController
++	ArtifactController artifactController.IArtifactController
+ 	JWTService         security.IJWTService
+ 	UserRepository     user.UserRepositoryInterface
+ 	MedicineRepository medicine.MedicineRepositoryInterface
++	ArtifactRepository artifact.ArtifactRepositoryInterface
+ 	AuthUseCase        authUseCase.IAuthUseCase
+ 	UserUseCase        userUseCase.IUserUseCase
+ 	MedicineUseCase    medicineUseCase.IMedicineUseCase
++	ArtifactUseCase    artifactUseCase.IArtifactUseCase
+ }
+ 
+ var (
+@@ -58,16 +64,19 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	// Initialize repositories with logger
+ 	userRepo := user.NewUserRepository(db, loggerInstance)
+ 	medicineRepo := medicine.NewMedicineRepository(db, loggerInstance)
++	artifactRepo := artifact.NewArtifactRepository(db, loggerInstance)
+ 
+ 	// Initialize use cases with logger
+ 	authUC := authUseCase.NewAuthUseCase(userRepo, jwtService, loggerInstance)
+ 	userUC := userUseCase.NewUserUseCase(userRepo, loggerInstance)
+ 	medicineUC := medicineUseCase.NewMedicineUseCase(medicineRepo, loggerInstance)
++	artifactUC := artifactUseCase.NewArtifactUseCase(artifactRepo, loggerInstance)
+ 
+ 	// Initialize controllers with logger
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
++	artifactController := artifactController.NewArtifactController(artifactUC, loggerInstance)
+ 
+ 	return &ApplicationContext{
+ 		DB:                 db,
+@@ -75,9 +84,11 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 		AuthController:     authController,
+ 		UserController:     userController,
+ 		MedicineController: medicineController,
++		ArtifactController: artifactController,
+ 		JWTService:         jwtService,
+ 		UserRepository:     userRepo,
+ 		MedicineRepository: medicineRepo,
++		ArtifactRepository: artifactRepo,
+ 		AuthUseCase:        authUC,
+ 		UserUseCase:        userUC,
+ 		MedicineUseCase:    medicineUC,
+diff --git a/src/infrastructure/repository/psql/artifact/artifact.go b/src/infrastructure/repository/psql/artifact/artifact.go
+new file mode 100644
+index 0000000..861ab1d
+--- /dev/null
++++ b/src/infrastructure/repository/psql/artifact/artifact.go
+@@ -0,0 +1,68 @@
++package artifact
++
++import (
++	"time"
++
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++// ArtifactRepositoryInterface defines the interface for artifact bundle repository operations
++type ArtifactRepositoryInterface interface {
++	Create(record *ArtifactRecord) (*ArtifactRecord, error)
++	GetByID(id int) (*ArtifactRecord, error)
++}
++
++// ArtifactRecord is the persisted form of a scanned artifact bundle.
++type ArtifactRecord struct {
++	ID          int    `gorm:"primaryKey"`
++	Filename    string
++	Payload     string
++	Verdict     string
++	IssuesCount int
++	ScanErr     bool
++	CreatedAt   time.Time `gorm:"autoCreateTime:milli"`
++}
++
++func (*ArtifactRecord) TableName() string {
++	return "artifact_bundles"
++}
++
++type Repository struct {
++	DB     *gorm.DB
++	Logger *logger.Logger
++}
++
++func NewArtifactRepository(DB *gorm.DB, loggerInstance *logger.Logger) ArtifactRepositoryInterface {
++	return &Repository{
++		DB:     DB,
++		Logger: loggerInstance,
++	}
++}
++
++func (r *Repository) Create(record *ArtifactRecord) (*ArtifactRecord, error) {
++	tx := r.DB.Create(record)
++	if tx.Error != nil {
++		r.Logger.Error("Error creating artifact record", zap.Error(tx.Error), zap.String("filename", record.Filename))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	r.Logger.Info("Successfully created artifact record", zap.Int("id", record.ID), zap.String("filename", record.Filename))
++	return record, nil
++}
++
++func (r *Repository) GetByID(id int) (*ArtifactRecord, error) {
++	var record ArtifactRecord
++	err := r.DB.Where("id = ?", id).First(&record).Error
++	if err != nil {
++		if err == gorm.ErrRecordNotFound {
++			r.Logger.Warn("Artifact record not found", zap.Int("id", id))
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.NotFound)
++		}
++		r.Logger.Error("Error getting artifact record by ID", zap.Error(err), zap.Int("id", id))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	r.Logger.Info("Successfully retrieved artifact record by ID", zap.Int("id", id))
++	return &record, nil
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/repository/psql/psql_repository.go b/src/infrastructure/repository/psql/psql_repository.go
+index 11d62ac..d37ec43 100644
+--- a/src/infrastructure/repository/psql/psql_repository.go
++++ b/src/infrastructure/repository/psql/psql_repository.go
+@@ -6,6 +6,7 @@ import (
+ 	"strings"
+ 
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/artifact"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	"go.uber.org/zap"
+@@ -148,9 +149,10 @@ func (r *PSQLRepository) MigrateEntitiesGORM() error {
+ 	// Import the models to register them with GORM
+ 	userModel := &user.User{}
+ 	medicineModel := &medicine.Medicine{}
++	artifactModel := &artifact.ArtifactRecord{}
+ 
+ 	// Auto migrate the models to create/update tables
+-	err := r.DB.AutoMigrate(userModel, medicineModel)
++	err := r.DB.AutoMigrate(userModel, medicineModel, artifactModel)
+ 	if err != nil {
+ 		r.Logger.Error("Error migrating database entities", zap.Error(err))
+ 		return err
+diff --git a/src/infrastructure/rest/controllers/artifact/Artifact.go b/src/infrastructure/rest/controllers/artifact/Artifact.go
+new file mode 100644
+index 0000000..9c38c97
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/artifact/Artifact.go
+@@ -0,0 +1,110 @@
++package artifact
++
++import (
++	"io"
++	"net/http"
++	"strconv"
++
++	artifactUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/artifact"
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++)
++
++const maxBundleSize = 8 << 20 // 8 MiB
++
++// IArtifactUseCase is the use case contract this controller depends on.
++type IArtifactUseCase = artifactUseCase.IArtifactUseCase
++
++// IArtifactController defines the artifact bundle endpoints.
++type IArtifactController interface {
++	Upload(ctx *gin.Context)
++	GetReport(ctx *gin.Context)
++	Load(ctx *gin.Context)
++}
++
++type Controller struct {
++	artifactService IArtifactUseCase
++	Logger           *logger.Logger
++}
++
++func NewArtifactController(svc IArtifactUseCase, loggerInstance *logger.Logger) IArtifactController {
++	return &Controller{artifactService: svc, Logger: loggerInstance}
++}
++
++func (c *Controller) Upload(ctx *gin.Context) {
++	c.Logger.Info("Uploading artifact bundle")
++	fileHeader, err := ctx.FormFile("file")
++	if err != nil {
++		c.Logger.Error("Missing file field in artifact upload", zap.Error(err))
++		appErr := domainErrors.NewAppErrorWithType(domainErrors.ValidationError)
++		_ = ctx.Error(appErr)
++		return
++	}
++	if fileHeader.Size > maxBundleSize {
++		c.Logger.Error("Artifact bundle too large", zap.Int64("size", fileHeader.Size))
++		appErr := domainErrors.NewAppErrorWithType(domainErrors.ValidationError)
++		_ = ctx.Error(appErr)
++		return
++	}
++	file, err := fileHeader.Open()
++	if err != nil {
++		c.Logger.Error("Error opening uploaded artifact bundle", zap.Error(err))
++		appErr := domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++		_ = ctx.Error(appErr)
++		return
++	}
++	defer func() { _ = file.Close() }()
++	payload, err := io.ReadAll(file)
++	if err != nil {
++		c.Logger.Error("Error reading uploaded artifact bundle", zap.Error(err))
++		appErr := domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++		_ = ctx.Error(appErr)
++		return
++	}
++
++	report, err := c.artifactService.Upload(fileHeader.Filename, payload)
++	if err != nil {
++		c.Logger.Error("Error scanning artifact bundle", zap.Error(err), zap.String("filename", fileHeader.Filename))
++		_ = ctx.Error(err)
++		return
++	}
++	ctx.JSON(http.StatusOK, report)
++}
++
++func (c *Controller) GetReport(ctx *gin.Context) {
++	c.Logger.Info("Getting artifact scan report")
++	id, err := strconv.Atoi(ctx.Param("id"))
++	if err != nil {
++		c.Logger.Error("Invalid artifact ID parameter", zap.Error(err), zap.String("id", ctx.Param("id")))
++		appErr := domainErrors.NewAppErrorWithType(domainErrors.ValidationError)
++		_ = ctx.Error(appErr)
++		return
++	}
++	report, err := c.artifactService.GetReport(id)
++	if err != nil {
++		c.Logger.Error("Error getting artifact scan report", zap.Error(err), zap.Int("id", id))
++		_ = ctx.Error(err)
++		return
++	}
++	ctx.JSON(http.StatusOK, report)
++}
++
++func (c *Controller) Load(ctx *gin.Context) {
++	c.Logger.Info("Loading artifact bundle")
++	id, err := strconv.Atoi(ctx.Param("id"))
++	if err != nil {
++		c.Logger.Error("Invalid artifact ID parameter for load", zap.Error(err), zap.String("id", ctx.Param("id")))
++		appErr := domainErrors.NewAppErrorWithType(domainErrors.ValidationError)
++		_ = ctx.Error(appErr)
++		return
++	}
++	result, err := c.artifactService.Load(id)
++	if err != nil {
++		c.Logger.Error("Error loading artifact bundle", zap.Error(err), zap.Int("id", id))
++		_ = ctx.Error(err)
++		return
++	}
++	ctx.JSON(http.StatusOK, result)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/artifact/Artifact_test.go b/src/infrastructure/rest/controllers/artifact/Artifact_test.go
+new file mode 100644
+index 0000000..33571aa
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/artifact/Artifact_test.go
+@@ -0,0 +1,265 @@
++package artifact
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"mime/multipart"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/gin-gonic/gin"
++	domainArtifact "github.com/gbrayhan/microservices-go/src/domain/artifact"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/routes"
++)
++
++// mockArtifactUseCase implements artifactUseCase.IArtifactUseCase for testing.
++type mockArtifactUseCase struct {
++	uploadFn func(filename string, payload []byte) (*domainArtifact.ScanReport, error)
++	getFn    func(id int) (*domainArtifact.ScanReport, error)
++	loadFn   func(id int) (*domainArtifact.LoadResult, error)
++}
++
++func (m *mockArtifactUseCase) Upload(filename string, payload []byte) (*domainArtifact.ScanReport, error) {
++	if m.uploadFn != nil {
++		return m.uploadFn(filename, payload)
++	}
++	return nil, nil
++}
++
++func (m *mockArtifactUseCase) GetReport(id int) (*domainArtifact.ScanReport, error) {
++	if m.getFn != nil {
++		return m.getFn(id)
++	}
++	return nil, nil
++}
++
++func (m *mockArtifactUseCase) Load(id int) (*domainArtifact.LoadResult, error) {
++	if m.loadFn != nil {
++		return m.loadFn(id)
++	}
++	return nil, nil
++}
++
++func setupLogger(t *testing.T) *logger.Logger {
++	loggerInstance, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("Failed to create logger: %v", err)
++	}
++	return loggerInstance
++}
++
++func multipartBody(t *testing.T, filename string, content string) (*bytes.Buffer, string) {
++	var buf bytes.Buffer
++	writer := multipart.NewWriter(&buf)
++	part, err := writer.CreateFormFile("file", filename)
++	if err != nil {
++		t.Fatalf("failed to create form file: %v", err)
++	}
++	if _, err := part.Write([]byte(content)); err != nil {
++		t.Fatalf("failed to write form file: %v", err)
++	}
++	if err := writer.Close(); err != nil {
++		t.Fatalf("failed to close writer: %v", err)
++	}
++	return &buf, writer.FormDataContentType()
++}
++
++func setupArtifactRouter(t *testing.T, svc IArtifactUseCase) *gin.Engine {
++	gin.SetMode(gin.TestMode)
++	router := gin.New()
++	v1 := router.Group("/v1")
++	routes.ArtifactRoutes(v1, NewArtifactController(svc, setupLogger(t)))
++	return router
++}
++
++func TestArtifactRoutesUploadSuccess(t *testing.T) {
++	bundle := strings.Join([]string{
++		"META demo",
++		"GLOBAL collections OrderedDict",
++		"GLOBAL numpy dtype",
++		"DATAFILE weights.bin",
++		"",
++	}, "\n")
++
++	svc := &mockArtifactUseCase{
++		uploadFn: func(filename string, payload []byte) (*domainArtifact.ScanReport, error) {
++			return &domainArtifact.ScanReport{
++				ID:           7,
++				Filename:      filename,
++				IssuesCount:   0,
++				ScanErr:       false,
++				Verdict:       "safe",
++				Globals: []domainArtifact.GlobalRef{
++					{Module: "collections", Name: "OrderedDict", Safety: domainArtifact.Innocuous},
++					{Module: "numpy", Name: "dtype", Safety: domainArtifact.Innocuous},
++				},
++			}, nil
++		},
++	}
++
++	router := setupArtifactRouter(t, svc)
++
++	body, contentType := multipartBody(t, "demo.bundle", bundle)
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest("POST", "/v1/artifacts", body)
++	req.Header.Set("Content-Type", contentType)
++	router.ServeHTTP(w, req)
++
++	if w.Code >= 500 {
++		t.Fatalf("POST /v1/artifacts returned server error status %d", w.Code)
++	}
++	if w.Code < 200 || w.Code >= 300 {
++		t.Fatalf("expected success status class for a valid upload, got %d", w.Code)
++	}
++
++	var resp map[string]any
++	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
++		t.Fatalf("failed to decode response JSON: %v", err)
++	}
++	if resp["verdict"] != "safe" {
++		t.Errorf("expected verdict 'safe', got %v", resp["verdict"])
++	}
++	if resp["issuesCount"] != float64(0) {
++		t.Errorf("expected issuesCount 0, got %v", resp["issuesCount"])
++	}
++	globals, ok := resp["globals"].([]any)
++	if !ok {
++		t.Fatalf("expected response field 'globals' to be a list, got %T", resp["globals"])
++	}
++	if len(globals) != 2 {
++		t.Errorf("expected 2 globals in response, got %d", len(globals))
++	}
++	for _, g := range globals {
++		entry, ok := g.(map[string]any)
++		if !ok {
++			t.Fatalf("expected each global to be an object, got %T", g)
++		}
++		if entry["safety"] != "innocuous" {
++			t.Errorf("expected safety 'innocuous', got %v", entry["safety"])
++		}
++	}
++	if _, ok := resp["id"]; !ok {
++		t.Error("expected response to contain the bundle id")
++	}
++}
++
++func TestArtifactRoutesGetReport(t *testing.T) {
++	svc := &mockArtifactUseCase{
++		getFn: func(id int) (*domainArtifact.ScanReport, error) {
++			return &domainArtifact.ScanReport{
++				ID:         id,
++				Filename:    "demo.bundle",
++				IssuesCount: 0,
++				ScanErr:     false,
++				Verdict:     "safe",
++				Globals: []domainArtifact.GlobalRef{
++					{Module: "collections", Name: "OrderedDict", Safety: domainArtifact.Innocuous},
++				},
++			}, nil
++		},
++	}
++
++	router := setupArtifactRouter(t, svc)
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest("GET", "/v1/artifacts/7", nil)
++	router.ServeHTTP(w, req)
++
++	if w.Code >= 500 {
++		t.Fatalf("GET /v1/artifacts/:id returned server error status %d", w.Code)
++	}
++	if w.Code < 200 || w.Code >= 300 {
++		t.Fatalf("expected success status class, got %d", w.Code)
++	}
++
++	var resp map[string]any
++	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
++		t.Fatalf("failed to decode response JSON: %v", err)
++	}
++	if resp["filename"] != "demo.bundle" {
++		t.Errorf("expected filename 'demo.bundle', got %v", resp["filename"])
++	}
++	if resp["verdict"] != "safe" {
++		t.Errorf("expected verdict 'safe', got %v", resp["verdict"])
++	}
++	if _, ok := resp["globals"].([]any); !ok {
++		t.Errorf("expected response field 'globals' to be a list, got %T", resp["globals"])
++	}
++}
++
++func TestArtifactRoutesLoad(t *testing.T) {
++	svc := &mockArtifactUseCase{
++		loadFn: func(id int) (*domainArtifact.LoadResult, error) {
++			return &domainArtifact.LoadResult{
++				Loaded:   true,
++				Bindings: []string{"collections.OrderedDict", "numpy.dtype"},
++				Data: []domainArtifact.LoadedData{
++					{Module: "collections", Name: "OrderedDict", Source: "weights.bin", Content: "binary-data"},
++				},
++			}, nil
++		},
++	}
++
++	router := setupArtifactRouter(t, svc)
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest("POST", "/v1/artifacts/7/load", nil)
++	router.ServeHTTP(w, req)
++
++	if w.Code >= 500 {
++		t.Fatalf("POST /v1/artifacts/:id/load returned server error status %d", w.Code)
++	}
++	if w.Code < 200 || w.Code >= 300 {
++		t.Fatalf("expected success status class, got %d", w.Code)
++	}
++
++	var resp map[string]any
++	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
++		t.Fatalf("failed to decode response JSON: %v", err)
++	}
++	if resp["loaded"] != true {
++		t.Errorf("expected loaded=true, got %v", resp["loaded"])
++	}
++	bindings, ok := resp["bindings"].([]any)
++	if !ok {
++		t.Fatalf("expected response field 'bindings' to be a list, got %T", resp["bindings"])
++	}
++	if len(bindings) != 2 {
++		t.Errorf("expected 2 bindings, got %d", len(bindings))
++	}
++	data, ok := resp["data"].([]any)
++	if !ok {
++		t.Fatalf("expected response field 'data' to be a list, got %T", resp["data"])
++	}
++	if len(data) != 1 {
++		t.Fatalf("expected 1 loaded data entry, got %d", len(data))
++	}
++	entry, ok := data[0].(map[string]any)
++	if !ok {
++		t.Fatalf("expected each data entry to be an object, got %T", data[0])
++	}
++	if entry["source"] != "weights.bin" {
++		t.Errorf("expected source 'weights.bin', got %v", entry["source"])
++	}
++	if entry["content"] != "binary-data" {
++		t.Errorf("expected content 'binary-data', got %v", entry["content"])
++	}
++}
++
++func TestArtifactRoutesGetReportNotFound(t *testing.T) {
++	svc := &mockArtifactUseCase{
++		getFn: func(id int) (*domainArtifact.ScanReport, error) {
++			return nil, fmt.Errorf("not found")
++		},
++	}
++
++	router := setupArtifactRouter(t, svc)
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest("GET", "/v1/artifacts/99999", nil)
++	router.ServeHTTP(w, req)
++
++	if w.Code >= 500 {
++		t.Errorf("expected non-server-error status for a missing bundle, got %d", w.Code)
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/artifact.go b/src/infrastructure/rest/routes/artifact.go
+new file mode 100644
+index 0000000..a6716a8
+--- /dev/null
++++ b/src/infrastructure/rest/routes/artifact.go
+@@ -0,0 +1,22 @@
++package routes
++
++import (
++	"github.com/gin-gonic/gin"
++)
++
++// artifactController is the handler surface the artifact routes need.
++type artifactController interface {
++	Upload(ctx *gin.Context)
++	GetReport(ctx *gin.Context)
++	Load(ctx *gin.Context)
++}
++
++// ArtifactRoutes registers the public artifact bundle endpoints.
++func ArtifactRoutes(router *gin.RouterGroup, controller artifactController) {
++	art := router.Group("/artifacts")
++	{
++		art.POST("", controller.Upload)
++		art.GET("/:id", controller.GetReport)
++		art.POST("/:id/load", controller.Load)
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..6e200fa 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -3,11 +3,14 @@ package routes
+ import (
+ 	"net/http"
+ 
+-	"github.com/gbrayhan/microservices-go/src/infrastructure/di"
+ 	"github.com/gin-gonic/gin"
++
++	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
++	medicineController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/medicine"
++	userController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/user"
+ )
+ 
+-func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
++func ApplicationRouter(router *gin.Engine, auth authController.IAuthController, user userController.IUserController, medicine medicineController.IMedicineController) {
+ 	v1 := router.Group("/v1")
+ 
+ 	v1.GET("/health", func(c *gin.Context) {
+@@ -17,7 +20,7 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 		})
+ 	})
+ 
+-	AuthRoutes(v1, appContext.AuthController)
+-	UserRoutes(v1, appContext.UserController)
+-	MedicineRoutes(v1, appContext.MedicineController)
+-}
++	AuthRoutes(v1, auth)
++	UserRoutes(v1, user)
++	MedicineRoutes(v1, medicine)
++}
+\ No newline at end of file

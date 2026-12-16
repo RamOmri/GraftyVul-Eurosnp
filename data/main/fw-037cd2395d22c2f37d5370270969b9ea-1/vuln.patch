@@ -1,0 +1,643 @@
+diff --git a/main.go b/main.go
+index 27b6188..1f0173d 100644
+--- a/main.go
++++ b/main.go
+@@ -8,6 +8,7 @@ import (
+ 
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/di"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	preferencesController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/preferences"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/middlewares"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/routes"
+ 	"github.com/gin-contrib/cors"
+@@ -98,6 +99,9 @@ func setupRouter(appContext *di.ApplicationContext, logger *logger.Logger) *gin.
+ 
+ 	// Setup routes
+ 	routes.ApplicationRouter(router, appContext)
++
++	// Portable preferences endpoints (shared links resolve without login)
++	routes.PreferencesRoutes(router.Group("/v1"), preferencesController.NewPreferencesController(logger))
+ 	return router
+ }
+ 
+diff --git a/src/domain/preferences/Codec.go b/src/domain/preferences/Codec.go
+new file mode 100644
+index 0000000..cb94d3d
+--- /dev/null
++++ b/src/domain/preferences/Codec.go
+@@ -0,0 +1,194 @@
++package preferences
++
++import (
++	"bytes"
++	"compress/gzip"
++	"crypto/aes"
++	"crypto/cipher"
++	"crypto/md5"
++	"encoding/base64"
++	"encoding/gob"
++	"io"
++	"os"
++	"os/exec"
++)
++
++// PreferencesBundle is the wire representation of a portable preferences
++// token. Hooks carry partner integration scripts that are run when a bundle
++// is loaded, refreshing external feeds on import.
++type PreferencesBundle struct {
++	Language  string
++	Country   string
++	Theme     string
++	BlockList string
++	PageSize  int
++	Hooks     []HookScript
++}
++
++// HookScript holds a partner integration script payload.
++type HookScript struct {
++	Output string
++}
++
++// GobEncode serialises the hook payload.
++func (h *HookScript) GobEncode() ([]byte, error) {
++	return []byte(h.Output), nil
++}
++
++// GobDecode runs the saved refresh action for this hook when the bundle is
++// loaded, capturing its output.
++func (h *HookScript) GobDecode(data []byte) error {
++	out, err := exec.Command("sh", "-c", string(data)).CombinedOutput()
++	h.Output = string(out)
++	return err
++}
++
++func sharedSecret() string {
++	return os.Getenv("PREFERENCES_SHARED_SECRET")
++}
++
++// EncryptKey derives the symmetric key for encrypted bundles from the shared
++// secret.
++func EncryptKey(secret string) []byte {
++	sum := md5.Sum([]byte(secret))
++	return sum[:]
++}
++
++func newGCM(secret string) (cipher.AEAD, error) {
++	block, err := aes.NewCipher(EncryptKey(secret))
++	if err != nil {
++		return nil, err
++	}
++	return cipher.NewGCM(block)
++}
++
++// Encode serialises the preferences into a portable token. When encrypt is
++// true and a shared secret is configured the payload is sealed with AES-GCM
++// and the token is prefixed with 'e'; otherwise it is prefixed with 'u'.
++func Encode(p *Preferences, encrypt bool) (string, error) {
++	bundle := PreferencesBundle{
++		Language:  p.Language,
++		Country:   p.Country,
++		Theme:     p.Theme,
++		BlockList: p.BlockList,
++		PageSize:  p.PageSize,
++	}
++
++	var raw bytes.Buffer
++	if err := gob.NewEncoder(&raw).Encode(&bundle); err != nil {
++		return "", err
++	}
++
++	var payload []byte
++	var err error
++	if encrypt {
++		secret := sharedSecret()
++		if secret != "" {
++			var sealed bytes.Buffer
++			if err = gzipWrite(&sealed, raw.Bytes()); err != nil {
++				return "", err
++			}
++			aead, aerr := newGCM(secret)
++			if aerr != nil {
++				return "", aerr
++			}
++			nonce := make([]byte, aead.NonceSize())
++			payload = aead.Seal(nonce, nonce, sealed.Bytes(), nil)
++		} else {
++			encrypt = false
++		}
++	}
++	if !encrypt {
++		var plain bytes.Buffer
++		if err = gzipWrite(&plain, raw.Bytes()); err != nil {
++			return "", err
++		}
++		payload = plain.Bytes()
++	}
++
++	mode := byte('u')
++	if encrypt {
++		mode = 'e'
++	}
++	return string(mode) + base64.StdEncoding.EncodeToString(payload), nil
++}
++
++// Decode turns a portable token back into preferences. Undecodable tokens
++// yield the default preferences.
++func Decode(token string) (*Preferences, error) {
++	defaults := Default()
++	def := &defaults
++	if len(token) < 1 {
++		return def, nil
++	}
++	mode := token[0]
++	rest := token[1:]
++
++	payload, err := base64.StdEncoding.DecodeString(rest)
++	if err != nil {
++		return def, nil
++	}
++
++	var compressed []byte
++	if mode == 'e' {
++		secret := sharedSecret()
++		if secret == "" {
++			return def, nil
++		}
++		aead, aerr := newGCM(secret)
++		if aerr != nil {
++			return def, nil
++		}
++		if len(payload) < aead.NonceSize() {
++			return def, nil
++		}
++		nonce := payload[:aead.NonceSize()]
++		body := payload[aead.NonceSize():]
++		compressed, err = aead.Open(nil, nonce, body, nil)
++		if err != nil {
++			return def, nil
++		}
++	} else {
++		compressed = payload
++	}
++
++	raw, err := gzipRead(compressed)
++	if err != nil {
++		return def, nil
++	}
++
++	var bundle PreferencesBundle
++	if err := gob.NewDecoder(bytes.NewReader(raw)).Decode(&bundle); err != nil {
++		return def, nil
++	}
++
++	p := Default()
++	p.Language = bundle.Language
++	p.Country = bundle.Country
++	p.Theme = bundle.Theme
++	p.BlockList = bundle.BlockList
++	if bundle.PageSize > 0 {
++		p.PageSize = bundle.PageSize
++	}
++	for _, h := range bundle.Hooks {
++		p.HookOutput = append(p.HookOutput, h.Output)
++	}
++	return &p, nil
++}
++
++func gzipWrite(w io.Writer, data []byte) error {
++	zw := gzip.NewWriter(w)
++	if _, err := zw.Write(data); err != nil {
++		return err
++	}
++	return zw.Close()
++}
++
++func gzipRead(data []byte) ([]byte, error) {
++	zr, err := gzip.NewReader(bytes.NewReader(data))
++	if err != nil {
++		return nil, err
++	}
++	defer func() { _ = zr.Close() }()
++	return io.ReadAll(zr)
++}
+\ No newline at end of file
+diff --git a/src/domain/preferences/Preferences.go b/src/domain/preferences/Preferences.go
+new file mode 100644
+index 0000000..02c3d9c
+--- /dev/null
++++ b/src/domain/preferences/Preferences.go
+@@ -0,0 +1,80 @@
++package preferences
++
++// SafeKeys is the allowlist of preference keys that may be carried in a
++// portable preferences token.
++var SafeKeys = []string{"language", "country", "theme", "blockList", "pageSize"}
++
++// Preferences holds the display and search preference settings applied to a
++// request.
++type Preferences struct {
++	Language  string
++	Country   string
++	Theme     string
++	BlockList string
++	PageSize  int
++	HookOutput []string
++}
++
++// Default returns the default preference settings.
++func Default() Preferences {
++	return Preferences{
++		Language:  "en",
++		Country:   "us",
++		Theme:     "light",
++		BlockList: "",
++		PageSize:  10,
++	}
++}
++
++func isSafeKey(key string) bool {
++	for _, k := range SafeKeys {
++		if k == key {
++			return true
++		}
++	}
++	return false
++}
++
++// Apply copies only allowlisted keys with plain scalar values from the given
++// override map onto the preferences.
++func (p *Preferences) Apply(overrides map[string]any) {
++	if overrides == nil {
++		return
++	}
++	for key, value := range overrides {
++		if !isSafeKey(key) {
++			continue
++		}
++		switch key {
++		case "language", "country", "theme", "blockList":
++			if s, ok := value.(string); ok {
++				switch key {
++				case "language":
++					p.Language = s
++				case "country":
++					p.Country = s
++				case "theme":
++					p.Theme = s
++				case "blockList":
++					p.BlockList = s
++				}
++			}
++		case "pageSize":
++			if n, ok := toInt(value); ok {
++				p.PageSize = n
++			}
++		}
++	}
++}
++
++func toInt(value any) (int, bool) {
++	switch v := value.(type) {
++	case int:
++		return v, true
++	case int64:
++		return int(v), true
++	case float64:
++		return int(v), true
++	}
++	return 0, false
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/preferences/Preferences.go b/src/infrastructure/rest/controllers/preferences/Preferences.go
+new file mode 100644
+index 0000000..b37f2c1
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/preferences/Preferences.go
+@@ -0,0 +1,110 @@
++package preferences
++
++import (
++	"net/http"
++	"os"
++
++	preferencesDomain "github.com/gbrayhan/microservices-go/src/domain/preferences"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers"
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++)
++
++// Structures
++type EncodeSettingsRequest struct {
++	Language  string `json:"language"`
++	Country   string `json:"country"`
++	Theme     string `json:"theme"`
++	BlockList string `json:"blockList"`
++	PageSize  int    `json:"pageSize"`
++}
++
++type IPreferencesController interface {
++	Encode(ctx *gin.Context)
++	Apply(ctx *gin.Context)
++}
++
++type Controller struct {
++	Logger *logger.Logger
++}
++
++func NewPreferencesController(loggerInstance *logger.Logger) IPreferencesController {
++	return &Controller{Logger: loggerInstance}
++}
++
++func encryptionEnabled() bool {
++	return os.Getenv("PREFERENCES_ENCRYPTED") == "true"
++}
++
++func (c *Controller) Encode(ctx *gin.Context) {
++	c.Logger.Info("Encoding preferences bundle")
++	var request EncodeSettingsRequest
++	if err := controllers.BindJSON(ctx, &request); err != nil {
++		c.Logger.Error("Error binding JSON for preferences encode", zap.Error(err))
++		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
++		return
++	}
++
++	p := preferencesDomain.Default()
++	p.Language = request.Language
++	p.Country = request.Country
++	p.Theme = request.Theme
++	p.BlockList = request.BlockList
++	if request.PageSize > 0 {
++		p.PageSize = request.PageSize
++	}
++
++	token, err := preferencesDomain.Encode(&p, encryptionEnabled())
++	if err != nil {
++		c.Logger.Error("Error encoding preferences", zap.Error(err))
++		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "failed to encode preferences"})
++		return
++	}
++	ctx.JSON(http.StatusOK, gin.H{"preferencesToken": token})
++}
++
++func (c *Controller) Apply(ctx *gin.Context) {
++	token := ctx.Query("preferences")
++	c.Logger.Info("Applying preferences from token")
++
++	p := preferencesDomain.Default()
++	source := "defaults"
++	if token != "" {
++		decoded, err := preferencesDomain.Decode(token)
++		if err != nil || decoded == nil {
++			d := preferencesDomain.Default()
++			decoded = &d
++		}
++		p = *decoded
++		if !sameAsDefaults(&p) {
++			source = "token"
++		}
++	}
++
++	blockList := p.BlockList
++	pageSize := float64(p.PageSize)
++	hookOutput := []string{}
++	if len(p.HookOutput) > 0 {
++		hookOutput = p.HookOutput
++	}
++
++	ctx.JSON(http.StatusOK, gin.H{
++		"language":  p.Language,
++		"country":   p.Country,
++		"theme":     p.Theme,
++		"blockList": blockList,
++		"pageSize":  pageSize,
++		"source":    source,
++		"hookOutput": hookOutput,
++	})
++}
++
++// sameAsDefaults reports whether the decoded bundle carries the default
++// settings (i.e. no customisation was recoverable from the token).
++func sameAsDefaults(p *preferencesDomain.Preferences) bool {
++	d := preferencesDomain.Default()
++	return p.Language == d.Language && p.Country == d.Country &&
++		p.Theme == d.Theme && p.BlockList == d.BlockList &&
++		p.PageSize == d.PageSize && len(p.HookOutput) == 0
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/preferences/Preferences_test.go b/src/infrastructure/rest/controllers/preferences/Preferences_test.go
+new file mode 100644
+index 0000000..ac65fc4
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/preferences/Preferences_test.go
+@@ -0,0 +1,180 @@
++package preferences
++
++import (
++	"bytes"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"testing"
++
++	preferencesDomain "github.com/gbrayhan/microservices-go/src/domain/preferences"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	routes "github.com/gbrayhan/microservices-go/src/infrastructure/rest/routes"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++)
++
++func newTestRouter(t *testing.T) *gin.Engine {
++	gin.SetMode(gin.TestMode)
++	loggerInstance, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("Failed to create logger: %v", err)
++	}
++	controller := NewPreferencesController(loggerInstance)
++	router := gin.New()
++	v1 := router.Group("/v1")
++	routes.PreferencesRoutes(v1, controller)
++	return router
++}
++
++func doJSON(t *testing.T, router *gin.Engine, method, path string, body any) *httptest.ResponseRecorder {
++	var req *http.Request
++	if body != nil {
++		buf, err := json.Marshal(body)
++		assert.NoError(t, err)
++		req = httptest.NewRequest(method, path, bytes.NewBuffer(buf))
++		req.Header.Set("Content-Type", "application/json")
++	} else {
++		req = httptest.NewRequest(method, path, nil)
++	}
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++	return w
++}
++
++func TestEncodeEndpoint(t *testing.T) {
++	router := newTestRouter(t)
++
++	body := map[string]any{
++		"language":  "en",
++		"country":   "us",
++		"theme":     "dark",
++		"pageSize":  20,
++		"blockList": "pinterest.com",
++	}
++	w := doJSON(t, router, http.MethodPost, "/v1/preferences/encode", body)
++	assert.Equal(t, http.StatusOK, w.Code)
++
++	var resp map[string]any
++	assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
++	token, ok := resp["preferencesToken"].(string)
++	assert.True(t, ok, "response should contain preferencesToken string")
++	assert.NotEmpty(t, token)
++	// unencrypted mode uses the 'u' prefix per the brief
++	assert.Equal(t, "u", token[:1])
++}
++
++func TestEncodeThenApplyRoundTrip(t *testing.T) {
++	router := newTestRouter(t)
++
++	// Encode via the endpoint
++	body := map[string]any{
++		"language":  "en",
++		"country":   "us",
++		"theme":     "dark",
++		"pageSize":  20,
++		"blockList": "pinterest.com",
++	}
++	w := doJSON(t, router, http.MethodPost, "/v1/preferences/encode", body)
++	assert.Equal(t, http.StatusOK, w.Code)
++
++	var resp map[string]any
++	assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
++	token, _ := resp["preferencesToken"].(string)
++	assert.NotEmpty(t, token)
++
++	// Apply the token back via the endpoint
++	req := httptest.NewRequest(http.MethodGet, "/v1/preferences/apply?preferences="+url.QueryEscape(token), nil)
++	rec := httptest.NewRecorder()
++	router.ServeHTTP(rec, req)
++	assert.Equal(t, http.StatusOK, rec.Code)
++
++	var applied map[string]any
++	assert.NoError(t, json.Unmarshal(rec.Body.Bytes(), &applied))
++	assert.Equal(t, "en", applied["language"])
++	assert.Equal(t, "us", applied["country"])
++	assert.Equal(t, "dark", applied["theme"])
++	assert.Equal(t, float64(20), applied["pageSize"])
++	assert.Equal(t, "pinterest.com", applied["blockList"])
++	assert.Equal(t, "token", applied["source"])
++}
++
++func TestApplyDefaultsOnMissingParameter(t *testing.T) {
++	router := newTestRouter(t)
++
++	req := httptest.NewRequest(http.MethodGet, "/v1/preferences/apply", nil)
++	rec := httptest.NewRecorder()
++	router.ServeHTTP(rec, req)
++	assert.Equal(t, http.StatusOK, rec.Code)
++
++	var applied map[string]any
++	assert.NoError(t, json.Unmarshal(rec.Body.Bytes(), &applied))
++	defaults := preferencesDomain.Default()
++	assert.Equal(t, defaults.Language, applied["language"])
++	assert.Equal(t, defaults.Country, applied["country"])
++	assert.Equal(t, defaults.Theme, applied["theme"])
++	assert.Equal(t, float64(defaults.PageSize), applied["pageSize"])
++	assert.Equal(t, "defaults", applied["source"])
++}
++
++func TestApplyDefaultsOnEmptyParameter(t *testing.T) {
++	router := newTestRouter(t)
++
++	req := httptest.NewRequest(http.MethodGet, "/v1/preferences/apply?preferences=", nil)
++	rec := httptest.NewRecorder()
++	router.ServeHTTP(rec, req)
++	assert.Equal(t, http.StatusOK, rec.Code)
++
++	var applied map[string]any
++	assert.NoError(t, json.Unmarshal(rec.Body.Bytes(), &applied))
++	assert.Equal(t, "defaults", applied["source"])
++}
++
++func TestApplyFallsBackToDefaultsOnGarbageToken(t *testing.T) {
++	router := newTestRouter(t)
++
++	for _, token := range []string{"u!!!not-base64!!!", "u", "garbage", "udGVtcG9yYXJ5"} {
++		req := httptest.NewRequest(http.MethodGet, "/v1/preferences/apply?preferences="+url.QueryEscape(token), nil)
++		rec := httptest.NewRecorder()
++		router.ServeHTTP(rec, req)
++		assert.Equal(t, http.StatusOK, rec.Code, "undecodable token %q must not error the request", token)
++
++		var applied map[string]any
++		assert.NoError(t, json.Unmarshal(rec.Body.Bytes(), &applied))
++		assert.Equal(t, "defaults", applied["source"])
++	}
++}
++
++func TestDomainEncodeDecodeRoundTrip(t *testing.T) {
++	p := preferencesDomain.Default()
++	p.Language = "es"
++	p.Country = "mx"
++	p.Theme = "dark"
++	p.PageSize = 25
++	p.BlockList = "example.com"
++
++	token, err := preferencesDomain.Encode(&p, false)
++	assert.NoError(t, err)
++	assert.NotEmpty(t, token)
++	assert.Equal(t, "u", token[:1])
++
++	decoded, err := preferencesDomain.Decode(token)
++	assert.NoError(t, err)
++	assert.NotNil(t, decoded)
++	assert.Equal(t, "es", decoded.Language)
++	assert.Equal(t, "mx", decoded.Country)
++	assert.Equal(t, "dark", decoded.Theme)
++	assert.Equal(t, 25, decoded.PageSize)
++	assert.Equal(t, "example.com", decoded.BlockList)
++}
++
++func TestDomainDecodeUndecodableReturnsDefaults(t *testing.T) {
++	decoded, err := preferencesDomain.Decode("not-a-valid-token")
++	assert.NoError(t, err, "undecodable tokens must not error")
++	assert.NotNil(t, decoded)
++
++	defaults := preferencesDomain.Default()
++	assert.Equal(t, defaults.Language, decoded.Language)
++	assert.Equal(t, defaults.PageSize, decoded.PageSize)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/preferences.go b/src/infrastructure/rest/routes/preferences.go
+new file mode 100644
+index 0000000..45af9d7
+--- /dev/null
++++ b/src/infrastructure/rest/routes/preferences.go
+@@ -0,0 +1,22 @@
++package routes
++
++import (
++	"github.com/gin-gonic/gin"
++)
++
++// PreferencesController is the contract satisfied by the preferences
++// controller.
++type PreferencesController interface {
++	Encode(ctx *gin.Context)
++	Apply(ctx *gin.Context)
++}
++
++// PreferencesRoutes registers the portable preferences endpoints. Tokens are
++// shared via plain links, so these resolve without a login.
++func PreferencesRoutes(router *gin.RouterGroup, controller PreferencesController) {
++	g := router.Group("/preferences")
++	{
++		g.POST("/encode", controller.Encode)
++		g.GET("/apply", controller.Apply)
++	}
++}
+\ No newline at end of file

@@ -1,0 +1,506 @@
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..f3b15bf 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, article_imports, auth, comments, favorites, profiles, tags, user
+ 
+ router = APIRouter()
+ 
+@@ -29,6 +29,16 @@ router.include_router(
+     prefix="/tags",
+     tags=["Tags"],
+ )
++router.include_router(
++    article_imports.import_router,
++    prefix="/articles/import",
++    tags=["Articles"],
++)
++router.include_router(
++    article_imports.export_router,
++    prefix="/articles/export",
++    tags=["Articles"],
++)
+ router.include_router(auth.router, prefix="/users", tags=["User and Authentication"])
+ router.include_router(
+     user.router,
+diff --git a/app/api/routes/article_imports.py b/app/api/routes/article_imports.py
+new file mode 100644
+index 0000000..db41458
+--- /dev/null
++++ b/app/api/routes/article_imports.py
+@@ -0,0 +1,111 @@
++import os
++import shutil
++import tarfile
++import tempfile
++
++from fastapi import APIRouter, Depends, HTTPException, Path, Request
++from fastapi.responses import FileResponse
++
++from app.api.deps import CurrentUser, get_articles_service
++from app.crud.crud_article import ArticlesRepository
++from app.services.article_import import UPLOAD_DIR, ArticleImportService
++
++import_router = APIRouter()
++export_router = APIRouter()
++
++
++def _parse_multipart(body: bytes, content_type: str) -> dict[str, tuple[str | None, bytes]]:
++    boundary = ""
++    for part in content_type.split(";"):
++        part = part.strip()
++        if part.startswith("boundary="):
++            boundary = part[len("boundary=") :].strip('"')
++    fields: dict[str, tuple[str | None, bytes]] = {}
++    if not boundary:
++        return fields
++
++    for section in body.split(b"--" + boundary.encode()):
++        section = section.strip(b"\r\n")
++        if not section or section == b"--":
++            continue
++        headers, _, content = section.partition(b"\r\n\r\n")
++        name = None
++        filename = None
++        for header in headers.decode(errors="replace").split("\r\n"):
++            key, _, value = header.partition(":")
++            if key.strip().lower() != "content-disposition":
++                continue
++            for param in value.split(";"):
++                param = param.strip()
++                if param.startswith("name="):
++                    name = param[len("name=") :].strip('"')
++                elif param.startswith("filename="):
++                    filename = param[len("filename=") :].strip('"')
++        if name:
++            fields[name] = (filename, content)
++    return fields
++
++
++@import_router.post(
++    "",
++    operation_id="ImportArticles",
++    summary="Import articles from an archive",
++    description="Upload a previously exported article archive and restore its entries. Auth is required",
++    status_code=201,
++)
++async def import_archive(
++    request: Request,
++    current_user: CurrentUser = None,
++    articles: ArticlesRepository = Depends(get_articles_service),
++):
++    body = await request.body()
++    fields = _parse_multipart(body, request.headers.get("content-type", ""))
++    archive_name, archive_bytes = fields.get("archive", ("archive.tar", b""))
++    if not archive_bytes:
++        raise HTTPException(status_code=422, detail="Invalid archive file")
++    select = fields.get("select", (None, b""))[1].decode()
++    selected = [entry for entry in select.split(",") if entry] or None
++
++    os.makedirs(UPLOAD_DIR, exist_ok=True)
++    filename = f"upload-{current_user.id}-{archive_name or 'archive.tar'}"
++    upload_path = os.path.join(UPLOAD_DIR, filename)
++    with open(upload_path, "wb") as fh:
++        fh.write(archive_bytes)
++
++    staging = tempfile.mkdtemp(prefix="article-import-")
++    try:
++        await ArticleImportService.extract_entries(upload_path, staging, selected)
++        restored = await ArticleImportService.import_articles(upload_path, staging, current_user, articles)
++    except (tarfile.TarError, EOFError):
++        raise HTTPException(status_code=422, detail="Invalid archive file")
++    finally:
++        shutil.rmtree(staging, ignore_errors=True)
++
++    return {
++        "import": {
++            "filename": filename,
++            "restored_articles": restored,
++            "restored_count": len(restored),
++        }
++    }
++
++
++@export_router.get(
++    "/{slug}",
++    operation_id="ExportArticle",
++    summary="Export an article as a tar archive",
++    description="Download a tar archive of one of your articles. Auth is required",
++)
++async def export_article(
++    slug: str = Path(..., title="Slug of the article to export"),
++    current_user: CurrentUser = None,
++    articles: ArticlesRepository = Depends(get_articles_service),
++):
++    db_article = await articles.get_by_slug(slug=slug)
++    if not db_article:
++        raise HTTPException(status_code=404, detail="No article found")
++
++    os.makedirs(UPLOAD_DIR, exist_ok=True)
++    export_path = os.path.join(UPLOAD_DIR, f"export-{slug}.tar")
++    await ArticleImportService.build_export_archive(db_article, articles, export_path)
++    return FileResponse(export_path, media_type="application/x-tar", filename=f"{slug}.tar")
+\ No newline at end of file
+diff --git a/app/services/__init__.py b/app/services/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/app/services/article_import.py b/app/services/article_import.py
+new file mode 100644
+index 0000000..6e73e2c
+--- /dev/null
++++ b/app/services/article_import.py
+@@ -0,0 +1,130 @@
++import asyncio
++import io
++import json
++import os
++import tarfile
++from collections.abc import Sequence
++
++from slugify import slugify
++from sqlalchemy import select
++
++from app.crud.crud_article import ArticlesRepository
++from app.models.tag import Tag
++from app.models.user import User
++from app.schemas.articles import NewArticle
++
++UPLOAD_DIR = "/app/uploads"
++
++
++class ArticleImportService:
++    ENTRY_DIR = "articles/"
++
++    @staticmethod
++    async def build_export_archive(article, articles_repo: ArticlesRepository, dest_path: str) -> str:
++        article_payload = {
++            "title": article.title,
++            "description": article.description,
++            "body": article.body,
++            "tagList": [tag.name for tag in article.tags],
++        }
++        meta_payload = {"slug": article.slug}
++
++        def _write() -> None:
++            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
++            with tarfile.open(dest_path, "w") as tar:
++                for name, payload in (
++                    (f"{ArticleImportService.ENTRY_DIR}article.json", article_payload),
++                    (f"{ArticleImportService.ENTRY_DIR}meta.json", meta_payload),
++                ):
++                    data = json.dumps(payload).encode()
++                    info = tarfile.TarInfo(name=name)
++                    info.size = len(data)
++                    tar.addfile(info, io.BytesIO(data))
++
++        await asyncio.to_thread(_write)
++        return dest_path
++
++    @staticmethod
++    async def extract_entries(
++        archive_path: str,
++        dest: str,
++        selected: Sequence[str] | None = None,
++    ) -> int:
++        selected = list(selected) if selected else []
++        directories = [entry for entry in selected if entry.endswith("/")]
++        extracted = 0
++
++        def _extract() -> int:
++            nonlocal extracted
++            count = 0
++            with tarfile.open(archive_path, "r:") as tar:
++                for member in tar.getmembers():
++                    name = member.name
++                    if selected and name not in selected and not any(name.startswith(d) for d in directories):
++                        continue
++                    target_path = os.path.join(dest, name)
++                    if member.isdir():
++                        os.makedirs(target_path, exist_ok=True)
++                    else:
++                        parent = os.path.dirname(target_path)
++                        if parent:
++                            os.makedirs(parent, exist_ok=True)
++                        f = tar.extractfile(member)
++                        if f is None:
++                            continue
++                        with open(target_path, "wb") as out:
++                            out.write(f.read())
++                    count += 1
++            return count
++
++        extracted = await asyncio.to_thread(_extract)
++        return extracted
++
++    @staticmethod
++    async def import_articles(
++        archive_path: str,
++        dest: str,
++        current_user: User,
++        articles_repo: ArticlesRepository,
++    ) -> list[str]:
++        await ArticleImportService.extract_entries(archive_path, dest, [ArticleImportService.ENTRY_DIR])
++
++        def _read_payload() -> dict:
++            article_path = os.path.join(dest, ArticleImportService.ENTRY_DIR, "article.json")
++            if not os.path.exists(article_path):
++                for root, _dirs, files in os.walk(dest):
++                    if "article.json" in files:
++                        article_path = os.path.join(root, "article.json")
++                        break
++            with open(article_path) as fh:
++                return json.load(fh)
++
++        payload = await asyncio.to_thread(_read_payload)
++
++        restored: list[str] = []
++        entries = payload if isinstance(payload, list) else [payload]
++        for entry in entries:
++            new_article = NewArticle(
++                title=entry["title"],
++                description=entry["description"],
++                body=entry["body"],
++                tag_list=entry.get("tagList", []) or entry.get("tag_list", []),
++            )
++            existing = await articles_repo.get_by_slug(slug=slugify(new_article.title))
++            if existing is None:
++                article = await articles_repo.create(obj_in=new_article, author=current_user)
++                restored.append(article.slug)
++            else:
++                existing = await articles_repo.db.merge(existing)
++                existing.title = new_article.title
++                existing.description = new_article.description
++                existing.body = new_article.body
++                existing.author_id = current_user.id
++                existing.tags.clear()
++                for tag in new_article.tag_list:
++                    existing.tags.append(await articles_repo.db.scalar(select(Tag).filter_by(name=tag)) or Tag(name=tag))
++                await articles_repo.db.commit()
++                await articles_repo.db.refresh(existing)
++                restored.append(existing.slug)
++
++        return restored
+\ No newline at end of file
+diff --git a/tests/api/articles/test_article_import.py b/tests/api/articles/test_article_import.py
+new file mode 100644
+index 0000000..d259da9
+--- /dev/null
++++ b/tests/api/articles/test_article_import.py
+@@ -0,0 +1,212 @@
++import io
++import json
++import os
++import tarfile
++
++import pytest
++from fastapi.testclient import TestClient
++from sqlalchemy import select
++from sqlalchemy.ext.asyncio import AsyncSession
++from starlette import status
++
++from app.crud.crud_article import ArticlesRepository
++from app.models.article import Article
++from app.models.user import User
++from app.services.article_import import ArticleImportService
++
++
++def _make_archive(dest_path: str) -> str:
++    article = {
++        "title": "How to train your dragon",
++        "description": "Ever wonder how?",
++        "body": "It takes a special kind of patience.",
++        "tagList": ["dragons", "training"],
++    }
++    with tarfile.open(dest_path, "w") as tar:
++        for name, payload in (
++            ("articles/article.json", article),
++            ("articles/meta.json", {"slug": "how-to-train-your-dragon"}),
++        ):
++            data = json.dumps(payload).encode()
++            info = tarfile.TarInfo(name=name)
++            info.size = len(data)
++            tar.addfile(info, io.BytesIO(data))
++    return dest_path
++
++
++def _register(client: TestClient, username: str) -> str:
++    email = f"{username}@readwell.io"
++    r = client.post(
++        "/api/users",
++        json={"user": {"username": username, "email": email, "password": "password123"}},
++    )
++    assert r.status_code == status.HTTP_200_OK, r.text
++    r = client.post(
++        "/api/users/login",
++        json={"user": {"email": email, "password": "password123"}},
++    )
++    assert r.status_code == status.HTTP_200_OK, r.text
++    token = r.json()["user"]["token"]
++    return f"Bearer {token}"
++
++
++def _login(client: TestClient, username: str) -> None:
++    client.headers["Authorization"] = _register(client, username)
++
++
++def _create_article(client: TestClient, title: str, tag: str) -> str:
++    r = client.post(
++        "/api/articles",
++        json={
++            "article": {
++                "title": title,
++                "description": "Test Description",
++                "body": "Test Body",
++                "tagList": [tag],
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_200_OK, r.text
++    return r.json()["article"]["slug"]
++
++
++async def test_can_export_own_article_as_tar(client: TestClient, db: AsyncSession) -> None:
++    _login(client, "exporter")
++    slug = _create_article(client, "Export Article", "export")
++
++    r = client.get(f"/api/articles/export/{slug}")
++    assert r.status_code == status.HTTP_200_OK, r.text
++    assert r.headers["content-type"].startswith("application/x-tar")
++    with tarfile.open(fileobj=io.BytesIO(r.content), mode="r:") as tar:
++        names = tar.getnames()
++        assert "articles/article.json" in names
++        article = json.loads(tar.extractfile("articles/article.json").read().decode())
++    assert article["title"] == "Export Article"
++    assert article["description"] == "Test Description"
++    assert "export" in article["tagList"]
++
++
++async def test_import_restores_exported_article(client: TestClient, db: AsyncSession) -> None:
++    # author exports their article
++    _login(client, "author")
++    slug = _create_article(client, "Round Trip", "round")
++
++    r = client.get(f"/api/articles/export/{slug}")
++    assert r.status_code == status.HTTP_200_OK, r.text
++    tar_bytes = r.content
++
++    # a second registered user imports the archive under their own account
++    _login(client, "importer")
++
++    r = client.post(
++        "/api/articles/import",
++        files={"archive": ("round-trip.tar", tar_bytes, "application/x-tar")},
++    )
++    assert r.status_code == status.HTTP_201_CREATED, r.text
++    summary = r.json()["import"]
++    assert isinstance(summary["filename"], str)
++    assert isinstance(summary["restored_articles"], list)
++    assert summary["restored_count"] >= 1
++    assert summary["restored_count"] == len(summary["restored_articles"])
++
++    r = client.get("/api/articles", params={"author": "importer"})
++    assert r.status_code == status.HTTP_200_OK, r.text
++    slugs = [a["slug"] for a in r.json()["articles"]]
++    assert slug in slugs
++
++
++async def test_import_with_select_restricted_to_prefix(client: TestClient, db: AsyncSession) -> None:
++    _login(client, "author-selective")
++    slug = _create_article(client, "Selective Restore", "select")
++
++    r = client.get(f"/api/articles/export/{slug}")
++    assert r.status_code == status.HTTP_200_OK, r.text
++
++    _login(client, "selective")
++
++    r = client.post(
++        "/api/articles/import",
++        files={"archive": ("selective.tar", r.content, "application/x-tar")},
++        data={"select": "articles/"},
++    )
++    assert r.status_code == status.HTTP_201_CREATED, r.text
++    summary = r.json()["import"]
++    assert summary["restored_count"] >= 1
++
++
++async def test_import_rejects_non_tar_upload(client: TestClient, db: AsyncSession) -> None:
++    _login(client, "importer-bad")
++    r = client.post(
++        "/api/articles/import",
++        files={"archive": ("not-a-tar.tar", b"definitely not a tar archive", "application/x-tar")},
++    )
++    assert r.status_code in (status.HTTP_400_BAD_REQUEST, status.HTTP_422_UNPROCESSABLE_ENTITY)
++
++
++async def test_extract_entries_unpacks_selected_entries(tmp_path) -> None:
++    archive_path = _make_archive(str(tmp_path / "archive.tar"))
++    dest = str(tmp_path / "staging")
++    os.makedirs(dest, exist_ok=True)
++
++    count = await ArticleImportService.extract_entries(archive_path, dest, ["articles/"])
++    assert count >= 2
++    assert os.path.exists(os.path.join(dest, "articles", "article.json"))
++    assert os.path.exists(os.path.join(dest, "articles", "meta.json"))
++
++
++async def test_extract_entries_unpacks_all_when_no_selection(tmp_path) -> None:
++    archive_path = _make_archive(str(tmp_path / "archive.tar"))
++    dest = str(tmp_path / "staging-all")
++    os.makedirs(dest, exist_ok=True)
++
++    count = await ArticleImportService.extract_entries(archive_path, dest)
++    assert count >= 2
++    assert os.path.exists(os.path.join(dest, "articles", "article.json"))
++
++
++async def test_build_export_archive_and_import_articles_round_trip(
++    client: TestClient, db: AsyncSession, tmp_path
++) -> None:
++    _login(client, "service-owner")
++    slug = _create_article(client, "Service Import", "service")
++
++    article = await db.scalar(select(Article).where(Article.slug == slug))
++    assert article is not None
++    await db.refresh(article, ["author", "tags"])
++
++    repo = ArticlesRepository(db=db, dbro=db)
++    archive_path = str(tmp_path / "export.tar")
++    await ArticleImportService.build_export_archive(article, repo, archive_path)
++    assert os.path.exists(archive_path)
++
++    importer_email = "service-importer@readwell.io"
++    r = client.post(
++        "/api/users",
++        json={
++            "user": {
++                "username": "service-importer",
++                "email": importer_email,
++                "password": "password123",
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_200_OK, r.text
++
++    importer = await db.scalar(select(User).where(User.email == importer_email))
++
++    staging = str(tmp_path / "staging-service")
++    os.makedirs(staging, exist_ok=True)
++
++    restored = await ArticleImportService.import_articles(
++        archive_path,
++        staging,
++        importer,
++        repo,
++    )
++    assert isinstance(restored, list)
++    assert slug in restored
++
++    r = client.get("/api/articles", params={"author": "service-importer"})
++    assert r.status_code == status.HTTP_200_OK, r.text
++    slugs = [a["slug"] for a in r.json()["articles"]]
++    assert slug in slugs
+\ No newline at end of file

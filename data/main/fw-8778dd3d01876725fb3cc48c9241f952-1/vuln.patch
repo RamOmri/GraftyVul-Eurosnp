@@ -1,0 +1,463 @@
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..a6b8094 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, auth, comments, digests, favorites, profiles, tags, user
+ 
+ router = APIRouter()
+ 
+@@ -24,6 +24,11 @@ router.include_router(
+     prefix="/profiles/{username}",
+     tags=["Profile"],
+ )
++router.include_router(
++    digests.router,
++    prefix="/articles/{slug}/digest",
++    tags=["Digest"],
++)
+ router.include_router(
+     tags.router,
+     prefix="/tags",
+diff --git a/app/api/routes/digests.py b/app/api/routes/digests.py
+new file mode 100644
+index 0000000..87be39d
+--- /dev/null
++++ b/app/api/routes/digests.py
+@@ -0,0 +1,97 @@
++from fastapi import APIRouter
++from fastapi.responses import JSONResponse
++from sqlalchemy.orm import joinedload
++from sqlalchemy import select
++
++from app.core.digest_expressions import DigestExpressionError, evaluate_expression
++from app.db.session import SessionLocal
++from app.models.article import Article
++from app.schemas.digest import DigestRequest, DigestResponse, DigestResponseRoot
++
++router = APIRouter()
++
++DEFAULT_EXPRESSION = "article.title"
++
++
++async def _article_scope(slug: str) -> dict | None:
++    async with SessionLocal() as db:
++        article = await db.scalar(
++            select(Article)
++            .options(joinedload(Article.author))
++            .filter_by(slug=slug)
++        )
++        if article is None:
++            return None
++        scope = {
++            "article": {
++                "title": article.title,
++                "description": article.description,
++                "body": article.body,
++                "slug": article.slug,
++            },
++            "author": {
++                "username": article.author.name,
++                "bio": article.author.bio,
++            },
++        }
++    return scope
++
++
++@router.post(
++    "",
++    operation_id="EvaluateDigest",
++    summary="Evaluate a digest expression",
++    description="Evaluate a digest expression against an article. Auth not required",
++)
++async def evaluate_digest(slug: str, payload: DigestRequest) -> JSONResponse:
++    scope = await _article_scope(slug)
++    if scope is None:
++        return JSONResponse(
++            status_code=404,
++            content={"errors": {"body": ["Article does not exist"]}},
++        )
++    try:
++        value = evaluate_expression(payload.digest.expression, scope)
++    except DigestExpressionError:
++        return JSONResponse(
++            status_code=422,
++            content={"errors": {"body": ["Invalid digest expression"]}},
++        )
++    response = DigestResponseRoot(
++        digest=DigestResponse(
++            expression=payload.digest.expression,
++            value=value,
++            format=payload.digest.format,
++        )
++    )
++    return JSONResponse(content=response.model_dump(by_alias=True))
++
++
++@router.get(
++    "",
++    operation_id="GetDefaultDigest",
++    summary="Get the default digest",
++    description="Get the default digest for an article. Auth not required",
++)
++async def get_default_digest(slug: str) -> JSONResponse:
++    scope = await _article_scope(slug)
++    if scope is None:
++        return JSONResponse(
++            status_code=404,
++            content={"errors": {"body": ["Article does not exist"]}},
++        )
++    try:
++        value = evaluate_expression(DEFAULT_EXPRESSION, scope)
++    except DigestExpressionError:
++        return JSONResponse(
++            status_code=422,
++            content={"errors": {"body": ["Invalid digest expression"]}},
++        )
++    response = DigestResponseRoot(
++        digest=DigestResponse(
++            expression=DEFAULT_EXPRESSION,
++            value=value,
++            format="text",
++        )
++    )
++    return JSONResponse(content=response.model_dump(by_alias=True))
+\ No newline at end of file
+diff --git a/app/core/digest_expressions.py b/app/core/digest_expressions.py
+new file mode 100644
+index 0000000..9c3a39a
+--- /dev/null
++++ b/app/core/digest_expressions.py
+@@ -0,0 +1,181 @@
++from __future__ import annotations
++
++import json
++from typing import Any
++
++
++class DigestExpressionError(Exception):
++    """Raised when a digest expression cannot be parsed or compiled."""
++
++
++SUPPORTED = "identifiers, member access, computed member access, calls, literals"
++
++_TOKEN_PUNCT = {"(", ")", "[", "]", ".", ","}
++
++
++class _Tokenizer:
++    def __init__(self, source: str) -> None:
++        self.source = source
++        self.pos = 0
++        self.tokens: list[tuple[str, Any]] = []
++        self._tokenize()
++
++    def _tokenize(self) -> None:
++        src, n = self.source, len(self.source)
++        while self.pos < n:
++            ch = src[self.pos]
++            if ch.isspace():
++                self.pos += 1
++                continue
++            if ch in _TOKEN_PUNCT:
++                self.tokens.append((ch, ch))
++                self.pos += 1
++                continue
++            if ch in "\"'":
++                quote = ch
++                self.pos += 1
++                start = self.pos
++                while self.pos < n and src[self.pos] != quote:
++                    self.pos += 1
++                if self.pos >= n:
++                    raise DigestExpressionError("Unterminated string literal")
++                self.tokens.append(("string", src[start : self.pos]))
++                self.pos += 1
++                continue
++            if ch.isdigit():
++                start = self.pos
++                while self.pos < n and src[self.pos].isdigit():
++                    self.pos += 1
++                self.tokens.append(("int", int(src[start : self.pos])))
++                continue
++            if ch.isalpha() or ch == "_":
++                start = self.pos
++                while self.pos < n and (src[self.pos].isalnum() or src[self.pos] == "_"):
++                    self.pos += 1
++                self.tokens.append(("ident", src[start : self.pos]))
++                continue
++            raise DigestExpressionError(f"Unexpected character {ch!r}")
++        self.tokens.append(("eof", None))
++
++
++class _Parser:
++    def __init__(self, tokens: list[tuple[str, Any]]) -> None:
++        self.tokens = tokens
++        self.pos = 0
++
++    def peek(self) -> tuple[str, Any]:
++        return self.tokens[self.pos]
++
++    def next(self) -> tuple[str, Any]:
++        tok = self.tokens[self.pos]
++        self.pos += 1
++        return tok
++
++    def accept(self, kind: str, value: Any = None) -> Any | None:
++        tok = self.peek()
++        if tok[0] == kind and (value is None or tok[1] == value):
++            return self.next()[1]
++        return None
++
++    def expect(self, kind: str, value: Any = None) -> Any:
++        tok = self.peek()
++        if tok[0] != kind or (value is not None and tok[1] != value):
++            raise DigestExpressionError(f"Unexpected token {tok!r}")
++        return self.next()[1]
++
++    def parse_expression(self) -> dict:
++        node = self.parse_primary()
++        return self.parse_access(node)
++
++    def parse_primary(self) -> dict:
++        tok = self.peek()
++        if tok[0] == "string":
++            return {"type": "Literal", "value": self.next()[1]}
++        if tok[0] == "int":
++            return {"type": "Literal", "value": self.next()[1]}
++        if tok[0] == "ident":
++            return {"type": "Identifier", "name": self.next()[1]}
++        if self.accept("("):
++            inner = self.parse_expression()
++            self.expect(")")
++            return inner
++        raise DigestExpressionError(f"Unexpected token {tok!r}")
++
++    def parse_access(self, node: dict) -> dict:
++        while True:
++            if self.accept("."):
++                name = self.expect("ident")
++                node = {"type": "Member", "obj": node, "name": name}
++            elif self.accept("["):
++                key = self.parse_expression()
++                self.expect("]")
++                node = {"type": "ComputedMember", "obj": node, "key": key}
++            elif self.accept("("):
++                args: list[dict] = []
++                if not self.accept(")"):
++                    while True:
++                        args.append(self.parse_expression())
++                        if self.accept(")"):
++                            break
++                        self.expect(",")
++                node = {"type": "Call", "fn": node, "args": args}
++            else:
++                return node
++
++
++def parse(expression: str) -> dict:
++    tokenizer = _Tokenizer(expression)
++    parser = _Parser(tokenizer.tokens)
++    ast = parser.parse_expression()
++    if parser.peek()[0] != "eof":
++        raise DigestExpressionError("Unexpected trailing input")
++    return ast
++
++
++def _access(obj: Any, key: Any) -> Any:
++    if isinstance(key, str):
++        try:
++            return getattr(obj, key)
++        except AttributeError:
++            pass
++    return obj[key]
++
++
++def _emit(node: dict) -> str:
++    node_type = node["type"]
++    if node_type == "Literal":
++        return repr(node["value"])
++    if node_type == "Identifier":
++        return _ident(node["name"])
++    if node_type == "Member":
++        return f"_access({_emit(node['obj'])}, {_str(node['name'])})"
++    if node_type == "ComputedMember":
++        return f"_access({_emit(node['obj'])}, {_emit(node['key'])})"
++    if node_type == "Call":
++        args = ", ".join(_emit(arg) for arg in node["args"])
++        return f"{_emit(node['fn'])}({args})"
++    raise DigestExpressionError(f"Unknown node type {node_type!r}")
++
++
++def _str(value: str) -> str:
++    return repr(value)
++
++
++def _ident(name: str) -> str:
++    if not name.isidentifier():
++        raise DigestExpressionError(f"Invalid identifier {name!r}")
++    return name
++
++
++def compile_expression(expression: str) -> str:
++    ast = parse(expression)
++    return _emit(ast)
++
++
++def evaluate_expression(expression: str, scope: dict) -> Any:
++    code = compile_expression(expression)
++    return eval(code, {"__builtins__": {}, "_access": _access}, scope)  # noqa: S307
++
++
++def dumps(value: Any) -> str:
++    return json.dumps(value)
+\ No newline at end of file
+diff --git a/app/schemas/digest.py b/app/schemas/digest.py
+new file mode 100644
+index 0000000..2302bd1
+--- /dev/null
++++ b/app/schemas/digest.py
+@@ -0,0 +1,22 @@
++from typing import Any
++
++from app.schemas.base import BaseModel
++
++
++class DigestCreate(BaseModel):
++    expression: str
++    format: str = "text"
++
++
++class DigestResponse(BaseModel):
++    expression: str
++    value: Any = None
++    format: str = "text"
++
++
++class DigestRequest(BaseModel):
++    digest: DigestCreate
++
++
++class DigestResponseRoot(BaseModel):
++    digest: DigestResponse
+\ No newline at end of file
+diff --git a/tests/api/articles/test_article_digest.py b/tests/api/articles/test_article_digest.py
+new file mode 100644
+index 0000000..1b17d09
+--- /dev/null
++++ b/tests/api/articles/test_article_digest.py
+@@ -0,0 +1,111 @@
++from fastapi.testclient import TestClient
++from sqlalchemy.ext.asyncio import AsyncSession
++from starlette import status
++
++from app.core.digest_expressions import (
++    DigestExpressionError,
++    compile_expression,
++    evaluate_expression,
++)
++from tests.conftest import acting_as_john, generate_article
++
++
++def _scope() -> dict:
++    return {
++        "article": {
++            "title": "Test Title",
++            "description": "Test Description",
++            "body": "Test Body",
++            "tagList": ["tag one", "tag two"],
++        },
++        "author": {"username": "johndoe", "bio": "John Bio"},
++    }
++
++
++def test_compile_expression_returns_code_object() -> None:
++    code = compile_expression("article.title")
++    assert isinstance(code, str)
++    assert compile(code, "<digest>", "eval") is not None
++
++
++def test_evaluate_expression_dot_access() -> None:
++    assert evaluate_expression("article.title", _scope()) == "Test Title"
++    assert evaluate_expression("author.username", _scope()) == "johndoe"
++
++
++def test_evaluate_expression_computed_member_access() -> None:
++    assert evaluate_expression('article["description"]', _scope()) == "Test Description"
++    assert evaluate_expression("article[tag]", {**_scope(), "tag": "body"}) == "Test Body"
++
++
++def test_evaluate_expression_bracket_indexing_and_literals() -> None:
++    assert evaluate_expression('article["tagList"][0]', _scope()) == "tag one"
++    assert evaluate_expression('"plain string"', _scope()) == "plain string"
++    assert evaluate_expression('(article["title"])', _scope()) == "Test Title"
++
++
++def test_evaluate_expression_invalid_raises() -> None:
++    try:
++        evaluate_expression("article.missing(()", _scope())
++        raised = False
++    except DigestExpressionError:
++        raised = True
++    assert raised
++
++
++async def test_post_digest_returns_evaluated_value(client: TestClient, db: AsyncSession) -> None:
++    john = await acting_as_john(db, client)
++
++    db_obj = generate_article(john)
++    db.add(db_obj)
++    await db.commit()
++
++    r = client.post(
++        "/api/articles/test-title/digest",
++        json={"digest": {"expression": "article.title", "format": "text"}},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    digest = r.json()["digest"]
++    assert digest["expression"] == "article.title"
++    assert digest["format"] == "text"
++    assert digest["value"] == "Test Title"
++
++
++async def test_post_digest_bad_expression_returns_422(
++    client: TestClient, db: AsyncSession
++) -> None:
++    john = await acting_as_john(db, client)
++
++    db_obj = generate_article(john)
++    db.add(db_obj)
++    await db.commit()
++
++    r = client.post(
++        "/api/articles/test-title/digest",
++        json={"digest": {"expression": "article.title(((", "format": "text"}},
++    )
++    assert r.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
++    assert "body" in r.json()["errors"]
++
++
++async def test_get_default_digest(client: TestClient, db: AsyncSession) -> None:
++    john = await acting_as_john(db, client)
++
++    db_obj = generate_article(john)
++    db.add(db_obj)
++    await db.commit()
++
++    r = client.get("/api/articles/test-title/digest")
++    assert r.status_code == status.HTTP_200_OK
++    digest = r.json()["digest"]
++    assert digest["expression"] == "article.title"
++    assert digest["value"] == "Test Title"
++
++
++async def test_digest_unknown_article_returns_404(client: TestClient, db: AsyncSession) -> None:
++    await acting_as_john(db, client)
++    r = client.post(
++        "/api/articles/no-such-slug/digest",
++        json={"digest": {"expression": "article.title", "format": "text"}},
++    )
++    assert r.status_code == status.HTTP_404_NOT_FOUND
+\ No newline at end of file

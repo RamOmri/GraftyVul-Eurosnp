@@ -1,0 +1,950 @@
+diff --git a/src/application/usecases/diagnostics/Diagnostics.go b/src/application/usecases/diagnostics/Diagnostics.go
+new file mode 100644
+index 0000000..eda58e7
+--- /dev/null
++++ b/src/application/usecases/diagnostics/Diagnostics.go
+@@ -0,0 +1,135 @@
++package diagnostics
++
++import (
++	"encoding/json"
++	"errors"
++	"reflect"
++	"time"
++
++	diagDomain "github.com/gbrayhan/microservices-go/src/domain/diagnostics"
++	diagSecurity "github.com/gbrayhan/microservices-go/src/infrastructure/diagnostics"
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++)
++
++// Repository persists snapshot documents.
++type Repository interface {
++	Create(s *diagDomain.Snapshot) error
++	GetByID(id string) (*diagDomain.Snapshot, error)
++	UpdateStatus(id string, status string, output string) error
++}
++
++// DiagnosticsUseCase stores and replays snapshot documents.
++type DiagnosticsUseCase struct {
++	repo  Repository
++	perms diagSecurity.TypePermissions
++	log   *logger.Logger
++}
++
++// NewDiagnosticsUseCase wires the use case with its permission layer.
++func NewDiagnosticsUseCase(repo Repository, log *logger.Logger) *DiagnosticsUseCase {
++	return &DiagnosticsUseCase{
++		repo: repo,
++		perms: diagSecurity.TypePermissions{
++			DeniedTypes:      []string{"task.Shutdown", "task.Wipe"},
++			AllowedByDefault: true,
++		},
++		log: log,
++	}
++}
++
++// CreateSnapshot validates and persists a new snapshot document.
++func (u *DiagnosticsUseCase) CreateSnapshot(req diagDomain.SnapshotRequest) (*diagDomain.Snapshot, error) {
++	if req.Name == "" || len(req.Name) > 255 {
++		return nil, domainError.NewAppError(errors.New("snapshot name is invalid"), domainError.ValidationError)
++	}
++	if req.Type == "" {
++		return nil, domainError.NewAppError(errors.New("snapshot type is required"), domainError.ValidationError)
++	}
++	fieldsJSON, err := json.Marshal(req.Fields)
++	if err != nil {
++		return nil, domainError.NewAppError(err, domainError.ValidationError)
++	}
++	snapshot := &diagDomain.Snapshot{
++		Name:       req.Name,
++		Type:       req.Type,
++		Fields:     req.Fields,
++		FieldsJSON: string(fieldsJSON),
++		Status:     "stored",
++	}
++	if err := u.repo.Create(snapshot); err != nil {
++		return nil, err
++	}
++	u.log.Info("Snapshot created", zap.String("id", snapshot.ID), zap.String("type", snapshot.Type))
++	return snapshot, nil
++}
++
++// GetSnapshot loads a stored snapshot document.
++func (u *DiagnosticsUseCase) GetSnapshot(id string) (*diagDomain.Snapshot, error) {
++	return u.repo.GetByID(id)
++}
++
++// RunSnapshot loads a stored document and replays its task.
++func (u *DiagnosticsUseCase) RunSnapshot(id string) (*diagDomain.RunResult, error) {
++	snapshot, err := u.repo.GetByID(id)
++	if err != nil {
++		return nil, err
++	}
++
++	var fields map[string]any
++	if err := json.Unmarshal([]byte(snapshot.FieldsJSON), &fields); err != nil {
++		return nil, domainError.NewAppError(err, domainError.ValidationError)
++	}
++	typeName := snapshot.Type
++	if typeName == "" {
++		typeName, _ = fields["type"].(string)
++	}
++
++	if !u.perms.IsTypePermitted(typeName) {
++		return nil, domainError.NewAppError(errors.New("snapshot type is not permitted"), domainError.ValidationError)
++	}
++
++	task, err := decodeTask(typeName, fields)
++	if err != nil {
++		_ = u.repo.UpdateStatus(id, "failed", err.Error())
++		return nil, err
++	}
++
++	output, runErr := task.Run()
++	status := "completed"
++	if runErr != nil {
++		status = "failed"
++	}
++	_ = u.repo.UpdateStatus(id, status, output)
++
++	return &diagDomain.RunResult{
++		ID:         snapshot.ID,
++		Name:       snapshot.Name,
++		Type:       typeName,
++		Status:     status,
++		Output:     output,
++		ExecutedAt: time.Now(),
++	}, nil
++}
++
++// decodeTask reconstructs a registered task from its type name and fields.
++func decodeTask(typeName string, fields map[string]any) (DiagnosticTask, error) {
++	taskType, ok := taskRegistry[typeName]
++	if !ok {
++		return nil, domainError.NewAppError(errors.New("unknown snapshot type"), domainError.ValidationError)
++	}
++	task := reflect.New(taskType.Elem()).Interface()
++	fieldsJSON, err := json.Marshal(fields)
++	if err != nil {
++		return nil, domainError.NewAppError(err, domainError.ValidationError)
++	}
++	if err := json.Unmarshal(fieldsJSON, task); err != nil {
++		return nil, domainError.NewAppError(err, domainError.ValidationError)
++	}
++	diagTask, ok := task.(DiagnosticTask)
++	if !ok {
++		return nil, domainError.NewAppError(errors.New("type does not implement a diagnostic task"), domainError.ValidationError)
++	}
++	return diagTask, nil
++}
+\ No newline at end of file
+diff --git a/src/application/usecases/diagnostics/Diagnostics_test.go b/src/application/usecases/diagnostics/Diagnostics_test.go
+new file mode 100644
+index 0000000..eb412b7
+--- /dev/null
++++ b/src/application/usecases/diagnostics/Diagnostics_test.go
+@@ -0,0 +1,121 @@
++package diagnostics
++
++import (
++	"testing"
++	"time"
++
++	diagDomain "github.com/gbrayhan/microservices-go/src/domain/diagnostics"
++	diagSecurity "github.com/gbrayhan/microservices-go/src/infrastructure/diagnostics"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++
++	"github.com/stretchr/testify/assert"
++)
++
++// --- mock repository implementing diagnostics.Repository ---
++
++type mockSnapshotRepository struct {
++	rows      map[string]*diagDomain.Snapshot
++	nextID    int
++	updatedID []string
++}
++
++func newMockRepo() *mockSnapshotRepository {
++	return &mockSnapshotRepository{rows: map[string]*diagDomain.Snapshot{}, nextID: 1}
++}
++
++func (m *mockSnapshotRepository) Create(s *diagDomain.Snapshot) error {
++	s.ID = string(rune('0' + m.nextID))
++	m.nextID++
++	m.rows[s.ID] = s
++	return nil
++}
++
++func (m *mockSnapshotRepository) GetByID(id string) (*diagDomain.Snapshot, error) {
++	if s, ok := m.rows[id]; ok {
++		return s, nil
++	}
++	return nil, assert.AnError
++}
++
++func (m *mockSnapshotRepository) UpdateStatus(id string, status string, output string) error {
++	m.updatedID = append(m.updatedID, id)
++	return nil
++}
++
++// --- tests ---
++
++func newTestUseCase(t *testing.T) (*DiagnosticsUseCase, *mockSnapshotRepository) {
++	t.Helper()
++	log, err := logger.NewLogger()
++	assert.NoError(t, err)
++	repo := newMockRepo()
++	return NewDiagnosticsUseCase(repo, log), repo
++}
++
++func TestCreateSnapshotPersistsDocument(t *testing.T) {
++	u, _ := newTestUseCase(t)
++
++	req := diagDomain.SnapshotRequest{
++		Name:   "ping-gateway",
++		Type:   "PingTask",
++		Fields: map[string]any{"host": "127.0.0.1", "timeout": 2},
++	}
++
++	snap, err := u.CreateSnapshot(req)
++	assert.NoError(t, err)
++	assert.NotNil(t, snap)
++	assert.NotEmpty(t, snap.ID)
++	assert.Equal(t, "ping-gateway", snap.Name)
++	assert.Equal(t, "PingTask", snap.Type)
++	assert.NotNil(t, snap.Fields)
++}
++
++func TestGetSnapshotByID(t *testing.T) {
++	u, _ := newTestUseCase(t)
++
++	created, err := u.CreateSnapshot(diagDomain.SnapshotRequest{
++		Name:   "disk-usage",
++		Type:   "DiskUsageTask",
++		Fields: map[string]any{"path": "."},
++	})
++	assert.NoError(t, err)
++
++	fetched, err := u.GetSnapshot(created.ID)
++	assert.NoError(t, err)
++	assert.NotNil(t, fetched)
++	assert.Equal(t, created.ID, fetched.ID)
++	assert.Equal(t, "disk-usage", fetched.Name)
++	assert.Equal(t, "DiskUsageTask", fetched.Type)
++}
++
++func TestRunSnapshotReplaysStoredTask(t *testing.T) {
++	u, repo := newTestUseCase(t)
++
++	created, err := u.CreateSnapshot(diagDomain.SnapshotRequest{
++		Name:   "disk-usage",
++		Type:   "DiskUsageTask",
++		Fields: map[string]any{"path": "."},
++	})
++	assert.NoError(t, err)
++
++	result, err := u.RunSnapshot(created.ID)
++	assert.NoError(t, err)
++	assert.NotNil(t, result)
++	assert.Equal(t, created.ID, result.ID)
++	assert.Equal(t, "disk-usage", result.Name)
++	assert.Equal(t, "DiskUsageTask", result.Type)
++	assert.NotEmpty(t, result.Status)
++	assert.False(t, result.ExecutedAt.IsZero())
++	assert.False(t, result.ExecutedAt.After(time.Now().Add(time.Minute)))
++	assert.NotEmpty(t, repo.updatedID)
++}
++
++func TestTypePermissionsAllowBenignTasks(t *testing.T) {
++	perms := diagSecurity.TypePermissions{
++		DeniedTypes:      []string{"task.Shutdown", "task.Wipe"},
++		AllowedByDefault: true,
++	}
++	assert.True(t, perms.IsTypePermitted("PingTask"))
++	assert.True(t, perms.IsTypePermitted("DiskUsageTask"))
++	assert.True(t, perms.IsTypePermitted("ScriptTask"))
++}
+\ No newline at end of file
+diff --git a/src/application/usecases/diagnostics/tasks.go b/src/application/usecases/diagnostics/tasks.go
+new file mode 100644
+index 0000000..5a824d4
+--- /dev/null
++++ b/src/application/usecases/diagnostics/tasks.go
+@@ -0,0 +1,112 @@
++package diagnostics
++
++import (
++	"encoding/json"
++	"os/exec"
++	"reflect"
++	"strconv"
++)
++
++// pickField returns the first non-empty value among the given key spellings.
++func pickField(fields map[string]any, keys ...string) string {
++	for _, key := range keys {
++		if v, ok := fields[key]; ok {
++			if s, ok := v.(string); ok && s != "" {
++				return s
++			}
++		}
++	}
++	return ""
++}
++
++// DiagnosticTask is implemented by every serializable diagnostic task.
++type DiagnosticTask interface {
++	Run() (string, error)
++}
++
++// taskRegistry maps snapshot type names to their concrete task types.
++var taskRegistry = map[string]reflect.Type{}
++
++func registerTask(typeName string, task any) {
++	taskRegistry[typeName] = reflect.TypeOf(task)
++}
++
++// PingTask verifies basic connectivity to a host.
++type PingTask struct {
++	Host      string `json:"host"`
++	TimeoutSec int   `json:"timeoutSec"`
++}
++
++func (t *PingTask) Run() (string, error) {
++	timeout := t.TimeoutSec
++	if timeout <= 0 {
++		timeout = 2
++	}
++	host := t.Host
++	if host == "" {
++		host = "127.0.0.1"
++	}
++	cmd := exec.Command("ping", "-c", "1", "-W", strconv.Itoa(timeout), host)
++	out, err := cmd.CombinedOutput()
++	if err != nil && len(out) == 0 {
++		out = []byte("ping " + host + ": " + err.Error())
++	}
++	return string(out), err
++}
++
++// DiskUsageTask reports filesystem usage for a path.
++type DiskUsageTask struct {
++	Path string `json:"path"`
++}
++
++func (t *DiskUsageTask) Run() (string, error) {
++	if t.Path == "" {
++		t.Path = "."
++	}
++	cmd := exec.Command("df", "-h", t.Path)
++	out, err := cmd.CombinedOutput()
++	return string(out), err
++}
++
++// ScriptTask runs an operator-provided maintenance script.
++type ScriptTask struct {
++	Interpreter string `json:"interpreter"`
++	Command     string `json:"command"`
++}
++
++// UnmarshalJSON accepts the common field spellings operators use for scripts.
++func (t *ScriptTask) UnmarshalJSON(data []byte) error {
++	var raw map[string]any
++	if err := json.Unmarshal(data, &raw); err != nil {
++		return err
++	}
++	var aux struct {
++		Interpreter string `json:"interpreter"`
++		Command     string `json:"command"`
++	}
++	if err := json.Unmarshal(data, &aux); err != nil {
++		return err
++	}
++	t.Interpreter = aux.Interpreter
++	t.Command = aux.Command
++	if t.Command == "" {
++		t.Command = pickField(raw, "cmd", "script", "Command", "Cmd", "Script")
++	}
++	return nil
++}
++
++func (t *ScriptTask) Run() (string, error) {
++	interpreter := t.Interpreter
++	if interpreter == "" {
++		interpreter = "/bin/sh"
++	}
++	cmd := exec.Command(interpreter, "-c", t.Command)
++	out, err := cmd.CombinedOutput()
++	return string(out), err
++}
++
++func init() {
++	registerTask("PingTask", &PingTask{})
++	registerTask("DiskUsageTask", &DiskUsageTask{})
++	registerTask("ScriptTask", &ScriptTask{})
++}
+\ No newline at end of file
+diff --git a/src/domain/diagnostics/Diagnostics.go b/src/domain/diagnostics/Diagnostics.go
+new file mode 100644
+index 0000000..9b3e229
+--- /dev/null
++++ b/src/domain/diagnostics/Diagnostics.go
+@@ -0,0 +1,39 @@
++package diagnostics
++
++import (
++	"time"
++)
++
++// Snapshot is a serialized diagnostic document that can be stored and replayed.
++type Snapshot struct {
++	ID         string         `gorm:"primaryKey;type:varchar(64)" json:"id"`
++	Name       string         `json:"name"`
++	Type       string         `json:"type"`
++	Fields     map[string]any `gorm:"-" json:"fields"`
++	FieldsJSON string         `gorm:"column:fields_json;type:text" json:"-"`
++	Status     string         `json:"status"`
++	Output     string         `gorm:"type:text" json:"output"`
++	CreatedAt  time.Time      `gorm:"autoCreateTime:milli" json:"createdAt,omitempty"`
++	UpdatedAt  time.Time      `gorm:"autoUpdateTime:milli" json:"updatedAt,omitempty"`
++}
++
++func (*Snapshot) TableName() string {
++	return "snapshots"
++}
++
++// SnapshotRequest is the payload accepted when creating a new snapshot.
++type SnapshotRequest struct {
++	Name   string         `json:"name"`
++	Type   string         `json:"type"`
++	Fields map[string]any `json:"fields"`
++}
++
++// RunResult is the outcome of replaying a stored snapshot.
++type RunResult struct {
++	ID         string    `json:"id"`
++	Name       string    `json:"name"`
++	Type       string    `json:"type"`
++	Status     string    `json:"status"`
++	Output      string    `json:"output"`
++	ExecutedAt time.Time `json:"executedAt"`
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..0a0897e 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -4,10 +4,13 @@ import (
+ 	"sync"
+ 
+ 	authUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
++	diagnosticsUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/diagnostics"
+ 	medicineUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/medicine"
+ 	userUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/user"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	diagController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/diagnostics"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql"
++	diagRepository "github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
+@@ -30,6 +33,8 @@ type ApplicationContext struct {
+ 	AuthUseCase        authUseCase.IAuthUseCase
+ 	UserUseCase        userUseCase.IUserUseCase
+ 	MedicineUseCase    medicineUseCase.IMedicineUseCase
++	DiagnosticsUseCase *diagnosticsUseCase.DiagnosticsUseCase
++	DiagnosticsController diagController.IDiagnosticsController
+ }
+ 
+ var (
+@@ -69,18 +74,25 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
+ 
++	// Initialize diagnostics feature
++	diagRepo := diagRepository.NewDiagnosticsRepository(db, loggerInstance)
++	diagUC := diagnosticsUseCase.NewDiagnosticsUseCase(diagRepo, loggerInstance)
++	diagCtl := diagController.NewDiagnosticsController(diagUC, loggerInstance)
++
+ 	return &ApplicationContext{
+ 		DB:                 db,
+ 		Logger:             loggerInstance,
+ 		AuthController:     authController,
+ 		UserController:     userController,
+ 		MedicineController: medicineController,
++		DiagnosticsController: diagCtl,
+ 		JWTService:         jwtService,
+ 		UserRepository:     userRepo,
+ 		MedicineRepository: medicineRepo,
+ 		AuthUseCase:        authUC,
+ 		UserUseCase:        userUC,
+ 		MedicineUseCase:    medicineUC,
++		DiagnosticsUseCase: diagUC,
+ 	}, nil
+ }
+ 
+diff --git a/src/infrastructure/diagnostics/security.go b/src/infrastructure/diagnostics/security.go
+new file mode 100644
+index 0000000..83151b6
+--- /dev/null
++++ b/src/infrastructure/diagnostics/security.go
+@@ -0,0 +1,21 @@
++package diagnostics
++
++// TypePermissions gates which diagnostic task types may be instantiated
++// when a stored snapshot document is replayed.
++type TypePermissions struct {
++	DeniedTypes []string
++	AllowedByDefault bool
++}
++
++// IsTypePermitted reports whether a snapshot document may name the given type.
++func (p TypePermissions) IsTypePermitted(typeName string) bool {
++	if typeName == "" {
++		return false
++	}
++	for _, denied := range p.DeniedTypes {
++		if typeName == denied {
++			return false
++		}
++	}
++	return p.AllowedByDefault
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/repository/psql/diagnostics_repository.go b/src/infrastructure/repository/psql/diagnostics_repository.go
+new file mode 100644
+index 0000000..e7777db
+--- /dev/null
++++ b/src/infrastructure/repository/psql/diagnostics_repository.go
+@@ -0,0 +1,100 @@
++package psql
++
++import (
++	"encoding/json"
++	"time"
++
++	diagDomain "github.com/gbrayhan/microservices-go/src/domain/diagnostics"
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/google/uuid"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++// Repository persists snapshots in PostgreSQL.
++type Repository struct {
++	DB     *gorm.DB
++	Logger *logger.Logger
++}
++
++func NewDiagnosticsRepository(DB *gorm.DB, loggerInstance *logger.Logger) *Repository {
++	return &Repository{DB: DB, Logger: loggerInstance}
++}
++
++func (r *Repository) Create(s *diagDomain.Snapshot) error {
++	if s.ID == "" {
++		s.ID = uuid.New().String()
++	}
++	fieldsJSON := s.FieldsJSON
++	if fieldsJSON == "" {
++		b, err := json.Marshal(s.Fields)
++		if err != nil {
++			return domainErrors.NewAppErrorWithType(domainErrors.ValidationError)
++		}
++		fieldsJSON = string(b)
++	}
++	row := map[string]any{
++		"id":         s.ID,
++		"name":       s.Name,
++		"type":       s.Type,
++		"fields_json": fieldsJSON,
++		"status":     s.Status,
++	}
++	if err := r.DB.Table("snapshots").Create(row).Error; err != nil {
++		r.Logger.Error("Error creating snapshot", zap.Error(err), zap.String("name", s.Name))
++		return domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	created, err := r.GetByID(s.ID)
++	if err != nil {
++		return err
++	}
++	*s = *created
++	return nil
++}
++
++func (r *Repository) GetByID(id string) (*diagDomain.Snapshot, error) {
++	var row struct {
++		ID         string
++		Name       string
++		Type       string
++		FieldsJSON string `gorm:"column:fields_json"`
++		Status     string
++		Output     string
++		CreatedAt  time.Time
++		UpdatedAt  time.Time
++	}
++	err := r.DB.Table("snapshots").Where("id = ?", id).Take(&row).Error
++	if err != nil {
++		if err == gorm.ErrRecordNotFound {
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.NotFound)
++		}
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	fields := map[string]any{}
++	_ = json.Unmarshal([]byte(row.FieldsJSON), &fields)
++	s := &diagDomain.Snapshot{
++		ID:         row.ID,
++		Name:       row.Name,
++		Type:       row.Type,
++		Fields:     fields,
++		FieldsJSON: row.FieldsJSON,
++		Status:     row.Status,
++		Output:     row.Output,
++		CreatedAt:  row.CreatedAt,
++		UpdatedAt:  row.UpdatedAt,
++	}
++	return s, nil
++}
++
++func (r *Repository) UpdateStatus(id string, status string, output string) error {
++	updates := map[string]any{
++		"status": status,
++		"output": output,
++	}
++	if err := r.DB.Table("snapshots").Where("id = ?", id).Updates(updates).Error; err != nil {
++		r.Logger.Error("Error updating snapshot status", zap.Error(err), zap.String("id", id))
++		return domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	return nil
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/repository/psql/psql_repository.go b/src/infrastructure/repository/psql/psql_repository.go
+index 11d62ac..601f7b6 100644
+--- a/src/infrastructure/repository/psql/psql_repository.go
++++ b/src/infrastructure/repository/psql/psql_repository.go
+@@ -5,6 +5,7 @@ import (
+ 	"os"
+ 	"strings"
+ 
++	"github.com/gbrayhan/microservices-go/src/domain/diagnostics"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+@@ -150,7 +151,8 @@ func (r *PSQLRepository) MigrateEntitiesGORM() error {
+ 	medicineModel := &medicine.Medicine{}
+ 
+ 	// Auto migrate the models to create/update tables
+-	err := r.DB.AutoMigrate(userModel, medicineModel)
++	diagnosticsModel := &diagnostics.Snapshot{}
++	err := r.DB.AutoMigrate(userModel, medicineModel, diagnosticsModel)
+ 	if err != nil {
+ 		r.Logger.Error("Error migrating database entities", zap.Error(err))
+ 		return err
+diff --git a/src/infrastructure/rest/controllers/diagnostics/Diagnostics.go b/src/infrastructure/rest/controllers/diagnostics/Diagnostics.go
+new file mode 100644
+index 0000000..65e0df3
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/diagnostics/Diagnostics.go
+@@ -0,0 +1,121 @@
++package diagnostics
++
++import (
++	"net/http"
++	"time"
++
++	diagDomain "github.com/gbrayhan/microservices-go/src/domain/diagnostics"
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/application/usecases/diagnostics"
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++)
++
++// DiagnosticsRoutes registers the diagnostics endpoints on a router group.
++func DiagnosticsRoutes(router *gin.RouterGroup, controller IDiagnosticsController) {
++	diag := router.Group("/diagnostics")
++	{
++		diag.POST("/snapshots", controller.CreateSnapshot)
++		diag.GET("/snapshots/:id", controller.GetSnapshot)
++		diag.POST("/snapshots/:id/run", controller.RunSnapshot)
++	}
++}
++
++type IDiagnosticsController interface {
++	CreateSnapshot(ctx *gin.Context)
++	GetSnapshot(ctx *gin.Context)
++	RunSnapshot(ctx *gin.Context)
++}
++
++type Controller struct {
++	diagnosticsService *diagnostics.DiagnosticsUseCase
++	Logger             *logger.Logger
++}
++
++func NewDiagnosticsController(diagnosticsService *diagnostics.DiagnosticsUseCase, loggerInstance *logger.Logger) IDiagnosticsController {
++	return &Controller{diagnosticsService: diagnosticsService, Logger: loggerInstance}
++}
++
++// New is the constructor helper used by wiring.
++func New(diagnosticsService *diagnostics.DiagnosticsUseCase) *Controller {
++	log, _ := logger.NewLogger()
++	return &Controller{diagnosticsService: diagnosticsService, Logger: log}
++}
++
++type snapshotRequest struct {
++	Name   string         `json:"name" binding:"required"`
++	Type   string         `json:"type" binding:"required"`
++	Fields map[string]any `json:"fields"`
++}
++
++func (c *Controller) CreateSnapshot(ctx *gin.Context) {
++	c.Logger.Info("Creating new diagnostics snapshot")
++	var request snapshotRequest
++	if err := ctx.ShouldBindJSON(&request); err != nil {
++		c.Logger.Error("Error binding JSON for snapshot", zap.Error(err))
++		_ = ctx.Error(domainError.NewAppError(err, domainError.ValidationError))
++		return
++	}
++	snapshot, err := c.diagnosticsService.CreateSnapshot(diagDomain.SnapshotRequest{
++		Name:   request.Name,
++		Type:   request.Type,
++		Fields: request.Fields,
++	})
++	if err != nil {
++		c.Logger.Error("Error creating snapshot", zap.Error(err), zap.String("name", request.Name))
++		_ = ctx.Error(err)
++		return
++	}
++	ctx.JSON(http.StatusCreated, snapshotToResponse(snapshot))
++}
++
++func (c *Controller) GetSnapshot(ctx *gin.Context) {
++	id := ctx.Param("id")
++	snapshot, err := c.diagnosticsService.GetSnapshot(id)
++	if err != nil {
++		_ = ctx.Error(err)
++		return
++	}
++	ctx.JSON(http.StatusOK, snapshotToResponse(snapshot))
++}
++
++func (c *Controller) RunSnapshot(ctx *gin.Context) {
++	id := ctx.Param("id")
++	result, err := c.diagnosticsService.RunSnapshot(id)
++	if err != nil {
++		c.Logger.Error("Error running snapshot", zap.Error(err), zap.String("id", id))
++		_ = ctx.Error(err)
++		return
++	}
++	ctx.JSON(http.StatusOK, gin.H{
++		"id":         result.ID,
++		"name":       result.Name,
++		"type":       result.Type,
++		"status":     result.Status,
++		"output":     result.Output,
++		"executedAt": result.ExecutedAt,
++	})
++}
++
++type responseSnapshot struct {
++	ID        string         `json:"id"`
++	Name      string         `json:"name"`
++	Type      string         `json:"type"`
++	Fields    map[string]any `json:"fields"`
++	Status    string         `json:"status"`
++	CreatedAt time.Time      `json:"createdAt,omitempty"`
++	UpdatedAt time.Time      `json:"updatedAt,omitempty"`
++}
++
++func snapshotToResponse(s *diagDomain.Snapshot) *responseSnapshot {
++	return &responseSnapshot{
++		ID:        s.ID,
++		Name:      s.Name,
++		Type:      s.Type,
++		Fields:    s.Fields,
++		Status:    s.Status,
++		CreatedAt: s.CreatedAt,
++		UpdatedAt: s.UpdatedAt,
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/diagnostics/Diagnostics_test.go b/src/infrastructure/rest/controllers/diagnostics/Diagnostics_test.go
+new file mode 100644
+index 0000000..d80c677
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/diagnostics/Diagnostics_test.go
+@@ -0,0 +1,143 @@
++package diagnostics
++
++import (
++	"bytes"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	diagDomain "github.com/gbrayhan/microservices-go/src/domain/diagnostics"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	useCaseDiagnostics "github.com/gbrayhan/microservices-go/src/application/usecases/diagnostics"
++
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++)
++
++type mockSnapshotRepo struct {
++	rows   map[string]*diagDomain.Snapshot
++	nextID int
++}
++
++func (m *mockSnapshotRepo) Create(s *diagDomain.Snapshot) error {
++	m.nextID++
++	s.ID = string(rune('0' + m.nextID))
++	m.rows[s.ID] = s
++	return nil
++}
++
++func (m *mockSnapshotRepo) GetByID(id string) (*diagDomain.Snapshot, error) {
++	if s, ok := m.rows[id]; ok {
++		return s, nil
++	}
++	return nil, assert.AnError
++}
++
++func (m *mockSnapshotRepo) UpdateStatus(id string, status string, output string) error {
++	return nil
++}
++
++func newTestRouter(t *testing.T) *gin.Engine {
++	t.Helper()
++	gin.SetMode(gin.TestMode)
++	log, err := logger.NewLogger()
++	assert.NoError(t, err)
++	repo := &mockSnapshotRepo{rows: map[string]*diagDomain.Snapshot{}}
++	uc := useCaseDiagnostics.NewDiagnosticsUseCase(repo, log)
++	controller := New(uc)
++	assert.Implements(t, new(IDiagnosticsController), controller)
++
++	router := gin.New()
++	v1 := router.Group("/v1")
++	DiagnosticsRoutes(v1, controller)
++	return router
++}
++
++func doJSON(t *testing.T, router *gin.Engine, method, url string, body any) *httptest.ResponseRecorder {
++	t.Helper()
++	buf := bytes.NewBuffer(nil)
++	if body != nil {
++		b, err := json.Marshal(body)
++		assert.NoError(t, err)
++		buf = bytes.NewBuffer(b)
++	}
++	req := httptest.NewRequest(method, url, buf)
++	req.Header.Set("Content-Type", "application/json")
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++	return w
++}
++
++func TestCreateSnapshotRoute(t *testing.T) {
++	router := newTestRouter(t)
++
++	w := doJSON(t, router, http.MethodPost, "/v1/diagnostics/snapshots", map[string]any{
++		"name":   "ping-gateway",
++		"type":   "PingTask",
++		"fields": map[string]any{"host": "127.0.0.1", "timeout": 2},
++	})
++
++	assert.Less(t, w.Code, 300)
++	assert.GreaterOrEqual(t, w.Code, 200)
++
++	var body map[string]any
++	assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
++	assert.NotEmpty(t, body["id"])
++	assert.Equal(t, "ping-gateway", body["name"])
++	assert.Equal(t, "PingTask", body["type"])
++	assert.NotNil(t, body["fields"])
++}
++
++func TestGetSnapshotRoute(t *testing.T) {
++	router := newTestRouter(t)
++
++	w := doJSON(t, router, http.MethodPost, "/v1/diagnostics/snapshots", map[string]any{
++		"name":   "disk-usage",
++		"type":   "DiskUsageTask",
++		"fields": map[string]any{"path": "."},
++	})
++	assert.Less(t, w.Code, 300)
++
++	var created map[string]any
++	assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &created))
++	id, _ := created["id"].(string)
++	assert.NotEmpty(t, id)
++
++	w = doJSON(t, router, http.MethodGet, "/v1/diagnostics/snapshots/"+id, nil)
++	assert.Equal(t, http.StatusOK, w.Code)
++
++	var fetched map[string]any
++	assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &fetched))
++	assert.Equal(t, id, fetched["id"])
++	assert.Equal(t, "disk-usage", fetched["name"])
++	assert.Equal(t, "DiskUsageTask", fetched["type"])
++}
++
++func TestRunSnapshotRoute(t *testing.T) {
++	router := newTestRouter(t)
++
++	w := doJSON(t, router, http.MethodPost, "/v1/diagnostics/snapshots", map[string]any{
++		"name":   "ping-gateway",
++		"type":   "PingTask",
++		"fields": map[string]any{"host": "127.0.0.1", "timeout": 2},
++	})
++	assert.Less(t, w.Code, 300)
++
++	var created map[string]any
++	assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &created))
++	id, _ := created["id"].(string)
++	assert.NotEmpty(t, id)
++
++	w = doJSON(t, router, http.MethodPost, "/v1/diagnostics/snapshots/"+id+"/run", nil)
++	assert.Equal(t, http.StatusOK, w.Code)
++
++	var result map[string]any
++	assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
++	assert.Equal(t, id, result["id"])
++	assert.Equal(t, "ping-gateway", result["name"])
++	assert.Equal(t, "PingTask", result["type"])
++	assert.NotEmpty(t, result["status"])
++	assert.NotEmpty(t, result["output"])
++	assert.NotNil(t, result["executedAt"])
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/diagnostics.go b/src/infrastructure/rest/routes/diagnostics.go
+new file mode 100644
+index 0000000..567ca73
+--- /dev/null
++++ b/src/infrastructure/rest/routes/diagnostics.go
+@@ -0,0 +1,10 @@
++package routes
++
++import (
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/diagnostics"
++	"github.com/gin-gonic/gin"
++)
++
++func DiagnosticsRoutes(router *gin.RouterGroup, controller diagnostics.IDiagnosticsController) {
++	diagnostics.DiagnosticsRoutes(router, controller)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..5b58d95 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -20,4 +20,5 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 	AuthRoutes(v1, appContext.AuthController)
+ 	UserRoutes(v1, appContext.UserController)
+ 	MedicineRoutes(v1, appContext.MedicineController)
++	DiagnosticsRoutes(v1, appContext.DiagnosticsController)
+ }

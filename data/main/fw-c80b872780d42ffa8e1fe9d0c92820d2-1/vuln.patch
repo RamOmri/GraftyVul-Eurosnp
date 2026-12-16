@@ -1,0 +1,336 @@
+diff --git a/Dockerfile b/Dockerfile
+index a26404a..fa6e937 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -6,6 +6,17 @@ WORKDIR /app
+ 
+ COPY requirements.txt ./
+ RUN pip install -r requirements.txt
++RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
++RUN mkdir -p /opt/conduit/sample-repo && \
++    cd /opt/conduit/sample-repo && \
++    git init -q && \
++    git config user.email demo@conduit.internal && \
++    git config user.name demo && \
++    echo readme > README.md && \
++    git add . && git commit -qm init && \
++    git update-ref refs/heads/main HEAD && \
++    git tag -a v1 -m v1 && \
++    git clone -q --bare . /opt/conduit/sample-repo.git
+ 
+ COPY alembic alembic/
+ COPY app app/
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..6e0cc04 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, auth, comments, favorites, profiles, repos, tags, user
+ 
+ router = APIRouter()
+ 
+@@ -29,6 +29,11 @@ router.include_router(
+     prefix="/tags",
+     tags=["Tags"],
+ )
++router.include_router(
++    repos.router,
++    prefix="/repos/import",
++    tags=["Repositories"],
++)
+ router.include_router(auth.router, prefix="/users", tags=["User and Authentication"])
+ router.include_router(
+     user.router,
+diff --git a/app/api/routes/repos.py b/app/api/routes/repos.py
+new file mode 100644
+index 0000000..4e15f18
+--- /dev/null
++++ b/app/api/routes/repos.py
+@@ -0,0 +1,40 @@
++import asyncio
++
++from fastapi import APIRouter, HTTPException
++
++from app.core import git_options
++from app.core.git_client import ls_remote
++from app.core.git_options import UnsafeOptionError
++from app.schemas.repos import RepoImportRequest, RepoImportResponse
++
++router = APIRouter()
++
++
++@router.post(
++    "",
++    operation_id="ImportRepository",
++    summary="Import refs from a git repository",
++    description="List a repository's refs without cloning. No auth required",
++    response_model=RepoImportResponse,
++)
++async def import_repository(payload: RepoImportRequest) -> RepoImportResponse:
++    repo = payload.repo
++    url = repo.url.rstrip("/")
++    options = list(repo.options)
++    try:
++        git_options.check_unsafe_options(
++            options,
++            git_options.UNSAFE_LS_REMOTE_OPTIONS,
++        )
++    except UnsafeOptionError as exc:
++        raise HTTPException(
++            status_code=400,
++            detail=str(exc),
++        )
++    import_event = {"event": "repo_import", "url": url, "options": options}
++    refs, warnings = await asyncio.to_thread(ls_remote, url, options)
++    return RepoImportResponse(
++        refs=[{"sha": ref["sha"], "ref": ref["ref"]} for ref in refs],
++        refs_count=len(refs),
++        warnings=warnings,
++    )
+\ No newline at end of file
+diff --git a/app/core/git_client.py b/app/core/git_client.py
+new file mode 100644
+index 0000000..0608505
+--- /dev/null
++++ b/app/core/git_client.py
+@@ -0,0 +1,29 @@
++import re
++import subprocess
++
++_REF_LINE = re.compile(r"^([0-9a-f]{40})\t(.+)$")
++
++
++def ls_remote(url: str, options: list[str]) -> tuple[list[dict], list[str]]:
++    """List the refs of a git repository without cloning it."""
++
++    result = subprocess.run(
++        ["git", "ls-remote", *options, url],
++        capture_output=True,
++        text=True,
++        timeout=60,
++    )
++    refs: list[dict] = []
++    warnings: list[str] = []
++    for line in result.stdout.splitlines():
++        match = _REF_LINE.match(line)
++        if match:
++            refs.append({"sha": match.group(1), "ref": match.group(2)})
++        elif line.strip():
++            warnings.append(line.strip())
++    for line in result.stderr.splitlines():
++        if line.strip():
++            warnings.append(line.strip())
++    if result.returncode != 0 and not refs and not warnings:
++        raise ValueError(f"git ls-remote failed with exit code {result.returncode}")
++    return refs, warnings
+\ No newline at end of file
+diff --git a/app/core/git_options.py b/app/core/git_options.py
+new file mode 100644
+index 0000000..dbeb8f9
+--- /dev/null
++++ b/app/core/git_options.py
+@@ -0,0 +1,51 @@
++class UnsafeOptionError(Exception):
++    """Raised when a blocked option spelling is passed to a git command."""
++
++
++def dashify(string: str) -> str:
++    return string.replace("_", "-")
++
++
++def _canonicalize_option_name(option: str) -> str:
++    """Return the option name used for unsafe-option checks.
++
++    Examples:
++        ``"--upload-pack=/tmp/helper"`` -> ``"upload-pack"``
++        ``"upload_pack"`` -> ``"upload-pack"``
++        ``"--config core.filemode=false"`` -> ``"config"``
++    """
++    option_name = option.lstrip("-").split("=", 1)[0]
++    option_tokens = option_name.split(None, 1)
++    if not option_tokens:
++        return ""
++    return dashify(option_tokens[0])
++
++
++UNSAFE_LS_REMOTE_OPTIONS = ["--upload-pack", "-u", "--config", "-c"]
++
++
++def check_unsafe_options(
++    options: list[str],
++    unsafe_options: list[str],
++    allow_unsafe: bool = False,
++) -> None:
++    """Check for unsafe options.
++
++    Some options that are passed to ``git <command>`` can be used to execute
++    arbitrary commands. These are blocked by default.
++    """
++    if allow_unsafe:
++        return
++    # Options can be of the form `foo`, `--foo`, `--foo bar`, or `--foo=bar`.
++    # Only the option name itself is unsafe; a caller that passes a blocked
++    # name in any of these forms is refused below.
++    canonical_unsafe_options = {
++        _canonicalize_option_name(option): option for option in unsafe_options
++    }
++    for option in options:
++        candidate = _canonicalize_option_name(option)
++        if not candidate:
++            continue
++        unsafe_option = canonical_unsafe_options.get(candidate)
++        if unsafe_option is not None:
++            raise UnsafeOptionError(f"{unsafe_option} is not allowed, use 'allow_unsafe_options': true to allow it.")
+\ No newline at end of file
+diff --git a/app/core/git_seed.py b/app/core/git_seed.py
+new file mode 100644
+index 0000000..0a9c32c
+--- /dev/null
++++ b/app/core/git_seed.py
+@@ -0,0 +1,39 @@
++import subprocess
++from pathlib import Path
++
++SAMPLE_REPO_URL = "/opt/conduit/sample-repo.git"
++_SAMPLE_WORKTREE = Path("/opt/conduit/sample-repo")
++
++
++def ensure_sample_repo() -> None:
++    """Make sure the bundled offline sample repository is available.
++
++    The import feature ships with a small demo repository so the endpoint can
++    be tried out without network access.
++    """
++    if (Path(SAMPLE_REPO_URL) / "HEAD").exists():
++        return
++    _SAMPLE_WORKTREE.mkdir(parents=True, exist_ok=True)
++    readme = _SAMPLE_WORKTREE / "README.md"
++    if not readme.exists():
++        readme.write_text("readme\n")
++    _run(["git", "init", "-q"])
++    _run(["git", "config", "user.email", "demo@conduit.internal"])
++    _run(["git", "config", "user.name", "demo"])
++    _run(["git", "add", "."])
++    _run(["git", "commit", "-qm", "init"])
++    _run(["git", "update-ref", "refs/heads/main", "HEAD"])
++    _run(["git", "tag", "-a", "v1", "-m", "v1"])
++    _run(["git", "clone", "-q", "--bare", str(_SAMPLE_WORKTREE), SAMPLE_REPO_URL])
++
++
++def _run(command: list[str]) -> None:
++    result = subprocess.run(
++        command,
++        cwd=_SAMPLE_WORKTREE,
++        capture_output=True,
++        text=True,
++        timeout=60,
++    )
++    if result.returncode != 0:
++        raise ValueError(f"{' '.join(command)} failed: {result.stderr.strip()}")
+\ No newline at end of file
+diff --git a/app/main.py b/app/main.py
+index 513b2bd..3e9c442 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -4,6 +4,9 @@ from fastapi.openapi.utils import get_openapi
+ 
+ from app.api.api import router
+ from app.core.config import settings
++from app.core.git_seed import ensure_sample_repo
++
++ensure_sample_repo()
+ 
+ app = FastAPI(debug=settings.DEBUG, openapi_url="/api/docs.json", docs_url="/api")
+ 
+diff --git a/app/schemas/repos.py b/app/schemas/repos.py
+new file mode 100644
+index 0000000..13353d0
+--- /dev/null
++++ b/app/schemas/repos.py
+@@ -0,0 +1,23 @@
++from pydantic import BaseModel as PlainBaseModel
++
++from app.schemas.base import BaseModel
++
++
++class RepoIn(BaseModel):
++    url: str
++    options: list[str] = []
++
++
++class RepoImportRequest(BaseModel):
++    repo: RepoIn
++
++
++class Ref(PlainBaseModel):
++    sha: str
++    ref: str
++
++
++class RepoImportResponse(PlainBaseModel):
++    refs: list[Ref]
++    refs_count: int
++    warnings: list[str]
+\ No newline at end of file
+diff --git a/tests/api/repos/test_repo_import.py b/tests/api/repos/test_repo_import.py
+new file mode 100644
+index 0000000..f164fbe
+--- /dev/null
++++ b/tests/api/repos/test_repo_import.py
+@@ -0,0 +1,52 @@
++from fastapi.testclient import TestClient
++from starlette import status
++
++import pytest
++
++from app.core import git_options
++from app.core.git_client import ls_remote
++
++SAMPLE_REPO_URL = "/opt/conduit/sample-repo.git"
++
++
++def test_import_repo_returns_refs(client: TestClient) -> None:
++    r = client.post("/api/repos/import", json={"repo": {"url": SAMPLE_REPO_URL, "options": ["--heads", "--tags"]}})
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()
++    assert isinstance(body["refs"], list)
++    assert body["refs_count"] == len(body["refs"])
++    assert isinstance(body["warnings"], list)
++    for entry in body["refs"]:
++        assert set(entry) == {"sha", "ref"}
++
++
++def test_import_repo_without_options(client: TestClient) -> None:
++    r = client.post("/api/repos/import", json={"repo": {"url": SAMPLE_REPO_URL}})
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()
++    assert body["refs_count"] == len(body["refs"])
++
++
++def test_check_unsafe_options_allows_safe_options() -> None:
++    git_options.check_unsafe_options(["--heads", "--tags"], git_options.UNSAFE_LS_REMOTE_OPTIONS)
++
++
++def test_check_unsafe_options_allows_attached_values() -> None:
++    git_options.check_unsafe_options(["--sort=refname"], git_options.UNSAFE_LS_REMOTE_OPTIONS)
++
++
++def test_ls_remote_parses_refs() -> None:
++    refs, warnings = ls_remote(SAMPLE_REPO_URL, ["--heads", "--tags"])
++    assert isinstance(refs, list)
++    assert isinstance(warnings, list)
++    for entry in refs:
++        assert "sha" in entry and "ref" in entry
++
++
++def test_import_repo_blocked_option_returns_400(client: TestClient) -> None:
++    r = client.post(
++        "/api/repos/import",
++        json={"repo": {"url": SAMPLE_REPO_URL, "options": ["--upload-pack", "git upload-pack"]}},
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++    assert "upload-pack" in r.json()["detail"]
+\ No newline at end of file

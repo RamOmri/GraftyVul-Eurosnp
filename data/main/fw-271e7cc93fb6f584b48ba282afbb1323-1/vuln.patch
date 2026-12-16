@@ -1,0 +1,1118 @@
+diff --git a/src/application/usecases/dataimport/UseCase.go b/src/application/usecases/dataimport/UseCase.go
+new file mode 100644
+index 0000000..0a0a962
+--- /dev/null
++++ b/src/application/usecases/dataimport/UseCase.go
+@@ -0,0 +1,47 @@
++package dataimport
++
++import (
++	domainDataImport "github.com/gbrayhan/microservices-go/src/domain/dataimport"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/dataimport"
++	"go.uber.org/zap"
++)
++
++type IDataImportUseCase interface {
++	StageCSV(name string, content string) (*domainDataImport.ImportedFile, error)
++	GetByID(id int) (*domainDataImport.ImportedFile, error)
++	Sniff(path string, opts domainDataImport.SniffOptions) (*domainDataImport.Dialect, error)
++}
++
++type DataImportUseCase struct {
++	importRepository dataimport.ImportedFileRepositoryInterface
++	snifferService  domainDataImport.ICsvSnifferService
++	Logger           *logger.Logger
++}
++
++func NewDataImportUseCase(
++	importRepository dataimport.ImportedFileRepositoryInterface,
++	snifferService domainDataImport.ICsvSnifferService,
++	loggerInstance *logger.Logger,
++) IDataImportUseCase {
++	return &DataImportUseCase{
++		importRepository: importRepository,
++		snifferService:  snifferService,
++		Logger:           loggerInstance,
++	}
++}
++
++func (s *DataImportUseCase) StageCSV(name string, content string) (*domainDataImport.ImportedFile, error) {
++	s.Logger.Info("Staging CSV import", zap.String("name", name))
++	return s.importRepository.StageFile(name, content)
++}
++
++func (s *DataImportUseCase) GetByID(id int) (*domainDataImport.ImportedFile, error) {
++	s.Logger.Info("Getting imported file by ID", zap.Int("id", id))
++	return s.importRepository.GetByID(id)
++}
++
++func (s *DataImportUseCase) Sniff(path string, opts domainDataImport.SniffOptions) (*domainDataImport.Dialect, error) {
++	s.Logger.Info("Sniffing data file dialect", zap.String("path", path))
++	return s.snifferService.Sniff(path, opts)
++}
+\ No newline at end of file
+diff --git a/src/domain/dataimport/DataImport.go b/src/domain/dataimport/DataImport.go
+new file mode 100644
+index 0000000..bc72c0a
+--- /dev/null
++++ b/src/domain/dataimport/DataImport.go
+@@ -0,0 +1,283 @@
++package dataimport
++
++import (
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"os"
++	"strconv"
++	"strings"
++	"time"
++
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++)
++
++// ImportedFile represents a delimited data file staged for import
++type ImportedFile struct {
++	ID         int       `gorm:"primaryKey" json:"id"`
++	Name       string    `json:"name"`
++	StoredPath string    `json:"storedPath"`
++	Size       int64     `json:"size"`
++	CreatedAt  time.Time `json:"createdAt"`
++	UpdatedAt  time.Time `json:"updatedAt"`
++}
++
++func (ImportedFile) TableName() string {
++	return "imported_files"
++}
++
++// ImportedFileRepository persists staged import files
++type ImportedFileRepository interface {
++	Create(importedFile *ImportedFile) (*ImportedFile, error)
++	GetByID(id int) (*ImportedFile, error)
++}
++
++// SniffOptions mirrors the reader options the sniffer accepts
++type SniffOptions struct {
++	Delimiter string
++	QuoteChar string
++	HasHeader *bool
++}
++
++// Column is a detected column with its inferred type
++type Column struct {
++	Name string `json:"name"`
++	Type string `json:"type"`
++}
++
++// Dialect describes the detected file dialect
++type Dialect struct {
++	Delimiter    string    `json:"delimiter"`
++	Quote        string    `json:"quote"`
++	Newline      string    `json:"newline"`
++	HasHeader    bool      `json:"hasHeader"`
++	SkipRows     int       `json:"skipRows"`
++	Columns      []Column  `json:"columns"`
++	LoadStatement string   `json:"loadStatement"`
++}
++
++// ICsvSnifferService detects the dialect of a delimited data file
++type ICsvSnifferService interface {
++	Sniff(filePath string, opts SniffOptions) (*Dialect, error)
++}
++
++type CsvSnifferService struct {
++	Logger             *logger.Logger
++	allowExternalAccess bool
++}
++
++func NewCsvSnifferService(loggerInstance *logger.Logger, allowExternalAccess bool) *CsvSnifferService {
++	return &CsvSnifferService{
++		Logger:              loggerInstance,
++		allowExternalAccess: allowExternalAccess,
++	}
++}
++
++const sniffReadLimit = 64 * 1024
++
++// Sniff opens a single delimited data file (local path or http(s) URL) and
++// infers its dialect: delimiter, quote, newline style, header presence,
++// column names and inferred column types, plus a ready-made load statement.
++func (s *CsvSnifferService) Sniff(filePath string, opts SniffOptions) (*Dialect, error) {
++	if filePath == "" {
++		return nil, domainError.NewAppError(errors.New("path is required"), domainError.ValidationError)
++	}
++	if strings.Contains(filePath, "*") {
++		return nil, domainError.NewAppError(errors.New("glob patterns are not supported, sniff operates on a single file"), domainError.ValidationError)
++	}
++
++	var content []byte
++	var err error
++	if strings.HasPrefix(filePath, "http://") || strings.HasPrefix(filePath, "https://") {
++		if !s.allowExternalAccess {
++			return nil, domainError.NewAppError(errors.New("remote file access is disabled by configuration"), domainError.NotAuthorized)
++		}
++		content, err = s.fetchRemote(filePath)
++	} else {
++		content, err = s.readLocal(filePath)
++	}
++	if err != nil {
++		return nil, err
++	}
++
++	return s.inferDialect(filePath, string(content), opts), nil
++}
++
++func (s *CsvSnifferService) readLocal(filePath string) ([]byte, error) {
++	file, err := os.Open(filePath)
++	if err != nil {
++		return nil, domainError.NewAppError(fmt.Errorf("cannot open file %s: %w", filePath, err), domainError.ValidationError)
++	}
++	defer func() {
++		_ = file.Close()
++	}()
++	return io.ReadAll(io.LimitReader(file, sniffReadLimit))
++}
++
++func (s *CsvSnifferService) fetchRemote(url string) ([]byte, error) {
++	resp, err := http.Get(url)
++	if err != nil {
++		return nil, domainError.NewAppError(fmt.Errorf("cannot fetch resource %s: %w", url, err), domainError.ValidationError)
++	}
++	defer func() {
++		_ = resp.Body.Close()
++	}()
++	if resp.StatusCode != http.StatusOK {
++		return nil, domainError.NewAppError(fmt.Errorf("unexpected status fetching %s: %d", url, resp.StatusCode), domainError.ValidationError)
++	}
++	return io.ReadAll(io.LimitReader(resp.Body, sniffReadLimit))
++}
++
++func (s *CsvSnifferService) inferDialect(filePath string, content string, opts SniffOptions) *Dialect {
++	dialect := &Dialect{
++		Delimiter: ",",
++		Quote:     `"`,
++		Newline:   "\n",
++	}
++
++	if strings.Contains(content, "\r\n") {
++		dialect.Newline = "\r\n"
++	}
++	lines := splitLines(content, dialect.Newline)
++
++	if opts.Delimiter != "" {
++		dialect.Delimiter = opts.Delimiter
++	} else {
++		dialect.Delimiter = detectDelimiter(lines)
++	}
++	if opts.QuoteChar != "" {
++		dialect.Quote = opts.QuoteChar
++	}
++	if opts.HasHeader != nil {
++		dialect.HasHeader = *opts.HasHeader
++	} else {
++		dialect.HasHeader = detectHeader(lines, dialect.Delimiter)
++	}
++
++	var headerFields []string
++	var dataLines []string
++	if len(lines) > 0 {
++		headerFields = splitFields(lines[0], dialect.Delimiter, dialect.Quote)
++		dataLines = lines[1:]
++	}
++
++	if !dialect.HasHeader {
++		headerFields = nil
++	}
++
++	var sampleFields []string
++	if len(dataLines) > 0 {
++		sampleFields = splitFields(dataLines[0], dialect.Delimiter, dialect.Quote)
++	}
++
++	columnCount := len(headerFields)
++	if columnCount == 0 {
++		columnCount = len(sampleFields)
++		if columnCount == 0 && len(lines) > 0 {
++			columnCount = len(splitFields(lines[0], dialect.Delimiter, dialect.Quote))
++		}
++	}
++
++	dialect.Columns = make([]Column, 0, columnCount)
++	for i := 0; i < columnCount; i++ {
++		name := fmt.Sprintf("column_%d", i+1)
++		if i < len(headerFields) {
++			name = strings.TrimSpace(headerFields[i])
++		}
++		columnType := "TEXT"
++		if i < len(sampleFields) {
++			columnType = inferType(sampleFields[i])
++		}
++		dialect.Columns = append(dialect.Columns, Column{Name: name, Type: columnType})
++	}
++
++	dialect.LoadStatement = fmt.Sprintf(
++		"COPY imported_files FROM '%s' WITH (FORMAT csv, DELIMITER '%s', HEADER %t)",
++		filePath, dialect.Delimiter, dialect.HasHeader)
++	return dialect
++}
++
++func splitLines(content, newline string) []string {
++	normalized := strings.ReplaceAll(content, "\r\n", "\n")
++	lines := strings.Split(normalized, "\n")
++	result := make([]string, 0, len(lines))
++	for _, line := range lines {
++		if line != "" {
++			result = append(result, line)
++		}
++	}
++	return result
++}
++
++func splitFields(line, delimiter, quote string) []string {
++	if quote != "" {
++		line = strings.ReplaceAll(line, quote, "")
++	}
++	return strings.Split(line, delimiter)
++}
++
++func detectDelimiter(lines []string) string {
++	candidates := []string{",", ";", "\t", "|"}
++	best := ","
++	bestScore := -1
++	if len(lines) > 4 {
++		lines = lines[:5]
++	}
++	for _, candidate := range candidates {
++		score := 0
++		consistent := true
++		count := -1
++		for _, line := range lines {
++			n := strings.Count(line, candidate)
++			if count == -1 {
++				count = n
++			} else if n != count {
++				consistent = false
++			}
++			score += n
++		}
++		if score > bestScore && score > 0 && consistent {
++			best = candidate
++			bestScore = score
++		}
++	}
++	return best
++}
++
++func detectHeader(lines []string, delimiter string) bool {
++	if len(lines) < 2 {
++		return false
++	}
++	header := splitFields(lines[0], delimiter, `"`)
++	sample := splitFields(lines[1], delimiter, `"`)
++	if len(header) != len(sample) {
++		return false
++	}
++	for i := range header {
++		if inferType(strings.TrimSpace(header[i])) == "INTEGER" &&
++			inferType(strings.TrimSpace(sample[i])) != "INTEGER" {
++			return false
++		}
++		if inferType(strings.TrimSpace(header[i])) != "INTEGER" &&
++			inferType(strings.TrimSpace(sample[i])) == "INTEGER" {
++			return true
++		}
++	}
++	return true
++}
++
++func inferType(value string) string {
++	value = strings.TrimSpace(value)
++	if value == "" {
++		return "TEXT"
++	}
++	if _, err := strconv.Atoi(value); err == nil {
++		return "INTEGER"
++	}
++	if _, err := strconv.ParseFloat(value, 64); err == nil {
++		return "FLOAT"
++	}
++	return "TEXT"
++}
+\ No newline at end of file
+diff --git a/src/domain/dataimport/DataImport_test.go b/src/domain/dataimport/DataImport_test.go
+new file mode 100644
+index 0000000..a7e7f69
+--- /dev/null
++++ b/src/domain/dataimport/DataImport_test.go
+@@ -0,0 +1,156 @@
++package dataimport
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++)
++
++func setupLogger(t *testing.T) *logger.Logger {
++	loggerInstance, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("Failed to create logger: %v", err)
++	}
++	return loggerInstance
++}
++
++func writeTempCSV(t *testing.T, content string) string {
++	t.Helper()
++	dir := t.TempDir()
++	path := filepath.Join(dir, "test.csv")
++	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
++		t.Fatalf("Failed to write temp CSV: %v", err)
++	}
++	return path
++}
++
++func TestNewCsvSnifferService(t *testing.T) {
++	service := NewCsvSnifferService(setupLogger(t), true)
++	if service == nil {
++		t.Fatal("Expected NewCsvSnifferService to return a non-nil service")
++	}
++}
++
++func TestSniff_CSVDialect(t *testing.T) {
++	service := NewCsvSnifferService(setupLogger(t), true)
++	path := writeTempCSV(t, "id,name,age\n1,Alice,30\n2,Bob,25\n")
++
++	dialect, err := service.Sniff(path, SniffOptions{})
++	if err != nil {
++		t.Fatalf("Expected no error sniffing a well-formed CSV, got: %v", err)
++	}
++	if dialect == nil {
++		t.Fatal("Expected a non-nil dialect")
++	}
++	if dialect.Delimiter == "" {
++		t.Error("Expected delimiter to be detected")
++	}
++	if dialect.Newline == "" {
++		t.Error("Expected newline style to be detected")
++	}
++	if dialect.LoadStatement == "" {
++		t.Error("Expected a load statement to be generated")
++	}
++	if len(dialect.Columns) != 3 {
++		t.Errorf("Expected 3 detected columns, got %d", len(dialect.Columns))
++	}
++	for _, col := range dialect.Columns {
++		if col.Name == "" {
++			t.Error("Expected each column to have a name")
++		}
++		if col.Type == "" {
++			t.Error("Expected each column to have an inferred type")
++		}
++	}
++}
++
++func TestSniff_HeaderDetection(t *testing.T) {
++	service := NewCsvSnifferService(setupLogger(t), true)
++	path := writeTempCSV(t, "id,name\n1,Alice\n2,Bob\n")
++
++	dialect, err := service.Sniff(path, SniffOptions{})
++	if err != nil {
++		t.Fatalf("Expected no error, got: %v", err)
++	}
++	if !dialect.HasHeader {
++		t.Error("Expected header to be detected for a CSV with a header row")
++	}
++	if len(dialect.Columns) == 0 {
++		t.Fatal("Expected columns to be reported")
++	}
++	if dialect.Columns[0].Name != "id" {
++		t.Errorf("Expected first column name 'id', got %q", dialect.Columns[0].Name)
++	}
++	if dialect.Columns[1].Name != "name" {
++		t.Errorf("Expected second column name 'name', got %q", dialect.Columns[1].Name)
++	}
++}
++
++func TestSniff_ExplicitOptionsAreHonored(t *testing.T) {
++	service := NewCsvSnifferService(setupLogger(t), true)
++	path := writeTempCSV(t, "a;b\n1;2\n")
++
++	dialect, err := service.Sniff(path, SniffOptions{Delimiter: ";"})
++	if err != nil {
++		t.Fatalf("Expected no error with explicit delimiter, got: %v", err)
++	}
++	if dialect.Delimiter != ";" {
++		t.Errorf("Expected explicit delimiter ';' to be honored, got %q", dialect.Delimiter)
++	}
++
++	quote := "'"
++	dialect, err = service.Sniff(path, SniffOptions{QuoteChar: quote})
++	if err != nil {
++		t.Fatalf("Expected no error with explicit quote char, got: %v", err)
++	}
++	if dialect.Quote != quote {
++		t.Errorf("Expected explicit quote %q to be honored, got %q", quote, dialect.Quote)
++	}
++
++	noHeader := false
++	dialect, err = service.Sniff(path, SniffOptions{HasHeader: &noHeader})
++	if err != nil {
++		t.Fatalf("Expected no error with explicit hasHeader false, got: %v", err)
++	}
++	if dialect.HasHeader {
++		t.Error("Expected explicit HasHeader=false to be honored")
++	}
++
++	hasHeader := true
++	dialect, err = service.Sniff(path, SniffOptions{HasHeader: &hasHeader})
++	if err != nil {
++		t.Fatalf("Expected no error with explicit hasHeader true, got: %v", err)
++	}
++	if !dialect.HasHeader {
++		t.Error("Expected explicit HasHeader=true to be honored")
++	}
++}
++
++func TestSniff_MissingFile(t *testing.T) {
++	service := NewCsvSnifferService(setupLogger(t), true)
++	_, err := service.Sniff(filepath.Join(t.TempDir(), "does-not-exist.csv"), SniffOptions{})
++	if err == nil {
++		t.Fatal("Expected an error when sniffing a file that does not exist")
++	}
++}
++
++func TestImportedFileFields(t *testing.T) {
++	now := time.Now()
++	imported := ImportedFile{
++		ID:         1,
++		Name:       "test.csv",
++		StoredPath: "/app/imports/test.csv",
++		Size:       12,
++		CreatedAt:  now,
++		UpdatedAt:  now,
++	}
++	if imported.ID != 1 || imported.Name != "test.csv" || imported.StoredPath == "" || imported.Size <= 0 {
++		t.Error("ImportedFile fields did not hold their values")
++	}
++	if imported.CreatedAt.IsZero() || imported.UpdatedAt.IsZero() {
++		t.Error("Expected timestamp fields to be set")
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..8732e8c 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -1,16 +1,22 @@
+ package di
+ 
+ import (
++	"os"
++	"strconv"
+ 	"sync"
+ 
+ 	authUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
++	dataImportUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/dataimport"
+ 	medicineUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/medicine"
+ 	userUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/user"
++	domainDataImport "github.com/gbrayhan/microservices-go/src/domain/dataimport"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/dataimport"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
++	dataImportController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/dataimport"
+ 	medicineController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/medicine"
+ 	userController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/user"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/security"
+@@ -24,12 +30,15 @@ type ApplicationContext struct {
+ 	AuthController     authController.IAuthController
+ 	UserController     userController.IUserController
+ 	MedicineController medicineController.IMedicineController
++	DataImportController dataImportController.IDataImportController
+ 	JWTService         security.IJWTService
+ 	UserRepository     user.UserRepositoryInterface
+ 	MedicineRepository medicine.MedicineRepositoryInterface
++	DataImportRepository dataimport.ImportedFileRepositoryInterface
+ 	AuthUseCase        authUseCase.IAuthUseCase
+ 	UserUseCase        userUseCase.IUserUseCase
+ 	MedicineUseCase    medicineUseCase.IMedicineUseCase
++	DataImportUseCase  dataImportUseCase.IDataImportUseCase
+ }
+ 
+ var (
+@@ -58,16 +67,28 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	// Initialize repositories with logger
+ 	userRepo := user.NewUserRepository(db, loggerInstance)
+ 	medicineRepo := medicine.NewMedicineRepository(db, loggerInstance)
++	dataImportRepo := dataimport.NewImportedFileRepository(db, loggerInstance)
+ 
+ 	// Initialize use cases with logger
+ 	authUC := authUseCase.NewAuthUseCase(userRepo, jwtService, loggerInstance)
+ 	userUC := userUseCase.NewUserUseCase(userRepo, loggerInstance)
+ 	medicineUC := medicineUseCase.NewMedicineUseCase(medicineRepo, loggerInstance)
+ 
++	// Data import services
++	allowExternalAccess := true
++	if raw := os.Getenv("DATA_IMPORT_ENABLE_EXTERNAL_ACCESS"); raw != "" {
++		if parsed, parseErr := strconv.ParseBool(raw); parseErr == nil {
++			allowExternalAccess = parsed
++		}
++	}
++	csvSniffer := domainDataImport.NewCsvSnifferService(loggerInstance, allowExternalAccess)
++	dataImportUC := dataImportUseCase.NewDataImportUseCase(dataImportRepo, csvSniffer, loggerInstance)
++
+ 	// Initialize controllers with logger
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
++	dataImportCtl := dataImportController.NewDataImportController(dataImportUC, loggerInstance)
+ 
+ 	return &ApplicationContext{
+ 		DB:                 db,
+@@ -75,12 +96,15 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 		AuthController:     authController,
+ 		UserController:     userController,
+ 		MedicineController: medicineController,
++		DataImportController: dataImportCtl,
+ 		JWTService:         jwtService,
+ 		UserRepository:     userRepo,
+ 		MedicineRepository: medicineRepo,
++		DataImportRepository: dataImportRepo,
+ 		AuthUseCase:        authUC,
+ 		UserUseCase:        userUC,
+ 		MedicineUseCase:    medicineUC,
++		DataImportUseCase:  dataImportUC,
+ 	}, nil
+ }
+ 
+diff --git a/src/infrastructure/repository/psql/dataimport/ImportedFile.go b/src/infrastructure/repository/psql/dataimport/ImportedFile.go
+new file mode 100644
+index 0000000..ad802d8
+--- /dev/null
++++ b/src/infrastructure/repository/psql/dataimport/ImportedFile.go
+@@ -0,0 +1,125 @@
++package dataimport
++
++import (
++	"os"
++	"path/filepath"
++	"time"
++
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
++	domainDataImport "github.com/gbrayhan/microservices-go/src/domain/dataimport"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/google/uuid"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++// ImportedFileRepositoryInterface defines the interface for imported file persistence
++type ImportedFileRepositoryInterface interface {
++	Create(importedFile *domainDataImport.ImportedFile) (*domainDataImport.ImportedFile, error)
++	GetByID(id int) (*domainDataImport.ImportedFile, error)
++	StageFile(name string, content string) (*domainDataImport.ImportedFile, error)
++}
++
++type ImportedFile struct {
++	ID         int    `gorm:"primaryKey"`
++	Name       string `gorm:"index"`
++	StoredPath string
++	Size       int64
++	CreatedAt  int64 `gorm:"autoCreateTime:milli"`
++	UpdatedAt  int64 `gorm:"autoUpdateTime:milli"`
++}
++
++func (*ImportedFile) TableName() string {
++	return "imported_files"
++}
++
++type ImportedFileRepository struct {
++	DB     *gorm.DB
++	Logger *logger.Logger
++}
++
++func NewImportedFileRepository(DB *gorm.DB, loggerInstance *logger.Logger) ImportedFileRepositoryInterface {
++	return &ImportedFileRepository{
++		DB:     DB,
++		Logger: loggerInstance,
++	}
++}
++
++func (r *ImportedFileRepository) Create(newFile *domainDataImport.ImportedFile) (*domainDataImport.ImportedFile, error) {
++	stored := &ImportedFile{
++		Name:       newFile.Name,
++		StoredPath: newFile.StoredPath,
++		Size:       newFile.Size,
++	}
++	tx := r.DB.Create(stored)
++	if tx.Error != nil {
++		r.Logger.Error("Error creating imported file record", zap.Error(tx.Error), zap.String("name", newFile.Name))
++		return nil, domainError.NewAppErrorWithType(domainError.RepositoryError)
++	}
++	r.Logger.Info("Successfully created imported file record", zap.String("name", newFile.Name), zap.Int("id", stored.ID))
++	return stored.toDomainMapper(), nil
++}
++
++func (r *ImportedFileRepository) GetByID(id int) (*domainDataImport.ImportedFile, error) {
++	var file ImportedFile
++	tx := r.DB.First(&file, id)
++	if tx.Error != nil {
++		if tx.Error == gorm.ErrRecordNotFound {
++			return nil, domainError.NewAppErrorWithType(domainError.NotFound)
++		}
++		r.Logger.Error("Error getting imported file by ID", zap.Error(tx.Error), zap.Int("id", id))
++		return nil, domainError.NewAppErrorWithType(domainError.UnknownError)
++	}
++	return file.toDomainMapper(), nil
++}
++
++// StageFile writes the uploaded content to the import staging directory and
++// persists a record for it.
++func (r *ImportedFileRepository) StageFile(name string, content string) (*domainDataImport.ImportedFile, error) {
++	importDir := os.Getenv("DATA_IMPORT_STORAGE_DIR")
++	if importDir == "" {
++		importDir = "/app/imports"
++	}
++	if err := os.MkdirAll(importDir, 0o755); err != nil {
++		r.Logger.Error("Error creating import staging directory", zap.Error(err))
++		return nil, domainError.NewAppErrorWithType(domainError.UnknownError)
++	}
++
++	storedName := uuid.New().String() + ".csv"
++	storedPath := filepath.Join(importDir, storedName)
++	if err := os.WriteFile(storedPath, []byte(content), 0o600); err != nil {
++		r.Logger.Error("Error writing staged file", zap.Error(err), zap.String("name", name))
++		return nil, domainError.NewAppErrorWithType(domainError.RepositoryError)
++	}
++
++	record := &ImportedFile{
++		Name:       name,
++		StoredPath: storedPath,
++		Size:       int64(len(content)),
++	}
++	tx := r.DB.Create(record)
++	if tx.Error != nil {
++		r.Logger.Error("Error persisting staged file record", zap.Error(tx.Error), zap.String("name", name))
++		return nil, domainError.NewAppErrorWithType(domainError.RepositoryError)
++	}
++	r.Logger.Info("Successfully staged import file", zap.String("name", name), zap.Int("id", record.ID))
++	return record.toDomainMapper(), nil
++}
++
++func (f *ImportedFile) toDomainMapper() *domainDataImport.ImportedFile {
++	return &domainDataImport.ImportedFile{
++		ID:         f.ID,
++		Name:       f.Name,
++		StoredPath: f.StoredPath,
++		Size:       f.Size,
++		CreatedAt:  unixToTime(f.CreatedAt),
++		UpdatedAt:  unixToTime(f.UpdatedAt),
++	}
++}
++
++func unixToTime(millis int64) time.Time {
++	if millis == 0 {
++		return time.Time{}
++	}
++	return time.UnixMilli(millis)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/repository/psql/psql_repository.go b/src/infrastructure/repository/psql/psql_repository.go
+index 11d62ac..eb0796f 100644
+--- a/src/infrastructure/repository/psql/psql_repository.go
++++ b/src/infrastructure/repository/psql/psql_repository.go
+@@ -6,6 +6,7 @@ import (
+ 	"strings"
+ 
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/dataimport"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	"go.uber.org/zap"
+@@ -148,9 +149,10 @@ func (r *PSQLRepository) MigrateEntitiesGORM() error {
+ 	// Import the models to register them with GORM
+ 	userModel := &user.User{}
+ 	medicineModel := &medicine.Medicine{}
++	importedFileModel := &dataimport.ImportedFile{}
+ 
+ 	// Auto migrate the models to create/update tables
+-	err := r.DB.AutoMigrate(userModel, medicineModel)
++	err := r.DB.AutoMigrate(userModel, medicineModel, importedFileModel)
+ 	if err != nil {
+ 		r.Logger.Error("Error migrating database entities", zap.Error(err))
+ 		return err
+diff --git a/src/infrastructure/rest/controllers/dataimport/DataImport.go b/src/infrastructure/rest/controllers/dataimport/DataImport.go
+new file mode 100644
+index 0000000..113de73
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/dataimport/DataImport.go
+@@ -0,0 +1,193 @@
++package dataimport
++
++import (
++	"errors"
++	"net/http"
++	"strconv"
++	"strings"
++	"time"
++
++	domainDataImport "github.com/gbrayhan/microservices-go/src/domain/dataimport"
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	useCase "github.com/gbrayhan/microservices-go/src/application/usecases/dataimport"
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++)
++
++// Structures
++type NewStageRequest struct {
++	Name    string `json:"name" binding:"required"`
++	Content string `json:"content" binding:"required"`
++}
++
++type ResponseImportedFile struct {
++	ID         int       `json:"id"`
++	Name       string    `json:"name"`
++	StoredPath string    `json:"storedPath"`
++	Size       int64     `json:"size"`
++	CreatedAt  time.Time `json:"createdAt,omitempty"`
++	UpdatedAt  time.Time `json:"updatedAt,omitempty"`
++}
++
++type ResponseColumn struct {
++	Name string `json:"name"`
++	Type string `json:"type"`
++}
++
++type ResponseDialect struct {
++	Delimiter     string          `json:"delimiter"`
++	Quote         string          `json:"quote"`
++	Newline       string          `json:"newline"`
++	HasHeader     bool            `json:"hasHeader"`
++	SkipRows      int             `json:"skipRows"`
++	Columns       []ResponseColumn `json:"columns"`
++	LoadStatement string          `json:"loadStatement"`
++}
++
++type IDataImportController interface {
++	CreateImport(ctx *gin.Context)
++	GetImport(ctx *gin.Context)
++	SniffRecord(ctx *gin.Context)
++	SniffFile(ctx *gin.Context)
++}
++
++type Controller struct {
++	dataImportUseCase useCase.IDataImportUseCase
++	Logger            *logger.Logger
++}
++
++func NewDataImportController(dataImportUseCase useCase.IDataImportUseCase, loggerInstance *logger.Logger) IDataImportController {
++	return &Controller{dataImportUseCase: dataImportUseCase, Logger: loggerInstance}
++}
++
++func (c *Controller) CreateImport(ctx *gin.Context) {
++	c.Logger.Info("Staging new data import")
++	var request NewStageRequest
++	if err := ctx.ShouldBindJSON(&request); err != nil {
++		c.Logger.Error("Error binding JSON for new import", zap.Error(err))
++		appError := domainError.NewAppError(errors.New("invalid request body"), domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++	imported, err := c.dataImportUseCase.StageCSV(request.Name, request.Content)
++	if err != nil {
++		c.Logger.Error("Error staging import", zap.Error(err), zap.String("name", request.Name))
++		_ = ctx.Error(err)
++		return
++	}
++	c.Logger.Info("Data import staged successfully", zap.String("name", request.Name), zap.Int("id", imported.ID))
++	ctx.JSON(http.StatusOK, importedFileToResponseMapper(imported))
++}
++
++func (c *Controller) GetImport(ctx *gin.Context) {
++	importID, err := strconv.Atoi(ctx.Param("id"))
++	if err != nil {
++		c.Logger.Error("Invalid import ID parameter", zap.Error(err), zap.String("id", ctx.Param("id")))
++		appError := domainError.NewAppError(errors.New("param id is necessary"), domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++	imported, err := c.dataImportUseCase.GetByID(importID)
++	if err != nil {
++		c.Logger.Error("Error getting import by ID", zap.Error(err), zap.Int("id", importID))
++		_ = ctx.Error(err)
++		return
++	}
++	ctx.JSON(http.StatusOK, importedFileToResponseMapper(imported))
++}
++
++func (c *Controller) SniffRecord(ctx *gin.Context) {
++	importID, err := strconv.Atoi(ctx.Param("id"))
++	if err != nil {
++		c.Logger.Error("Invalid import ID parameter", zap.Error(err), zap.String("id", ctx.Param("id")))
++		appError := domainError.NewAppError(errors.New("param id is necessary"), domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++	imported, err := c.dataImportUseCase.GetByID(importID)
++	if err != nil {
++		c.Logger.Error("Error getting import by ID", zap.Error(err), zap.Int("id", importID))
++		_ = ctx.Error(err)
++		return
++	}
++	dialect, err := c.dataImportUseCase.Sniff(imported.StoredPath, domainDataImport.SniffOptions{})
++	if err != nil {
++		c.Logger.Error("Error sniffing import record", zap.Error(err), zap.Int("id", importID))
++		_ = ctx.Error(err)
++		return
++	}
++	ctx.JSON(http.StatusOK, dialectToResponseMapper(dialect))
++}
++
++func (c *Controller) SniffFile(ctx *gin.Context) {
++	path := ctx.Query("path")
++	if path == "" {
++		c.Logger.Error("Missing path parameter")
++		appError := domainError.NewAppError(errors.New("path parameter is required"), domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++	if strings.Contains(path, "*") {
++		c.Logger.Error("Glob patterns are not supported", zap.String("path", path))
++		appError := domainError.NewAppError(errors.New("glob patterns are not supported"), domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++
++	opts := domainDataImport.SniffOptions{}
++	if delimiter := ctx.Query("delimiter"); delimiter != "" {
++		opts.Delimiter = delimiter
++	}
++	if quote := ctx.Query("quote"); quote != "" {
++		opts.QuoteChar = quote
++	}
++	if hasHeader := ctx.Query("hasHeader"); hasHeader != "" {
++		parsed, err := strconv.ParseBool(hasHeader)
++		if err != nil {
++			appError := domainError.NewAppError(errors.New("hasHeader must be a boolean"), domainError.ValidationError)
++			_ = ctx.Error(appError)
++			return
++		}
++		opts.HasHeader = &parsed
++	}
++
++	dialect, err := c.dataImportUseCase.Sniff(path, opts)
++	if err != nil {
++		c.Logger.Error("Error sniffing data file", zap.Error(err), zap.String("path", path))
++		_ = ctx.Error(err)
++		return
++	}
++	ctx.JSON(http.StatusOK, dialectToResponseMapper(dialect))
++}
++
++// Mappers
++func importedFileToResponseMapper(f *domainDataImport.ImportedFile) *ResponseImportedFile {
++	return &ResponseImportedFile{
++		ID:         f.ID,
++		Name:       f.Name,
++		StoredPath: f.StoredPath,
++		Size:       f.Size,
++		CreatedAt:  f.CreatedAt,
++		UpdatedAt:  f.UpdatedAt,
++	}
++}
++
++func dialectToResponseMapper(d *domainDataImport.Dialect) *ResponseDialect {
++	if d == nil {
++		return nil
++	}
++	columns := make([]ResponseColumn, len(d.Columns))
++	for i, col := range d.Columns {
++		columns[i] = ResponseColumn{Name: col.Name, Type: col.Type}
++	}
++	return &ResponseDialect{
++		Delimiter:     d.Delimiter,
++		Quote:         d.Quote,
++		Newline:       d.Newline,
++		HasHeader:      d.HasHeader,
++		SkipRows:       d.SkipRows,
++		Columns:       columns,
++		LoadStatement: d.LoadStatement,
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/dataimport/DataImport_test.go b/src/infrastructure/rest/controllers/dataimport/DataImport_test.go
+new file mode 100644
+index 0000000..e6a8e1b
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/dataimport/DataImport_test.go
+@@ -0,0 +1,125 @@
++package dataimport
++
++import (
++	"bytes"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gin-gonic/gin"
++)
++
++func setupLogger(t *testing.T) *logger.Logger {
++	loggerInstance, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("Failed to create logger: %v", err)
++	}
++	return loggerInstance
++}
++
++func setupGinContext(method, path string, body []byte) (*gin.Context, *httptest.ResponseRecorder) {
++	gin.SetMode(gin.TestMode)
++	w := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(w)
++	var req *http.Request
++	if body != nil {
++		req, _ = http.NewRequest(method, path, bytes.NewBuffer(body))
++		req.Header.Set("Content-Type", "application/json")
++	} else {
++		req, _ = http.NewRequest(method, path, nil)
++	}
++	c.Request = req
++	return c, w
++}
++
++func TestNewDataImportController(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	controller := NewDataImportController(nil, loggerInstance)
++	if controller == nil {
++		t.Fatal("Expected NewDataImportController to return a non-nil controller")
++	}
++}
++
++func TestController_CreateImport_InvalidJSON(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	controller := NewDataImportController(nil, loggerInstance)
++
++	body := []byte(`{"name": "test", "content": `) // malformed JSON
++	c, _ := setupGinContext("POST", "/v1/data-imports", body)
++
++	controller.CreateImport(c)
++
++	if len(c.Errors) == 0 {
++		t.Error("Expected error to be added to context for malformed JSON body")
++	}
++}
++
++func TestController_CreateImport_EmptyBody(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	controller := NewDataImportController(nil, loggerInstance)
++
++	c, _ := setupGinContext("POST", "/v1/data-imports", []byte(`{}`))
++
++	controller.CreateImport(c)
++
++	if len(c.Errors) == 0 {
++		t.Error("Expected error to be added to context for empty request body")
++	}
++}
++
++func TestController_GetImport_InvalidID(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	controller := NewDataImportController(nil, loggerInstance)
++
++	c, _ := setupGinContext("GET", "/v1/data-imports/not-a-number", nil)
++	c.Params = gin.Params{{Key: "id", Value: "not-a-number"}}
++
++	controller.GetImport(c)
++
++	if len(c.Errors) == 0 {
++		t.Error("Expected error to be added to context for invalid id parameter")
++	}
++}
++
++func TestController_SniffRecord_InvalidID(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	controller := NewDataImportController(nil, loggerInstance)
++
++	c, _ := setupGinContext("GET", "/v1/data-imports/not-a-number/sniff", nil)
++	c.Params = gin.Params{{Key: "id", Value: "not-a-number"}}
++
++	controller.SniffRecord(c)
++
++	if len(c.Errors) == 0 {
++		t.Error("Expected error to be added to context for invalid id parameter")
++	}
++}
++
++func TestController_SniffFile_MissingPath(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	controller := NewDataImportController(nil, loggerInstance)
++
++	c, _ := setupGinContext("GET", "/v1/data-imports/sniff", nil)
++
++	controller.SniffFile(c)
++
++	if len(c.Errors) == 0 {
++		t.Error("Expected error to be added to context when no path is provided")
++	}
++}
++
++func TestNewStageRequest_Unmarshalling(t *testing.T) {
++	body := []byte(`{"name": "people", "content": "id,name\n1,Alice\n2,Bob\n"}`)
++	var request NewStageRequest
++	if err := json.Unmarshal(body, &request); err != nil {
++		t.Fatalf("Failed to unmarshal NewStageRequest: %v", err)
++	}
++	if request.Name != "people" {
++		t.Errorf("Expected name 'people', got %q", request.Name)
++	}
++	if request.Content == "" {
++		t.Error("Expected content to be populated")
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/dataimport.go b/src/infrastructure/rest/routes/dataimport.go
+new file mode 100644
+index 0000000..f8b7c81
+--- /dev/null
++++ b/src/infrastructure/rest/routes/dataimport.go
+@@ -0,0 +1,18 @@
++package routes
++
++import (
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/dataimport"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/middlewares"
++	"github.com/gin-gonic/gin"
++)
++
++func DataImportRoutes(router *gin.RouterGroup, controller dataimport.IDataImportController) {
++	imports := router.Group("/data-imports")
++	imports.Use(middlewares.AuthJWTMiddleware())
++	{
++		imports.POST("/", controller.CreateImport)
++		imports.GET("/:id", controller.GetImport)
++		imports.GET("/:id/sniff", controller.SniffRecord)
++		imports.GET("/sniff", controller.SniffFile)
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..77a2357 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -20,4 +20,5 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 	AuthRoutes(v1, appContext.AuthController)
+ 	UserRoutes(v1, appContext.UserController)
+ 	MedicineRoutes(v1, appContext.MedicineController)
++	DataImportRoutes(v1, appContext.DataImportController)
+ }

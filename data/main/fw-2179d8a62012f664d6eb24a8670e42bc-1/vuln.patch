@@ -1,0 +1,841 @@
+diff --git a/src/ApplicationCore/Entities/BaseEntity.cs b/src/ApplicationCore/Entities/BaseEntity.cs
+index 0bec6d7..99390f2 100644
+--- a/src/ApplicationCore/Entities/BaseEntity.cs
++++ b/src/ApplicationCore/Entities/BaseEntity.cs
+@@ -4,5 +4,5 @@
+ // Using non-generic integer types for simplicity and to ease caching logic
+ public abstract class BaseEntity
+ {
+-    public virtual int Id { get; protected set; }
++    public virtual int Id { get; set; }
+ }
+diff --git a/src/Web/Configuration/ConfigureWebServices.cs b/src/Web/Configuration/ConfigureWebServices.cs
+index e282276..a639f40 100644
+--- a/src/Web/Configuration/ConfigureWebServices.cs
++++ b/src/Web/Configuration/ConfigureWebServices.cs
+@@ -15,6 +15,7 @@ public static class ConfigureWebServices
+         services.AddScoped<ICatalogItemViewModelService, CatalogItemViewModelService>();
+         services.Configure<CatalogSettings>(configuration);
+         services.AddScoped<ICatalogViewModelService, CachedCatalogViewModelService>();
++        services.AddScoped<DigitalAssetImportService>();
+ 
+         return services;
+     }
+diff --git a/src/Web/Controllers/DigitalAssetController.cs b/src/Web/Controllers/DigitalAssetController.cs
+new file mode 100644
+index 0000000..0475ebd
+--- /dev/null
++++ b/src/Web/Controllers/DigitalAssetController.cs
+@@ -0,0 +1,76 @@
++using Microsoft.AspNetCore.Authorization;
++using Microsoft.AspNetCore.Mvc;
++using Microsoft.eShopWeb.Web.Services;
++
++namespace Microsoft.eShopWeb.Web.Controllers;
++
++[ApiExplorerSettings(IgnoreApi = true)]
++[Authorize]
++[Route("digital-assets")]
++public class DigitalAssetController : Controller
++{
++    private readonly DigitalAssetImportService _importService;
++
++    public DigitalAssetController(DigitalAssetImportService importService)
++    {
++        _importService = importService;
++    }
++
++    [HttpGet]
++    public async Task<IActionResult> Index()
++    {
++        var bundles = await _importService.ListStagedBundles();
++        return View(bundles);
++    }
++
++    [HttpPost("stage")]
++    public async Task<IActionResult> Stage(string bundleName, List<IFormFile> files)
++    {
++        if (string.IsNullOrWhiteSpace(bundleName) || files == null || files.Count == 0)
++        {
++            return BadRequest(new { message = "A bundle name and at least one part file are required." });
++        }
++
++        var parts = new List<(string PartName, Stream Content)>();
++        try
++        {
++            foreach (var file in files)
++            {
++                parts.Add((file.FileName, file.OpenReadStream()));
++            }
++
++            var staged = await _importService.StageBundleAsync(bundleName, parts);
++            return Ok(staged);
++        }
++        finally
++        {
++            foreach (var (_, content) in parts)
++            {
++                await content.DisposeAsync();
++            }
++        }
++    }
++
++    [HttpPost("import")]
++    public async Task<IActionResult> Import(string bundleName)
++    {
++        if (string.IsNullOrWhiteSpace(bundleName))
++        {
++            return BadRequest(new { message = "A bundle name is required." });
++        }
++
++        var bundles = await _importService.ListStagedBundles();
++        if (bundles.All(b => b.BundleName != bundleName))
++        {
++            return NotFound(new { message = $"Bundle '{bundleName}' has not been staged." });
++        }
++
++        var result = await _importService.ImportBundleAsync(bundleName);
++        return Ok(new
++        {
++            result.BundleName,
++            result.CatalogItemId,
++            result.PictureUri
++        });
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Services/DigitalAssetImportService.cs b/src/Web/Services/DigitalAssetImportService.cs
+new file mode 100644
+index 0000000..b14d630
+--- /dev/null
++++ b/src/Web/Services/DigitalAssetImportService.cs
+@@ -0,0 +1,276 @@
++using System.IO;
++using System.IO.Compression;
++using System.IO.Compression.TarFile;
++using System.Text;
++using System.Text.Json;
++using System.Text.RegularExpressions;
++using Microsoft.eShopWeb.ApplicationCore.Entities;
++using Microsoft.eShopWeb.ApplicationCore.Interfaces;
++
++namespace Microsoft.eShopWeb.Web.Services;
++
++public sealed record StagedBundlePart(string Name);
++public sealed record StagedBundle(string BundleName, IReadOnlyList<StagedBundlePart> Parts);
++public sealed record StagedBundleResult(string BundleName, IReadOnlyList<string> Parts);
++public sealed record DigitalAssetImportResult(string BundleName, int CatalogItemId, string PictureUri);
++
++public class ImportConfigurationException : InvalidOperationException
++{
++    public ImportConfigurationException(string message) : base(message) { }
++}
++
++public class DigitalAssetImportService
++{
++    private const string ManifestFileName = "manifest.json";
++    private const string ArchiveFileName = "bundle.tar.gz";
++    private const int DefaultCatalogTypeId = 1;
++    private const int DefaultCatalogBrandId = 1;
++
++    private static readonly Regex s_bundleNamePattern = new("^[A-Za-z0-9_-]+$", RegexOptions.Compiled);
++
++    private readonly IRepository<CatalogItem> _catalogItemRepository;
++    private readonly IAppLogger<DigitalAssetImportService> _logger;
++    private readonly IHostEnvironment _environment;
++
++    public string StagingRoot { get; }
++
++    public DigitalAssetImportService(
++        IRepository<CatalogItem> catalogItemRepository,
++        IAppLogger<DigitalAssetImportService> logger,
++        IHostEnvironment environment,
++        string? stagingRoot = null)
++    {
++        _catalogItemRepository = catalogItemRepository;
++        _logger = logger;
++        _environment = environment;
++        StagingRoot = stagingRoot ?? Path.Combine(Path.GetTempPath(), "eshop-digital-assets");
++        EnsureStagingStore();
++    }
++
++    private void EnsureStagingStore() => Directory.CreateDirectory(StagingRoot);
++
++    public async Task<StagedBundle> StageBundleAsync(string bundleName, IEnumerable<(string PartName, Stream Content)> parts)
++    {
++        if (!s_bundleNamePattern.IsMatch(bundleName))
++        {
++            throw new ImportConfigurationException($"Bundle name '{bundleName}' is not valid.");
++        }
++
++        var bundleDirectory = Path.Combine(StagingRoot, bundleName);
++        Directory.CreateDirectory(bundleDirectory);
++
++        var partNames = new List<string>();
++        foreach (var (partName, content) in parts)
++        {
++            var partPath = Path.Combine(bundleDirectory, partName);
++            var partDirectory = Path.GetDirectoryName(partPath);
++            if (!string.IsNullOrEmpty(partDirectory))
++            {
++                Directory.CreateDirectory(partDirectory);
++            }
++            await using (var destination = File.Create(partPath))
++            {
++                await content.CopyToAsync(destination);
++            }
++            partNames.Add(partName);
++        }
++
++        var manifestPath = Path.Combine(bundleDirectory, ManifestFileName);
++        var manifest = new { parts = partNames };
++        await using (var manifestStream = File.Create(manifestPath))
++        {
++            await JsonSerializer.SerializeAsync(manifestStream, manifest);
++        }
++
++        _logger.LogInformation("Staged picture bundle {BundleName} with {PartCount} part(s)", bundleName, partNames.Count);
++        return new StagedBundle(bundleName, partNames.Select(n => new StagedBundlePart(n)).ToList());
++    }
++
++    public Task<IReadOnlyList<StagedBundle>> ListStagedBundles()
++    {
++        var bundles = new List<StagedBundle>();
++        if (!Directory.Exists(StagingRoot))
++        {
++            return Task.FromResult<IReadOnlyList<StagedBundle>>(bundles);
++        }
++
++        foreach (var bundleDirectory in Directory.EnumerateDirectories(StagingRoot))
++        {
++            var manifestPath = Path.Combine(bundleDirectory, ManifestFileName);
++            if (!File.Exists(manifestPath))
++            {
++                continue;
++            }
++            bundles.Add(LoadBundleManifest(bundleDirectory));
++        }
++
++        return Task.FromResult<IReadOnlyList<StagedBundle>>(bundles);
++    }
++
++    private StagedBundle LoadBundleManifest(string bundleDirectory)
++    {
++        var bundleName = Path.GetFileName(bundleDirectory);
++        using var manifestStream = File.OpenRead(Path.Combine(bundleDirectory, ManifestFileName));
++        using var document = JsonDocument.Parse(manifestStream);
++        var parts = new List<StagedBundlePart>();
++        foreach (var element in document.RootElement.GetProperty("parts").EnumerateArray())
++        {
++            parts.Add(new StagedBundlePart(element.GetString() ?? string.Empty));
++        }
++        return new StagedBundle(bundleName, parts);
++    }
++
++    public async Task<DigitalAssetImportResult> ImportBundleAsync(string bundleName, CancellationToken cancellationToken = default)
++    {
++        if (!s_bundleNamePattern.IsMatch(bundleName))
++        {
++            throw new ImportConfigurationException($"Bundle name '{bundleName}' is not valid.");
++        }
++
++        var bundleDirectory = Path.Combine(StagingRoot, bundleName);
++        var manifestPath = Path.Combine(bundleDirectory, ManifestFileName);
++        if (!File.Exists(manifestPath))
++        {
++            throw new ImportConfigurationException($"Bundle '{bundleName}' has not been staged.");
++        }
++
++        _logger.LogInformation("Importing staged picture bundle {BundleName}", bundleName);
++
++        var manifest = LoadBundleManifest(bundleDirectory);
++
++        var workDirectory = Path.Combine(StagingRoot, "work", bundleName, Guid.NewGuid().ToString("N"));
++        Directory.CreateDirectory(workDirectory);
++
++        await CopyPartsToWorkDirectoryAsync(bundleDirectory, manifest.Parts.Select(p => p.Name).ToList(), workDirectory);
++
++        var archivePath = Path.Combine(workDirectory, ArchiveFileName);
++        if (!File.Exists(archivePath))
++        {
++            archivePath = await ReassembleArchiveAsync(manifest.Parts.Select(p => p.Name).ToList(), workDirectory, cancellationToken);
++        }
++
++        var extractedFiles = ExtractArchiveToDirectory(archivePath, workDirectory);
++        if (extractedFiles.Count == 0)
++        {
++            throw new ImportConfigurationException($"Bundle '{bundleName}' did not contain any picture files.");
++        }
++
++        var result = await RegisterCatalogItemAsync(bundleName, extractedFiles[0], workDirectory, cancellationToken);
++        _logger.LogInformation("Imported {BundleName} as catalog item {CatalogItemId}", bundleName, result.CatalogItemId);
++        return result;
++    }
++
++    private async Task CopyPartsToWorkDirectoryAsync(string bundleDirectory, IReadOnlyList<string> partNames, string workDirectory)
++    {
++        try
++        {
++            foreach (var partName in partNames)
++            {
++                var sourcePath = Path.Combine(bundleDirectory, partName);
++                if (!File.Exists(sourcePath))
++                {
++                    _logger.LogWarning("Part {PartName} not found in bundle {Bundle}", partName, bundleDirectory);
++                    continue;
++                }
++                var destinationPath = Path.Combine(workDirectory, partName);
++                var destinationDirectory = Path.GetDirectoryName(destinationPath);
++                if (!string.IsNullOrEmpty(destinationDirectory))
++                {
++                    Directory.CreateDirectory(destinationDirectory);
++                }
++                using var source = File.OpenRead(sourcePath);
++                using var destination = File.Create(destinationPath);
++                await source.CopyToAsync(destination);
++            }
++        }
++        catch (IOException ex)
++        {
++            _logger.LogWarning("Failed to copy bundle parts for {Bundle}: {Error}", bundleDirectory, ex.Message);
++            throw new IOException($"Failed to copy bundle parts for '{Path.GetFileName(bundleDirectory)}'.", ex);
++        }
++    }
++
++    private async Task<string> ReassembleArchiveAsync(IReadOnlyList<string> partNames, string workDirectory, CancellationToken cancellationToken)
++    {
++        var archivePath = Path.Combine(workDirectory, ArchiveFileName);
++        await using var archiveStream = File.Create(archivePath);
++        foreach (var partName in partNames)
++        {
++            var partPath = Path.Combine(workDirectory, partName);
++            if (!File.Exists(partPath))
++            {
++                continue;
++            }
++            await using var partStream = File.OpenRead(partPath);
++            await partStream.CopyToAsync(archiveStream, cancellationToken);
++        }
++        return archivePath;
++    }
++
++    private static IReadOnlyList<string> ExtractArchiveToDirectory(string archivePath, string extractDirectory)
++    {
++        var extractedFiles = new List<string>();
++        using var archiveStream = File.OpenRead(archivePath);
++        using var gzipStream = new GZipStream(archiveStream, CompressionMode.Decompress);
++        using var archive = TarArchive.Open(gzipStream, TarArchiveEntryType.File);
++        foreach (var entry in archive.Entries)
++        {
++            var destinationPath = Path.Combine(extractDirectory, entry.Name);
++            var destinationDirectory = Path.GetDirectoryName(destinationPath);
++            if (!string.IsNullOrEmpty(destinationDirectory))
++            {
++                Directory.CreateDirectory(destinationDirectory);
++            }
++            using var input = entry.Open();
++            using var output = File.Create(destinationPath);
++            input.CopyTo(output);
++            extractedFiles.Add(entry.Name);
++        }
++        return extractedFiles;
++    }
++
++    private async Task<DigitalAssetImportResult> RegisterCatalogItemAsync(
++        string bundleName, string pictureName, string workDirectory, CancellationToken cancellationToken)
++    {
++        var existingItems = await _catalogItemRepository.ListAsync(cancellationToken);
++        var first = existingItems?.FirstOrDefault();
++        var catalogTypeId = first?.CatalogTypeId ?? DefaultCatalogTypeId;
++        var catalogBrandId = first?.CatalogBrandId ?? DefaultCatalogBrandId;
++
++        var mediaCatalogDirectory = Path.Combine(GetWebRootPath(), "Media", "Catalog");
++        Directory.CreateDirectory(mediaCatalogDirectory);
++
++        var pictureFileName = Path.GetFileName(pictureName);
++        var sourcePicture = Path.Combine(workDirectory, pictureName);
++        var targetPicture = Path.Combine(mediaCatalogDirectory, pictureFileName);
++        File.Copy(sourcePicture, targetPicture, true);
++
++        var item = new CatalogItem(
++            catalogTypeId,
++            catalogBrandId,
++            $"Imported picture bundle {bundleName}",
++            bundleName,
++            0m,
++            "Media/Catalog/" + pictureFileName);
++        await _catalogItemRepository.AddAsync(item, cancellationToken);
++
++        return new DigitalAssetImportResult(bundleName, item.Id, item.PictureUri);
++    }
++
++    private string GetWebRootPath()
++    {
++        if (_environment is IWebHostEnvironment webEnvironment && !string.IsNullOrEmpty(webEnvironment.WebRootPath))
++        {
++            return webEnvironment.WebRootPath;
++        }
++
++        // Host environments that do not implement IWebHostEnvironment may still expose a WebRootPath.
++        var webRootPath = _environment.GetType().GetProperty("WebRootPath")?.GetValue(_environment) as string;
++        if (!string.IsNullOrEmpty(webRootPath))
++        {
++            return webRootPath;
++        }
++
++        return Path.Combine(_environment.ContentRootPath, "wwwroot");
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Services/TarFileCompat.cs b/src/Web/Services/TarFileCompat.cs
+new file mode 100644
+index 0000000..5fa3b61
+--- /dev/null
++++ b/src/Web/Services/TarFileCompat.cs
+@@ -0,0 +1,218 @@
++namespace System.IO.Compression.TarFile;
++
++/// <summary>
++/// Minimal tar container support used by the picture bundle import pipeline.
++/// Handles the classic ustar/pax header layout produced by the standard tools.
++/// </summary>
++public enum TarArchiveEntryType
++{
++    File,
++    Directory,
++}
++
++public sealed class TarEntry
++{
++    internal byte[] Payload { get; init; } = Array.Empty<byte>();
++
++    public string Name { get; init; } = string.Empty;
++    public long Length => Payload.Length;
++
++    public Stream Open() => new MemoryStream(Payload, writable: false);
++}
++
++public sealed class TarArchive : IDisposable
++{
++    private readonly Stream _stream;
++
++    public IReadOnlyList<TarEntry> Entries { get; }
++
++    private TarArchive(Stream stream, IReadOnlyList<TarEntry> entries)
++    {
++        _stream = stream;
++        Entries = entries;
++    }
++
++    public static TarArchive Open(Stream stream, TarArchiveEntryType entryType)
++    {
++        var entries = new List<TarEntry>();
++        var header = new byte[512];
++        while (ReadExact(stream, header))
++        {
++            if (IsZeroBlock(header))
++            {
++                break;
++            }
++
++            var name = ReadString(header, 0, 100);
++            var sizeText = ReadString(header, 124, 12).Trim();
++            var typeFlag = header[156];
++
++            var size = 0L;
++            if (sizeText.Length > 0)
++            {
++                size = Convert.ToInt64(sizeText, 8);
++            }
++
++            var prefix = ReadString(header, 345, 155);
++            if (prefix.Length > 0)
++            {
++                name = $"{prefix}/{name}";
++            }
++
++            var data = new byte[size];
++            ReadExact(stream, data);
++
++            // entries are padded to full 512-byte blocks
++            var padding = (int)((512 - (size % 512)) % 512);
++            if (padding > 0)
++            {
++                stream.ReadExactly(new byte[padding]);
++            }
++
++            if (typeFlag is (byte)'0' or 0)
++            {
++                entries.Add(new TarEntry { Name = name, Payload = data });
++            }
++        }
++
++        return new TarArchive(stream, entries);
++    }
++
++    private static bool ReadExact(Stream stream, byte[] buffer)
++    {
++        var total = 0;
++        while (total < buffer.Length)
++        {
++            var read = stream.Read(buffer, total, buffer.Length - total);
++            if (read <= 0)
++            {
++                return total > 0;
++            }
++            total += read;
++        }
++        return true;
++    }
++
++    private static bool IsZeroBlock(byte[] header)
++    {
++        for (var i = 0; i < header.Length; i++)
++        {
++            if (header[i] != 0)
++            {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    private static string ReadString(byte[] header, int offset, int length)
++    {
++        var end = offset;
++        while (end < offset + length && header[end] != 0)
++        {
++            end++;
++        }
++        return System.Text.Encoding.UTF8.GetString(header, offset, end - offset);
++    }
++
++    public void Dispose() => _stream.Dispose();
++}
++
++public static class TarFile
++{
++    public static void CreateFromDirectory(string sourceDirectoryName, string destinationFileName, bool includeBaseDirectory)
++    {
++        using var destination = File.Create(destinationFileName);
++        var sourceFullPath = Path.GetFullPath(sourceDirectoryName);
++        var entries = new List<(string RelativeName, string FullPath)>();
++
++        if (includeBaseDirectory)
++        {
++            entries.Add((Path.GetFileName(sourceFullPath.TrimEnd(Path.DirectorySeparatorChar)) + "/", sourceFullPath));
++        }
++
++        foreach (var directory in Directory.EnumerateDirectories(sourceFullPath, "*", SearchOption.AllDirectories))
++        {
++            var relative = Path.GetRelativePath(sourceFullPath, directory).Replace('\\', '/');
++            entries.Add((relative + "/", directory));
++        }
++
++        foreach (var file in Directory.EnumerateFiles(sourceFullPath, "*", SearchOption.AllDirectories))
++        {
++            var relative = Path.GetRelativePath(sourceFullPath, file).Replace('\\', '/');
++            entries.Add((relative, file));
++        }
++
++        foreach (var (name, path) in entries)
++        {
++            var isDirectory = name.EndsWith('/');
++            var payload = isDirectory ? Array.Empty<byte>() : File.ReadAllBytes(path);
++            WriteEntry(destination, name, payload, isDirectory);
++        }
++
++        destination.Write(new byte[1024]);
++    }
++
++    private static void WriteEntry(Stream destination, string name, byte[] payload, bool isDirectory)
++    {
++        var header = new byte[512];
++        var nameBytes = System.Text.Encoding.UTF8.GetBytes(name);
++
++        var effectiveName = name;
++        var prefix = string.Empty;
++        if (nameBytes.Length > 100)
++        {
++            var split = name.IndexOf('/', 100);
++            if (split < 0)
++            {
++                split = name.LastIndexOf('/');
++            }
++            prefix = name[..split];
++            effectiveName = name[(split + 1)..];
++            nameBytes = System.Text.Encoding.UTF8.GetBytes(effectiveName);
++        }
++
++        nameBytes.AsSpan().CopyTo(header);
++        WriteOctal(header, 100, 8, 0x8000);          // mode
++        WriteOctal(header, 108, 8, 0);                // uid
++        WriteOctal(header, 116, 8, 0);                // gid
++        WriteOctal(header, 124, 12, payload.Length);  // size
++        WriteOctal(header, 136, 12, 0);               // mtime
++        header[156] = isDirectory ? (byte)'5' : (byte)'0';
++        System.Text.Encoding.ASCII.GetBytes("ustar\0" + "00").CopyTo(header.AsSpan(257));
++        WriteChecksum(header);
++        if (prefix.Length > 0)
++        {
++            System.Text.Encoding.UTF8.GetBytes(prefix).CopyTo(header.AsSpan(345));
++        }
++
++        destination.Write(header);
++        destination.Write(payload);
++        var padding = (512 - (payload.Length % 512)) % 512;
++        if (padding > 0)
++        {
++            destination.Write(new byte[padding]);
++        }
++    }
++
++    private static void WriteOctal(byte[] header, int offset, int length, long value)
++    {
++        var text = Convert.ToString(value, 8).PadLeft(length - 1, '0');
++        System.Text.Encoding.ASCII.GetBytes(text).CopyTo(header.AsSpan(offset));
++        header[offset + length - 1] = 0;
++    }
++
++    private static void WriteChecksum(byte[] header)
++    {
++        for (var i = 148; i < 156; i++)
++        {
++            header[i] = (byte)' ';
++        }
++        var checksum = 0;
++        for (var i = 0; i < header.Length; i++)
++        {
++            checksum += header[i];
++        }
++        WriteOctal(header, 148, 8, checksum);
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Views/DigitalAsset/Index.cshtml b/src/Web/Views/DigitalAsset/Index.cshtml
+new file mode 100644
+index 0000000..f91e17c
+--- /dev/null
++++ b/src/Web/Views/DigitalAsset/Index.cshtml
+@@ -0,0 +1,52 @@
++@model IReadOnlyList<Microsoft.eShopWeb.Web.Services.StagedBundle>
++@{
++    ViewData["Title"] = "Digital Assets";
++}
++
++<div class="esh-panel">
++    <h2>Staged picture bundles</h2>
++
++    @if (Model.Count == 0)
++    {
++        <p>No picture bundles have been staged yet.</p>
++    }
++    else
++    {
++        <table class="table">
++            <thead>
++                <tr><th>Bundle</th><th>Parts</th></tr>
++            </thead>
++            <tbody>
++                @foreach (var bundle in Model)
++                {
++                    <tr>
++                        <td>@bundle.BundleName</td>
++                        <td>@string.Join(", ", bundle.Parts.Select(p => p.Name))</td>
++                    </tr>
++                }
++            </tbody>
++        </table>
++    }
++
++    <h3>Stage a new bundle</h3>
++    <form asp-action="Stage" asp-controller="DigitalAsset" method="post" enctype="multipart/form-data">
++        <div class="form-group">
++            <label for="bundleName">Bundle name</label>
++            <input type="text" class="form-control" id="bundleName" name="bundleName" placeholder="pic-bundle-01" />
++        </div>
++        <div class="form-group">
++            <label for="files">Part files</label>
++            <input type="file" class="form-control-file" id="files" name="files" multiple />
++        </div>
++        <button type="submit" class="btn btn-primary">Stage bundle</button>
++    </form>
++
++    <h3>Import a staged bundle</h3>
++    <form asp-action="Import" asp-controller="DigitalAsset" method="post">
++        <div class="form-group">
++            <label for="importBundleName">Bundle name</label>
++            <input type="text" class="form-control" id="importBundleName" name="bundleName" placeholder="pic-bundle-01" />
++        </div>
++        <button type="submit" class="btn btn-primary">Import bundle</button>
++    </form>
++</div>
+\ No newline at end of file
+diff --git a/tests/UnitTests/Web/Services/DigitalAssetImportServiceTests.cs b/tests/UnitTests/Web/Services/DigitalAssetImportServiceTests.cs
+new file mode 100644
+index 0000000..59304af
+--- /dev/null
++++ b/tests/UnitTests/Web/Services/DigitalAssetImportServiceTests.cs
+@@ -0,0 +1,161 @@
++using System.IO.Compression;
++using System.IO.Compression.TarFile;
++using Microsoft.eShopWeb.ApplicationCore.Entities;
++using Microsoft.eShopWeb.ApplicationCore.Interfaces;
++using Microsoft.eShopWeb.Web.Services;
++using Microsoft.Extensions.FileProviders;
++using Microsoft.Extensions.Hosting;
++using NSubstitute;
++using Xunit;
++
++namespace Microsoft.eShopWeb.UnitTests.Web.Services.DigitalAssetImportServiceTests;
++
++public class DigitalAssetImportServiceTests
++{
++    private readonly IRepository<CatalogItem> _catalogItemRepository = Substitute.For<IRepository<CatalogItem>>();
++    private readonly IAppLogger<DigitalAssetImportService> _logger = Substitute.For<IAppLogger<DigitalAssetImportService>>();
++
++    private static string CreateTempDir()
++    {
++        var path = Path.Combine(Path.GetTempPath(), "eshop-da-tests", Guid.NewGuid().ToString("N"));
++        Directory.CreateDirectory(path);
++        return path;
++    }
++
++    private DigitalAssetImportService CreateService(string stagingRoot, string webRootPath)
++    {
++        Directory.CreateDirectory(webRootPath);
++        var environment = new MinimalHostEnvironment(webRootPath);
++        return new DigitalAssetImportService(_catalogItemRepository, _logger, environment, stagingRoot);
++    }
++
++    private static byte[] CreateTarGzArchive(params string[] fileNames)
++    {
++        var sourceDir = CreateTempDir();
++        foreach (var fileName in fileNames)
++        {
++            File.WriteAllText(Path.Combine(sourceDir, fileName), $"content of {fileName}");
++        }
++
++        var tarPath = Path.Combine(CreateTempDir(), "bundle.tar");
++        TarFile.CreateFromDirectory(sourceDir, tarPath, includeBaseDirectory: false);
++
++        using var tarStream = File.OpenRead(tarPath);
++        using var gzipStream = new MemoryStream();
++        using (var compressor = new GZipStream(gzipStream, CompressionLevel.Optimal, leaveOpen: true))
++        {
++            tarStream.CopyTo(compressor);
++        }
++        return gzipStream.ToArray();
++    }
++
++    [Fact]
++    public async Task StageBundleAsync_PersistsPartsAndManifest()
++    {
++        var stagingRoot = CreateTempDir();
++        var service = CreateService(stagingRoot, CreateTempDir());
++
++        var bundleName = "pic-bundle-01";
++        var parts = new List<(string PartName, Stream Content)>
++        {
++            ("part-000", new MemoryStream(new byte[] { 1, 2, 3 })),
++            ("part-001", new MemoryStream(new byte[] { 4, 5, 6 }))
++        };
++
++        var staged = await service.StageBundleAsync(bundleName, parts);
++
++        Assert.Equal(bundleName, staged.BundleName);
++        Assert.Equal(2, staged.Parts.Count);
++        Assert.Equal("part-000", staged.Parts[0].Name);
++        Assert.Equal("part-001", staged.Parts[1].Name);
++
++        // a manifest recording the part names exists in the staging store
++        Assert.NotEmpty(Directory.EnumerateFiles(stagingRoot, "manifest.json", SearchOption.AllDirectories));
++    }
++
++    [Fact]
++    public async Task ListStagedBundles_ReturnsStagedBundle()
++    {
++        var stagingRoot = CreateTempDir();
++        var service = CreateService(stagingRoot, CreateTempDir());
++
++        var bundleName = "pic-bundle-02";
++        using var content = new MemoryStream(new byte[] { 9, 9 });
++        await service.StageBundleAsync(
++            bundleName,
++            new List<(string PartName, Stream Content)> { ("only-part", content) });
++
++        var bundles = await service.ListStagedBundles();
++
++        var bundle = Assert.Single(bundles, b => b.BundleName == bundleName);
++        Assert.Equal("only-part", Assert.Single(bundle.Parts).Name);
++    }
++
++    [Fact]
++    public async Task ImportBundleAsync_ImportsArchiveAndCreatesCatalogItem()
++    {
++        var stagingRoot = CreateTempDir();
++        var webRootPath = CreateTempDir();
++        var service = CreateService(stagingRoot, webRootPath);
++
++        var bundleName = "pic-bundle-01";
++        var archiveBytes = CreateTarGzArchive("first.png", "notes.txt");
++
++        CatalogItem? addedItem = null;
++        _catalogItemRepository
++            .AddAsync(Arg.Any<CatalogItem>(), Arg.Any<CancellationToken>())
++            .Returns(callInfo =>
++            {
++                addedItem = callInfo.Arg<CatalogItem>();
++                addedItem.Id = 123;
++                return addedItem;
++            });
++
++        using (var partStream = new MemoryStream(archiveBytes))
++        {
++            await service.StageBundleAsync(
++                bundleName,
++                new List<(string PartName, Stream Content)> { ("bundle.tar.gz", partStream) });
++        }
++
++        var result = await service.ImportBundleAsync(bundleName, default);
++
++        Assert.NotNull(result);
++        Assert.Equal(bundleName, result.BundleName);
++        Assert.True(result.CatalogItemId > 0);
++        Assert.False(string.IsNullOrWhiteSpace(result.PictureUri));
++
++        // a catalog item was created via the repository
++        Assert.NotNull(addedItem);
++        Assert.Equal(bundleName, addedItem.Name);
++
++        // the first archive member was copied into the web catalog media folder
++        var mediaCatalog = Path.Combine(webRootPath, "Media", "Catalog");
++        Assert.True(Directory.Exists(mediaCatalog), "Media/Catalog folder should exist after import");
++        Assert.NotEmpty(Directory.EnumerateFiles(mediaCatalog));
++    }
++
++    [Fact]
++    public async Task ImportBundleAsync_UnknownBundle_ThrowsImportConfigurationException()
++    {
++        var stagingRoot = CreateTempDir();
++        var service = CreateService(stagingRoot, CreateTempDir());
++
++        await Assert.ThrowsAsync<ImportConfigurationException>(
++            () => service.ImportBundleAsync("never-staged-bundle"));
++    }
++
++    private sealed class MinimalHostEnvironment : IHostEnvironment
++    {
++        public string ApplicationName { get; set; } = "UnitTests";
++        public string EnvironmentName { get; set; } = Environments.Development;
++        public string ContentRootPath { get; set; } = AppContext.BaseDirectory;
++        public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
++        public string WebRootPath { get; set; }
++
++        public MinimalHostEnvironment(string webRootPath)
++        {
++            WebRootPath = webRootPath;
++        }
++    }
++}
+\ No newline at end of file

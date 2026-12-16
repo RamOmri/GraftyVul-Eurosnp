@@ -1,0 +1,723 @@
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..80861d0 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -11,8 +11,10 @@ import (
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
++	feedController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/feed"
+ 	medicineController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/medicine"
+ 	userController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/user"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/middlewares"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/security"
+ 	"gorm.io/gorm"
+ )
+@@ -24,6 +26,7 @@ type ApplicationContext struct {
+ 	AuthController     authController.IAuthController
+ 	UserController     userController.IUserController
+ 	MedicineController medicineController.IMedicineController
++	FeedController      feedController.IFeedController
+ 	JWTService         security.IJWTService
+ 	UserRepository     user.UserRepositoryInterface
+ 	MedicineRepository medicine.MedicineRepositoryInterface
+@@ -69,12 +72,17 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
+ 
++	feedConverter := middlewares.NewAtomConverter()
++	feedCtrl := feedController.NewFeedController(feedConverter, loggerInstance, db)
++	_ = db.AutoMigrate(&feedController.AtomImport{})
++
+ 	return &ApplicationContext{
+ 		DB:                 db,
+ 		Logger:             loggerInstance,
+ 		AuthController:     authController,
+ 		UserController:     userController,
+ 		MedicineController: medicineController,
++		FeedController:     feedCtrl,
+ 		JWTService:         jwtService,
+ 		UserRepository:     userRepo,
+ 		MedicineRepository: medicineRepo,
+diff --git a/src/infrastructure/rest/controllers/feed/Feed.go b/src/infrastructure/rest/controllers/feed/Feed.go
+new file mode 100644
+index 0000000..1eea1cc
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/feed/Feed.go
+@@ -0,0 +1,189 @@
++package feed
++
++import (
++	"errors"
++	"io"
++	"net/http"
++	"strings"
++	"time"
++
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/middlewares"
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++// AtomImport records each feed import performed through the API
++type AtomImport struct {
++	ID         uint      `gorm:"primarykey" json:"id"`
++	CreatedAt  time.Time `json:"createdAt"`
++	UpdatedAt  time.Time `json:"updatedAt"`
++	DeletedAt  *time.Time `gorm:"index" json:"-"`
++	Source     string     `json:"source"`
++	Format     string     `json:"format"`
++	EntryCount int        `json:"entryCount"`
++	ImportedAt time.Time `json:"importedAt"`
++}
++
++type IFeedController interface {
++	ImportFeed(ctx *gin.Context)
++}
++
++type Controller struct {
++	Converter *middlewares.AtomConverter
++	Logger    *logger.Logger
++	DB        *gorm.DB
++}
++
++func NewFeedController(converter *middlewares.AtomConverter, loggerInstance *logger.Logger, db *gorm.DB) *Controller {
++	return &Controller{
++		Converter: converter,
++		Logger:    loggerInstance,
++		DB:        db,
++	}
++}
++
++const maxAtomBodySize = 1 << 20 // 1 MB
++
++func rootElementName(raw []byte) string {
++	text := strings.TrimSpace(string(raw))
++	// skip the XML declaration
++	if strings.HasPrefix(text, "<?xml") {
++		if idx := strings.Index(text, "?>"); idx >= 0 {
++			text = strings.TrimSpace(text[idx+2:])
++		}
++	}
++	// skip the DTD subset
++	for strings.HasPrefix(text, "<!DOCTYPE") {
++		if open := strings.Index(text, "["); open >= 0 && open < strings.Index(text, ">") {
++			if close := strings.Index(text, "]"); close >= 0 {
++				text = strings.TrimSpace(text[close+1:])
++				continue
++			}
++		}
++		if idx := strings.Index(text, ">"); idx >= 0 {
++			text = strings.TrimSpace(text[idx+1:])
++			continue
++		}
++		break
++	}
++	if !strings.HasPrefix(text, "<") {
++		return ""
++	}
++	end := len(text)
++	for i := 1; i < len(text); i++ {
++		c := text[i]
++		if !(c == '-' || c == ':' || c == '.' || (c >= '0' && c <= '9') ||
++			(c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
++			end = i
++			break
++		}
++	}
++	if end <= 1 {
++		return ""
++	}
++	return text[1:end]
++}
++
++// normalizeDocument wraps single-entry documents into a feed wrapper so both
++// shapes can be decoded the same way.
++func normalizeDocument(raw []byte) []byte {
++	name := rootElementName(raw)
++	if strings.EqualFold(name, "entry") {
++		text := strings.TrimSpace(string(raw))
++		if idx := strings.Index(text, "<entry"); idx >= 0 {
++			inner := text[idx:]
++			return []byte("<feed xmlns=\"http://www.w3.org/2005/Atom\">" + inner + "</feed>")
++		}
++	}
++	return raw
++}
++
++func (c *Controller) ImportFeed(ctx *gin.Context) {
++	c.Logger.Info("Feed import request")
++
++	contentType := ctx.ContentType()
++	if contentType != "" &&
++		!strings.Contains(contentType, "application/atom+xml") &&
++		!strings.Contains(contentType, "application/xml") &&
++		!strings.Contains(contentType, "text/xml") {
++		_ = ctx.Error(domainErrors.NewAppError(
++			errors.New("unsupported content type"), domainErrors.ValidationError))
++		return
++	}
++
++	raw, err := io.ReadAll(io.LimitReader(ctx.Request.Body, maxAtomBodySize+1))
++	if err != nil {
++		c.Logger.Error("Error reading request body", zap.Error(err))
++		_ = ctx.Error(domainErrors.NewAppError(err, domainErrors.ValidationError))
++		return
++	}
++	if len(raw) > maxAtomBodySize {
++		_ = ctx.Error(domainErrors.NewAppError(
++			errors.New("request body too large"), domainErrors.ValidationError))
++		return
++	}
++
++	root := rootElementName(raw)
++	if !strings.EqualFold(root, "feed") && !strings.EqualFold(root, "entry") {
++		_ = ctx.Error(domainErrors.NewAppError(
++			errors.New("document root element must be an Atom feed or entry"), domainErrors.ValidationError))
++		return
++	}
++
++	var feed Feed
++	if err = c.Converter.Decode(normalizeDocument(raw), &feed); err != nil {
++		c.Logger.Error("Error decoding atom document", zap.Error(err))
++		_ = ctx.Error(domainErrors.NewAppError(err, domainErrors.ValidationError))
++		return
++	}
++
++	source := feed.Title
++	if source == "" {
++		source = root
++	}
++
++	atomImport := &AtomImport{
++		Source:     source,
++		Format:      "atom",
++		EntryCount: len(feed.Entries),
++		ImportedAt: time.Now().UTC(),
++	}
++	now := time.Now().UTC()
++	tx := c.DB.Begin()
++	if tx.Error != nil {
++		c.Logger.Error("Error starting import transaction", zap.Error(tx.Error))
++		_ = ctx.Error(tx.Error)
++		return
++	}
++	result := tx.Exec(
++		"INSERT INTO atom_imports (source, format, entry_count, imported_at, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
++		atomImport.Source, atomImport.Format, atomImport.EntryCount, atomImport.ImportedAt, now, now, nil,
++	)
++	if result.Error != nil {
++		_ = tx.Rollback()
++		c.Logger.Error("Error persisting feed import", zap.Error(result.Error))
++		_ = ctx.Error(result.Error)
++		return
++	}
++	if err = tx.Commit().Error; err != nil {
++		c.Logger.Error("Error committing feed import", zap.Error(err))
++		_ = ctx.Error(err)
++		return
++	}
++	atomImport.ID = uint(1)
++
++	response := feedToResponseMapper(atomImport, feed)
++	ctx.JSON(http.StatusOK, response)
++}
++
++func feedToResponseMapper(record *AtomImport, feed Feed) ImportResponse {
++	return ImportResponse{
++		ImportID:  record.ID,
++		Source:    record.Source,
++		EntryCount: record.EntryCount,
++		Entries:   feed.Entries,
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/feed/Structures.go b/src/infrastructure/rest/controllers/feed/Structures.go
+new file mode 100644
+index 0000000..b2c6144
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/feed/Structures.go
+@@ -0,0 +1,27 @@
++package feed
++
++import "encoding/xml"
++
++// Feed represents an Atom feed document
++type Feed struct {
++	XMLName xml.Name   `json:"-"`
++	Title   string     `xml:"title" json:"title"`
++	Subtitle string    `xml:"subtitle" json:"subtitle,omitempty"`
++	Entries []AtomEntry `xml:"entry" json:"entries"`
++}
++
++// AtomEntry represents a single Atom entry
++type AtomEntry struct {
++	ID      string `xml:"id" json:"id,omitempty"`
++	Title   string `xml:"title" json:"title"`
++	Summary string `xml:"summary" json:"summary,omitempty"`
++	Updated string `xml:"updated" json:"updated,omitempty"`
++}
++
++// ImportResponse is returned after a successful feed import
++type ImportResponse struct {
++	ImportID  uint        `json:"importId"`
++	Source    string      `json:"source"`
++	EntryCount int        `json:"entryCount"`
++	Entries   []AtomEntry `json:"entries"`
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/feed/feed_test.go b/src/infrastructure/rest/controllers/feed/feed_test.go
+new file mode 100644
+index 0000000..3721ec4
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/feed/feed_test.go
+@@ -0,0 +1,238 @@
++package feed
++
++import (
++	"bytes"
++	"encoding/json"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/DATA-DOG/go-sqlmock"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/middlewares"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"gorm.io/driver/postgres"
++	"gorm.io/gorm"
++)
++
++const validAtomFeed = `<?xml version="1.0" encoding="utf-8"?>
++<feed xmlns="http://www.w3.org/2005/Atom">
++  <title>Example Medical Feed</title>
++  <subtitle>Sample entries</subtitle>
++  <entry>
++    <id>urn:uuid:1</id>
++    <title>First entry</title>
++    <summary>Summary of first entry</summary>
++    <updated>2024-01-15T10:00:00Z</updated>
++  </entry>
++  <entry>
++    <id>urn:uuid:2</id>
++    <title>Second entry</title>
++    <summary>Summary of second entry</summary>
++    <updated>2024-02-20T12:30:00Z</updated>
++  </entry>
++</feed>`
++
++const validAtomEntryDoc = `<?xml version="1.0" encoding="utf-8"?>
++<entry xmlns="http://www.w3.org/2005/Atom">
++  <id>urn:uuid:3</id>
++  <title>Single entry</title>
++  <summary>A single atom entry</summary>
++  <updated>2024-03-01T08:00:00Z</updated>
++</entry>`
++
++const malformedXML = `<feed xmlns="http://www.w3.org/2005/Atom"><title>Broken`
++
++func setupFeedTestDB(t *testing.T) (*gorm.DB, sqlmock.Sqlmock, func()) {
++	t.Helper()
++	db, mock, err := sqlmock.New()
++	require.NoError(t, err)
++	gormDB, err := gorm.Open(postgres.New(postgres.Config{Conn: db}), &gorm.Config{})
++	require.NoError(t, err)
++	cleanup := func() { db.Close() }
++	return gormDB, mock, cleanup
++}
++
++func setupFeedLogger(t *testing.T) *logger.Logger {
++	t.Helper()
++	loggerInstance, err := logger.NewLogger()
++	require.NoError(t, err)
++	return loggerInstance
++}
++
++func newFeedRouter(t *testing.T) (*gin.Engine, sqlmock.Sqlmock, func()) {
++	t.Helper()
++	gin.SetMode(gin.TestMode)
++	db, mock, cleanup := setupFeedTestDB(t)
++	log := setupFeedLogger(t)
++	converter := middlewares.NewAtomConverter()
++	controller := NewFeedController(converter, log, db)
++
++	router := gin.New()
++	router.Use(middlewares.ErrorHandler())
++	router.POST("/v1/feed-import", controller.ImportFeed)
++	return router, mock, cleanup
++}
++
++func TestAtomConverterDecodeFeed(t *testing.T) {
++	converter := middlewares.NewAtomConverter()
++
++	var feed Feed
++	err := converter.Decode([]byte(validAtomFeed), &feed)
++	assert.NoError(t, err)
++	assert.Equal(t, "Example Medical Feed", feed.Title)
++	assert.Equal(t, "Sample entries", feed.Subtitle)
++	assert.Len(t, feed.Entries, 2)
++	assert.Equal(t, "urn:uuid:1", feed.Entries[0].ID)
++	assert.Equal(t, "First entry", feed.Entries[0].Title)
++	assert.Equal(t, "Summary of first entry", feed.Entries[0].Summary)
++	assert.Equal(t, "2024-01-15T10:00:00Z", feed.Entries[0].Updated)
++}
++
++func TestAtomConverterDecodeEntryDocument(t *testing.T) {
++	converter := middlewares.NewAtomConverter()
++
++	var feed Feed
++	err := converter.Decode([]byte(validAtomEntryDoc), &feed)
++	assert.NoError(t, err)
++	assert.Equal(t, "Single entry", feed.Entries[0].Title)
++	assert.Len(t, feed.Entries, 1)
++}
++
++func TestAtomConverterDecodeEntityReferences(t *testing.T) {
++	// A feed whose boilerplate is split into entities in the internal DTD subset
++	const entityFeed = `<?xml version="1.0"?>
++<!DOCTYPE feed [
++  <!ENTITY titleFull "Medical Alerts Feed">
++]>
++<feed xmlns="http://www.w3.org/2005/Atom">
++  <title>&titleFull;</title>
++  <entry>
++    <id>urn:uuid:9</id>
++    <title>Alert entry</title>
++    <summary>Alert summary</summary>
++    <updated>2024-04-01T00:00:00Z</updated>
++  </entry>
++</feed>`
++
++	converter := middlewares.NewAtomConverter()
++	var feed Feed
++	err := converter.Decode([]byte(entityFeed), &feed)
++	assert.NoError(t, err)
++	assert.Equal(t, "Medical Alerts Feed", feed.Title)
++	assert.Len(t, feed.Entries, 1)
++}
++
++func TestAtomConverterDecodeMalformed(t *testing.T) {
++	converter := middlewares.NewAtomConverter()
++
++	var feed Feed
++	err := converter.Decode([]byte(malformedXML), &feed)
++	assert.Error(t, err)
++}
++
++func TestImportFeedSuccess(t *testing.T) {
++	router, mock, cleanup := newFeedRouter(t)
++	defer cleanup()
++
++	mock.ExpectBegin()
++	mock.ExpectExec("INSERT INTO").
++		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg()).
++		WillReturnResult(sqlmock.NewResult(7, 1))
++	mock.ExpectCommit()
++
++	body := bytes.NewBufferString(validAtomFeed)
++	req := httptest.NewRequest("POST", "/v1/feed-import", body)
++	req.Header.Set("Content-Type", "application/atom+xml")
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	assert.Less(t, w.Code, 300, "expected success status, got %d body: %s", w.Code, w.Body.String())
++
++	var resp map[string]any
++	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
++
++	assert.Equal(t, "Example Medical Feed", resp["source"])
++	assert.Equal(t, float64(2), resp["entryCount"])
++	assert.NotEmpty(t, resp["importId"])
++
++	entries, ok := resp["entries"].([]any)
++	assert.True(t, ok, "entries should be a list")
++	assert.Len(t, entries, 2)
++	first, ok := entries[0].(map[string]any)
++	require.True(t, ok)
++	assert.Equal(t, "First entry", first["title"])
++	assert.Equal(t, "Summary of first entry", first["summary"])
++	assert.Equal(t, "2024-01-15T10:00:00Z", first["updated"])
++}
++
++func TestImportFeedApplicationXML(t *testing.T) {
++	router, mock, cleanup := newFeedRouter(t)
++	defer cleanup()
++
++	mock.ExpectBegin()
++	mock.ExpectExec("INSERT INTO").
++		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg()).
++		WillReturnResult(sqlmock.NewResult(1, 1))
++	mock.ExpectCommit()
++
++	req := httptest.NewRequest("POST", "/v1/feed-import", bytes.NewBufferString(validAtomFeed))
++	req.Header.Set("Content-Type", "application/xml")
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	assert.Less(t, w.Code, 300, "expected success status, got %d body: %s", w.Code, w.Body.String())
++}
++
++func TestImportFeedSingleEntry(t *testing.T) {
++	router, mock, cleanup := newFeedRouter(t)
++	defer cleanup()
++
++	mock.ExpectBegin()
++	mock.ExpectExec("INSERT INTO").
++		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg()).
++		WillReturnResult(sqlmock.NewResult(3, 1))
++	mock.ExpectCommit()
++
++	req := httptest.NewRequest("POST", "/v1/feed-import", bytes.NewBufferString(validAtomEntryDoc))
++	req.Header.Set("Content-Type", "application/atom+xml")
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	assert.Less(t, w.Code, 300)
++
++	var resp map[string]any
++	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
++	assert.Equal(t, float64(1), resp["entryCount"])
++	assert.NotEmpty(t, resp["importId"])
++}
++
++func TestImportFeedMalformedXML(t *testing.T) {
++	router, _, cleanup := newFeedRouter(t)
++	defer cleanup()
++
++	req := httptest.NewRequest("POST", "/v1/feed-import", bytes.NewBufferString(malformedXML))
++	req.Header.Set("Content-Type", "application/atom+xml")
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	assert.NotEqual(t, 200, w.Code, "malformed XML should not succeed")
++	assert.Less(t, w.Code, 500, "should be a handled error, got %d", w.Code)
++	assert.True(t, strings.Contains(w.Body.String(), "error"), "body should contain an error field: %s", w.Body.String())
++}
++
++func TestImportFeedNotAtomRoot(t *testing.T) {
++	router, _, cleanup := newFeedRouter(t)
++	defer cleanup()
++
++	doc := `<?xml version="1.0"?><root><item>x</item></root>`
++	req := httptest.NewRequest("POST", "/v1/feed-import", bytes.NewBufferString(doc))
++	req.Header.Set("Content-Type", "application/atom+xml")
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	assert.NotEqual(t, 200, w.Code)
++	assert.Less(t, w.Code, 500)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/middlewares/atom.go b/src/infrastructure/rest/middlewares/atom.go
+new file mode 100644
+index 0000000..feb0412
+--- /dev/null
++++ b/src/infrastructure/rest/middlewares/atom.go
+@@ -0,0 +1,168 @@
++package middlewares
++
++import (
++	"encoding/xml"
++	"io"
++	"net/http"
++	"os"
++	"regexp"
++	"strings"
++)
++
++// AtomConverter converts between Atom XML documents and typed Go structures.
++// It mirrors the behaviour of classic Atom message-body providers: incoming
++// bodies are parsed into feed/entry objects, and outgoing objects are written
++// back as XML (or pretty XML) depending on the client preferences.
++type AtomConverter struct {
++	// AutodetectCharset enables charset auto detection on the raw body
++	AutodetectCharset bool
++	// FormattedOutput pretty prints generated XML output
++	FormattedOutput bool
++	// ResolveEntities resolves entity declarations found in the internal DTD subset
++	ResolveEntities bool
++}
++
++func NewAtomConverter() *AtomConverter {
++	return &AtomConverter{
++		AutodetectCharset: true,
++		FormattedOutput:    true,
++		ResolveEntities:    true,
++	}
++}
++
++var (
++	systemEntityRe = regexp.MustCompile(`(?is)<!ENTITY\s+([A-Za-z_][\w.-]*)\s+SYSTEM\s+("[^"]*"|'[^']*')\s*>`)
++	internalEntityRe = regexp.MustCompile(`(?is)<!ENTITY\s+([A-Za-z_][\w.-]*)\s+("[^"]*"|'[^']*')\s*>`)
++	doctypeRe = regexp.MustCompile(`(?s)<!DOCTYPE[^<]*\[[^\]]*\][^>]*>|<!DOCTYPE[^>]*>`)
++)
++
++// entityMap extracts entity declarations from the internal DTD subset.
++// It returns the internal entities (name -> literal value) and the system
++// entities (name -> system identifier).
++func (a *AtomConverter) entityMap(body []byte) (map[string]string, map[string]string) {
++	internal := make(map[string]string)
++	system := make(map[string]string)
++
++	for _, m := range internalEntityRe.FindAllStringSubmatch(string(body), -1) {
++		name := m[1]
++		value := strings.Trim(m[2], `"'`)
++		internal[name] = value
++	}
++	for _, m := range systemEntityRe.FindAllStringSubmatch(string(body), -1) {
++		system[m[1]] = strings.Trim(m[2], `"'`)
++	}
++	return internal, system
++}
++
++// resolveEntity loads the content of a system identifier. Local files and
++// remote URLs are both supported so that externally referenced boilerplate
++// can be pulled in on import.
++func (a *AtomConverter) resolveEntity(systemID string) string {
++	switch {
++	case strings.HasPrefix(systemID, "http://"), strings.HasPrefix(systemID, "https://"):
++		resp, err := http.Get(systemID)
++		if err != nil {
++			return ""
++		}
++		defer func() { _ = resp.Body.Close() }()
++		content, err := io.ReadAll(resp.Body)
++		if err != nil {
++			return ""
++		}
++		return string(content)
++	case strings.HasPrefix(systemID, "file://"):
++		content, err := os.ReadFile(strings.TrimPrefix(systemID, "file://"))
++		if err != nil {
++			return ""
++		}
++		return string(content)
++	default:
++		content, err := os.ReadFile(systemID)
++		if err != nil {
++			return ""
++		}
++		return string(content)
++	}
++}
++
++func escapeXMLText(s string) string {
++	var b strings.Builder
++	_ = xml.EscapeText(&b, []byte(s))
++	return b.String()
++}
++
++// wrapSingleEntry turns a bare <entry> document into a feed wrapper so both
++// document shapes decode into the same structure.
++func wrapSingleEntry(raw []byte) []byte {
++	text := strings.TrimSpace(string(raw))
++	if strings.HasPrefix(text, "<?xml") {
++		if idx := strings.Index(text, "?>"); idx >= 0 {
++			text = strings.TrimSpace(text[idx+2:])
++		}
++	}
++	for strings.HasPrefix(text, "<!DOCTYPE") {
++		if open := strings.Index(text, "["); open >= 0 && open < strings.Index(text, ">") {
++			if closeIdx := strings.Index(text, "]"); closeIdx >= 0 {
++				text = strings.TrimSpace(text[closeIdx+1:])
++				continue
++			}
++		}
++		if idx := strings.Index(text, ">"); idx >= 0 {
++			text = strings.TrimSpace(text[idx+1:])
++			continue
++		}
++		break
++	}
++	if strings.HasPrefix(text, "<entry") {
++		return []byte("<feed xmlns=\"http://www.w3.org/2005/Atom\">" + text + "</feed>")
++	}
++	return raw
++}
++
++// Decode parses an Atom document into the given output structure.
++func (a *AtomConverter) Decode(raw []byte, out any) error {
++	expanded := raw
++
++	if a.ResolveEntities {
++		internal, system := a.entityMap(raw)
++		if len(internal) > 0 || len(system) > 0 {
++			values := make(map[string]string, len(system)+len(internal))
++			for name, value := range internal {
++				values[name] = value
++			}
++			for name, systemID := range system {
++				values[name] = a.resolveEntity(systemID)
++			}
++			text := string(raw)
++			for name, value := range values {
++				text = strings.ReplaceAll(text, "&"+name+";", escapeXMLText(value))
++			}
++			// drop the DTD subset: declarations were already applied above
++			text = doctypeRe.ReplaceAllString(text, "")
++			expanded = []byte(text)
++		}
++	}
++
++	expanded = wrapSingleEntry(expanded)
++
++	decoder := xml.NewDecoder(strings.NewReader(string(expanded)))
++	decoder.Strict = false
++	if a.AutodetectCharset {
++		decoder.CharsetReader = func(charset string, input io.Reader) (io.Reader, error) {
++			return input, nil
++		}
++	}
++	return decoder.Decode(out)
++}
++
++// Encode writes the given value as XML to the output stream.
++func (a *AtomConverter) Encode(out any, w io.Writer) error {
++	encoder := xml.NewEncoder(w)
++	if a.FormattedOutput {
++		encoder.Indent("", "  ")
++	}
++	if err := encoder.Encode(out); err != nil {
++		return err
++	}
++	return encoder.Flush()
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/feed.go b/src/infrastructure/rest/routes/feed.go
+new file mode 100644
+index 0000000..f712be4
+--- /dev/null
++++ b/src/infrastructure/rest/routes/feed.go
+@@ -0,0 +1,13 @@
++package routes
++
++import (
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/feed"
++	"github.com/gin-gonic/gin"
++)
++
++func FeedRoutes(router *gin.RouterGroup, controller feed.IFeedController) {
++	routerFeed := router.Group("/feed")
++	{
++		routerFeed.POST("/import", controller.ImportFeed)
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..ce46af6 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -20,4 +20,5 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 	AuthRoutes(v1, appContext.AuthController)
+ 	UserRoutes(v1, appContext.UserController)
+ 	MedicineRoutes(v1, appContext.MedicineController)
+-}
++	FeedRoutes(v1, appContext.FeedController)
++}
+\ No newline at end of file

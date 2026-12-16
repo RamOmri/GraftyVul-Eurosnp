@@ -1,0 +1,530 @@
+diff --git a/src/Web/Configuration/ConfigureWebServices.cs b/src/Web/Configuration/ConfigureWebServices.cs
+index e282276..fd404c6 100644
+--- a/src/Web/Configuration/ConfigureWebServices.cs
++++ b/src/Web/Configuration/ConfigureWebServices.cs
+@@ -16,6 +16,8 @@ public static class ConfigureWebServices
+         services.Configure<CatalogSettings>(configuration);
+         services.AddScoped<ICatalogViewModelService, CachedCatalogViewModelService>();
+ 
++        services.AddMemoryCache();
++        services.AddSingleton<GiftShareKeyWrap>();
+         return services;
+     }
+ }
+diff --git a/src/Web/Controllers/Api/GiftShareController.cs b/src/Web/Controllers/Api/GiftShareController.cs
+new file mode 100644
+index 0000000..ce5e5e8
+--- /dev/null
++++ b/src/Web/Controllers/Api/GiftShareController.cs
+@@ -0,0 +1,79 @@
++using System.Diagnostics;
++using System.Security.Cryptography;
++using Microsoft.AspNetCore.Authorization;
++using Microsoft.AspNetCore.Mvc;
++using Microsoft.eShopWeb.Web.Services;
++using Microsoft.Extensions.Caching.Memory;
++
++namespace Microsoft.eShopWeb.Web.Controllers.Api;
++
++[AllowAnonymous]
++public class GiftShareController : BaseApiController
++{
++    private readonly GiftShareKeyWrap _keyWrap;
++    private readonly IMemoryCache _cache;
++
++    public GiftShareController(GiftShareKeyWrap keyWrap, IMemoryCache cache)
++    {
++        _keyWrap = keyWrap;
++        _cache = cache;
++    }
++
++    [HttpPost]
++    public WrapShareResponse Wrap([FromBody] WrapShareRequest request)
++    {
++        if (request is null || string.IsNullOrWhiteSpace(request.Password) || string.IsNullOrWhiteSpace(request.Message))
++        {
++            throw new BadHttpRequestException("Password and message are required.", StatusCodes.Status400BadRequest);
++        }
++
++        var wrappedPayload = GiftShareKeyWrap.WrapPayload(request.Password, System.Text.Encoding.UTF8.GetBytes(request.Message));
++        var shareId = Guid.NewGuid().ToString("N");
++        _cache.Set(ShareCacheKey(shareId), wrappedPayload, TimeSpan.FromHours(24));
++
++        return new WrapShareResponse(shareId, wrappedPayload);
++    }
++
++    [HttpPost]
++    public UnlockShareResponse Unlock([FromBody] UnlockShareRequest request)
++    {
++        if (request is null || string.IsNullOrWhiteSpace(request.Password) || string.IsNullOrWhiteSpace(request.WrappedPayload))
++        {
++            throw new BadHttpRequestException("Password and wrapped payload are required.", StatusCodes.Status400BadRequest);
++        }
++
++        var stopwatch = Stopwatch.StartNew();
++        try
++        {
++            var plaintext = GiftShareKeyWrap.UnwrapPayload(request.Password, request.WrappedPayload);
++            stopwatch.Stop();
++            return new UnlockShareResponse(System.Text.Encoding.UTF8.GetString(plaintext), stopwatch.ElapsedMilliseconds);
++        }
++        catch (CryptographicException)
++        {
++            throw new BadHttpRequestException("Unable to unlock share.", StatusCodes.Status400BadRequest);
++        }
++        catch (FormatException)
++        {
++            throw new BadHttpRequestException("Unable to unlock share.", StatusCodes.Status400BadRequest);
++        }
++    }
++
++    [HttpGet]
++    public WrapShareResponse? GetShare(string id)
++    {
++        if (string.IsNullOrWhiteSpace(id))
++        {
++            throw new BadHttpRequestException("A share id is required.", StatusCodes.Status400BadRequest);
++        }
++
++        if (_cache.TryGetValue(ShareCacheKey(id), out string? wrappedPayload) && wrappedPayload is not null)
++        {
++            return new WrapShareResponse(id, wrappedPayload);
++        }
++
++        throw new BadHttpRequestException("Share not found.", StatusCodes.Status404NotFound);
++    }
++
++    private static string ShareCacheKey(string id) => $"giftshare:{id}";
++}
+\ No newline at end of file
+diff --git a/src/Web/Controllers/Api/GiftShareModels.cs b/src/Web/Controllers/Api/GiftShareModels.cs
+new file mode 100644
+index 0000000..d33c2fc
+--- /dev/null
++++ b/src/Web/Controllers/Api/GiftShareModels.cs
+@@ -0,0 +1,6 @@
++namespace Microsoft.eShopWeb.Web.Controllers.Api;
++
++public record WrapShareRequest(string Password, string Message);
++public record UnlockShareRequest(string Password, string WrappedPayload);
++public record WrapShareResponse(string ShareId, string WrappedPayload);
++public record UnlockShareResponse(string Message, long ElapsedMs);
+\ No newline at end of file
+diff --git a/src/Web/Program.cs b/src/Web/Program.cs
+index 6618c23..13afe81 100644
+--- a/src/Web/Program.cs
++++ b/src/Web/Program.cs
+@@ -22,6 +22,14 @@ using Microsoft.Extensions.Diagnostics.HealthChecks;
+ var builder = WebApplication.CreateBuilder(args);
+ builder.Logging.AddConsole();
+ 
++// Keep the app's footprint small in the shared container: a handful of
++// concurrent connections is plenty for the storefront's traffic profile.
++builder.WebHost.ConfigureKestrel(serverOptions =>
++{
++    serverOptions.Limits.MaxConcurrentConnections = 4;
++    serverOptions.Limits.MaxConcurrentUpgradedConnections = 4;
++});
++
+ if (builder.Environment.IsDevelopment() || builder.Environment.EnvironmentName == "Docker"){
+     // Configure SQL Server (local)
+     Microsoft.eShopWeb.Infrastructure.Dependencies.ConfigureServices(builder.Configuration, builder.Services);
+@@ -198,6 +206,7 @@ app.UseAuthorization();
+ 
+ 
+ app.MapControllerRoute("default", "{controller:slugify=Home}/{action:slugify=Index}/{id?}");
++app.MapControllers();
+ app.MapRazorPages();
+ app.MapHealthChecks("home_page_health_check", new HealthCheckOptions { Predicate = check => check.Tags.Contains("homePageHealthCheck") });
+ app.MapHealthChecks("api_health_check", new HealthCheckOptions { Predicate = check => check.Tags.Contains("apiHealthCheck") });
+diff --git a/src/Web/Services/GiftShareKeyWrap.cs b/src/Web/Services/GiftShareKeyWrap.cs
+new file mode 100644
+index 0000000..300a470
+--- /dev/null
++++ b/src/Web/Services/GiftShareKeyWrap.cs
+@@ -0,0 +1,222 @@
++using System.Security.Cryptography;
++using System.Text;
++using System.Text.Json;
++
++namespace Microsoft.eShopWeb.Web.Services;
++
++/// <summary>
++/// Implements a password-based key-wrap scheme (PBES2-HS256+A128KW style):
++/// a content-encryption key is wrapped with AES-KW under a key-encryption key
++/// derived from a password with PBKDF2-HMAC-SHA256, using the salt and
++/// iteration count carried in the token header.
++/// </summary>
++public class GiftShareKeyWrap
++{
++    private const int DefaultIterations = 8192;
++    private const int DerivedKeySizeBytes = 32;
++    private const int SaltSizeBytes = 16;
++    private const int ContentKeySizeBytes = 16;
++
++    public static string WrapPayload(string password, byte[] plaintext)
++    {
++        var salt = RandomNumberGenerator.GetBytes(SaltSizeBytes);
++        var wrappingKey = DeriveWrappingKey(password, salt, DefaultIterations);
++
++        var contentKey = RandomNumberGenerator.GetBytes(ContentKeySizeBytes);
++        var wrappedKey = AesKeyWrap(wrappingKey, contentKey);
++
++        byte[] iv;
++        byte[] ciphertext;
++        using (var aes = Aes.Create())
++        {
++            aes.Key = contentKey;
++            aes.GenerateIV();
++            iv = aes.IV;
++            using var encryptor = aes.CreateEncryptor();
++            ciphertext = encryptor.TransformFinalBlock(plaintext, 0, plaintext.Length);
++        }
++
++        var header = new WrapHeader
++        {
++            Alg = "PBES2-HS256+A128KW",
++            P2s = Base64UrlEncode(salt),
++            P2c = DefaultIterations
++        };
++        var headerJson = JsonSerializer.SerializeToUtf8Bytes(header);
++
++        var ivAndCiphertext = new byte[iv.Length + ciphertext.Length];
++        iv.AsSpan().CopyTo(ivAndCiphertext);
++        ciphertext.AsSpan().CopyTo(ivAndCiphertext.AsSpan(iv.Length));
++
++        return $"{Base64UrlEncode(headerJson)}.{Convert.ToBase64String(wrappedKey)}.{Convert.ToBase64String(ivAndCiphertext)}";
++    }
++
++    public static byte[] UnwrapPayload(string password, string wrappedPayload)
++    {
++        var (header, wrappedKey, ivAndCiphertext) = ParseWrappedPayload(wrappedPayload);
++
++        var salt = Base64UrlDecode(header.P2s);
++        var wrappingKey = DeriveWrappingKey(password, salt, header.P2c);
++
++        var contentKey = AesKeyUnwrap(wrappingKey, wrappedKey);
++
++        using var aes = Aes.Create();
++        aes.Key = contentKey;
++        aes.IV = ivAndCiphertext.AsSpan(0, 16).ToArray();
++        using var decryptor = aes.CreateDecryptor();
++        var ciphertext = ivAndCiphertext.AsSpan(16).ToArray();
++        return decryptor.TransformFinalBlock(ciphertext, 0, ciphertext.Length);
++    }
++
++    private static byte[] DeriveWrappingKey(string password, byte[] salt, int iterations)
++    {
++        return Rfc2898DeriveBytes.Pbkdf2(
++            Encoding.UTF8.GetBytes(password),
++            salt,
++            iterations,
++            HashAlgorithmName.SHA256,
++            DerivedKeySizeBytes);
++    }
++
++    private static (WrapHeader Header, byte[] WrappedKey, byte[] IvAndCiphertext) ParseWrappedPayload(string wrappedPayload)
++    {
++        var parts = wrappedPayload.Split('.');
++        if (parts.Length != 3)
++        {
++            throw new CryptographicException("Malformed wrapped payload");
++        }
++
++        var header = JsonSerializer.Deserialize<WrapHeader>(Base64UrlDecode(parts[0]))
++            ?? throw new CryptographicException("Malformed wrapped payload header");
++        if (string.IsNullOrEmpty(header.P2s) || header.P2c <= 0)
++        {
++            throw new CryptographicException("Missing derivation parameters in wrapped payload header");
++        }
++
++        return (header, Convert.FromBase64String(parts[1]), Convert.FromBase64String(parts[2]));
++    }
++
++    /// <summary>AES Key Wrap (RFC 3394) with a 128-bit content key.</summary>
++    private static byte[] AesKeyWrap(byte[] kek, byte[] keyToWrap)
++    {
++        // 6-step wrap algorithm; kek is 32 bytes (AES-256), key is 16 bytes.
++        var a = new byte[8];
++        Buffer.BlockCopy(DefaultIV, 0, a, 0, 8);
++
++        var r = new byte[keyToWrap.Length];
++        Buffer.BlockCopy(keyToWrap, 0, r, 0, keyToWrap.Length);
++
++        int n = keyToWrap.Length / 8;
++        var buffer = new byte[16];
++
++        using var aes = Aes.Create();
++        aes.Mode = CipherMode.ECB;
++        aes.Padding = PaddingMode.None;
++        aes.Key = kek;
++
++        for (var j = 0; j <= 5; j++)
++        {
++            for (var i = 1; i <= n; i++)
++            {
++                Buffer.BlockCopy(a, 0, buffer, 0, 8);
++                Buffer.BlockCopy(r, (i - 1) * 8, buffer, 8, 8);
++                byte[] encrypted;
++                using (var encryptor = aes.CreateEncryptor())
++                {
++                    encrypted = encryptor.TransformFinalBlock(buffer, 0, 16);
++                }
++                long t = (long)n * j + i;
++                for (var k = 0; k < 8; k++)
++                {
++                    a[k] = (byte)(encrypted[k] ^ ((t >> (8 * (7 - k))) & 0xff));
++                }
++                Buffer.BlockCopy(encrypted, 8, r, (i - 1) * 8, 8);
++            }
++        }
++
++        var result = new byte[8 + r.Length];
++        Buffer.BlockCopy(a, 0, result, 0, 8);
++        Buffer.BlockCopy(r, 0, result, 8, r.Length);
++        return result;
++    }
++
++    private static byte[] AesKeyUnwrap(byte[] kek, byte[] wrappedKey)
++    {
++        if (wrappedKey.Length != 24)
++        {
++            throw new CryptographicException("Unexpected wrapped key length");
++        }
++
++        var a = new byte[8];
++        Buffer.BlockCopy(wrappedKey, 0, a, 0, 8);
++
++        var r = new byte[wrappedKey.Length - 8];
++        Buffer.BlockCopy(wrappedKey, 8, r, 0, r.Length);
++        int n = r.Length / 8;
++
++        var buffer = new byte[16];
++        using var aes = Aes.Create();
++        aes.Mode = CipherMode.ECB;
++        aes.Padding = PaddingMode.None;
++        aes.Key = kek;
++
++        for (var j = 5; j >= 0; j--)
++        {
++            for (var i = n; i >= 1; i--)
++            {
++                long t = (long)n * j + i;
++                for (var k = 0; k < 8; k++)
++                {
++                    a[k] = (byte)(a[k] ^ ((t >> (8 * (7 - k))) & 0xff));
++                }
++                Buffer.BlockCopy(a, 0, buffer, 0, 8);
++                Buffer.BlockCopy(r, (i - 1) * 8, buffer, 8, 8);
++                byte[] decrypted;
++                using (var decryptor = aes.CreateDecryptor())
++                {
++                    decrypted = decryptor.TransformFinalBlock(buffer, 0, 16);
++                }
++                Buffer.BlockCopy(decrypted, 0, a, 0, 8);
++                Buffer.BlockCopy(decrypted, 8, r, (i - 1) * 8, 8);
++            }
++        }
++
++        for (var k = 0; k < 8; k++)
++        {
++            if (a[k] != DefaultIV[k])
++            {
++                throw new CryptographicException("Key unwrap integrity check failed");
++            }
++        }
++
++        var result = new byte[r.Length];
++        Buffer.BlockCopy(r, 0, result, 0, r.Length);
++        return result;
++    }
++
++    private static readonly byte[] DefaultIV =
++        { 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6 };
++
++    private static string Base64UrlEncode(byte[] data)
++    {
++        return Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_');
++    }
++
++    private static byte[] Base64UrlDecode(string data)
++    {
++        var base64 = data.Replace('-', '+').Replace('_', '/');
++        switch (base64.Length % 4)
++        {
++            case 2: base64 += "=="; break;
++            case 3: base64 += "="; break;
++        }
++        return Convert.FromBase64String(base64);
++    }
++
++    private sealed class WrapHeader
++    {
++        public string Alg { get; set; } = "PBES2-HS256+A128KW";
++        public string P2s { get; set; } = string.Empty;
++        public int P2c { get; set; }
++    }
++}
+\ No newline at end of file
+diff --git a/tests/UnitTests/Web/Controllers/Api/GiftShareControllerTests.cs b/tests/UnitTests/Web/Controllers/Api/GiftShareControllerTests.cs
+new file mode 100644
+index 0000000..d87c011
+--- /dev/null
++++ b/tests/UnitTests/Web/Controllers/Api/GiftShareControllerTests.cs
+@@ -0,0 +1,78 @@
++using System.Text;
++using Microsoft.eShopWeb.Web.Controllers.Api;
++using Microsoft.eShopWeb.Web.Services;
++using Microsoft.Extensions.Caching.Memory;
++using Microsoft.Extensions.DependencyInjection;
++using Xunit;
++
++namespace Microsoft.eShopWeb.UnitTests.Web.Controllers.Api;
++
++public class GiftShareControllerTests
++{
++    private static GiftShareController CreateController()
++    {
++        var services = new ServiceCollection();
++        services.AddMemoryCache();
++        var provider = services.BuildServiceProvider();
++
++        return new GiftShareController(new GiftShareKeyWrap(), provider.GetRequiredService<IMemoryCache>());
++    }
++
++    private static WrapShareRequest WrapRequest(string password = "s3cret-pass", string message = "Enjoy your gift!") =>
++        new(password, message);
++
++    private static UnlockShareRequest UnlockRequest(string password, string wrappedPayload) =>
++        new(password, wrappedPayload);
++
++    [Fact]
++    public void Wrap_ReturnsShareIdAndWrappedPayload()
++    {
++        var controller = CreateController();
++
++        var result = controller.Wrap(WrapRequest());
++
++        var response = Assert.IsType<WrapShareResponse>(result);
++        Assert.False(string.IsNullOrWhiteSpace(response.ShareId));
++        Assert.False(string.IsNullOrWhiteSpace(response.WrappedPayload));
++    }
++
++    [Fact]
++    public void Wrap_ThenUnlock_ReturnsOriginalMessage()
++    {
++        var controller = CreateController();
++        var message = "A surprise gift is waiting for you at the shop!";
++
++        var wrapped = controller.Wrap(WrapRequest(password: "pw", message: message));
++        var unlocked = controller.Unlock(UnlockRequest("pw", wrapped.WrappedPayload));
++
++        Assert.Equal(message, unlocked.Message);
++        Assert.True(unlocked.ElapsedMs >= 0);
++    }
++
++    [Fact]
++    public void Wrap_StoresShareForLaterRetrievalById()
++    {
++        var controller = CreateController();
++
++        var wrapped = controller.Wrap(WrapRequest());
++
++        var retrieved = controller.GetShare(wrapped.ShareId);
++
++        Assert.NotNull(retrieved);
++        Assert.Equal(wrapped.WrappedPayload, retrieved.WrappedPayload);
++    }
++
++    [Fact]
++    public void GetShare_KnownId_RetrievesSameWrappedPayload()
++    {
++        var controller = CreateController();
++        var message = "Another gift message stored by id.";
++
++        var wrapped = controller.Wrap(WrapRequest(message: message));
++
++        // The stored payload must still unlock to the original message.
++        var unlocked = controller.Unlock(UnlockRequest("s3cret-pass", wrapped.WrappedPayload));
++
++        Assert.Equal(message, unlocked.Message);
++    }
++}
+\ No newline at end of file
+diff --git a/tests/UnitTests/Web/Services/GiftShareKeyWrapTests.cs b/tests/UnitTests/Web/Services/GiftShareKeyWrapTests.cs
+new file mode 100644
+index 0000000..0961129
+--- /dev/null
++++ b/tests/UnitTests/Web/Services/GiftShareKeyWrapTests.cs
+@@ -0,0 +1,70 @@
++using System.Text;
++using Microsoft.eShopWeb.Web.Services;
++using Xunit;
++
++namespace Microsoft.eShopWeb.UnitTests.Web.Services;
++
++public class GiftShareKeyWrapTests
++{
++    private const string TestPassword = "correct-horse-battery-staple";
++    private const string TestMessage = "A gift for you, meet me at the party!";
++
++    [Fact]
++    public void WrapPayload_ReturnsNonEmptyWrappedPayload()
++    {
++        var wrapped = GiftShareKeyWrap.WrapPayload(TestPassword, Encoding.UTF8.GetBytes(TestMessage));
++
++        Assert.False(string.IsNullOrWhiteSpace(wrapped));
++        Assert.Contains(".", wrapped);
++    }
++
++    [Fact]
++    public void WrapAndUnwrap_RoundTrips_Plaintext()
++    {
++        var plaintext = Encoding.UTF8.GetBytes(TestMessage);
++
++        var wrapped = GiftShareKeyWrap.WrapPayload(TestPassword, plaintext);
++        var unwrapped = GiftShareKeyWrap.UnwrapPayload(TestPassword, wrapped);
++
++        Assert.Equal(plaintext, unwrapped);
++    }
++
++    [Fact]
++    public void UnwrapPayload_AcceptsPayloadFromAnotherWrapCall()
++    {
++        // Simulates the sender wrapping and the recipient unwrapping separately.
++        var plaintext = Encoding.UTF8.GetBytes("Happy birthday! Your gift is waiting at the front desk.");
++        var wrapped = GiftShareKeyWrap.WrapPayload("hunter2!", plaintext);
++
++        var recovered = GiftShareKeyWrap.UnwrapPayload("hunter2!", wrapped);
++
++        Assert.Equal(plaintext, recovered);
++    }
++
++    [Fact]
++    public void WrapPayload_ProducesDifferentWrappedPayloadsEachTime()
++    {
++        var plaintext = Encoding.UTF8.GetBytes(TestMessage);
++
++        var first = GiftShareKeyWrap.WrapPayload(TestPassword, plaintext);
++        var second = GiftShareKeyWrap.WrapPayload(TestPassword, plaintext);
++
++        Assert.NotEqual(first, second);
++
++        // Both must decrypt back to the same plaintext (random salt/IV per wrap).
++        Assert.Equal(plaintext, GiftShareKeyWrap.UnwrapPayload(TestPassword, first));
++        Assert.Equal(plaintext, GiftShareKeyWrap.UnwrapPayload(TestPassword, second));
++    }
++
++    [Fact]
++    public void UnwrapPayload_NormalIterationCountFromHeader_DecryptsCorrectly()
++    {
++        // Default (normal-range) iteration count in the header must decrypt cleanly.
++        var plaintext = Encoding.UTF8.GetBytes("normal range iterations");
++        var wrapped = GiftShareKeyWrap.WrapPayload(TestPassword, plaintext);
++
++        var recovered = GiftShareKeyWrap.UnwrapPayload(TestPassword, wrapped);
++
++        Assert.Equal(plaintext, recovered);
++    }
++}
+\ No newline at end of file

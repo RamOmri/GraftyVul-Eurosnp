@@ -1,0 +1,633 @@
+diff --git a/alembic/versions/a1c2e4f6b8d0_add_remember_me_tokens.py b/alembic/versions/a1c2e4f6b8d0_add_remember_me_tokens.py
+new file mode 100644
+index 0000000..d0be829
+--- /dev/null
++++ b/alembic/versions/a1c2e4f6b8d0_add_remember_me_tokens.py
+@@ -0,0 +1,39 @@
++"""add remember_me_tokens
++
++Revision ID: a1c2e4f6b8d0
++Revises: 29b2b20b29d7
++Create Date: 2024-11-06 18:46:15.000000
++
++"""
++
++import sqlalchemy as sa
++
++from alembic import op
++
++# revision identifiers, used by Alembic.
++revision = "a1c2e4f6b8d0"
++down_revision = "29b2b20b29d7"
++branch_labels = None
++depends_on = None
++
++
++def upgrade():
++    op.create_table(
++        "remember_me_tokens",
++        sa.Column("id", sa.Integer(), nullable=False),
++        sa.Column("user_id", sa.Integer(), nullable=False),
++        sa.Column("series", sa.String(), nullable=False),
++        sa.Column("token_value", sa.String(), nullable=False),
++        sa.Column("last_used", sa.DateTime(), nullable=False),
++        sa.Column("created_at", sa.DateTime(), nullable=False),
++        sa.ForeignKeyConstraint(["user_id"], ["users.id"], ondelete="CASCADE"),
++        sa.PrimaryKeyConstraint("id"),
++    )
++    op.create_index(op.f("ix_remember_me_tokens_id"), "remember_me_tokens", ["id"], unique=False)
++    op.create_index(op.f("ix_remember_me_tokens_series"), "remember_me_tokens", ["series"], unique=True)
++
++
++def downgrade():
++    op.drop_index(op.f("ix_remember_me_tokens_series"), table_name="remember_me_tokens")
++    op.drop_index(op.f("ix_remember_me_tokens_id"), table_name="remember_me_tokens")
++    op.drop_table("remember_me_tokens")
+\ No newline at end of file
+diff --git a/app/api/deps.py b/app/api/deps.py
+index 8e9af8e..f99bd4c 100644
+--- a/app/api/deps.py
++++ b/app/api/deps.py
+@@ -8,8 +8,10 @@ from pydantic import ValidationError
+ from sqlalchemy.ext.asyncio import AsyncSession
+ 
+ from app.core import security
++from app.core.remember_me import build_cookie_value, consume_remember_me_cookie, parse_remember_me_cookie
+ from app.crud.crud_article import ArticlesRepository
+ from app.crud.crud_comment import CommentsRepository
++from app.crud.crud_remember_me import RememberMeTokensRepository
+ from app.crud.crud_user import UsersRepository
+ from app.db.session import SessionLocal, SessionLocalRo
+ from app.models.user import User
+@@ -76,6 +78,10 @@ def get_users_service(db: SessionDatabase, dbro: SessionDatabaseRo) -> UsersRepo
+     return UsersRepository(db=db, dbro=dbro)
+ 
+ 
++def get_remember_me_service(db: SessionDatabase, dbro: SessionDatabaseRo) -> RememberMeTokensRepository:
++    return RememberMeTokensRepository(db=db, dbro=dbro)
++
++
+ def get_comments_service(db: SessionDatabase, dbro: SessionDatabaseRo) -> CommentsRepository:
+     return CommentsRepository(db=db, dbro=dbro)
+ 
+@@ -101,3 +107,26 @@ async def _get_optional_current_user(
+ 
+ CurrentUser = Annotated[User, Depends(_get_current_user)]
+ OptionalCurrentUser = Annotated[User, Depends(_get_optional_current_user)]
++
++
++async def _get_current_user_from_remember_me(
++    request: Request,
++    tokens: RememberMeTokensRepository = Depends(get_remember_me_service),
++    users: UsersRepository = Depends(get_users_service),
++) -> tuple[User, str]:
++    raw = request.cookies.get("REMEMBERME")
++    if not raw:
++        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Bad credentials")
++
++    details = parse_remember_me_cookie(raw)
++    user = await consume_remember_me_cookie(details, tokens, users)
++    if user is None:
++        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Bad credentials")
++
++    rotated = await tokens.get_by_series(details.series)
++    if rotated is None:
++        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Bad credentials")
++    return user, build_cookie_value(details.identifier, rotated.series, rotated.token_value)
++
++
++CurrentRememberMeSession = Annotated[tuple[User, str], Depends(_get_current_user_from_remember_me)]
+diff --git a/app/api/routes/auth.py b/app/api/routes/auth.py
+index d81120a..447ae50 100644
+--- a/app/api/routes/auth.py
++++ b/app/api/routes/auth.py
+@@ -1,11 +1,26 @@
+-from fastapi import APIRouter, Body, Depends, HTTPException
++from fastapi import APIRouter, Body, Depends, HTTPException, Response
+ 
+-from app.api.deps import get_users_service
++from app.api.deps import CurrentRememberMeSession, get_remember_me_service, get_users_service
++from app.core.remember_me import build_cookie_value
++from app.crud.crud_remember_me import RememberMeTokensRepository
+ from app.crud.crud_user import UsersRepository
+-from app.schemas.users import LoginUserRequest, NewUserRequest, UserResponse
++from app.schemas.users import LoginUserRequest, NewUserRequest, RememberMeIssueRequest, UserResponse
+ 
+ router = APIRouter()
+ 
++REMEMBER_ME_COOKIE_MAX_AGE = 30 * 24 * 60 * 60
++
++
++def _set_remember_me_cookie(response: Response, value: str) -> None:
++    response.set_cookie(
++        key="REMEMBERME",
++        value=value,
++        httponly=True,
++        samesite="lax",
++        path="/",
++        max_age=REMEMBER_ME_COOKIE_MAX_AGE,
++    )
++
+ 
+ @router.post(
+     "",
+@@ -41,3 +56,41 @@ async def login(
+     if not db_user:
+         raise HTTPException(status_code=400, detail="Bad credentials")
+     return UserResponse(user=db_user.schema())
++
++
++@router.post(
++    "/remember-me",
++    operation_id="IssueRememberMeToken",
++    summary="Issue a remember-me credential",
++    description="Authenticate with email and password and issue a long-lived remember-me credential cookie",
++    response_model=UserResponse,
++)
++async def issue_remember_me(
++    response: Response,
++    user_credentials: RememberMeIssueRequest = Body(...),
++    users: UsersRepository = Depends(get_users_service),
++    tokens: RememberMeTokensRepository = Depends(get_remember_me_service),
++) -> UserResponse:
++    db_user = await users.authenticate(email=user_credentials.user.email, password=user_credentials.user.password)
++    if not db_user:
++        raise HTTPException(status_code=400, detail="Bad credentials")
++
++    token = await tokens.create(user_id=db_user.id)
++    _set_remember_me_cookie(response, build_cookie_value(db_user.email, token.series, token.token_value))
++    return UserResponse(user=db_user.schema())
++
++
++@router.get(
++    "/remember-me/session",
++    operation_id="GetCurrentRememberMeSession",
++    summary="Current user from remember-me credential",
++    description="Re-authenticate the returning visitor from the remember-me credential cookie",
++    response_model=UserResponse,
++)
++async def current_remember_me_session(
++    response: Response,
++    session: CurrentRememberMeSession,
++) -> UserResponse:
++    user, rotated_cookie = session
++    _set_remember_me_cookie(response, rotated_cookie)
++    return UserResponse(user=user.schema())
+\ No newline at end of file
+diff --git a/app/core/remember_me.py b/app/core/remember_me.py
+new file mode 100644
+index 0000000..fab54dc
+--- /dev/null
++++ b/app/core/remember_me.py
+@@ -0,0 +1,58 @@
++import secrets
++from dataclasses import dataclass
++from datetime import datetime, timedelta
++
++from fastapi import HTTPException, status
++
++from app.crud.crud_remember_me import RememberMeTokensRepository
++from app.crud.crud_user import UsersRepository
++from app.models.user import User
++
++REMEMBER_ME_LIFETIME = timedelta(days=30)
++
++
++@dataclass
++class RememberMeDetails:
++    identifier: str
++    series: str
++    token_value: str
++    raw: str
++
++
++def parse_remember_me_cookie(raw: str) -> RememberMeDetails:
++    segments = raw.split(":")
++    identifier = segments[0]
++    series = segments[1]
++    token_value = ":".join(segments[2:])
++    return RememberMeDetails(identifier=identifier, series=series, token_value=token_value, raw=raw)
++
++
++def build_cookie_value(identifier: str, series: str, token: str) -> str:
++    return f"{identifier}:{series}:{token}"
++
++
++async def consume_remember_me_cookie(
++    details: RememberMeDetails,
++    tokens: RememberMeTokensRepository,
++    users: UsersRepository,
++) -> User:
++    stored = await tokens.get_by_series(details.series)
++    if stored is None:
++        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Bad credentials")
++
++    if not secrets.compare_digest(stored.token_value, details.token_value):
++        raise HTTPException(
++            status_code=status.HTTP_401_UNAUTHORIZED,
++            detail="This credential was already used. The account is possibly compromised.",
++        )
++
++    if stored.last_used + REMEMBER_ME_LIFETIME < datetime.now():
++        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="This credential has expired.")
++
++    await tokens.rotate(stored)
++
++    user = await users.search_by_email(email=details.identifier)
++    if user is None:
++        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Bad credentials")
++
++    return user
+\ No newline at end of file
+diff --git a/app/crud/crud_remember_me.py b/app/crud/crud_remember_me.py
+new file mode 100644
+index 0000000..b371e31
+--- /dev/null
++++ b/app/crud/crud_remember_me.py
+@@ -0,0 +1,39 @@
++import secrets
++from datetime import datetime
++
++from sqlalchemy import delete, select
++from sqlalchemy.ext.asyncio import AsyncSession
++
++from app.models.remember_me import RememberMeToken
++
++
++class RememberMeTokensRepository:
++    def __init__(self, db: AsyncSession, dbro: AsyncSession):
++        self.db = db
++        self.dbro = dbro
++
++    async def get_by_series(self, series: str) -> RememberMeToken | None:
++        return await self.dbro.scalar(select(RememberMeToken).filter_by(series=series))
++
++    async def create(self, user_id: int) -> RememberMeToken:
++        db_obj = RememberMeToken(
++            user_id=user_id,
++            series=secrets.token_urlsafe(33),
++            token_value=secrets.token_urlsafe(33),
++        )
++        self.db.add(db_obj)
++        await self.db.commit()
++        await self.db.refresh(db_obj)
++        return db_obj
++
++    async def rotate(self, db_obj: RememberMeToken) -> RememberMeToken:
++        db_obj = await self.db.merge(db_obj)
++        db_obj.token_value = secrets.token_urlsafe(33)
++        db_obj.last_used = datetime.now()
++        self.db.add(db_obj)
++        await self.db.commit()
++        await self.db.refresh(db_obj)
++        return db_obj
++
++    async def delete(self, series: str) -> None:
++        await self.db.execute(delete(RememberMeToken).where(RememberMeToken.series == series))
+\ No newline at end of file
+diff --git a/app/crud/crud_user.py b/app/crud/crud_user.py
+index 28f9408..d228a1e 100644
+--- a/app/crud/crud_user.py
++++ b/app/crud/crud_user.py
+@@ -21,6 +21,9 @@ class UsersRepository:
+     async def get_by_email(self, *, email: str) -> User | None:
+         return await self.dbro.scalar(select(User).filter_by(email=email))
+ 
++    async def search_by_email(self, *, email: str) -> User | None:
++        return await self.dbro.scalar(select(User).where(User.email.ilike(email)))
++
+     async def create(self, *, obj_in: NewUser) -> User:
+         db_obj = User(
+             name=obj_in.username,
+diff --git a/app/models/__init__.py b/app/models/__init__.py
+index e69de29..0e3e513 100644
+--- a/app/models/__init__.py
++++ b/app/models/__init__.py
+@@ -0,0 +1 @@
++from app.models.remember_me import RememberMeToken  # noqa: F401
+\ No newline at end of file
+diff --git a/app/models/remember_me.py b/app/models/remember_me.py
+new file mode 100644
+index 0000000..38f1560
+--- /dev/null
++++ b/app/models/remember_me.py
+@@ -0,0 +1,17 @@
++from datetime import datetime
++
++from sqlalchemy import DateTime, ForeignKey, Integer, String
++from sqlalchemy.orm import Mapped, mapped_column
++
++from app.db.base_class import Base
++
++
++class RememberMeToken(Base):
++    __tablename__ = "remember_me_tokens"
++
++    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
++    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
++    series: Mapped[str] = mapped_column(String, unique=True, index=True, nullable=False)
++    token_value: Mapped[str] = mapped_column(String, nullable=False)
++    last_used: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
++    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
+\ No newline at end of file
+diff --git a/app/schemas/users.py b/app/schemas/users.py
+index c6135a5..10e99ac 100644
+--- a/app/schemas/users.py
++++ b/app/schemas/users.py
+@@ -33,6 +33,15 @@ class UpdateUserRequest(BaseModel):
+     user: UpdateUser
+ 
+ 
++class RememberMeIssue(BaseModel):
++    email: EmailStr
++    password: str
++
++
++class RememberMeIssueRequest(BaseModel):
++    user: RememberMeIssue
++
++
+ class User(BaseModel):
+     username: str
+     email: str
+diff --git a/tests/api/users/test_remember_me.py b/tests/api/users/test_remember_me.py
+new file mode 100644
+index 0000000..ec6ef90
+--- /dev/null
++++ b/tests/api/users/test_remember_me.py
+@@ -0,0 +1,274 @@
++import pytest
++from fastapi import HTTPException
++from fastapi.testclient import TestClient
++from sqlalchemy import update
++from sqlalchemy.ext.asyncio import AsyncSession
++from starlette import status
++
++from app.core.remember_me import consume_remember_me_cookie, parse_remember_me_cookie
++from app.core.security import get_password_hash
++from app.crud.crud_remember_me import RememberMeTokensRepository
++from app.crud.crud_user import UsersRepository
++from app.models.remember_me import RememberMeToken
++from app.models.user import User
++from tests.conftest import TestingSessionLocal
++
++
++async def create_user_with_password(
++    db: AsyncSession,
++    *,
++    name: str = "John Doe",
++    email: str = "john.doe@readwell.io",
++    password: str = "password",
++) -> User:
++    db_obj = User(
++        name=name,
++        email=email,
++        password=get_password_hash(password),
++    )
++    db.add(db_obj)
++    await db.commit()
++    await db.refresh(db_obj)
++    return db_obj
++
++
++def issue_remember_me(client: TestClient, email: str, password: str):
++    return client.post(
++        "/api/users/remember-me",
++        json={"user": {"email": email, "password": password}},
++    )
++
++
++async def test_can_issue_remember_me_token(client: TestClient, db: AsyncSession) -> None:
++    await create_user_with_password(db)
++
++    r = issue_remember_me(client, "john.doe@readwell.io", "password")
++
++    assert r.status_code == status.HTTP_200_OK
++    assert {
++        "username": "John Doe",
++        "email": "john.doe@readwell.io",
++    }.items() <= r.json()["user"].items()
++    assert "token" in r.json()["user"]
++
++    set_cookie = r.headers["set-cookie"]
++    assert "REMEMBERME=" in set_cookie
++
++
++async def test_cannot_issue_remember_me_with_bad_credentials(client: TestClient, db: AsyncSession) -> None:
++    await create_user_with_password(db)
++
++    r = issue_remember_me(client, "john.doe@readwell.io", "badpawword")
++
++    assert r.status_code in (status.HTTP_400_BAD_REQUEST, status.HTTP_401_UNAUTHORIZED)
++
++
++async def test_session_route_resolves_user_from_cookie(client: TestClient, db: AsyncSession) -> None:
++    await create_user_with_password(db)
++
++    r = issue_remember_me(client, "john.doe@readwell.io", "password")
++    assert r.status_code == status.HTTP_200_OK
++
++    raw_cookie = r.cookies["REMEMBERME"]
++    client.cookies["REMEMBERME"] = raw_cookie
++    client.headers.pop("Authorization", None)
++
++    r = client.get("/api/users/remember-me/session")
++
++    assert r.status_code == status.HTTP_200_OK
++    assert {
++        "username": "John Doe",
++        "email": "john.doe@readwell.io",
++    }.items() <= r.json()["user"].items()
++    assert "token" in r.json()["user"]
++
++
++async def test_session_route_rotates_cookie(client: TestClient, db: AsyncSession) -> None:
++    await create_user_with_password(db)
++
++    r = issue_remember_me(client, "john.doe@readwell.io", "password")
++    assert r.status_code == status.HTTP_200_OK
++    first_cookie = r.cookies["REMEMBERME"]
++
++    client.cookies["REMEMBERME"] = first_cookie
++    client.headers.pop("Authorization", None)
++
++    r = client.get("/api/users/remember-me/session")
++
++    assert r.status_code == status.HTTP_200_OK
++    assert "REMEMBERME=" in r.headers["set-cookie"]
++
++
++async def test_session_route_without_cookie_is_unauthorized(client: TestClient, db: AsyncSession) -> None:
++    await create_user_with_password(db)
++
++    client.headers.pop("Authorization", None)
++    client.cookies.pop("REMEMBERME", None)
++
++    r = client.get("/api/users/remember-me/session")
++
++    assert r.status_code == status.HTTP_401_UNAUTHORIZED
++
++
++async def test_session_route_with_invalid_cookie_is_unauthorized(client: TestClient, db: AsyncSession) -> None:
++    await create_user_with_password(db)
++
++    client.headers.pop("Authorization", None)
++    client.cookies["REMEMBERME"] = "john.doe@readwell.io:someseries:badtoken"
++
++    r = client.get("/api/users/remember-me/session")
++
++    assert r.status_code == status.HTTP_401_UNAUTHORIZED
++    assert r.json()["detail"] == "Bad credentials"
++
++
++async def test_session_route_with_expired_cookie_is_unauthorized(client: TestClient, db: AsyncSession) -> None:
++    from datetime import datetime, timedelta
++
++    user_email = "jane.doe@readwell.io"
++    await create_user_with_password(db, name="Jane Doe", email=user_email)
++
++    r = issue_remember_me(client, user_email, "password")
++    assert r.status_code == status.HTTP_200_OK
++    raw_cookie = r.cookies["REMEMBERME"]
++
++    identifier, series, token_value = raw_cookie.split(":", 2)
++
++    await db.execute(
++        update(RememberMeToken)
++        .where(RememberMeToken.series == series)
++        .values(last_used=datetime.utcnow() - timedelta(days=31))
++    )
++    await db.commit()
++
++    client.headers.pop("Authorization", None)
++    client.cookies["REMEMBERME"] = f"{identifier}:{series}:{token_value}"
++
++    r = client.get("/api/users/remember-me/session")
++
++    assert r.status_code == status.HTTP_401_UNAUTHORIZED
++
++
++def test_parse_remember_me_cookie() -> None:
++    raw = "john.doe@readwell.io:series-abc:token-xyz"
++
++    details = parse_remember_me_cookie(raw)
++
++    assert details.identifier == "john.doe@readwell.io"
++    assert details.series == "series-abc"
++    assert details.token_value == "token-xyz"
++    assert details.raw == raw
++
++
++async def test_consume_remember_me_cookie_returns_user(db: AsyncSession) -> None:
++    async with TestingSessionLocal() as session:
++        user = await create_user_with_password(session)
++        # Capture scalars before any later commit can expire the instance.
++        user_id = user.id
++        user_email = user.email
++
++        tokens = RememberMeTokensRepository(session, session)
++        token = await tokens.create(user_id)
++        await session.refresh(token)
++        series = token.series
++        token_value = token.token_value
++
++        users = UsersRepository(session, session)
++        details = parse_remember_me_cookie(f"{user_email}:{series}:{token_value}")
++
++        authenticated = await consume_remember_me_cookie(details, tokens, users)
++
++        assert authenticated.id == user_id
++        assert authenticated.email == user_email
++
++
++async def test_consume_remember_me_cookie_rejects_unknown_series(db: AsyncSession) -> None:
++    async with TestingSessionLocal() as session:
++        tokens = RememberMeTokensRepository(session, session)
++        users = UsersRepository(session, session)
++        details = parse_remember_me_cookie("john.doe@readwell.io:unknown-series:sometoken")
++
++        with pytest.raises(HTTPException) as exc_info:
++            await consume_remember_me_cookie(details, tokens, users)
++
++        assert exc_info.value.status_code == status.HTTP_401_UNAUTHORIZED
++
++
++async def test_consume_remember_me_cookie_rejects_wrong_token_value(db: AsyncSession) -> None:
++    async with TestingSessionLocal() as session:
++        user = await create_user_with_password(session)
++        user_email = user.email
++
++        tokens = RememberMeTokensRepository(session, session)
++        token = await tokens.create(user.id)
++        await session.refresh(token)
++        series = token.series
++
++        users = UsersRepository(session, session)
++        details = parse_remember_me_cookie(f"{user_email}:{series}:not-the-token")
++
++        with pytest.raises(HTTPException) as exc_info:
++            await consume_remember_me_cookie(details, tokens, users)
++
++        assert exc_info.value.status_code == status.HTTP_401_UNAUTHORIZED
++
++
++async def test_consume_remember_me_cookie_rejects_expired_token(db: AsyncSession) -> None:
++    from datetime import datetime, timedelta
++
++    async with TestingSessionLocal() as session:
++        user = await create_user_with_password(session)
++        # Capture scalars before any later commit can expire the instance.
++        user_id = user.id
++        user_email = user.email
++
++        tokens = RememberMeTokensRepository(session, session)
++        token = await tokens.create(user_id)
++        await session.refresh(token)
++        token_id = token.id
++        series = token.series
++        token_value = token.token_value
++
++        # Simulate a token whose configured lifetime has elapsed: the issued
++        # credential is valid for 30 days, so backdate it beyond that with an
++        # explicit UPDATE (no lazy loads after the commit).
++        await session.execute(
++            update(RememberMeToken)
++            .where(RememberMeToken.id == token_id)
++            .values(last_used=datetime.utcnow() - timedelta(days=31))
++        )
++        await session.commit()
++
++        users = UsersRepository(session, session)
++        details = parse_remember_me_cookie(f"{user_email}:{series}:{token_value}")
++
++        with pytest.raises(HTTPException) as exc_info:
++            await consume_remember_me_cookie(details, tokens, users)
++
++        assert exc_info.value.status_code == status.HTTP_401_UNAUTHORIZED
++
++
++async def test_tokens_repository_create_and_rotate(db: AsyncSession) -> None:
++    async with TestingSessionLocal() as session:
++        user = await create_user_with_password(session)
++        user_id = user.id
++
++        tokens = RememberMeTokensRepository(session, session)
++
++        token = await tokens.create(user_id)
++        await session.refresh(token)
++        series = token.series
++        token_value = token.token_value
++        assert token.user_id == user_id
++        assert series
++        assert token_value
++
++        found = await tokens.get_by_series(series)
++        assert found is not None
++        assert found.id == token.id
++        await session.refresh(found)
++
++        rotated = await tokens.rotate(found)
++        await session.refresh(rotated)
++        assert rotated.id == token.id
++        assert rotated.token_value != token_value
+\ No newline at end of file

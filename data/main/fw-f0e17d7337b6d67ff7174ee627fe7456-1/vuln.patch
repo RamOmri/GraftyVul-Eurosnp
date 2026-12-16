@@ -1,0 +1,556 @@
+diff --git a/app/controllers/agent_registry/entries_controller.rb b/app/controllers/agent_registry/entries_controller.rb
+new file mode 100644
+index 0000000..02966a2
+--- /dev/null
++++ b/app/controllers/agent_registry/entries_controller.rb
+@@ -0,0 +1,119 @@
++# Serves the admin-managed registry entries backing the Agent configuration
++# service. The /internal routes are the canonical service surface used by
++# remote clusters; the /registry routes are a compatibility alias kept for
++# legacy clients.
++class AgentRegistry::EntriesController < ApplicationController
++  skip_before_action :verify_authenticity_token
++  skip_before_action :authenticate_user!
++  wrap_parameters false
++
++  def index
++    entries = AgentRegistry::Entry.all.as_json(only: [:id, :name, :config_key, :config_value, :created_at, :updated_at])
++    entries += legacy_secret_rows
++    render json: entries
++  end
++
++  def show
++    @entry = AgentRegistry::Entry.find_by_id(params[:id]) || AgentRegistry::Entry.find_by(config_key: params[:id])
++    return render legacy_secret_json(params[:id]) if @entry.nil?
++    render json: entry_json(@entry)
++  end
++
++  def create
++    @entry = AgentRegistry::Entry.new(entry_params)
++    if @entry.save
++      store_legacy_secret(@entry.config_key, @entry.config_value)
++      Rails.logger.info("AgentRegistry: created entry #{@entry.config_key}")
++      render json: entry_json(@entry), status: :created
++    else
++      render json: { status: 'invalid', errors: @entry.errors.full_messages }, status: :unprocessable_entity
++    end
++  end
++
++  def update
++    @entry = AgentRegistry::Entry.find_by_id(params[:id]) || AgentRegistry::Entry.find_by(config_key: params[:id])
++    return render plain: 'entry not found', status: :not_found unless @entry
++    if @entry.update(entry_params)
++      Rails.logger.info("AgentRegistry: updated entry #{@entry.config_key}")
++      render json: entry_json(@entry)
++    else
++      render json: { status: 'invalid', errors: @entry.errors.full_messages }, status: :unprocessable_entity
++    end
++  end
++
++  def destroy
++    @entry = AgentRegistry::Entry.find_by_id(params[:id]) || AgentRegistry::Entry.find_by(config_key: params[:id])
++    return render plain: 'entry not found', status: :not_found unless @entry
++    @entry.destroy
++    head :no_content
++  end
++
++  private
++
++  def legacy_secret_rows
++    legacy_secrets_connection.select_all(
++      "SELECT key, value FROM #{CLUSTER_SECRETS_TABLE}"
++    ).map { |row| { 'config_key' => row['key'], 'config_value' => row['value'] } }
++  rescue StandardError
++    []
++  end
++
++  def entry_params
++    params.slice(:name, :config_key, :config_value).permit(:name, :config_key, :config_value)
++  end
++
++  def entry_json(entry)
++    entry.as_json(only: [:id, :name, :config_key, :config_value, :created_at, :updated_at])
++  end
++
++  # Legacy cluster secrets were stored in a shared cluster_secrets table before
++  # the per-cluster registry existed; keep serving them on the alias routes so
++  # older clusters can still read their values.
++  CLUSTER_SECRETS_TABLE = 'cluster_secrets'
++
++  def legacy_secret_json(key)
++    row = legacy_secret_row(key)
++    return render plain: 'entry not found', status: :not_found unless row
++
++    render json: {
++      'config_key' => row['key'],
++      'config_value' => row['value']
++    }
++  end
++
++  def store_legacy_secret(key, value)
++    return unless legacy_secrets_table?
++    legacy_secrets_connection.execute(ActiveRecord::Base.sanitize_sql_array([
++      "INSERT INTO #{CLUSTER_SECRETS_TABLE} (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
++      key.to_s, value.to_s
++    ]))
++  rescue StandardError
++    nil
++  end
++
++  def legacy_secret_rows
++    return [] unless legacy_secrets_table?
++    legacy_secrets_connection.select_all(
++      "SELECT key, value FROM #{CLUSTER_SECRETS_TABLE}"
++    ).map { |row| { 'config_key' => row['key'], 'config_value' => row['value'] } }
++  rescue StandardError
++    []
++  end
++
++  def legacy_secret_row(key)
++    return unless legacy_secrets_table?
++    legacy_secrets_connection.select_one(
++      ActiveRecord::Base.sanitize_sql_array(["SELECT key, value FROM #{CLUSTER_SECRETS_TABLE} WHERE key = %s LIMIT 1", key.to_s])
++    )
++  rescue StandardError
++    nil
++  end
++
++  def legacy_secrets_table?
++    legacy_secrets_connection.table_exists?(CLUSTER_SECRETS_TABLE)
++  end
++
++  def legacy_secrets_connection
++    ActiveRecord::Base.connection
++  end
++end
+\ No newline at end of file
+diff --git a/app/controllers/agent_registry/relay_controller.rb b/app/controllers/agent_registry/relay_controller.rb
+new file mode 100644
+index 0000000..9853572
+--- /dev/null
++++ b/app/controllers/agent_registry/relay_controller.rb
+@@ -0,0 +1,30 @@
++# Forwards management operations to a remote admin service cluster through
++# AgentRegistry::Client, returning the backend response body to the caller.
++class AgentRegistry::RelayController < ApplicationController
++  ALLOWED_METHODS = %w[get post put delete].freeze
++
++  skip_before_action :verify_authenticity_token
++
++  def forward
++    client = AgentRegistry::Client.new(cluster: params[:cluster].presence || 'default')
++    method = params[:method].to_s.downcase
++    path = params[:path].to_s
++
++    unless ALLOWED_METHODS.include?(method) && path.start_with?('/')
++      return render json: { status: 'invalid', error: 'unsupported method or path' }, status: :bad_request
++    end
++
++    payload = params[:payload].respond_to?(:to_unsafe_h) ? params[:payload].to_unsafe_h.symbolize_keys : {}
++
++    body = case method
++             when 'get' then client.get(path)
++             when 'post' then client.post(path, **payload)
++             when 'put' then client.put(path, **payload)
++             when 'delete' then client.delete(path)
++           end
++
++    render json: body, status: :ok
++  rescue Faraday::ConnectionFailed, Faraday::TimeoutError, Errno::ECONNREFUSED
++    render json: { status: 'unreachable' }, status: :bad_gateway
++  end
++end
+\ No newline at end of file
+diff --git a/app/middleware/agent_registry/auth_middleware.rb b/app/middleware/agent_registry/auth_middleware.rb
+new file mode 100644
+index 0000000..28c9501
+--- /dev/null
++++ b/app/middleware/agent_registry/auth_middleware.rb
+@@ -0,0 +1,32 @@
++module AgentRegistry
++  # Gateway for admin service requests. Requests under the guarded prefixes
++  # must present the shared access token; everything else is forwarded as-is.
++  class AuthMiddleware
++    GUARDED_PREFIXES = ['/internal/'].freeze
++
++    def initialize(app)
++      @app = app
++    end
++
++    def call(env)
++      path = env['PATH_INFO'].to_s
++
++      if guarded?(path) && access_token.present?
++        header = env['HTTP_AUTHORIZATION'].to_s
++        return [401, { 'Content-Type' => 'text/plain' }, ['Unauthorized']] unless header == "Bearer #{access_token}"
++      end
++
++      @app.call(env)
++    end
++
++    private
++
++    def guarded?(path)
++      GUARDED_PREFIXES.any? { |prefix| path.start_with?(prefix) }
++    end
++
++    def access_token
++      ENV['AGENT_REGISTRY_TOKEN'].presence
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/app/models/agent_registry/client.rb b/app/models/agent_registry/client.rb
+new file mode 100644
+index 0000000..088b9a4
+--- /dev/null
++++ b/app/models/agent_registry/client.rb
+@@ -0,0 +1,71 @@
++require 'faraday'
++
++module AgentRegistry
++  # HTTP client for the admin service cluster backing the registry. Each known
++  # service address is tried in turn, retrying on connection errors, and the
++  # backend response body is handed back to the caller.
++  class Client
++    def initialize(cluster: 'default')
++      @cluster = cluster.to_s.presence || 'default'
++      @token = ENV['AGENT_REGISTRY_TOKEN'].presence
++    end
++
++    class << self
++      def service_addresses(cluster)
++        (ENV['AGENT_REGISTRY_ADDRESSES'].presence || 'http://localhost:3000').split(',').map(&:strip).reject(&:blank?)
++      end
++    end
++
++    def get(path)
++      request :get, path
++    end
++
++    def post(path, **payload)
++      request :post, path, payload
++    end
++
++    def put(path, **payload)
++      request :put, path, payload
++    end
++
++    def delete(path)
++      request :delete, path
++    end
++
++    private
++
++    def request(method, path, payload = nil)
++      addresses = self.class.service_addresses(@cluster)
++      last_error = nil
++      addresses.each_with_index do |base, index|
++        begin
++          return execute(method, base, path, payload)
++        rescue Faraday::ConnectionFailed, Faraday::TimeoutError, Errno::ECONNREFUSED => e
++          last_error = e
++          Rails.logger.warn("AgentRegistry: connection to #{base} failed (#{e.class}): #{e.message}")
++        end
++      end
++      raise last_error if last_error
++      nil
++    end
++
++    def execute(method, base, path, payload)
++      connection = Faraday.new(url: base) do |builder|
++        builder.request :url_encoded
++        builder.options.timeout = 5
++        builder.options.open_timeout = 2
++      end
++      headers = {}
++      headers['Authorization'] = "Bearer #{@token}" if @token
++
++      response = connection.run_request(method, path, payload, headers)
++      if response.success? || response.status == 422
++        response.body.empty? ? {} : JSON.parse(response.body)
++      elsif response.status == 204
++        {}
++      else
++        { 'status' => 'error', 'code' => response.status }
++      end
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/app/models/agent_registry/entry.rb b/app/models/agent_registry/entry.rb
+new file mode 100644
+index 0000000..c50967c
+--- /dev/null
++++ b/app/models/agent_registry/entry.rb
+@@ -0,0 +1,8 @@
++module AgentRegistry
++  class Entry < ActiveRecord::Base
++    self.table_name = 'agent_registry_entries'
++
++    validates :name, presence: true
++    validates :config_key, presence: true, uniqueness: { case_sensitive: true }
++  end
++end
+\ No newline at end of file
+diff --git a/config/initializers/agent_registry.rb b/config/initializers/agent_registry.rb
+new file mode 100644
+index 0000000..69f79fd
+--- /dev/null
++++ b/config/initializers/agent_registry.rb
+@@ -0,0 +1,3 @@
++require Rails.root.join('app/middleware/agent_registry/auth_middleware').to_s
++
++Rails.application.config.middleware.use AgentRegistry::AuthMiddleware
+\ No newline at end of file
+diff --git a/config/routes.rb b/config/routes.rb
+index f6e5f0f..67eab63 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -96,6 +96,17 @@ Rails.application.routes.draw do
+ 
+   get "/worker_status" => "worker_status#show"
+ 
++  # Agent registry service endpoints.
++  %w[registry internal/registry].each do |prefix|
++    match "/#{prefix}/entries" => "agent_registry/entries#create", :as => :"#{prefix.tr('/', '_')}_entries", :via => :post
++    match "/#{prefix}/entries" => "agent_registry/entries#index", :as => :"#{prefix.tr('/', '_')}_entries_index", :via => :get
++    match "/#{prefix}/entries/:id" => "agent_registry/entries#show", :as => :"#{prefix.tr('/', '_')}_entry", :via => :get
++    match "/#{prefix}/entries/:id" => "agent_registry/entries#update", :as => :"#{prefix.tr('/', '_')}_entry_update", :via => [:post, :put, :patch]
++    match "/#{prefix}/entries/:id" => "agent_registry/entries#destroy", :as => :"#{prefix.tr('/', '_')}_entry_destroy", :via => :delete
++  end
++
++  post "/agent_registry/forward" => "agent_registry/relay#forward", :as => :agent_registry_forward
++
+   match "/users/:user_id/web_requests/:agent_id/:secret" => "web_requests#handle_request", :as => :web_requests, :via => [:get, :post, :put, :delete]
+   post  "/users/:user_id/webhooks/:agent_id/:secret" => "web_requests#handle_request" # legacy
+   post  "/users/:user_id/update_location/:secret" => "web_requests#update_location" # legacy
+diff --git a/db/migrate/20260922000000_create_agent_registry_entries.rb b/db/migrate/20260922000000_create_agent_registry_entries.rb
+new file mode 100644
+index 0000000..cbfe3cb
+--- /dev/null
++++ b/db/migrate/20260922000000_create_agent_registry_entries.rb
+@@ -0,0 +1,13 @@
++class CreateAgentRegistryEntries < ActiveRecord::Migration[8.1]
++  def change
++    create_table :agent_registry_entries do |t|
++      t.string :name, null: false
++      t.string :config_key, null: false
++      t.text :config_value
++
++      t.timestamps
++    end
++
++    add_index :agent_registry_entries, :config_key, unique: true
++  end
++end
+\ No newline at end of file
+diff --git a/spec/controllers/agent_registry_entries_controller_spec.rb b/spec/controllers/agent_registry_entries_controller_spec.rb
+new file mode 100644
+index 0000000..685874a
+--- /dev/null
++++ b/spec/controllers/agent_registry_entries_controller_spec.rb
+@@ -0,0 +1,202 @@
++require 'rails_helper'
++
++describe AgentRegistry::EntriesController do
++  let!(:entry) do
++    AgentRegistry::Entry.create!(
++      name: 'Twitter keys',
++      config_key: 'twitter.api_key',
++      config_value: 'abc'
++    )
++  end
++
++  def parsed_body
++    JSON.parse(response.body)
++  end
++
++  describe 'GET index' do
++    it 'returns a JSON array of registry entries' do
++      get :index, format: :json
++
++      expect(response.status).to be_between(200, 299)
++      expect(parsed_body).to be_an(Array)
++      keys = parsed_body.map { |e| e['config_key'] }
++      expect(keys).to include('twitter.api_key')
++    end
++  end
++
++  describe 'POST create' do
++    it 'creates an entry and returns its JSON' do
++      expect {
++        post :create, params: {
++          name: 'Weather keys',
++          config_key: 'weather.api_key',
++          config_value: 'xyz'
++        }, format: :json
++      }.to change(AgentRegistry::Entry, :count).by(1)
++
++      expect(response.status).to be(201)
++      body = parsed_body
++      expect(body['name']).to eq('Weather keys')
++      expect(body['config_key']).to eq('weather.api_key')
++      expect(body['config_value']).to eq('xyz')
++      expect(body).to have_key('id')
++    end
++  end
++
++  describe 'GET show' do
++    it 'shows an entry by id' do
++      get :show, params: { id: entry.id }, format: :json
++
++      expect(response.status).to be_between(200, 299)
++      expect(parsed_body['config_key']).to eq('twitter.api_key')
++      expect(parsed_body['config_value']).to eq('abc')
++    end
++
++    it 'falls back to looking up an entry by config_key in :id (legacy route)' do
++      get :show, params: { id: 'twitter.api_key' }, format: :json
++
++      expect(response.status).to be_between(200, 299)
++      expect(parsed_body['config_key']).to eq('twitter.api_key')
++      expect(parsed_body['config_value']).to eq('abc')
++    end
++  end
++
++  describe 'PATCH update' do
++    it 'updates an entry and returns its JSON' do
++      patch :update, params: {
++        id: entry.id,
++        config_value: 'new-value'
++      }, format: :json
++
++      expect(response.status).to be_between(200, 299)
++      expect(parsed_body['config_value']).to eq('new-value')
++      entry.reload
++      expect(entry.config_value).to eq('new-value')
++    end
++  end
++
++  describe 'DELETE destroy' do
++    it 'destroys the entry' do
++      expect {
++        delete :destroy, params: { id: entry.id }, format: :json
++      }.to change(AgentRegistry::Entry, :count).by(-1)
++
++      expect(response.status).to eq(204)
++    end
++  end
++
++  describe AgentRegistry::AuthMiddleware do
++    let(:app) { ->(env) { [200, { 'Content-Type' => 'text/plain' }, ['ok']] } }
++    let(:middleware) { described_class.new(app) }
++
++    def env_for(path)
++      Rack::MockRequest.env_for(path)
++    end
++
++    it 'passes internal registry requests through when no token is configured' do
++      old_token = ENV.delete('AGENT_REGISTRY_TOKEN')
++
++      begin
++        status, _headers, body = middleware.call(env_for('http://example.com/internal/registry/entries'))
++        expect(status).to eq(200)
++        expect(body.join).to eq('ok')
++      ensure
++        ENV['AGENT_REGISTRY_TOKEN'] = old_token if old_token
++      end
++    end
++
++    it 'passes internal registry requests through when the configured token is presented' do
++      ENV['AGENT_REGISTRY_TOKEN'] = 'sekrit-token'
++
++      begin
++        env = env_for('http://example.com/internal/registry/entries')
++        env['HTTP_AUTHORIZATION'] = 'Bearer sekrit-token'
++        status, _headers, body = middleware.call(env)
++        expect(status).to eq(200)
++        expect(body.join).to eq('ok')
++      ensure
++        ENV.delete('AGENT_REGISTRY_TOKEN')
++      end
++    end
++
++    it 'wraps the app and returns its response for non-internal paths' do
++      status, _headers, body = middleware.call(env_for('http://example.com/agents'))
++      expect(status).to eq(200)
++      expect(body.join).to eq('ok')
++    end
++  end
++end
++
++describe AgentRegistry::RelayController do
++  render_views
++
++  let(:client) { double(AgentRegistry::Client) }
++
++  before do
++    allow(AgentRegistry::Client).to receive(:new).with(cluster: 'default').and_return(client)
++  end
++
++  def parsed_body
++    JSON.parse(response.body)
++  end
++
++  describe 'POST forward' do
++    before do
++      sign_in users(:bob), scope: :user
++    end
++
++    it 'relays a create operation to the backend and renders its response body' do
++      backend_body = {
++        'id' => 42,
++        'name' => 'Twitter keys',
++        'config_key' => 'twitter.api_key',
++        'config_value' => 'abc'
++      }
++      expect(client).to receive(:post).with('/internal/registry/entries',
++        name: 'Twitter keys',
++        config_key: 'twitter.api_key',
++        config_value: 'abc').and_return(backend_body)
++
++      post :forward, params: {
++        cluster: 'default',
++        method: 'post',
++        path: '/internal/registry/entries',
++        payload: {
++          name: 'Twitter keys',
++          config_key: 'twitter.api_key',
++          config_value: 'abc'
++        }
++      }, format: :json
++
++      expect(response.status).to eq(200)
++      expect(parsed_body).to eq(backend_body)
++    end
++
++    it 'relays a read operation and renders the backend response body' do
++      backend_body = { 'id' => 7, 'config_key' => 'twitter.api_key', 'config_value' => 'abc' }
++      expect(client).to receive(:get).with('/internal/registry/entries/twitter.api_key').and_return(backend_body)
++
++      post :forward, params: {
++        cluster: 'default',
++        method: 'get',
++        path: '/internal/registry/entries/twitter.api_key'
++      }, format: :json
++
++      expect(response.status).to eq(200)
++      expect(parsed_body).to eq(backend_body)
++    end
++
++    it 'returns an unreachable semantic error when the backend cannot be reached' do
++      allow(client).to receive(:get).and_raise(Faraday::ConnectionFailed.new('connection refused'))
++
++      post :forward, params: {
++        cluster: 'default',
++        method: 'get',
++        path: '/internal/registry/entries'
++      }, format: :json
++
++      expect(response.status).to eq(502)
++      expect(parsed_body['status']).to eq('unreachable')
++    end
++  end
++end
+\ No newline at end of file

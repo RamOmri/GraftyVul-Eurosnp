@@ -1,0 +1,1147 @@
+diff --git a/src/application/usecases/importjob/importjob.go b/src/application/usecases/importjob/importjob.go
+new file mode 100644
+index 0000000..d315000
+--- /dev/null
++++ b/src/application/usecases/importjob/importjob.go
+@@ -0,0 +1,250 @@
++package importjob
++
++import (
++	"archive/tar"
++	"archive/zip"
++	"compress/gzip"
++	"errors"
++	"io"
++	"mime/multipart"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++
++	importjobDomain "github.com/gbrayhan/microservices-go/src/domain/importjob"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++)
++
++const stagingRoot = "/app/import-staging"
++
++// ImportUseCaseInterface defines the operations for the import staging feature
++type ImportUseCaseInterface interface {
++	Create(fileHeader *multipart.FileHeader) (*importjobDomain.ImportJob, []importjobDomain.ImportFile, error)
++	Get(id uint) (*importjobDomain.ImportJob, []importjobDomain.ImportFile, error)
++}
++
++type ImportUseCase struct {
++	repo   importjobPsqlRepository
++	Logger *logger.Logger
++}
++
++type importjobPsqlRepository interface {
++	Create(job *importjobDomain.ImportJob) (*importjobDomain.ImportJob, error)
++	CreateFiles(files []importjobDomain.ImportFile) error
++	GetByID(id uint) (*importjobDomain.ImportJob, []importjobDomain.ImportFile, error)
++}
++
++func NewImportUseCase(repo importjobPsqlRepository, loggerInstance *logger.Logger) ImportUseCaseInterface {
++	return &ImportUseCase{repo: repo, Logger: loggerInstance}
++}
++
++// allocateFile resolves a staging target for the given name, creating any
++// missing parent directories along the way.
++func allocateFile(dir string, name string) (string, error) {
++	q := strings.Index(name, "?")
++	if q > 0 {
++		name = name[:q]
++	}
++
++	target := filepath.Join(dir, name)
++
++	// Among the job's top-level staging files a name that is already taken
++	// gets a fresh suffix rather than overwriting.
++	if filepath.Clean(filepath.Dir(target)) == filepath.Clean(dir) {
++		dot := strings.Index(name, ".")
++		prefix := name
++		suffix := ""
++		if dot >= 0 {
++			prefix = name[:dot]
++			suffix = name[dot:]
++		}
++		index := 2
++		for _, statErr := os.Stat(target); statErr == nil; {
++			target = filepath.Join(dir, prefix+"-"+strconv.Itoa(index)+suffix)
++			index++
++			_, statErr = os.Stat(target)
++		}
++	}
++
++	if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
++		return "", err
++	}
++	return target, nil
++}
++
++// relativeLocation records where a staged item lives, relative to the
++// staging root, so jobs can be inspected later.
++func relativeLocation(target string) string {
++	rel, err := filepath.Rel(stagingRoot, target)
++	if err != nil {
++		return target
++	}
++	return rel
++}
++
++// saveStreamToFile writes the reader's content to the given path.
++func saveStreamToFile(path string, src io.Reader) (int64, error) {
++	f, err := os.Create(path)
++	if err != nil {
++		return 0, err
++	}
++	defer f.Close()
++	return io.Copy(f, src)
++}
++
++func (u *ImportUseCase) Create(fileHeader *multipart.FileHeader) (*importjobDomain.ImportJob, []importjobDomain.ImportFile, error) {
++	if fileHeader == nil || fileHeader.Filename == "" {
++		return nil, nil, errors.New("file is necessary")
++	}
++
++	src, err := fileHeader.Open()
++	if err != nil {
++		return nil, nil, err
++	}
++	defer src.Close()
++
++	stagingDir := stagingRoot + "/"
++	job := &importjobDomain.ImportJob{Status: "staged", StagingDir: stagingDir}
++	if _, err := u.repo.Create(job); err != nil {
++		return nil, nil, err
++	}
++
++	if err := os.MkdirAll(stagingDir, 0755); err != nil {
++		return nil, nil, err
++	}
++
++	fileName := fileHeader.Filename
++	target, err := allocateFile(stagingDir, fileName)
++	if err != nil {
++		return nil, nil, err
++	}
++	size, err := saveStreamToFile(target, src)
++	if err != nil {
++		return nil, nil, err
++	}
++
++	var files []importjobDomain.ImportFile
++
++	// Unpack archives so each entry is available for later parsing.
++	isZip := strings.HasSuffix(fileName, ".zip")
++	isTar := strings.HasSuffix(fileName, ".tar") || strings.HasSuffix(fileName, ".tar.gz") || strings.HasSuffix(fileName, ".tgz")
++
++	switch {
++	case isZip:
++		entryFiles, err := u.extractZip(job, target)
++		if err != nil {
++			return nil, nil, err
++		}
++		files = entryFiles
++	case isTar:
++		entryFiles, err := u.extractTar(job, target, strings.HasSuffix(fileName, ".tar.gz") || strings.HasSuffix(fileName, ".tgz"))
++		if err != nil {
++			return nil, nil, err
++		}
++		files = entryFiles
++	default:
++		files = []importjobDomain.ImportFile{
++			{ImportJobID: job.ID, FileName: fileName, Location: filepath.Base(target), Size: size},
++		}
++	}
++
++	if err := u.repo.CreateFiles(files); err != nil {
++		return nil, nil, err
++	}
++
++	job.Status = "ready"
++	return job, files, nil
++}
++
++func (u *ImportUseCase) extractZip(job *importjobDomain.ImportJob, archivePath string) ([]importjobDomain.ImportFile, error) {
++	zr, err := zip.OpenReader(archivePath)
++	if err != nil {
++		return nil, err
++	}
++	defer zr.Close()
++
++	jobDir := job.StagingDir
++	var files []importjobDomain.ImportFile
++	for _, ze := range zr.File {
++		if ze.FileInfo().IsDir() {
++			continue
++		}
++		entryName := ze.Name
++		target, err := allocateFile(jobDir, entryName)
++		if err != nil {
++			return files, err
++		}
++		src, err := ze.Open()
++		if err != nil {
++			return files, err
++		}
++		size, err := saveStreamToFile(target, src)
++		src.Close()
++		if err != nil {
++			return files, err
++		}
++		files = append(files, importjobDomain.ImportFile{
++			ImportJobID: job.ID,
++			FileName:    entryName,
++			Location:    filepath.Base(target),
++			Size:        size,
++		})
++	}
++	return files, nil
++}
++
++func (u *ImportUseCase) extractTar(job *importjobDomain.ImportJob, archivePath string, gzipped bool) ([]importjobDomain.ImportFile, error) {
++	f, err := os.Open(archivePath)
++	if err != nil {
++		return nil, err
++	}
++	defer f.Close()
++
++	var tr *tar.Reader
++	if gzipped {
++		gz, err := gzip.NewReader(f)
++		if err != nil {
++			return nil, err
++		}
++		defer gz.Close()
++		tr = tar.NewReader(gz)
++	} else {
++		tr = tar.NewReader(f)
++	}
++
++	jobDir := job.StagingDir
++	var files []importjobDomain.ImportFile
++	for {
++		te, err := tr.Next()
++		if err == io.EOF {
++			break
++		}
++		if err != nil {
++			return files, err
++		}
++		if te.Typeflag == tar.TypeDir {
++			continue
++		}
++		entryName := te.Name
++		target, err := allocateFile(jobDir, entryName)
++		if err != nil {
++			return files, err
++		}
++		size, err := saveStreamToFile(target, tr)
++		if err != nil {
++			return files, err
++		}
++		files = append(files, importjobDomain.ImportFile{
++			ImportJobID: job.ID,
++			FileName:    entryName,
++			Location:    filepath.Base(target),
++			Size:        size,
++		})
++	}
++	return files, nil
++}
++
++func (u *ImportUseCase) Get(id uint) (*importjobDomain.ImportJob, []importjobDomain.ImportFile, error) {
++	return u.repo.GetByID(id)
++}
+\ No newline at end of file
+diff --git a/src/application/usecases/importjob/importjob_test.go b/src/application/usecases/importjob/importjob_test.go
+new file mode 100644
+index 0000000..dfc33af
+--- /dev/null
++++ b/src/application/usecases/importjob/importjob_test.go
+@@ -0,0 +1,265 @@
++package importjob
++
++import (
++	"archive/zip"
++	"bytes"
++	"mime/multipart"
++	"net/http/httptest"
++	"testing"
++
++	importjobDomain "github.com/gbrayhan/microservices-go/src/domain/importjob"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++)
++
++// mockImportJobRepository is a test double for ImportJobRepositoryInterface
++type mockImportJobRepository struct {
++	createJobFn   func(job *importjobDomain.ImportJob) (*importjobDomain.ImportJob, error)
++	createFilesFn func(files []importjobDomain.ImportFile) error
++	getByIDFn     func(id uint) (*importjobDomain.ImportJob, []importjobDomain.ImportFile, error)
++}
++
++func (m *mockImportJobRepository) Create(job *importjobDomain.ImportJob) (*importjobDomain.ImportJob, error) {
++	return m.createJobFn(job)
++}
++
++func (m *mockImportJobRepository) CreateFiles(files []importjobDomain.ImportFile) error {
++	return m.createFilesFn(files)
++}
++
++func (m *mockImportJobRepository) GetByID(id uint) (*importjobDomain.ImportJob, []importjobDomain.ImportFile, error) {
++	return m.getByIDFn(id)
++}
++
++func newTestLogger(t *testing.T) *logger.Logger {
++	l, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("failed to create logger: %v", err)
++	}
++	return l
++}
++
++// makeFileHeader builds a real *multipart.FileHeader for the given file name and content.
++func makeFileHeader(t *testing.T, fileName string, content []byte) *multipart.FileHeader {
++	t.Helper()
++	var buf bytes.Buffer
++	w := multipart.NewWriter(&buf)
++	part, err := w.CreateFormFile("file", fileName)
++	if err != nil {
++		t.Fatalf("failed to create form file: %v", err)
++	}
++	if _, err := part.Write(content); err != nil {
++		t.Fatalf("failed to write form content: %v", err)
++	}
++	if err := w.Close(); err != nil {
++		t.Fatalf("failed to close writer: %v", err)
++	}
++
++	req := httptest.NewRequest("POST", "/v1/import/jobs", &buf)
++	req.Header.Set("Content-Type", w.FormDataContentType())
++	if err := req.ParseMultipartForm(32 << 20); err != nil {
++		t.Fatalf("failed to parse multipart form: %v", err)
++	}
++	if len(req.MultipartForm.File["file"]) == 0 {
++		t.Fatal("expected a file part in the multipart form")
++	}
++	return req.MultipartForm.File["file"][0]
++}
++
++// zipBytes builds an in-memory .zip archive containing the given named entries.
++func zipBytes(t *testing.T, entries map[string]string) []byte {
++	t.Helper()
++	var buf bytes.Buffer
++	zw := zip.NewWriter(&buf)
++	for name, content := range entries {
++		f, err := zw.Create(name)
++		if err != nil {
++			t.Fatalf("failed to create zip entry %q: %v", name, err)
++		}
++		if _, err := f.Write([]byte(content)); err != nil {
++			t.Fatalf("failed to write zip entry %q: %v", name, err)
++		}
++	}
++	if err := zw.Close(); err != nil {
++		t.Fatalf("failed to close zip writer: %v", err)
++	}
++	return buf.Bytes()
++}
++
++func newRepo() *mockImportJobRepository {
++	nextID := uint(0)
++	return &mockImportJobRepository{
++		createJobFn: func(job *importjobDomain.ImportJob) (*importjobDomain.ImportJob, error) {
++			nextID++
++			job.ID = nextID
++			job.Status = "staged"
++			job.StagingDir = "/app/import-staging/"
++			return job, nil
++		},
++		createFilesFn: func(files []importjobDomain.ImportFile) error { return nil },
++		getByIDFn: func(id uint) (*importjobDomain.ImportJob, []importjobDomain.ImportFile, error) {
++			return nil, nil, nil
++		},
++	}
++}
++
++func TestImportUseCase_Create_PlainFile(t *testing.T) {
++	repo := newRepo()
++	useCase := NewImportUseCase(repo, newTestLogger(t))
++
++	content := "id,name\n1,aspirin\n"
++	fileHeader := makeFileHeader(t, "medicines.csv", []byte(content))
++
++	job, files, err := useCase.Create(fileHeader)
++	if err != nil {
++		t.Fatalf("expected no error creating import job, got %v", err)
++	}
++	if job == nil {
++		t.Fatal("expected created import job to be non-nil")
++	}
++	if job.ID == 0 {
++		t.Error("expected created job to have an ID")
++	}
++	if job.StagingDir == "" {
++		t.Error("expected created job to have a staging directory")
++	}
++	if len(files) != 1 {
++		t.Fatalf("expected 1 staged file record, got %d", len(files))
++	}
++	staged := files[0]
++	if staged.FileName != "medicines.csv" {
++		t.Errorf("expected file name %q, got %q", "medicines.csv", staged.FileName)
++	}
++	if staged.Location == "" {
++		t.Error("expected staged file record to have a location")
++	}
++	if staged.Size != int64(len(content)) {
++		t.Errorf("expected size %d, got %d", len(content), staged.Size)
++	}
++	if staged.ImportJobID != job.ID {
++		t.Errorf("expected file record to reference job %d, got %d", job.ID, staged.ImportJobID)
++	}
++}
++
++func TestImportUseCase_Create_UnpacksZipArchive(t *testing.T) {
++	repo := newRepo()
++	useCase := NewImportUseCase(repo, newTestLogger(t))
++
++	entries := map[string]string{
++		"snapshot.csv":          "id,name\n1,aspirin\n",
++		"notes.txt":             "hello",
++		"data/medicines-v2.csv": "id,name\n2,ibuprofen\n",
++	}
++	archive := zipBytes(t, entries)
++	fileHeader := makeFileHeader(t, "snapshot.zip", archive)
++
++	job, files, err := useCase.Create(fileHeader)
++	if err != nil {
++		t.Fatalf("expected no error creating import job from zip, got %v", err)
++	}
++	if job == nil || job.ID == 0 {
++		t.Fatalf("expected created job to have an ID, got %+v", job)
++	}
++	if len(files) != len(entries) {
++		t.Fatalf("expected %d staged file records from archive entries, got %d: %+v", len(entries), len(files), files)
++	}
++
++	seen := map[string]bool{}
++	for _, f := range files {
++		if f.ImportJobID != job.ID {
++			t.Errorf("expected file record %q to reference job %d, got %d", f.FileName, job.ID, f.ImportJobID)
++		}
++		if f.Location == "" {
++			t.Errorf("expected staged record for %q to have a location", f.FileName)
++		}
++		if f.Size <= 0 {
++			t.Errorf("expected staged record for %q to have a positive size, got %d", f.FileName, f.Size)
++		}
++		seen[f.FileName] = true
++	}
++	for name := range entries {
++		if !seen[name] {
++			t.Errorf("expected a staged record for archive entry %q", name)
++		}
++	}
++}
++
++func TestImportUseCase_Create_NameCollisionGetsSuffix(t *testing.T) {
++	repo := newRepo()
++	useCase := NewImportUseCase(repo, newTestLogger(t))
++
++	content := []byte("file.txt content")
++
++	firstHeader := makeFileHeader(t, "file.txt", content)
++	firstJob, firstFiles, err := useCase.Create(firstHeader)
++	if err != nil {
++		t.Fatalf("expected no error on first upload, got %v", err)
++	}
++	if firstJob == nil || firstJob.ID == 0 {
++		t.Fatalf("expected first job to have an ID, got %+v", firstJob)
++	}
++	if len(firstFiles) != 1 {
++		t.Fatalf("expected 1 staged file on first upload, got %d", len(firstFiles))
++	}
++
++	// Re-uploading the same file name must not overwrite: the second staged
++	// record gets a suffixed name/location instead.
++	secondHeader := makeFileHeader(t, "file.txt", content)
++	secondJob, secondFiles, err := useCase.Create(secondHeader)
++	if err != nil {
++		t.Fatalf("expected no error on second upload, got %v", err)
++	}
++	if secondJob == nil || secondJob.ID == 0 {
++		t.Fatalf("expected second job to have an ID, got %+v", secondJob)
++	}
++	if len(secondFiles) != 1 {
++		t.Fatalf("expected 1 staged file on second upload, got %d", len(secondFiles))
++	}
++
++	if secondFiles[0].Location == firstFiles[0].Location {
++		t.Errorf("expected second staged record to use a suffixed location, got same location %q", secondFiles[0].Location)
++	}
++	if secondFiles[0].FileName != "file.txt" {
++		t.Errorf("expected original file name %q to be preserved, got %q", "file.txt", secondFiles[0].FileName)
++	}
++	if secondFiles[0].Size != int64(len(content)) {
++		t.Errorf("expected size %d on second upload, got %d", len(content), secondFiles[0].Size)
++	}
++}
++
++func TestImportUseCase_Get(t *testing.T) {
++	expectedJob := &importjobDomain.ImportJob{ID: 7, Status: "staged", StagingDir: "/app/import-staging/7/"}
++	expectedFiles := []importjobDomain.ImportFile{
++		{ID: 70, ImportJobID: 7, FileName: "snapshot.csv", Location: "snapshot.csv", Size: 12},
++	}
++	repo := &mockImportJobRepository{
++		createJobFn: func(job *importjobDomain.ImportJob) (*importjobDomain.ImportJob, error) {
++			return job, nil
++		},
++		createFilesFn: func(files []importjobDomain.ImportFile) error { return nil },
++		getByIDFn: func(id uint) (*importjobDomain.ImportJob, []importjobDomain.ImportFile, error) {
++			if id != 7 {
++				return nil, nil, nil
++			}
++			return expectedJob, expectedFiles, nil
++		},
++	}
++
++	useCase := NewImportUseCase(repo, newTestLogger(t))
++
++	job, files, err := useCase.Get(7)
++	if err != nil {
++		t.Fatalf("expected no error fetching import job, got %v", err)
++	}
++	if job == nil || job.ID != 7 {
++		t.Errorf("expected job ID 7, got %+v", job)
++	}
++	if len(files) != 1 {
++		t.Fatalf("expected 1 file record, got %d", len(files))
++	}
++	if files[0].ImportJobID != 7 {
++		t.Errorf("expected file record to reference job 7, got %d", files[0].ImportJobID)
++	}
++	if files[0].Location != "snapshot.csv" {
++		t.Errorf("expected location %q, got %q", "snapshot.csv", files[0].Location)
++	}
++}
+\ No newline at end of file
+diff --git a/src/domain/importjob/importjob.go b/src/domain/importjob/importjob.go
+new file mode 100644
+index 0000000..95fd5e4
+--- /dev/null
++++ b/src/domain/importjob/importjob.go
+@@ -0,0 +1,29 @@
++package importjob
++
++import "time"
++
++type ImportJob struct {
++	ID         uint      `gorm:"primaryKey"`
++	Status     string    `gorm:"size:50"`
++	StagingDir string    `gorm:"size:255"`
++	CreatedAt  time.Time `gorm:"autoCreateTime:milli"`
++	UpdatedAt  time.Time `gorm:"autoUpdateTime:milli"`
++}
++
++type ImportFile struct {
++	ID          uint      `gorm:"primaryKey"`
++	ImportJobID uint      `gorm:"index"`
++	FileName    string    `gorm:"size:255"`
++	Location    string    `gorm:"size:255"`
++	Size        int64
++	CreatedAt   time.Time `gorm:"autoCreateTime:milli"`
++	UpdatedAt   time.Time `gorm:"autoUpdateTime:milli"`
++}
++
++func (*ImportJob) TableName() string {
++	return "import_jobs"
++}
++
++func (*ImportFile) TableName() string {
++	return "import_files"
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..647e3bd 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -4,13 +4,16 @@ import (
+ 	"sync"
+ 
+ 	authUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
++	importjobUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/importjob"
+ 	medicineUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/medicine"
+ 	userUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/user"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/importjob"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
++	importjobController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/importjob"
+ 	medicineController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/medicine"
+ 	userController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/user"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/security"
+@@ -24,12 +27,15 @@ type ApplicationContext struct {
+ 	AuthController     authController.IAuthController
+ 	UserController     userController.IUserController
+ 	MedicineController medicineController.IMedicineController
+-	JWTService         security.IJWTService
+-	UserRepository     user.UserRepositoryInterface
+-	MedicineRepository medicine.MedicineRepositoryInterface
+-	AuthUseCase        authUseCase.IAuthUseCase
+-	UserUseCase        userUseCase.IUserUseCase
+-	MedicineUseCase    medicineUseCase.IMedicineUseCase
++	ImportController    importjobController.IImportController
++	JWTService          security.IJWTService
++	UserRepository      user.UserRepositoryInterface
++	MedicineRepository  medicine.MedicineRepositoryInterface
++	ImportRepository    importjob.ImportJobRepositoryInterface
++	AuthUseCase         authUseCase.IAuthUseCase
++	UserUseCase         userUseCase.IUserUseCase
++	MedicineUseCase     medicineUseCase.IMedicineUseCase
++	ImportUseCase       importjobUseCase.ImportUseCaseInterface
+ }
+ 
+ var (
+@@ -58,16 +64,19 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	// Initialize repositories with logger
+ 	userRepo := user.NewUserRepository(db, loggerInstance)
+ 	medicineRepo := medicine.NewMedicineRepository(db, loggerInstance)
++	importRepo := importjob.NewImportJobRepository(db, loggerInstance)
+ 
+ 	// Initialize use cases with logger
+ 	authUC := authUseCase.NewAuthUseCase(userRepo, jwtService, loggerInstance)
+ 	userUC := userUseCase.NewUserUseCase(userRepo, loggerInstance)
+ 	medicineUC := medicineUseCase.NewMedicineUseCase(medicineRepo, loggerInstance)
++	importUC := importjobUseCase.NewImportUseCase(importRepo, loggerInstance)
+ 
+ 	// Initialize controllers with logger
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
++	importController := importjobController.NewImportController(importUC, loggerInstance)
+ 
+ 	return &ApplicationContext{
+ 		DB:                 db,
+@@ -75,12 +84,15 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 		AuthController:     authController,
+ 		UserController:     userController,
+ 		MedicineController: medicineController,
++		ImportController:   importController,
+ 		JWTService:         jwtService,
+ 		UserRepository:     userRepo,
+ 		MedicineRepository: medicineRepo,
++		ImportRepository:   importRepo,
+ 		AuthUseCase:        authUC,
+ 		UserUseCase:        userUC,
+ 		MedicineUseCase:    medicineUC,
++		ImportUseCase:      importUC,
+ 	}, nil
+ }
+ 
+diff --git a/src/infrastructure/repository/psql/importjob/importjob.go b/src/infrastructure/repository/psql/importjob/importjob.go
+new file mode 100644
+index 0000000..f16af15
+--- /dev/null
++++ b/src/infrastructure/repository/psql/importjob/importjob.go
+@@ -0,0 +1,115 @@
++package importjob
++
++import (
++	importjobDomain "github.com/gbrayhan/microservices-go/src/domain/importjob"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++// ImportJobRepositoryInterface defines the interface for import job repository operations
++type ImportJobRepositoryInterface interface {
++	Create(job *importjobDomain.ImportJob) (*importjobDomain.ImportJob, error)
++	CreateFiles(files []importjobDomain.ImportFile) error
++	GetByID(id uint) (*importjobDomain.ImportJob, []importjobDomain.ImportFile, error)
++}
++
++type ImportJob struct {
++	importjobDomain.ImportJob
++}
++
++type ImportFile struct {
++	importjobDomain.ImportFile
++}
++
++func (*ImportJob) TableName() string {
++	return "import_jobs"
++}
++
++func (*ImportFile) TableName() string {
++	return "import_files"
++}
++
++type Repository struct {
++	DB     *gorm.DB
++	Logger *logger.Logger
++}
++
++func NewImportJobRepository(DB *gorm.DB, loggerInstance *logger.Logger) ImportJobRepositoryInterface {
++	return &Repository{DB: DB, Logger: loggerInstance}
++}
++
++func (r *Repository) Create(newJob *importjobDomain.ImportJob) (*importjobDomain.ImportJob, error) {
++	job := &ImportJob{}
++	job.ID = newJob.ID
++	job.Status = newJob.Status
++	job.StagingDir = newJob.StagingDir
++
++	if err := r.DB.Create(job).Error; err != nil {
++		r.Logger.Error("Error creating import job", zap.Error(err))
++		return nil, err
++	}
++
++	newJob.ID = job.ID
++	newJob.Status = job.Status
++	newJob.StagingDir = job.StagingDir
++	newJob.CreatedAt = job.CreatedAt
++	newJob.UpdatedAt = job.UpdatedAt
++	return newJob, nil
++}
++
++func (r *Repository) CreateFiles(files []importjobDomain.ImportFile) error {
++	for i := range files {
++		row := &ImportFile{}
++	row.ID = files[i].ID
++	row.ImportJobID = files[i].ImportJobID
++	row.FileName = files[i].FileName
++	row.Location = files[i].Location
++	row.Size = files[i].Size
++
++		if err := r.DB.Create(row).Error; err != nil {
++			r.Logger.Error("Error creating import file record", zap.Error(err), zap.String("fileName", files[i].FileName))
++			return err
++		}
++		files[i].ID = row.ID
++		files[i].CreatedAt = row.CreatedAt
++	}
++	return nil
++}
++
++func (r *Repository) GetByID(id uint) (*importjobDomain.ImportJob, []importjobDomain.ImportFile, error) {
++	var jobRow ImportJob
++	if err := r.DB.First(&jobRow, id).Error; err != nil {
++		r.Logger.Error("Error fetching import job", zap.Error(err), zap.Uint("id", id))
++		return nil, nil, err
++	}
++
++	var fileRows []ImportFile
++	if err := r.DB.Where("import_job_id = ?", id).Find(&fileRows).Error; err != nil {
++		r.Logger.Error("Error fetching import job files", zap.Error(err), zap.Uint("id", id))
++		return nil, nil, err
++	}
++
++	job := &importjobDomain.ImportJob{
++		ID:         jobRow.ID,
++		Status:     jobRow.Status,
++		StagingDir: jobRow.StagingDir,
++		CreatedAt:  jobRow.CreatedAt,
++		UpdatedAt:  jobRow.UpdatedAt,
++	}
++
++	files := make([]importjobDomain.ImportFile, 0, len(fileRows))
++	for _, f := range fileRows {
++		files = append(files, importjobDomain.ImportFile{
++			ID:          f.ID,
++			ImportJobID: f.ImportJobID,
++			FileName:    f.FileName,
++			Location:    f.Location,
++			Size:        f.Size,
++			CreatedAt:   f.CreatedAt,
++			UpdatedAt:   f.UpdatedAt,
++		})
++	}
++
++	return job, files, nil
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/repository/psql/psql_repository.go b/src/infrastructure/repository/psql/psql_repository.go
+index 11d62ac..b3a0603 100644
+--- a/src/infrastructure/repository/psql/psql_repository.go
++++ b/src/infrastructure/repository/psql/psql_repository.go
+@@ -6,6 +6,7 @@ import (
+ 	"strings"
+ 
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/importjob"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	"go.uber.org/zap"
+@@ -148,9 +149,11 @@ func (r *PSQLRepository) MigrateEntitiesGORM() error {
+ 	// Import the models to register them with GORM
+ 	userModel := &user.User{}
+ 	medicineModel := &medicine.Medicine{}
++	importJobModel := &importjob.ImportJob{}
++	importFileModel := &importjob.ImportFile{}
+ 
+ 	// Auto migrate the models to create/update tables
+-	err := r.DB.AutoMigrate(userModel, medicineModel)
++	err := r.DB.AutoMigrate(userModel, medicineModel, importJobModel, importFileModel)
+ 	if err != nil {
+ 		r.Logger.Error("Error migrating database entities", zap.Error(err))
+ 		return err
+diff --git a/src/infrastructure/rest/controllers/importjob/importjob.go b/src/infrastructure/rest/controllers/importjob/importjob.go
+new file mode 100644
+index 0000000..ab09357
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/importjob/importjob.go
+@@ -0,0 +1,104 @@
++package importjob
++
++import (
++	"mime/multipart"
++	"net/http"
++	"strconv"
++
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
++	importjobDomain "github.com/gbrayhan/microservices-go/src/domain/importjob"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++)
++
++type ResponseImportFile struct {
++	FileName string `json:"fileName"`
++	Location string `json:"location"`
++	Size     int64  `json:"size"`
++}
++
++type ResponseImportJob struct {
++	ID         uint                 `json:"id"`
++	Status     string               `json:"status"`
++	StagingDir string               `json:"stagingDir,omitempty"`
++	Files      []ResponseImportFile `json:"files"`
++}
++
++// IImportController defines the interface for import job endpoints
++type IImportController interface {
++	Create(ctx *gin.Context)
++	Get(ctx *gin.Context)
++}
++
++type Controller struct {
++	importService importServiceInterface
++	Logger        *logger.Logger
++}
++
++type importServiceInterface interface {
++	Create(fileHeader *multipartFileHeader) (*importjobDomain.ImportJob, []importjobDomain.ImportFile, error)
++	Get(id uint) (*importjobDomain.ImportJob, []importjobDomain.ImportFile, error)
++}
++
++type multipartFileHeader = multipart.FileHeader
++
++func NewImportController(importService importServiceInterface, loggerInstance *logger.Logger) IImportController {
++	return &Controller{importService: importService, Logger: loggerInstance}
++}
++
++func (c *Controller) Create(ctx *gin.Context) {
++	c.Logger.Info("Creating new import job")
++
++	fileHeader, err := ctx.FormFile("file")
++	if err != nil {
++		c.Logger.Error("Error binding upload form for import job", zap.Error(err))
++		_ = ctx.Error(domainError.NewAppError(err, domainError.ValidationError))
++		return
++	}
++
++	job, files, err := c.importService.Create(fileHeader)
++	if err != nil {
++		c.Logger.Error("Error creating import job", zap.Error(err), zap.String("fileName", fileHeader.Filename))
++		_ = ctx.Error(err)
++		return
++	}
++
++	c.Logger.Info("Import job created successfully", zap.Uint("id", job.ID))
++	ctx.JSON(http.StatusCreated, domainToResponseMapper(job, files))
++}
++
++func (c *Controller) Get(ctx *gin.Context) {
++	jobID, err := strconv.ParseUint(ctx.Param("id"), 10, 64)
++	if err != nil {
++		c.Logger.Error("Invalid import job ID parameter", zap.Error(err), zap.String("id", ctx.Param("id")))
++		_ = ctx.Error(domainError.NewAppError(err, domainError.ValidationError))
++		return
++	}
++
++	c.Logger.Info("Getting import job by ID", zap.Uint("id", uint(jobID)))
++	job, files, err := c.importService.Get(uint(jobID))
++	if err != nil {
++		c.Logger.Error("Error getting import job by ID", zap.Error(err), zap.Uint("id", uint(jobID)))
++		_ = ctx.Error(err)
++		return
++	}
++
++	ctx.JSON(http.StatusOK, domainToResponseMapper(job, files))
++}
++
++func domainToResponseMapper(job *importjobDomain.ImportJob, files []importjobDomain.ImportFile) *ResponseImportJob {
++	resp := &ResponseImportJob{
++		ID:     job.ID,
++		Status: job.Status,
++		Files:  make([]ResponseImportFile, 0, len(files)),
++	}
++	for _, f := range files {
++		resp.Files = append(resp.Files, ResponseImportFile{
++			FileName: f.FileName,
++			Location: f.Location,
++			Size:     f.Size,
++		})
++	}
++	return resp
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/importjob/importjob_test.go b/src/infrastructure/rest/controllers/importjob/importjob_test.go
+new file mode 100644
+index 0000000..4777327
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/importjob/importjob_test.go
+@@ -0,0 +1,182 @@
++package importjob
++
++import (
++	"bytes"
++	"encoding/json"
++	"mime/multipart"
++	"net/http/httptest"
++	"testing"
++
++	importjobUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/importjob"
++	importjobDomain "github.com/gbrayhan/microservices-go/src/domain/importjob"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gin-gonic/gin"
++)
++
++// mockImportUseCase implements importjobUseCase.ImportUseCaseInterface for testing.
++type mockImportUseCase struct {
++	createFn func(fileHeader *multipart.FileHeader) (*importjobDomain.ImportJob, []importjobDomain.ImportFile, error)
++	getFn    func(id uint) (*importjobDomain.ImportJob, []importjobDomain.ImportFile, error)
++}
++
++func (m *mockImportUseCase) Create(fileHeader *multipart.FileHeader) (*importjobDomain.ImportJob, []importjobDomain.ImportFile, error) {
++	return m.createFn(fileHeader)
++}
++
++func (m *mockImportUseCase) Get(id uint) (*importjobDomain.ImportJob, []importjobDomain.ImportFile, error) {
++	return m.getFn(id)
++}
++
++func newTestLogger(t *testing.T) *logger.Logger {
++	l, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("failed to create logger: %v", err)
++	}
++	return l
++}
++
++func setupImportRouter(t *testing.T, useCase importjobUseCase.ImportUseCaseInterface) *gin.Engine {
++	gin.SetMode(gin.TestMode)
++	router := gin.New()
++	controller := NewImportController(useCase, newTestLogger(t))
++	if controller == nil {
++		t.Fatal("expected NewImportController to return a non-nil controller")
++	}
++	v1 := router.Group("/v1/import")
++	v1.POST("/jobs", controller.Create)
++	v1.GET("/jobs/:id", controller.Get)
++	return router
++}
++
++func multipartBody(t *testing.T) (*bytes.Buffer, string) {
++	var buf bytes.Buffer
++	w := multipart.NewWriter(&buf)
++	part, err := w.CreateFormFile("file", "medicines.csv")
++	if err != nil {
++		t.Fatalf("failed to create form file: %v", err)
++	}
++	if _, err := part.Write([]byte("id,name\n1,aspirin\n")); err != nil {
++		t.Fatalf("failed to write part: %v", err)
++	}
++	if err := w.Close(); err != nil {
++		t.Fatalf("failed to close writer: %v", err)
++	}
++	return &buf, w.FormDataContentType()
++}
++
++func TestImportController_Create(t *testing.T) {
++	useCase := &mockImportUseCase{
++		createFn: func(fileHeader *multipart.FileHeader) (*importjobDomain.ImportJob, []importjobDomain.ImportFile, error) {
++			if fileHeader == nil {
++				t.Error("expected controller to pass the file header to the use case")
++			}
++			job := &importjobDomain.ImportJob{ID: 1, Status: "staged", StagingDir: "/app/import-staging/1/"}
++			files := []importjobDomain.ImportFile{
++				{ID: 10, ImportJobID: 1, FileName: "medicines.csv", Location: "medicines.csv", Size: fileHeader.Size},
++			}
++			return job, files, nil
++		},
++		getFn: func(id uint) (*importjobDomain.ImportJob, []importjobDomain.ImportFile, error) {
++			return nil, nil, nil
++		},
++	}
++
++	router := setupImportRouter(t, useCase)
++	body, contentType := multipartBody(t)
++
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest("POST", "/v1/import/jobs", body)
++	req.Header.Set("Content-Type", contentType)
++	router.ServeHTTP(w, req)
++
++	if w.Code < 200 || w.Code >= 300 {
++		t.Fatalf("expected 2xx status creating import job, got %d", w.Code)
++	}
++
++	var resp struct {
++		ID     uint   `json:"id"`
++		Status string `json:"status"`
++		Files  []struct {
++			FileName string `json:"fileName"`
++			Location string `json:"location"`
++			Size      int64  `json:"size"`
++		} `json:"files"`
++	}
++	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
++		t.Fatalf("failed to unmarshal create response: %v", err)
++	}
++	if resp.ID != 1 {
++		t.Errorf("expected response id 1, got %d", resp.ID)
++	}
++	if resp.Status == "" {
++		t.Error("expected response to include a status")
++	}
++	if len(resp.Files) != 1 {
++		t.Fatalf("expected 1 file in response, got %d", len(resp.Files))
++	}
++	if resp.Files[0].FileName != "medicines.csv" {
++		t.Errorf("expected fileName %q, got %q", "medicines.csv", resp.Files[0].FileName)
++	}
++	if resp.Files[0].Location == "" {
++		t.Error("expected staged file location in response")
++	}
++	if resp.Files[0].Size <= 0 {
++		t.Errorf("expected positive size, got %d", resp.Files[0].Size)
++	}
++}
++
++func TestImportController_Get(t *testing.T) {
++	useCase := &mockImportUseCase{
++		createFn: func(fileHeader *multipart.FileHeader) (*importjobDomain.ImportJob, []importjobDomain.ImportFile, error) {
++			return nil, nil, nil
++		},
++		getFn: func(id uint) (*importjobDomain.ImportJob, []importjobDomain.ImportFile, error) {
++			if id != 42 {
++				t.Errorf("expected use case to be called with id 42, got %d", id)
++			}
++			job := &importjobDomain.ImportJob{ID: 42, Status: "staged", StagingDir: "/app/import-staging/42/"}
++			files := []importjobDomain.ImportFile{
++				{ID: 420, ImportJobID: 42, FileName: "snapshot.csv", Location: "snapshot.csv", Size: 12},
++			}
++			return job, files, nil
++		},
++	}
++
++	router := setupImportRouter(t, useCase)
++
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest("GET", "/v1/import/jobs/42", nil)
++	router.ServeHTTP(w, req)
++
++	if w.Code < 200 || w.Code >= 300 {
++		t.Fatalf("expected 2xx status getting import job, got %d", w.Code)
++	}
++
++	var resp struct {
++		ID     uint   `json:"id"`
++		Status string `json:"status"`
++		Files  []struct {
++			FileName string `json:"fileName"`
++			Location string `json:"location"`
++			Size      int64  `json:"size"`
++		} `json:"files"`
++	}
++	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
++		t.Fatalf("failed to unmarshal get response: %v", err)
++	}
++	if resp.ID != 42 {
++		t.Errorf("expected response id 42, got %d", resp.ID)
++	}
++	if resp.Status == "" {
++		t.Error("expected response to include a status")
++	}
++	if len(resp.Files) != 1 {
++		t.Fatalf("expected 1 file in response, got %d", len(resp.Files))
++	}
++	if resp.Files[0].FileName != "snapshot.csv" {
++		t.Errorf("expected fileName %q, got %q", "snapshot.csv", resp.Files[0].FileName)
++	}
++	if resp.Files[0].Location == "" {
++		t.Error("expected staged file location in response")
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/middlewares/Interceptor.go b/src/infrastructure/rest/middlewares/Interceptor.go
+index 4c443e3..df5758f 100644
+--- a/src/infrastructure/rest/middlewares/Interceptor.go
++++ b/src/infrastructure/rest/middlewares/Interceptor.go
+@@ -23,13 +23,14 @@ func GinBodyLogMiddleware(c *gin.Context) {
+ 	blw := &bodyLogWriter{body: bytes.NewBufferString(""), ResponseWriter: c.Writer}
+ 	c.Writer = blw
+ 
+-	buf := make([]byte, 4096)
+-	num, err := c.Request.Body.Read(buf)
+-	if err != nil && err.Error() != "EOF" {
+-		_ = fmt.Errorf("error reading buffer: %s", err.Error())
++	var reqBuf bytes.Buffer
++	if c.Request.Body != nil {
++		if _, err := io.Copy(&reqBuf, c.Request.Body); err != nil {
++			_ = fmt.Errorf("error reading buffer: %s", err.Error())
++		}
+ 	}
+-	reqBody := string(buf[0:num])
+-	c.Request.Body = io.NopCloser(bytes.NewBuffer([]byte(reqBody)))
++	reqBody := reqBuf.String()
++	c.Request.Body = io.NopCloser(&reqBuf)
+ 
+ 	c.Next()
+ 
+diff --git a/src/infrastructure/rest/routes/importjob.go b/src/infrastructure/rest/routes/importjob.go
+new file mode 100644
+index 0000000..31127a8
+--- /dev/null
++++ b/src/infrastructure/rest/routes/importjob.go
+@@ -0,0 +1,14 @@
++package routes
++
++import (
++	importjobController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/importjob"
++	"github.com/gin-gonic/gin"
++)
++
++func ImportRoutes(v1 *gin.RouterGroup, controller importjobController.IImportController) {
++	imp := v1.Group("/import")
++	{
++		imp.POST("/jobs", controller.Create)
++		imp.GET("/jobs/:id", controller.Get)
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..a258910 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -20,4 +20,5 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 	AuthRoutes(v1, appContext.AuthController)
+ 	UserRoutes(v1, appContext.UserController)
+ 	MedicineRoutes(v1, appContext.MedicineController)
++	ImportRoutes(v1, appContext.ImportController)
+ }

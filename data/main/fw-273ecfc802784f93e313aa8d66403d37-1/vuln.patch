@@ -1,0 +1,383 @@
+diff --git a/src/Web/Configuration/ConfigureWebServices.cs b/src/Web/Configuration/ConfigureWebServices.cs
+index e282276..5834924 100644
+--- a/src/Web/Configuration/ConfigureWebServices.cs
++++ b/src/Web/Configuration/ConfigureWebServices.cs
+@@ -1,4 +1,5 @@
+ ﻿using MediatR;
++using Microsoft.eShopWeb.ApplicationCore.Services;
+ using Microsoft.eShopWeb.Web.Interfaces;
+ using Microsoft.eShopWeb.Web.Services;
+ 
+@@ -15,6 +16,7 @@ public static class ConfigureWebServices
+         services.AddScoped<ICatalogItemViewModelService, CatalogItemViewModelService>();
+         services.Configure<CatalogSettings>(configuration);
+         services.AddScoped<ICatalogViewModelService, CachedCatalogViewModelService>();
++        services.AddScoped<CatalogAssetSyncService>();
+ 
+         return services;
+     }
+diff --git a/src/Web/Controllers/CatalogAssetSyncController.cs b/src/Web/Controllers/CatalogAssetSyncController.cs
+new file mode 100644
+index 0000000..c73a573
+--- /dev/null
++++ b/src/Web/Controllers/CatalogAssetSyncController.cs
+@@ -0,0 +1,63 @@
++using Microsoft.AspNetCore.Mvc;
++using Microsoft.eShopWeb.ApplicationCore.Services;
++
++namespace Microsoft.eShopWeb.Web.Controllers;
++
++public record SyncRequest(string RepoId, List<ArtifactDto> Artifacts);
++
++public record PruneRequest(string RepoId, List<string> Keep);
++
++[Route("catalogassets")]
++[ApiController]
++public class CatalogAssetSyncController : ControllerBase
++{
++    private readonly CatalogAssetSyncService _syncService;
++    private readonly ILogger<CatalogAssetSyncController> _logger;
++
++    public CatalogAssetSyncController(CatalogAssetSyncService syncService,
++        ILogger<CatalogAssetSyncController> logger)
++    {
++        _syncService = syncService;
++        _logger = logger;
++    }
++
++    [HttpPost("sync")]
++    public async Task<IActionResult> Sync([FromBody] SyncRequest request)
++    {
++        if (string.IsNullOrWhiteSpace(request.RepoId))
++        {
++            return BadRequest("A repository id is required.");
++        }
++
++        var result = await _syncService.SyncAsync(request.RepoId, request.Artifacts ?? new List<ArtifactDto>());
++        _logger.LogInformation("Synced {Count} artifacts for repository {RepoId}",
++            result.Synced.Count, result.RepoId);
++        return Ok(result);
++    }
++
++    [HttpPost("prune")]
++    public async Task<IActionResult> Prune([FromBody] PruneRequest request)
++    {
++        if (string.IsNullOrWhiteSpace(request.RepoId))
++        {
++            return BadRequest("A repository id is required.");
++        }
++
++        var result = await _syncService.PruneAsync(request.RepoId, request.Keep ?? new List<string>());
++        _logger.LogInformation("Pruned {Count} artifacts for repository {RepoId}",
++            result.Removed.Count, request.RepoId);
++        return Ok(result);
++    }
++
++    [HttpGet("list")]
++    public async Task<IActionResult> List([FromQuery] string repoId)
++    {
++        if (string.IsNullOrWhiteSpace(repoId))
++        {
++            return BadRequest("A repository id is required.");
++        }
++
++        var manifest = await _syncService.GetManifestAsync(repoId);
++        return Ok(manifest);
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Services/CatalogAssetSyncService.cs b/src/Web/Services/CatalogAssetSyncService.cs
+new file mode 100644
+index 0000000..924688c
+--- /dev/null
++++ b/src/Web/Services/CatalogAssetSyncService.cs
+@@ -0,0 +1,160 @@
++using System.Text;
++using System.Text.Json;
++using Ardalis.GuardClauses;
++
++namespace Microsoft.eShopWeb.ApplicationCore.Services;
++
++public record ArtifactDto(string RelativePath, string ContentBase64);
++
++public record SyncedArtifact(string RelativePath, string LocalPath, long Bytes);
++
++public record SyncResult(string RepoId, List<SyncedArtifact> Synced);
++
++public record PruneResult(List<string> Removed);
++
++public record StoredArtifact(string RelativePath, long Bytes, DateTime LastSyncedUtc);
++
++public record ManifestView(string RepoId, List<StoredArtifact> Artifacts);
++
++internal record ManifestRecord(string RelativePath, long Bytes, DateTime LastSyncedUtc);
++
++/// <summary>
++/// Mirrors artifacts published by a remote repository into a local
++/// per-repository directory under the asset mirror root. Each accepted
++/// artifact is decoded and stored at its declared relative location, and the
++/// accepted set is persisted to a manifest so stale files can be pruned on
++/// later syncs.
++/// </summary>
++public class CatalogAssetSyncService
++{
++    private const string ManifestFileName = "manifest.json";
++    private static readonly JsonSerializerOptions JsonOptions =
++        new(JsonSerializerDefaults.Web);
++
++    private readonly string _mirrorRoot;
++
++    public CatalogAssetSyncService(IWebHostEnvironment environment)
++        : this(environment.ContentRootPath)
++    {
++    }
++
++    public CatalogAssetSyncService(string contentRootPath)
++    {
++        Guard.Against.NullOrEmpty(contentRootPath, nameof(contentRootPath));
++        _mirrorRoot = Path.Combine(contentRootPath, "asset-mirror");
++    }
++
++    public async Task<SyncResult> SyncAsync(string repoId, List<ArtifactDto> artifacts)
++    {
++        Guard.Against.NullOrWhiteSpace(repoId, nameof(repoId));
++        Guard.Against.InvalidInput(repoId, nameof(repoId),
++            id => !id.Contains('/') && !id.Contains('\\') && id != "." && id != "..");
++        Guard.Against.Null(artifacts, nameof(artifacts));
++
++        var repoDestination = Path.Combine(_mirrorRoot, repoId);
++        Directory.CreateDirectory(repoDestination);
++
++        var now = DateTime.UtcNow;
++        var synced = new List<SyncedArtifact>();
++        var records = new List<ManifestRecord>();
++
++        foreach (var artifact in artifacts)
++        {
++            if (artifact is null || string.IsNullOrWhiteSpace(artifact.RelativePath))
++            {
++                continue;
++            }
++
++            var bytes = Convert.FromBase64String(artifact.ContentBase64);
++
++            var localPath = Path.Combine(repoDestination, artifact.RelativePath);
++            var directory = Path.GetDirectoryName(localPath);
++            if (!string.IsNullOrEmpty(directory))
++            {
++                Directory.CreateDirectory(directory);
++            }
++            await File.WriteAllBytesAsync(localPath, bytes);
++
++            synced.Add(new SyncedArtifact(artifact.RelativePath, localPath, bytes.LongLength));
++            records.Add(new ManifestRecord(artifact.RelativePath, bytes.LongLength, now));
++        }
++
++        await WriteManifestAsync(repoDestination, records);
++
++        return new SyncResult(repoId, synced);
++    }
++
++    public async Task<PruneResult> PruneAsync(string repoId, List<string> keepPaths)
++    {
++        Guard.Against.NullOrWhiteSpace(repoId, nameof(repoId));
++        Guard.Against.InvalidInput(repoId, nameof(repoId),
++            id => !id.Contains('/') && !id.Contains('\\') && id != "." && id != "..");
++        Guard.Against.Null(keepPaths, nameof(keepPaths));
++
++        var repoDestination = Path.Combine(_mirrorRoot, repoId);
++        if (!Directory.Exists(repoDestination))
++        {
++            return new PruneResult(new List<string>());
++        }
++
++        var records = await ReadManifestAsync(repoDestination);
++        var keep = new HashSet<string>(keepPaths, StringComparer.OrdinalIgnoreCase);
++
++        var removed = new List<string>();
++        var kept = new List<ManifestRecord>();
++
++        foreach (var record in records)
++        {
++            if (keep.Contains(record.RelativePath))
++            {
++                kept.Add(record);
++                continue;
++            }
++
++            var localPath = Path.Combine(_mirrorRoot, repoId, record.RelativePath);
++            if (File.Exists(localPath))
++            {
++                File.Delete(localPath);
++            }
++            removed.Add(record.RelativePath);
++        }
++
++        await WriteManifestAsync(repoDestination, kept);
++
++        return new PruneResult(removed);
++    }
++
++    public async Task<ManifestView> GetManifestAsync(string repoId)
++    {
++        Guard.Against.NullOrWhiteSpace(repoId, nameof(repoId));
++        Guard.Against.InvalidInput(repoId, nameof(repoId),
++            id => !id.Contains('/') && !id.Contains('\\') && id != "." && id != "..");
++
++        var repoDestination = Path.Combine(_mirrorRoot, repoId);
++        var records = Directory.Exists(repoDestination)
++            ? await ReadManifestAsync(repoDestination)
++            : new List<ManifestRecord>();
++
++        return new ManifestView(repoId,
++            records.Select(r => new StoredArtifact(r.RelativePath, r.Bytes, r.LastSyncedUtc)).ToList());
++    }
++
++    private static async Task WriteManifestAsync(string repoDestination, List<ManifestRecord> records)
++    {
++        var json = JsonSerializer.Serialize(records, JsonOptions);
++        await File.WriteAllTextAsync(Path.Combine(repoDestination, ManifestFileName), json, Encoding.UTF8);
++    }
++
++    private static async Task<List<ManifestRecord>> ReadManifestAsync(string repoDestination)
++    {
++        var path = Path.Combine(repoDestination, ManifestFileName);
++        if (!File.Exists(path))
++        {
++            return new List<ManifestRecord>();
++        }
++
++        var json = await File.ReadAllTextAsync(path);
++        return JsonSerializer.Deserialize<List<ManifestRecord>>(json, JsonOptions)
++            ?? new List<ManifestRecord>();
++    }
++}
+\ No newline at end of file
+diff --git a/tests/UnitTests/CatalogAssetSyncServiceTests.cs b/tests/UnitTests/CatalogAssetSyncServiceTests.cs
+new file mode 100644
+index 0000000..c591d79
+--- /dev/null
++++ b/tests/UnitTests/CatalogAssetSyncServiceTests.cs
+@@ -0,0 +1,121 @@
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Linq;
++using System.Threading.Tasks;
++using Microsoft.AspNetCore.Hosting;
++using Microsoft.eShopWeb.ApplicationCore.Services;
++using NSubstitute;
++using Xunit;
++
++namespace Microsoft.eShopWeb.UnitTests.CatalogAssetSync;
++
++public class CatalogAssetSyncServiceTests : IDisposable
++{
++    private readonly string _contentRoot;
++    private readonly CatalogAssetSyncService _service;
++
++    public CatalogAssetSyncServiceTests()
++    {
++        _contentRoot = Path.Combine(Path.GetTempPath(), "catalog-asset-sync-tests", Guid.NewGuid().ToString("N"));
++        Directory.CreateDirectory(_contentRoot);
++        var env = Substitute.For<IWebHostEnvironment>();
++        env.ContentRootPath.Returns(_contentRoot);
++        _service = new CatalogAssetSyncService(env);
++    }
++
++    public void Dispose()
++    {
++        if (Directory.Exists(_contentRoot))
++        {
++            Directory.Delete(_contentRoot, recursive: true);
++        }
++    }
++
++    private static string Base64(string text) =>
++        Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(text));
++
++    [Fact]
++    public async Task SyncAsyncWritesArtifactsUnderMirrorRoot()
++    {
++        var repoId = "repo-" + Guid.NewGuid().ToString("N");
++        var artifacts = new List<ArtifactDto>
++        {
++            new ArtifactDto("theme.css", Base64("body { color: red; }")),
++            new ArtifactDto("images/nested/logo.png", Base64("logo-bytes"))
++        };
++
++        var result = await _service.SyncAsync(repoId, artifacts);
++
++        Assert.NotNull(result);
++        Assert.Equal(repoId, result.RepoId);
++        Assert.Equal(2, result.Synced.Count);
++
++        var mirrorRoot = Path.Combine(_contentRoot, "asset-mirror", repoId);
++        Assert.True(File.Exists(Path.Combine(mirrorRoot, "theme.css")));
++        Assert.True(File.Exists(Path.Combine(mirrorRoot, "images", "nested", "logo.png")));
++
++        var themeEntry = result.Synced.Single(a => a.RelativePath == "theme.css");
++        Assert.Equal("body { color: red; }",
++            System.Text.Encoding.UTF8.GetString(File.ReadAllBytes(themeEntry.LocalPath)));
++        Assert.Equal("body { color: red; }".Length, themeEntry.Bytes);
++    }
++
++    [Fact]
++    public async Task SyncAsyncCreatesMissingDirectories()
++    {
++        var repoId = "repo-" + Guid.NewGuid().ToString("N");
++        var artifacts = new List<ArtifactDto>
++        {
++            new ArtifactDto("a/b/c/deep.txt", Base64("deep"))
++        };
++
++        var result = await _service.SyncAsync(repoId, artifacts);
++
++        Assert.Single(result.Synced);
++        Assert.True(File.Exists(
++            Path.Combine(_contentRoot, "asset-mirror", repoId, "a", "b", "c", "deep.txt")));
++    }
++
++    [Fact]
++    public async Task GetManifestAsyncReturnsSyncedArtifacts()
++    {
++        var repoId = "repo-" + Guid.NewGuid().ToString("N");
++        var content = "hello manifest";
++        await _service.SyncAsync(repoId, new List<ArtifactDto>
++        {
++            new ArtifactDto("docs/readme.txt", Base64(content))
++        });
++
++        var manifest = await _service.GetManifestAsync(repoId);
++
++        Assert.NotNull(manifest);
++        Assert.Equal(repoId, manifest.RepoId);
++        var artifact = Assert.Single(manifest.Artifacts);
++        Assert.Equal("docs/readme.txt", artifact.RelativePath);
++        Assert.Equal(content.Length, artifact.Bytes);
++        Assert.True(artifact.LastSyncedUtc > DateTime.MinValue);
++        Assert.True(artifact.LastSyncedUtc <= DateTime.UtcNow.AddMinutes(1));
++    }
++
++    [Fact]
++    public async Task PruneAsyncRemovesFilesNotInKeepList()
++    {
++        var repoId = "repo-" + Guid.NewGuid().ToString("N");
++        await _service.SyncAsync(repoId, new List<ArtifactDto>
++        {
++            new ArtifactDto("keep.txt", Base64("keep")),
++            new ArtifactDto("drop.txt", Base64("drop"))
++        });
++
++        var result = await _service.PruneAsync(repoId, new List<string> { "keep.txt" });
++
++        Assert.NotNull(result);
++        Assert.Contains("drop.txt", result.Removed);
++        Assert.DoesNotContain("keep.txt", result.Removed);
++
++        var mirrorRoot = Path.Combine(_contentRoot, "asset-mirror", repoId);
++        Assert.True(File.Exists(Path.Combine(mirrorRoot, "keep.txt")));
++        Assert.False(File.Exists(Path.Combine(mirrorRoot, "drop.txt")));
++    }
++}
+\ No newline at end of file

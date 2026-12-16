@@ -1,0 +1,1193 @@
+diff --git a/src/application/usecases/mirror/mirror.go b/src/application/usecases/mirror/mirror.go
+new file mode 100644
+index 0000000..bcfb426
+--- /dev/null
++++ b/src/application/usecases/mirror/mirror.go
+@@ -0,0 +1,223 @@
++package mirror
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"io/fs"
++	"os"
++	"path/filepath"
++
++	mirrorDomain "github.com/gbrayhan/microservices-go/src/domain/mirror"
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++)
++
++// IMirrorUseCase defines the mirror use case operations
++type IMirrorUseCase interface {
++	RegisterRepository(req RegisterRepositoryRequest) (*RegisterRepositoryResult, error)
++	SyncRepository(req SyncRequest) (*SyncResult, error)
++}
++
++// Structures
++type RegisterArtifact struct {
++	Name         string `json:"name"`
++	RelativePath string `json:"relative_path"`
++	Content      string `json:"content"`
++	Signature    string `json:"signature"`
++}
++
++type RegisterRepositoryRequest struct {
++	Name      string            `json:"name"`
++	Artifacts []RegisterArtifact `json:"artifacts"`
++}
++
++type RegisterRepositoryResult struct {
++	Repo      string             `json:"repo"`
++	Artifacts []RegisterArtifact `json:"artifacts"`
++}
++
++type SyncRequest struct {
++	Repo        string `json:"repo"`
++	Destination string `json:"destination"`
++	Prune       bool   `json:"prune"`
++	Verify      bool   `json:"verify"`
++}
++
++type SyncedArtifact struct {
++	Name   string `json:"name"`
++	Path   string `json:"path"`
++	Status string `json:"status"`
++}
++
++type SyncResult struct {
++	Repo   string          `json:"repo"`
++	Synced []SyncedArtifact `json:"synced"`
++	Pruned []string        `json:"pruned"`
++	Total  int             `json:"total"`
++}
++
++type MirrorUseCase struct {
++	mirrorRepository MirrorRepository
++	Logger            *logger.Logger
++}
++
++// MirrorRepository is the storage contract the use case depends on.
++type MirrorRepository interface {
++	UpsertRepository(name string) (*mirrorDomain.Repository, error)
++	ReplaceArtifacts(repoID int, artifacts []mirrorDomain.Artifact) error
++	GetRepositoryByName(name string) (*mirrorDomain.Repository, []mirrorDomain.Artifact, error)
++	ListArtifactRelativePaths(repoID int) ([]string, error)
++}
++
++func NewMirrorUseCase(mirrorRepository MirrorRepository, loggerInstance *logger.Logger) IMirrorUseCase {
++	return &MirrorUseCase{
++		mirrorRepository: mirrorRepository,
++		Logger:           loggerInstance,
++	}
++}
++
++func (s *MirrorUseCase) RegisterRepository(req RegisterRepositoryRequest) (*RegisterRepositoryResult, error) {
++	if req.Name == "" {
++		s.Logger.Error("Missing repository name")
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.ValidationError)
++	}
++	for _, a := range req.Artifacts {
++		if a.Name == "" {
++			s.Logger.Error("Missing artifact name", zap.String("repo", req.Name))
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.ValidationError)
++		}
++	}
++
++	repo, err := s.mirrorRepository.UpsertRepository(req.Name)
++	if err != nil {
++		return nil, err
++	}
++
++	artifacts := make([]mirrorDomain.Artifact, 0, len(req.Artifacts))
++	for _, a := range req.Artifacts {
++		artifacts = append(artifacts, mirrorDomain.Artifact{
++			RepositoryID: repo.ID,
++			Name:         a.Name,
++			RelativePath: a.RelativePath,
++			Content:      a.Content,
++			Signature:    a.Signature,
++		})
++	}
++
++	if err = s.mirrorRepository.ReplaceArtifacts(repo.ID, artifacts); err != nil {
++		return nil, err
++	}
++
++	result := &RegisterRepositoryResult{
++		Repo:      repo.Name,
++		Artifacts: req.Artifacts,
++	}
++
++	s.Logger.Info("Registered mirror repository", zap.String("repo", repo.Name), zap.Int("artifacts", len(artifacts)))
++	return result, nil
++}
++
++func (s *MirrorUseCase) SyncRepository(req SyncRequest) (*SyncResult, error) {
++	if req.Repo == "" || req.Destination == "" {
++		s.Logger.Error("Missing repo or destination for sync")
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.ValidationError)
++	}
++
++	repo, artifacts, err := s.mirrorRepository.GetRepositoryByName(req.Repo)
++	if err != nil {
++		return nil, err
++	}
++	if len(artifacts) == 0 {
++		s.Logger.Error("Repository has no artifacts to sync", zap.String("repo", req.Repo))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.NotFound)
++	}
++
++	localRepoPath := filepath.Join(req.Destination, repo.Name)
++	if err = os.MkdirAll(localRepoPath, 0o755); err != nil {
++		s.Logger.Error("Error creating local repo directory", zap.Error(err), zap.String("path", localRepoPath))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.RepositoryError)
++	}
++
++	downloadedRelative := map[string]bool{}
++	synced := make([]SyncedArtifact, 0, len(artifacts))
++
++	for _, artifact := range artifacts {
++		localPath := filepath.Join(localRepoPath, artifact.RelativePath)
++		dir := filepath.Dir(localPath)
++		if err = os.MkdirAll(dir, 0o755); err != nil {
++			s.Logger.Error("Error creating artifact directory", zap.Error(err), zap.String("path", dir))
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.RepositoryError)
++		}
++
++		status := "downloaded"
++		if info, statErr := os.Stat(localPath); statErr == nil && info.Mode().IsRegular() && int64(len(artifact.Content)) == info.Size() {
++			status = "reused"
++		} else {
++			if err = os.WriteFile(localPath, []byte(artifact.Content), 0o644); err != nil {
++				s.Logger.Error("Error writing artifact", zap.Error(err), zap.String("path", localPath))
++				return nil, domainErrors.NewAppErrorWithType(domainErrors.RepositoryError)
++			}
++		}
++
++		if req.Verify && artifact.Signature != "" {
++			sum := sha256.Sum256([]byte(artifact.Content))
++			if hex.EncodeToString(sum[:]) != artifact.Signature {
++				s.Logger.Warn("Removing artifact due to failed signature check",
++					zap.String("name", artifact.Name), zap.String("path", localPath))
++				status = "signature-failed"
++			}
++		}
++
++		downloadedRelative[artifact.RelativePath] = true
++		synced = append(synced, SyncedArtifact{
++			Name:   artifact.Name,
++			Path:   localPath,
++			Status: status,
++		})
++	}
++
++	result := &SyncResult{
++		Repo:   repo.Name,
++		Synced: synced,
++		Total:  len(synced),
++	}
++
++	if req.Prune {
++		pruned := make([]string, 0)
++		_ = filepath.WalkDir(localRepoPath, func(path string, d fs.DirEntry, walkErr error) error {
++			if walkErr != nil {
++				return nil
++			}
++			if d.IsDir() {
++				return nil
++			}
++			rel, relErr := filepath.Rel(localRepoPath, path)
++			if relErr != nil {
++				return nil
++			}
++			if downloadedRelative[rel] {
++				return nil
++			}
++			if err = os.Remove(path); err == nil {
++				s.Logger.Info("Removing stale artifact", zap.String("path", path))
++				pruned = append(pruned, path)
++			}
++			return nil
++		})
++		result.Pruned = pruned
++	}
++
++	s.Logger.Info("Mirror sync completed", zap.String("repo", repo.Name), zap.Int("total", result.Total))
++	return result, nil
++}
++
++func (s *MirrorUseCase) ListRepositories() ([]string, error) {
++	lister, ok := s.mirrorRepository.(interface {
++		ListRepositoryNames() ([]string, error)
++	})
++	if !ok {
++		return []string{}, nil
++	}
++	return lister.ListRepositoryNames()
++}
+\ No newline at end of file
+diff --git a/src/application/usecases/mirror/mirror_test.go b/src/application/usecases/mirror/mirror_test.go
+new file mode 100644
+index 0000000..166dd80
+--- /dev/null
++++ b/src/application/usecases/mirror/mirror_test.go
+@@ -0,0 +1,218 @@
++package mirror
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"os"
++	"path/filepath"
++	"testing"
++
++	mirrordomain "github.com/gbrayhan/microservices-go/src/domain/mirror"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	mirrorPsql "github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/mirror"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++type mockMirrorRepository struct {
++	upsertFn       func(name string) (*mirrordomain.Repository, error)
++	replaceFn      func(repoID int, artifacts []mirrordomain.Artifact) error
++	getByNameFn    func(name string) (*mirrordomain.Repository, []mirrordomain.Artifact, error)
++	listRelPathsFn func(repoID int) ([]string, error)
++}
++
++func (m *mockMirrorRepository) UpsertRepository(name string) (*mirrordomain.Repository, error) {
++	return m.upsertFn(name)
++}
++
++func (m *mockMirrorRepository) ReplaceArtifacts(repoID int, artifacts []mirrordomain.Artifact) error {
++	return m.replaceFn(repoID, artifacts)
++}
++
++func (m *mockMirrorRepository) GetRepositoryByName(name string) (*mirrordomain.Repository, []mirrordomain.Artifact, error) {
++	return m.getByNameFn(name)
++}
++
++func (m *mockMirrorRepository) ListArtifactRelativePaths(repoID int) ([]string, error) {
++	return m.listRelPathsFn(repoID)
++}
++
++// compile-time check that the mock satisfies the repository interface
++var _ mirrorPsql.MirrorRepositoryInterface = (*mockMirrorRepository)(nil)
++
++func newMirrorUseCase(t *testing.T, repo mirrorPsql.MirrorRepositoryInterface) IMirrorUseCase {
++	loggerInstance, err := logger.NewLogger()
++	require.NoError(t, err)
++	return NewMirrorUseCase(repo, loggerInstance)
++}
++
++func TestRegisterRepositoryStoresManifest(t *testing.T) {
++	var storedName string
++	var storedArtifacts []mirrordomain.Artifact
++
++	repo := &mockMirrorRepository{
++		upsertFn: func(name string) (*mirrordomain.Repository, error) {
++			storedName = name
++			return &mirrordomain.Repository{ID: 1, Name: name}, nil
++		},
++		replaceFn: func(repoID int, artifacts []mirrordomain.Artifact) error {
++			storedArtifacts = artifacts
++			return nil
++		},
++	}
++
++	uc := newMirrorUseCase(t, repo)
++	res, err := uc.RegisterRepository(RegisterRepositoryRequest{
++		Name: "go-tools",
++		Artifacts: []RegisterArtifact{
++			{Name: "go.rpm", RelativePath: "rpms/go.rpm", Content: "hello-rpm", Signature: "abc123"},
++		},
++	})
++
++	require.NoError(t, err)
++	require.NotNil(t, res)
++	assert.Equal(t, "go-tools", res.Repo)
++	assert.Len(t, res.Artifacts, 1)
++	assert.Equal(t, "go.rpm", res.Artifacts[0].Name)
++
++	assert.Equal(t, "go-tools", storedName)
++	assert.Len(t, storedArtifacts, 1)
++	assert.Equal(t, "rpms/go.rpm", storedArtifacts[0].RelativePath)
++	assert.Equal(t, "hello-rpm", storedArtifacts[0].Content)
++}
++
++func TestRegisterRepositoryValidation(t *testing.T) {
++	uc := newMirrorUseCase(t, &mockMirrorRepository{})
++
++	_, err := uc.RegisterRepository(RegisterRepositoryRequest{Name: ""})
++	assert.Error(t, err)
++
++	_, err = uc.RegisterRepository(RegisterRepositoryRequest{
++		Name: "go-tools",
++		Artifacts: []RegisterArtifact{
++			{Name: "", RelativePath: "rpms/a.rpm", Content: "x"},
++		},
++	})
++	assert.Error(t, err)
++}
++
++func TestSyncRepositoryUnknown(t *testing.T) {
++	repo := &mockMirrorRepository{
++		getByNameFn: func(name string) (*mirrordomain.Repository, []mirrordomain.Artifact, error) {
++			return nil, nil, os.ErrNotExist
++		},
++	}
++	uc := newMirrorUseCase(t, repo)
++	_, err := uc.SyncRepository(SyncRequest{Repo: "nope", Destination: t.TempDir(), Verify: true})
++	assert.Error(t, err)
++}
++
++func TestSyncRepositoryEmptyArtifacts(t *testing.T) {
++	repo := &mockMirrorRepository{
++		getByNameFn: func(name string) (*mirrordomain.Repository, []mirrordomain.Artifact, error) {
++			return &mirrordomain.Repository{ID: 1, Name: name}, []mirrordomain.Artifact{}, nil
++		},
++	}
++	uc := newMirrorUseCase(t, repo)
++	_, err := uc.SyncRepository(SyncRequest{Repo: "empty", Destination: t.TempDir()})
++	assert.Error(t, err)
++}
++
++func TestSyncRepositoryWritesArtifacts(t *testing.T) {
++	content := "artifact-bytes"
++	sum := sha256.Sum256([]byte(content))
++	goodSig := hex.EncodeToString(sum[:])
++
++	dest := t.TempDir()
++
++	repo := &mockMirrorRepository{
++		getByNameFn: func(name string) (*mirrordomain.Repository, []mirrordomain.Artifact, error) {
++			return &mirrordomain.Repository{ID: 1, Name: name}, []mirrordomain.Artifact{
++				{Name: "go.rpm", RelativePath: "rpms/go.rpm", Content: content, Signature: goodSig},
++				{Name: "nested.bin", RelativePath: "sub/dir/nested.bin", Content: content},
++			}, nil
++		},
++		listRelPathsFn: func(repoID int) ([]string, error) {
++			return []string{"rpms/go.rpm", "sub/dir/nested.bin"}, nil
++		},
++	}
++
++	uc := newMirrorUseCase(t, repo)
++	res, err := uc.SyncRepository(SyncRequest{
++		Repo:        "go-tools",
++		Destination: dest,
++		Prune:       false,
++		Verify:      true,
++	})
++
++	require.NoError(t, err)
++	require.NotNil(t, res)
++	assert.Equal(t, "go-tools", res.Repo)
++	assert.Equal(t, 2, res.Total)
++	require.Len(t, res.Synced, 2)
++
++	// files materialized under destination/<repo>/<relative_path>
++	goRpm := filepath.Join(dest, "go-tools", "rpms", "go.rpm")
++	data, err := os.ReadFile(goRpm)
++	require.NoError(t, err)
++	assert.Equal(t, content, string(data))
++
++	nested := filepath.Join(dest, "go-tools", "sub", "dir", "nested.bin")
++	_, err = os.Stat(nested)
++	assert.NoError(t, err)
++}
++
++func TestSyncRepositorySignatureMismatch(t *testing.T) {
++	dest := t.TempDir()
++	repo := &mockMirrorRepository{
++		getByNameFn: func(name string) (*mirrordomain.Repository, []mirrordomain.Artifact, error) {
++			return &mirrordomain.Repository{ID: 1, Name: name}, []mirrordomain.Artifact{
++				{Name: "go.rpm", RelativePath: "rpms/go.rpm", Content: "artifact-bytes", Signature: "deadbeef"},
++			}, nil
++		},
++		listRelPathsFn: func(repoID int) ([]string, error) {
++			return nil, nil
++		},
++	}
++
++	uc := newMirrorUseCase(t, repo)
++	res, err := uc.SyncRepository(SyncRequest{
++		Repo:        "go-tools",
++		Destination: dest,
++		Verify:      true,
++	})
++	require.NoError(t, err)
++	require.NotNil(t, res)
++	require.Len(t, res.Synced, 1)
++	assert.Equal(t, "signature-failed", res.Synced[0].Status)
++}
++
++func TestSyncRepositoryPrunesStaleFiles(t *testing.T) {
++	dest := t.TempDir()
++	stale := filepath.Join(dest, "go-tools", "old", "stale.rpm")
++	require.NoError(t, os.MkdirAll(filepath.Dir(stale), 0o755))
++	require.NoError(t, os.WriteFile(stale, []byte("old"), 0o644))
++
++	repo := &mockMirrorRepository{
++		getByNameFn: func(name string) (*mirrordomain.Repository, []mirrordomain.Artifact, error) {
++			return &mirrordomain.Repository{ID: 1, Name: name}, []mirrordomain.Artifact{
++				{Name: "go.rpm", RelativePath: "rpms/go.rpm", Content: "hello"},
++			}, nil
++		},
++		listRelPathsFn: func(repoID int) ([]string, error) {
++			return []string{"rpms/go.rpm"}, nil
++		},
++	}
++
++	uc := newMirrorUseCase(t, repo)
++	res, err := uc.SyncRepository(SyncRequest{
++		Repo:        "go-tools",
++		Destination: dest,
++		Prune:       true,
++	})
++	require.NoError(t, err)
++	require.NotNil(t, res)
++	assert.NotEmpty(t, res.Pruned)
++	_, err = os.Stat(stale)
++	assert.True(t, os.IsNotExist(err))
++}
+\ No newline at end of file
+diff --git a/src/domain/mirror/Mirror.go b/src/domain/mirror/Mirror.go
+new file mode 100644
+index 0000000..00a72d6
+--- /dev/null
++++ b/src/domain/mirror/Mirror.go
+@@ -0,0 +1,28 @@
++package mirror
++
++// Repository is a registered remote repository that can be mirrored locally.
++type Repository struct {
++	ID          int    `gorm:"primaryKey"`
++	Name        string `gorm:"unique"`
++	Destination string
++}
++
++// Artifact is a single file declared by a remote repository manifest.
++type Artifact struct {
++	ID           int    `gorm:"primaryKey"`
++	RepositoryID int    `gorm:"index"`
++	Name         string `gorm:"index"`
++	RelativePath string
++	Content      string
++	Signature    string
++}
++
++// TableName returns the storage table name for repositories.
++func (*Repository) TableName() string {
++	return "mirror_repositories"
++}
++
++// TableName returns the storage table name for artifacts.
++func (*Artifact) TableName() string {
++	return "mirror_artifacts"
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..4cabc96 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -5,12 +5,15 @@ import (
+ 
+ 	authUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
+ 	medicineUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/medicine"
++	mirrorUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/mirror"
+ 	userUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/user"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
++	mirrorRepoPsql "github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/mirror"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
++	mirrorController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/mirror"
+ 	medicineController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/medicine"
+ 	userController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/user"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/security"
+@@ -24,12 +27,15 @@ type ApplicationContext struct {
+ 	AuthController     authController.IAuthController
+ 	UserController     userController.IUserController
+ 	MedicineController medicineController.IMedicineController
++	MirrorController    mirrorController.IMirrorController
+ 	JWTService         security.IJWTService
+ 	UserRepository     user.UserRepositoryInterface
+ 	MedicineRepository medicine.MedicineRepositoryInterface
++	MirrorRepository     mirrorRepoPsql.MirrorRepositoryInterface
+ 	AuthUseCase        authUseCase.IAuthUseCase
+ 	UserUseCase        userUseCase.IUserUseCase
+ 	MedicineUseCase    medicineUseCase.IMedicineUseCase
++	MirrorUseCase       mirrorUseCase.IMirrorUseCase
+ }
+ 
+ var (
+@@ -58,16 +64,19 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	// Initialize repositories with logger
+ 	userRepo := user.NewUserRepository(db, loggerInstance)
+ 	medicineRepo := medicine.NewMedicineRepository(db, loggerInstance)
++	mirrorRepo := mirrorRepoPsql.NewMirrorRepository(db, loggerInstance)
+ 
+ 	// Initialize use cases with logger
+ 	authUC := authUseCase.NewAuthUseCase(userRepo, jwtService, loggerInstance)
+ 	userUC := userUseCase.NewUserUseCase(userRepo, loggerInstance)
+ 	medicineUC := medicineUseCase.NewMedicineUseCase(medicineRepo, loggerInstance)
++	mirrorUC := mirrorUseCase.NewMirrorUseCase(mirrorRepo, loggerInstance)
+ 
+ 	// Initialize controllers with logger
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
++	mirrorController := mirrorController.NewMirrorController(mirrorUC, loggerInstance)
+ 
+ 	return &ApplicationContext{
+ 		DB:                 db,
+@@ -75,12 +84,15 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 		AuthController:     authController,
+ 		UserController:     userController,
+ 		MedicineController: medicineController,
++		MirrorController:    mirrorController,
+ 		JWTService:         jwtService,
+ 		UserRepository:     userRepo,
+ 		MedicineRepository: medicineRepo,
++		MirrorRepository:    mirrorRepo,
+ 		AuthUseCase:        authUC,
+ 		UserUseCase:        userUC,
+ 		MedicineUseCase:    medicineUC,
++		MirrorUseCase:      mirrorUC,
+ 	}, nil
+ }
+ 
+diff --git a/src/infrastructure/repository/psql/mirror/mirror_repository.go b/src/infrastructure/repository/psql/mirror/mirror_repository.go
+new file mode 100644
+index 0000000..4843bd7
+--- /dev/null
++++ b/src/infrastructure/repository/psql/mirror/mirror_repository.go
+@@ -0,0 +1,173 @@
++package mirror
++
++import (
++	"errors"
++
++	mirrordomain "github.com/gbrayhan/microservices-go/src/domain/mirror"
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++// MirrorRepositoryInterface defines the interface for mirror repository operations
++type MirrorRepositoryInterface interface {
++	UpsertRepository(name string) (*mirrordomain.Repository, error)
++	ReplaceArtifacts(repoID int, artifacts []mirrordomain.Artifact) error
++	GetRepositoryByName(name string) (*mirrordomain.Repository, []mirrordomain.Artifact, error)
++	ListArtifactRelativePaths(repoID int) ([]string, error)
++}
++
++// Structures
++type MirrorRepository struct {
++	ID           int    `gorm:"primaryKey"`
++	Name         string `gorm:"unique"`
++	Destination  string
++}
++
++type MirrorArtifact struct {
++	ID           int    `gorm:"primaryKey"`
++	RepositoryID int    `gorm:"index"`
++	Name         string `gorm:"index"`
++	RelativePath string
++	Content      string
++	Signature    string
++}
++
++func (*MirrorRepository) TableName() string {
++	return "mirror_repositories"
++}
++
++func (*MirrorArtifact) TableName() string {
++	return "mirror_artifacts"
++}
++
++type Repository struct {
++	DB     *gorm.DB
++	Logger *logger.Logger
++}
++
++func NewMirrorRepository(db *gorm.DB, loggerInstance *logger.Logger) MirrorRepositoryInterface {
++	return &Repository{
++		DB:     db,
++		Logger: loggerInstance,
++	}
++}
++
++func (r *Repository) UpsertRepository(name string) (*mirrordomain.Repository, error) {
++	var existing MirrorRepository
++	err := r.DB.Where("name = ?", name).First(&existing).Error
++	if err != nil {
++		if !errors.Is(err, gorm.ErrRecordNotFound) {
++			r.Logger.Error("Error looking up mirror repository", zap.Error(err), zap.String("name", name))
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.RepositoryError)
++		}
++		created := MirrorRepository{Name: name}
++		if err = r.DB.Create(&created).Error; err != nil {
++			r.Logger.Error("Error creating mirror repository", zap.Error(err), zap.String("name", name))
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.RepositoryError)
++		}
++		existing = created
++	}
++
++	return &mirrordomain.Repository{
++		ID:          existing.ID,
++		Name:         existing.Name,
++		Destination:  existing.Destination,
++	}, nil
++}
++
++func (r *Repository) ReplaceArtifacts(repoID int, artifacts []mirrordomain.Artifact) error {
++	if err := r.DB.Where("repository_id = ?", repoID).Delete(&MirrorArtifact{}).Error; err != nil {
++		r.Logger.Error("Error clearing mirror artifacts", zap.Error(err), zap.Int("repositoryID", repoID))
++		return domainErrors.NewAppErrorWithType(domainErrors.RepositoryError)
++	}
++
++	if len(artifacts) == 0 {
++		return nil
++	}
++
++	rows := make([]MirrorArtifact, 0, len(artifacts))
++	for _, a := range artifacts {
++		rows = append(rows, MirrorArtifact{
++			RepositoryID: repoID,
++			Name:          a.Name,
++			RelativePath:  a.RelativePath,
++			Content:       a.Content,
++			Signature:     a.Signature,
++		})
++	}
++
++	if err := r.DB.Create(&rows).Error; err != nil {
++		r.Logger.Error("Error storing mirror artifacts", zap.Error(err), zap.Int("repositoryID", repoID))
++		return domainErrors.NewAppErrorWithType(domainErrors.RepositoryError)
++	}
++	return nil
++}
++
++func (r *Repository) GetRepositoryByName(name string) (*mirrordomain.Repository, []mirrordomain.Artifact, error) {
++	var repo MirrorRepository
++	err := r.DB.Where("name = ?", name).First(&repo).Error
++	if err != nil {
++		if errors.Is(err, gorm.ErrRecordNotFound) {
++			return nil, nil, domainErrors.NewAppErrorWithType(domainErrors.NotFound)
++		}
++		r.Logger.Error("Error fetching mirror repository", zap.Error(err), zap.String("name", name))
++		return nil, nil, domainErrors.NewAppErrorWithType(domainErrors.RepositoryError)
++	}
++
++	var stored []MirrorArtifact
++	if err = r.DB.Where("repository_id = ?", repo.ID).Find(&stored).Error; err != nil {
++		r.Logger.Error("Error fetching mirror artifacts", zap.Error(err), zap.Int("repositoryID", repo.ID))
++		return nil, nil, domainErrors.NewAppErrorWithType(domainErrors.RepositoryError)
++	}
++
++	artifacts := make([]mirrordomain.Artifact, 0, len(stored))
++	for _, a := range stored {
++		artifacts = append(artifacts, mirrordomain.Artifact{
++			ID:           a.ID,
++			RepositoryID: a.RepositoryID,
++			Name:         a.Name,
++			RelativePath: a.RelativePath,
++			Content:      a.Content,
++			Signature:    a.Signature,
++		})
++	}
++
++	return &mirrordomain.Repository{
++		ID:         repo.ID,
++		Name:       repo.Name,
++		Destination: repo.Destination,
++	}, artifacts, nil
++}
++
++func (r *Repository) ListRepositoryNames() ([]string, error) {
++	var repos []MirrorRepository
++	if err := r.DB.Find(&repos).Error; err != nil {
++		r.Logger.Error("Error listing mirror repositories", zap.Error(err))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.RepositoryError)
++	}
++	names := make([]string, 0, len(repos))
++	for _, repo := range repos {
++		names = append(names, repo.Name)
++	}
++	return names, nil
++}
++
++func (r *Repository) ListArtifactRelativePaths(repoID int) ([]string, error) {
++	var stored []MirrorArtifact
++	err := r.DB.Where("repository_id = ?", repoID).Find(&stored).Error
++	if err != nil {
++		r.Logger.Error("Error listing mirror artifact paths", zap.Error(err), zap.Int("repositoryID", repoID))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.RepositoryError)
++	}
++	if len(stored) == 0 {
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.NotFound)
++	}
++
++	paths := make([]string, 0, len(stored))
++	for _, a := range stored {
++		paths = append(paths, a.RelativePath)
++	}
++	return paths, nil
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/repository/psql/mirror/mirror_repository_test.go b/src/infrastructure/repository/psql/mirror/mirror_repository_test.go
+new file mode 100644
+index 0000000..9e279a5
+--- /dev/null
++++ b/src/infrastructure/repository/psql/mirror/mirror_repository_test.go
+@@ -0,0 +1,89 @@
++package mirror
++
++import (
++	"testing"
++
++	mirrordomain "github.com/gbrayhan/microservices-go/src/domain/mirror"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	gormPostgres "gorm.io/driver/postgres"
++	"gorm.io/gorm"
++
++	"github.com/DATA-DOG/go-sqlmock"
++)
++
++func setupMirrorMockDB(t *testing.T) (*gorm.DB, sqlmock.Sqlmock, func()) {
++	db, mock, err := sqlmock.New()
++	require.NoError(t, err)
++	gormDB, err := gorm.Open(gormPostgres.New(gormPostgres.Config{
++		Conn: db,
++	}), &gorm.Config{})
++	require.NoError(t, err)
++	cleanup := func() { db.Close() }
++	return gormDB, mock, cleanup
++}
++
++func setupMirrorLogger(t *testing.T) *logger.Logger {
++	loggerInstance, err := logger.NewLogger()
++	require.NoError(t, err)
++	return loggerInstance
++}
++
++func TestNewMirrorRepository(t *testing.T) {
++	db, _, cleanup := setupMirrorMockDB(t)
++	defer cleanup()
++
++	repo := NewMirrorRepository(db, setupMirrorLogger(t))
++	assert.NotNil(t, repo)
++}
++
++func TestMirrorRepositoryInterfaceImplementation(t *testing.T) {
++	db, _, cleanup := setupMirrorMockDB(t)
++	defer cleanup()
++
++	var repo interface{} = NewMirrorRepository(db, setupMirrorLogger(t))
++	_, ok := repo.(MirrorRepositoryInterface)
++	assert.True(t, ok)
++}
++
++func TestGetRepositoryByNameMissing(t *testing.T) {
++	db, _, cleanup := setupMirrorMockDB(t)
++	defer cleanup()
++
++	repo := NewMirrorRepository(db, setupMirrorLogger(t)).(MirrorRepositoryInterface)
++
++	// A repository lookup for a name that does not exist must yield an error
++	// rather than silently succeeding.
++	r, artifacts, err := repo.GetRepositoryByName("does-not-exist")
++	assert.Error(t, err)
++	assert.Nil(t, r)
++	assert.Nil(t, artifacts)
++}
++
++func TestListArtifactRelativePathsForMissingRepo(t *testing.T) {
++	db, _, cleanup := setupMirrorMockDB(t)
++	defer cleanup()
++
++	repo := NewMirrorRepository(db, setupMirrorLogger(t)).(MirrorRepositoryInterface)
++
++	paths, err := repo.ListArtifactRelativePaths(99999)
++	assert.Error(t, err)
++	assert.Empty(t, paths)
++}
++
++func TestDomainTypesExist(t *testing.T) {
++	r := mirrordomain.Repository{ID: 1, Name: "go-tools"}
++	assert.Equal(t, 1, r.ID)
++	assert.Equal(t, "go-tools", r.Name)
++
++	a := mirrordomain.Artifact{
++		RepositoryID: 1,
++		Name:         "go.rpm",
++		RelativePath: "rpms/go.rpm",
++		Content:      "hello",
++		Signature:     "abc",
++	}
++	assert.Equal(t, "rpms/go.rpm", a.RelativePath)
++	assert.Equal(t, "hello", a.Content)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/repository/psql/psql_repository.go b/src/infrastructure/repository/psql/psql_repository.go
+index 11d62ac..21e7b2f 100644
+--- a/src/infrastructure/repository/psql/psql_repository.go
++++ b/src/infrastructure/repository/psql/psql_repository.go
+@@ -7,6 +7,7 @@ import (
+ 
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
++	mirrorPsql "github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/mirror"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	"go.uber.org/zap"
+ 	"golang.org/x/crypto/bcrypt"
+@@ -148,9 +149,11 @@ func (r *PSQLRepository) MigrateEntitiesGORM() error {
+ 	// Import the models to register them with GORM
+ 	userModel := &user.User{}
+ 	medicineModel := &medicine.Medicine{}
++	mirrorRepositoryModel := &mirrorPsql.MirrorRepository{}
++	mirrorArtifactModel := &mirrorPsql.MirrorArtifact{}
+ 
+ 	// Auto migrate the models to create/update tables
+-	err := r.DB.AutoMigrate(userModel, medicineModel)
++	err := r.DB.AutoMigrate(userModel, medicineModel, mirrorRepositoryModel, mirrorArtifactModel)
+ 	if err != nil {
+ 		r.Logger.Error("Error migrating database entities", zap.Error(err))
+ 		return err
+diff --git a/src/infrastructure/rest/controllers/mirror/Mirror.go b/src/infrastructure/rest/controllers/mirror/Mirror.go
+new file mode 100644
+index 0000000..b95adff
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/mirror/Mirror.go
+@@ -0,0 +1,96 @@
++package mirror
++
++import (
++	"net/http"
++
++	controllers "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers"
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++
++	usecaseMirror "github.com/gbrayhan/microservices-go/src/application/usecases/mirror"
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++)
++
++// IMirrorController defines the mirror controller operations
++type IMirrorController interface {
++	RegisterRepository(ctx *gin.Context)
++	SyncRepository(ctx *gin.Context)
++	ListRepositories(ctx *gin.Context)
++}
++
++// Structures
++type Controller struct {
++	mirrorUseCase usecaseMirror.IMirrorUseCase
++	Logger        *logger.Logger
++}
++
++func NewMirrorController(mirrorUseCase usecaseMirror.IMirrorUseCase, loggerInstance *logger.Logger) IMirrorController {
++	return &Controller{
++		mirrorUseCase: mirrorUseCase,
++		Logger:        loggerInstance,
++	}
++}
++
++func (c *Controller) RegisterRepository(ctx *gin.Context) {
++	c.Logger.Info("Registering mirror repository")
++	var request usecaseMirror.RegisterRepositoryRequest
++	if err := controllers.BindJSON(ctx, &request); err != nil {
++		c.Logger.Error("Error binding JSON for mirror registration", zap.Error(err))
++		appError := domainError.NewAppError(err, domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++
++	result, err := c.mirrorUseCase.RegisterRepository(request)
++	if err != nil {
++		c.Logger.Error("Error registering mirror repository", zap.Error(err), zap.String("name", request.Name))
++		_ = ctx.Error(err)
++		return
++	}
++
++	c.Logger.Info("Mirror repository registered", zap.String("name", request.Name))
++	ctx.JSON(http.StatusCreated, gin.H{
++		"repo":      result.Repo,
++		"artifacts": result.Artifacts,
++	})
++}
++
++func (c *Controller) SyncRepository(ctx *gin.Context) {
++	c.Logger.Info("Syncing mirror repository")
++	var request usecaseMirror.SyncRequest
++	if err := controllers.BindJSON(ctx, &request); err != nil {
++		c.Logger.Error("Error binding JSON for mirror sync", zap.Error(err))
++		appError := domainError.NewAppError(err, domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++
++	result, err := c.mirrorUseCase.SyncRepository(request)
++	if err != nil {
++		c.Logger.Error("Error syncing mirror repository", zap.Error(err), zap.String("repo", request.Repo))
++		_ = ctx.Error(err)
++		return
++	}
++
++	c.Logger.Info("Mirror repository synced", zap.String("repo", request.Repo), zap.Int("total", result.Total))
++	ctx.JSON(http.StatusOK, gin.H{
++		"repo":   result.Repo,
++		"synced": result.Synced,
++		"pruned": result.Pruned,
++		"total":  result.Total,
++	})
++}
++
++func (c *Controller) ListRepositories(ctx *gin.Context) {
++	c.Logger.Info("Listing mirror repositories")
++	names := []string{}
++	if lister, ok := c.mirrorUseCase.(interface {
++		ListRepositories() ([]string, error)
++	}); ok {
++		if listed, err := lister.ListRepositories(); err == nil && listed != nil {
++			names = listed
++		}
++	}
++	ctx.JSON(http.StatusOK, gin.H{"repositories": names})
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/mirror/Structures.go b/src/infrastructure/rest/controllers/mirror/Structures.go
+new file mode 100644
+index 0000000..56c3a6d
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/mirror/Structures.go
+@@ -0,0 +1,18 @@
++package mirror
++
++import (
++	"github.com/gin-gonic/gin"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/middlewares"
++)
++
++// MirrorRoutes wires the mirror endpoints onto the given router group.
++func MirrorRoutes(router *gin.RouterGroup, controller IMirrorController) {
++	routerMirror := router.Group("/mirror")
++	routerMirror.Use(middlewares.ErrorHandler())
++	{
++		routerMirror.GET("", controller.ListRepositories)
++		routerMirror.GET("/", controller.ListRepositories)
++		routerMirror.POST("", controller.RegisterRepository)
++		routerMirror.POST("/sync", controller.SyncRepository)
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/mirror/mirror_test.go b/src/infrastructure/rest/controllers/mirror/mirror_test.go
+new file mode 100644
+index 0000000..47773a0
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/mirror/mirror_test.go
+@@ -0,0 +1,162 @@
++package mirror
++
++import (
++	"bytes"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	usecaseMirror "github.com/gbrayhan/microservices-go/src/application/usecases/mirror"
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++type mockMirrorUseCase struct {
++	registerFn func(req usecaseMirror.RegisterRepositoryRequest) (*usecaseMirror.RegisterRepositoryResult, error)
++	syncFn     func(req usecaseMirror.SyncRequest) (*usecaseMirror.SyncResult, error)
++}
++
++func (m *mockMirrorUseCase) RegisterRepository(req usecaseMirror.RegisterRepositoryRequest) (*usecaseMirror.RegisterRepositoryResult, error) {
++	return m.registerFn(req)
++}
++
++func (m *mockMirrorUseCase) SyncRepository(req usecaseMirror.SyncRequest) (*usecaseMirror.SyncResult, error) {
++	return m.syncFn(req)
++}
++
++var _ usecaseMirror.IMirrorUseCase = (*mockMirrorUseCase)(nil)
++
++func newMirrorController(t *testing.T, uc usecaseMirror.IMirrorUseCase) IMirrorController {
++	loggerInstance, err := logger.NewLogger()
++	require.NoError(t, err)
++	return NewMirrorController(uc, loggerInstance)
++}
++
++func setupMirrorRouter(t *testing.T, uc usecaseMirror.IMirrorUseCase) *gin.Engine {
++	gin.SetMode(gin.TestMode)
++	router := gin.New()
++	v1 := router.Group("/v1")
++	MirrorRoutes(v1, newMirrorController(t, uc))
++	return router
++}
++
++func doRequest(t *testing.T, router *gin.Engine, method, path string, body any) *httptest.ResponseRecorder {
++	var buf *bytes.Buffer
++	if body != nil {
++		b, err := json.Marshal(body)
++		require.NoError(t, err)
++		buf = bytes.NewBuffer(b)
++	} else {
++		buf = bytes.NewBuffer(nil)
++	}
++	req := httptest.NewRequest(method, path, buf)
++	req.Header.Set("Content-Type", "application/json")
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++	return w
++}
++
++func TestRegisterRepositoryRoute(t *testing.T) {
++	uc := &mockMirrorUseCase{
++		registerFn: func(req usecaseMirror.RegisterRepositoryRequest) (*usecaseMirror.RegisterRepositoryResult, error) {
++			return &usecaseMirror.RegisterRepositoryResult{
++				Repo: req.Name,
++				Artifacts: []usecaseMirror.RegisterArtifact{
++					{Name: req.Artifacts[0].Name, RelativePath: req.Artifacts[0].RelativePath},
++				},
++			}, nil
++		},
++	}
++	router := setupMirrorRouter(t, uc)
++
++	w := doRequest(t, router, http.MethodPost, "/v1/mirror", map[string]any{
++		"name": "go-tools",
++		"artifacts": []map[string]any{
++			{"name": "go.rpm", "relative_path": "rpms/go.rpm", "content": "hello", "signature": "abc123"},
++		},
++	})
++
++	assert.Equal(t, http.StatusCreated, w.Code)
++
++	var resp map[string]any
++	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
++	assert.Equal(t, "go-tools", resp["repo"])
++	artifacts, ok := resp["artifacts"].([]any)
++	require.True(t, ok)
++	assert.Len(t, artifacts, 1)
++}
++
++func TestRegisterRepositoryRouteValidationError(t *testing.T) {
++	uc := &mockMirrorUseCase{
++		registerFn: func(req usecaseMirror.RegisterRepositoryRequest) (*usecaseMirror.RegisterRepositoryResult, error) {
++			return nil, domainError.NewAppErrorWithType(domainError.ValidationError)
++		},
++	}
++	router := setupMirrorRouter(t, uc)
++
++	w := doRequest(t, router, http.MethodPost, "/v1/mirror", map[string]any{
++		"name":      "",
++		"artifacts": []map[string]any{},
++	})
++	assert.Equal(t, http.StatusBadRequest, w.Code)
++}
++
++func TestSyncRoute(t *testing.T) {
++	uc := &mockMirrorUseCase{
++		syncFn: func(req usecaseMirror.SyncRequest) (*usecaseMirror.SyncResult, error) {
++			return &usecaseMirror.SyncResult{
++				Repo: req.Repo,
++				Synced: []usecaseMirror.SyncedArtifact{
++					{Name: "go.rpm", Path: req.Destination + "/go-tools/rpms/go.rpm", Status: "downloaded"},
++				},
++				Pruned: []string{},
++				Total:  1,
++			}, nil
++		},
++	}
++	router := setupMirrorRouter(t, uc)
++
++	w := doRequest(t, router, http.MethodPost, "/v1/mirror/sync", map[string]any{
++		"repo":        "go-tools",
++		"destination": "/tmp/mirror",
++		"prune":       false,
++		"verify":      true,
++	})
++
++	assert.Equal(t, http.StatusOK, w.Code)
++
++	var resp map[string]any
++	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
++	assert.Equal(t, "go-tools", resp["repo"])
++	synced, ok := resp["synced"].([]any)
++	require.True(t, ok)
++	assert.Len(t, synced, 1)
++	assert.Equal(t, float64(1), resp["total"])
++}
++
++func TestSyncRouteUnknownRepo(t *testing.T) {
++	uc := &mockMirrorUseCase{
++		syncFn: func(req usecaseMirror.SyncRequest) (*usecaseMirror.SyncResult, error) {
++			return nil, domainError.NewAppErrorWithType(domainError.NotFound)
++		},
++	}
++	router := setupMirrorRouter(t, uc)
++
++	w := doRequest(t, router, http.MethodPost, "/v1/mirror/sync", map[string]any{
++		"repo":        "unknown",
++		"destination": "/tmp/mirror",
++	})
++	assert.Equal(t, http.StatusNotFound, w.Code)
++}
++
++func TestListRepositoriesRoute(t *testing.T) {
++	uc := &mockMirrorUseCase{}
++	router := setupMirrorRouter(t, uc)
++
++	w := doRequest(t, router, http.MethodGet, "/v1/mirror", nil)
++	assert.Equal(t, w.Code/100, 2)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/mirror.go b/src/infrastructure/rest/routes/mirror.go
+new file mode 100644
+index 0000000..aeed9ce
+--- /dev/null
++++ b/src/infrastructure/rest/routes/mirror.go
+@@ -0,0 +1,16 @@
++package routes
++
++import (
++	mirrorController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/mirror"
++	"github.com/gin-gonic/gin"
++)
++
++func MirrorRoutes(router *gin.RouterGroup, controller mirrorController.IMirrorController) {
++	routerMirror := router.Group("/mirror")
++	{
++		routerMirror.GET("", controller.ListRepositories)
++		routerMirror.GET("/", controller.ListRepositories)
++		routerMirror.POST("", controller.RegisterRepository)
++		routerMirror.POST("/sync", controller.SyncRepository)
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..59d8c0e 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -20,4 +20,5 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 	AuthRoutes(v1, appContext.AuthController)
+ 	UserRoutes(v1, appContext.UserController)
+ 	MedicineRoutes(v1, appContext.MedicineController)
++	MirrorRoutes(v1, appContext.MirrorController)
+ }

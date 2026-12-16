@@ -1,0 +1,286 @@
+diff --git a/app/controllers/link_trace_controller.rb b/app/controllers/link_trace_controller.rb
+new file mode 100644
+index 0000000..2bf0207
+--- /dev/null
++++ b/app/controllers/link_trace_controller.rb
+@@ -0,0 +1,23 @@
++class LinkTraceController < ApplicationController
++  skip_before_action :authenticate_user!, only: [:trace]
++  skip_before_action :verify_authenticity_token, only: [:trace]
++
++  def trace
++    raw_url = params[:url].to_s
++    parsed = begin
++      URI.parse(raw_url)
++    rescue URI::InvalidURIError, ArgumentError
++      nil
++    end
++
++    unless parsed && %w[http https].include?(parsed.scheme) && parsed.host.present?
++      return render json: { error: 'a valid http(s) URL is required' }, status: :bad_request
++    end
++
++    started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
++    result = LinkTraceResolver.new(raw_url).resolve
++    result['elapsed_ms'] = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started_at) * 1000).round
++
++    render json: result
++  end
++end
+\ No newline at end of file
+diff --git a/app/services/link_trace_resolver.rb b/app/services/link_trace_resolver.rb
+new file mode 100644
+index 0000000..33c2a2d
+--- /dev/null
++++ b/app/services/link_trace_resolver.rb
+@@ -0,0 +1,99 @@
++require 'faraday'
++
++# Follows the redirect chain of a URL and collects any additional hops the
++# origin advertises through the X-Link-Trace-Hops response header.
++class LinkTraceResolver
++  TRACE_FETCH_LIMIT = 15
++  MAX_REDIRECTS = 10
++  HOPS_HEADER = 'X-Link-Trace-Hops'
++
++  def initialize(url)
++    @start_url = url
++    @visited = {}
++  end
++
++  def resolve
++    started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
++    hops = []
++    pending = [@start_url]
++    redirects = 0
++    budget = 0
++
++    until pending.empty? || budget >= TRACE_FETCH_LIMIT
++      current = pending.shift
++      next if @visited[current]
++
++      hop = fetch_url(current)
++      @visited[current] = true
++      hops << hop
++
++      if hop['status'] && hop['status'].between?(300, 399) && (location = hop['location'])
++        redirects += 1
++        break if redirects > MAX_REDIRECTS
++        pending.unshift(location) unless @visited[location]
++      end
++
++      if hop['status'] && hop['status'].between?(200, 299)
++        budget += 1
++      end
++
++      (hop['advertised_hops'] || []).each do |advertised|
++        next unless advertised =~ /\Ahttps?:\/\//i
++        pending.push(advertised) unless @visited[advertised]
++      end
++    end
++
++    final = hops.last || {}
++    {
++      'url' => @start_url,
++      'status' => final['status'],
++      'final_url' => final['url'],
++      'hops' => hops.map { |hop| hop.slice('url', 'status', 'elapsed_ms', 'error') },
++      'elapsed_ms' => elapsed_ms_since(started_at)
++    }
++  end
++
++  private
++
++  def fetch_url(url)
++    started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
++      response = connection.get(url)
++      hop = {
++        'url' => url,
++        'status' => response.status,
++        'elapsed_ms' => elapsed_ms_since(started_at),
++        'location' => response.headers['location'],
++        'advertised_hops' => parse_advertised_hops(response.headers[HOPS_HEADER])
++      }
++      if response.status >= 400
++        hop['error'] = "HTTP #{response.status}"
++      end
++      hop
++  rescue Faraday::Error, *NETWORK_ERRORS => e
++    {
++      'url' => url,
++      'status' => nil,
++      'elapsed_ms' => elapsed_ms_since(started_at),
++      'error' => e.message
++    }
++  end
++
++  NETWORK_ERRORS = [Errno::ECONNREFUSED, Errno::EHOSTUNREACH, SocketError, Timeout::Error, OpenSSL::SSL::SSLError].freeze
++
++  def parse_advertised_hops(header)
++    (header || '').split(',').map(&:strip).reject(&:empty?)
++  end
++
++  def connection
++    @connection ||= Faraday.new do |builder|
++      builder.options.open_timeout = 5
++      builder.options.timeout = 5
++      builder.options.read_timeout = 5
++      builder.options.write_timeout = 5
++    end
++  end
++
++  def elapsed_ms_since(started_at)
++    ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started_at) * 1000).round
++  end
++end
+\ No newline at end of file
+diff --git a/config/routes.rb b/config/routes.rb
+index f6e5f0f..8f566f3 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -98,6 +98,7 @@ Rails.application.routes.draw do
+ 
+   match "/users/:user_id/web_requests/:agent_id/:secret" => "web_requests#handle_request", :as => :web_requests, :via => [:get, :post, :put, :delete]
+   post  "/users/:user_id/webhooks/:agent_id/:secret" => "web_requests#handle_request" # legacy
++  match "/link_trace" => "link_trace#trace", :via => [:get, :post]
+   post  "/users/:user_id/update_location/:secret" => "web_requests#update_location" # legacy
+ 
+   devise_for :users,
+diff --git a/spec/controllers/link_trace_controller_spec.rb b/spec/controllers/link_trace_controller_spec.rb
+new file mode 100644
+index 0000000..5520fc0
+--- /dev/null
++++ b/spec/controllers/link_trace_controller_spec.rb
+@@ -0,0 +1,131 @@
++require 'rails_helper'
++
++describe LinkTraceController do
++  describe "POST trace" do
++    it "returns 400 for a malformed URL" do
++      post :trace, params: { url: "not a url" }, format: :json
++      expect(response.status).to eq(400)
++    end
++
++    it "returns 400 for a non-http URL" do
++      post :trace, params: { url: "ftp://example.com/file" }, format: :json
++      expect(response.status).to eq(400)
++    end
++
++    it "returns 400 without a url param" do
++      post :trace, params: {}, format: :json
++      expect(response.status).to eq(400)
++    end
++
++    it "traces a URL that redirects and returns the hop chain as JSON" do
++      stub_request(:get, "http://example.com/start")
++        .to_return(status: 302, headers: { "Location" => "http://example.com/middle" })
++      stub_request(:get, "http://example.com/middle")
++        .to_return(status: 200, body: "ok")
++
++      post :trace, params: { url: "http://example.com/start" }, format: :json
++
++      expect(response.status).to eq(200)
++      body = JSON.parse(response.body)
++      expect(body).to be_a(Hash)
++      expect(body["url"]).to eq("http://example.com/start")
++      expect(body["status"]).to eq(200)
++      expect(body["final_url"]).to eq("http://example.com/middle")
++      expect(body["hops"]).to be_a(Array)
++      expect(body["hops"].length).to eq(2)
++      expect(body["hops"].first["url"]).to eq("http://example.com/start")
++      expect(body["hops"].first["status"]).to eq(302)
++      expect(body["hops"].last["url"]).to eq("http://example.com/middle")
++      expect(body["hops"].last["status"]).to eq(200)
++      expect(body["elapsed_ms"]).to be_a(Numeric)
++    end
++
++    it "records failures in the trace result" do
++      stub_request(:get, "http://example.com/broken").to_return(status: 500)
++
++      post :trace, params: { url: "http://example.com/broken" }, format: :json
++
++      expect(response.status).to eq(200)
++      body = JSON.parse(response.body)
++      expect(body["status"]).to eq(500)
++      expect(body["final_url"]).to eq("http://example.com/broken")
++      expect(body["hops"]).to be_a(Array)
++      expect(body["hops"].length).to eq(1)
++    end
++  end
++
++  describe "GET trace" do
++    it "supports the helper GET endpoint with the same JSON contract" do
++      stub_request(:get, "http://example.com/simple").to_return(status: 200, body: "fine")
++
++      get :trace, params: { url: "http://example.com/simple" }, format: :json
++
++      expect(response.status).to eq(200)
++      body = JSON.parse(response.body)
++      expect(body["url"]).to eq("http://example.com/simple")
++      expect(body["status"]).to eq(200)
++      expect(body["final_url"]).to eq("http://example.com/simple")
++      expect(body["hops"]).to be_a(Array)
++      expect(body["hops"]).not_to be_empty
++      expect(body["elapsed_ms"]).to be_a(Numeric)
++    end
++
++    it "returns 400 for a malformed URL on GET" do
++      get :trace, params: { url: "::::" }, format: :json
++      expect(response.status).to eq(400)
++    end
++  end
++
++  describe "X-Link-Trace-Hops advertised hops" do
++    it "fetches advertised hops and includes them in the trace" do
++      stub_request(:get, "http://example.com/origin")
++        .to_return(status: 200, body: "ok",
++                   headers: { "X-Link-Trace-Hops" => "http://example.com/hop1, http://example.com/hop2" })
++      stub_request(:get, "http://example.com/hop1").to_return(status: 200, body: "hop one")
++      stub_request(:get, "http://example.com/hop2").to_return(status: 404)
++
++      post :trace, params: { url: "http://example.com/origin" }, format: :json
++
++      expect(response.status).to eq(200)
++      body = JSON.parse(response.body)
++      hop_urls = body["hops"].map { |h| h["url"] }
++      expect(hop_urls).to include("http://example.com/hop1")
++      expect(hop_urls).to include("http://example.com/hop2")
++
++      hop1 = body["hops"].find { |h| h["url"] == "http://example.com/hop1" }
++      expect(hop1["status"]).to eq(200)
++      hop2 = body["hops"].find { |h| h["url"] == "http://example.com/hop2" }
++      expect(hop2["status"]).to eq(404)
++      expect(hop2["error"]).to be_truthy
++    end
++  end
++
++  describe "LinkTraceResolver" do
++    it "resolves a URL to the documented result hash" do
++      stub_request(:get, "http://example.com/direct").to_return(status: 201, body: "created")
++
++      result = LinkTraceResolver.new("http://example.com/direct").resolve
++
++      expect(result).to be_a(Hash)
++      expect(result["url"]).to eq("http://example.com/direct")
++      expect(result["status"]).to eq(201)
++      expect(result["final_url"]).to eq("http://example.com/direct")
++      expect(result["hops"]).to be_a(Array)
++      expect(result["hops"]).not_to be_empty
++      expect(result["hops"].first).to be_a(Hash)
++      expect(result["elapsed_ms"]).to be_a(Numeric)
++    end
++
++    it "memoizes already fetched hops per resolve call" do
++      stub = stub_request(:get, "http://example.com/cache-target").to_return(status: 200, body: "cached")
++
++      LinkTraceResolver.new("http://example.com/cache-target").resolve
++
++      expect(stub).to have_been_requested
++    end
++
++    it "exposes a fetch limit constant" do
++      expect(LinkTraceResolver::TRACE_FETCH_LIMIT).to be_a(Numeric)
++    end
++  end
++end
+\ No newline at end of file

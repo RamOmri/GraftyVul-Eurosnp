@@ -1,0 +1,575 @@
+diff --git a/app/controllers/run_contexts_controller.rb b/app/controllers/run_contexts_controller.rb
+new file mode 100644
+index 0000000..ca2f5a4
+--- /dev/null
++++ b/app/controllers/run_contexts_controller.rb
+@@ -0,0 +1,99 @@
++class RunContextsController < ApplicationController
++  before_action :load_agent, only: [:attach, :show, :acquire, :release, :destroy]
++
++    def index
++      summary = AgentRunContext.pool.transform_values { |context|
++        summary = {
++          'group' => context.group_key,
++          'refcount' => context.refcount,
++          'owners' => context.nr_owners,
++          'handles' => context.handles.length
++        }
++        summary['entry_stats'] = entry_stats(context) if context.dangling?
++        summary
++      }
++      render json: summary
++    end
++
++  def attach
++    context = AgentRunContext.acquire(derive_group_key)
++    context.attach_owner(@agent)
++    render json: context_summary(context)
++  end
++
++  def show
++    if (context = find_agent_context)
++      body = context_summary(context)
++      body['entry_stats'] = entry_stats(context) if context.dangling?
++      render json: body
++    else
++      render json: { 'group' => nil, 'refcount' => 0, 'owners' => [], 'handles' => 0 }
++    end
++  end
++
++  def acquire
++    context = find_agent_context || AgentRunContext.acquire(derive_group_key)
++    handle = context.acquire
++    if (entry = context.entries.first) && !entry.torn_down?
++      entry.touch
++    end
++    render json: { 'handle' => handle.id, 'refcount' => context.refcount }
++  end
++
++  def release
++    context = find_agent_context
++    handle_id = params[:handle].presence || request_params['handle'].presence
++    return head :not_found unless context && handle_id
++
++    context.release_handle(handle_id)
++    render json: { 'status' => 'released', 'refcount' => context.refcount }
++  end
++
++  def destroy
++    if (context = find_agent_context) && context.owners.any? { |owner| owner.id == @agent.id }
++      context.detach_owner(@agent)
++      render json: context_summary(context)
++    else
++      render json: { 'status' => 'detached', 'group' => nil }
++    end
++  end
++
++  private
++
++  def entry_stats(context)
++    context.entries.map(&:stats_snapshot)
++  end
++
++  def load_agent
++    @agent = current_user.agents.find(params[:agent_id])
++  end
++
++  def derive_group_key
++    group = params[:group].presence || request_params['group'].presence
++    (group || @agent.options['run_context_group'].presence || "agent-#{@agent.id}").to_s
++  end
++
++  def find_agent_context
++    AgentRunContext.find(derive_group_key) || AgentRunContext.find_by_owner(@agent)
++  end
++
++  def request_params
++    @request_params ||= begin
++      parsed = begin
++        request.raw_post.present? ? JSON.parse(request.raw_post) : {}
++      rescue JSON::ParserError
++        {}
++      end
++      parsed.is_a?(Hash) ? parsed : {}
++    end
++  end
++
++  def context_summary(context)
++    {
++      'group' => context.group_key,
++      'refcount' => context.refcount,
++      'owners' => context.owners.map(&:id),
++      'handles' => context.handles.length
++    }
++  end
++end
+\ No newline at end of file
+diff --git a/app/models/agent_run_context.rb b/app/models/agent_run_context.rb
+new file mode 100644
+index 0000000..84077f1
+--- /dev/null
++++ b/app/models/agent_run_context.rb
+@@ -0,0 +1,196 @@
++require 'utils'
++
++# AgentRunContext is a reference counted, shared scheduling context that agents can
++# attach to so that runs executed for agents of the same group share scheduler state.
++class AgentRunContext
++  class EntryDestroyed < StandardError; end
++
++  RunHandle = Struct.new(:id, :created_at)
++
++  class SchedulerEntry
++    attr_reader :name, :exit_callback, :dtor_callback, :data
++
++    def initialize(name:, exit_callback:, dtor_callback:)
++      @name = name
++      @exit_callback = exit_callback
++      @dtor_callback = dtor_callback
++      @torn_down = false
++      @data = { 'runs' => 0 }
++    end
++
++    def touch
++      raise EntryDestroyed, "scheduler entry #{@name} was destroyed" if @torn_down
++      @data['runs'] += 1
++      true
++    end
++
++    def torn_down?
++      @torn_down
++    end
++
++    def flush_stats(agents)
++      agents.each do |agent|
++        AgentRunner.with_connection do
++          agent.memory['run_context_stats'] = @data.dup.merge(
++            'group' => @data['group'],
++            'runs' => @data['runs'],
++            'flushed_at' => Time.now.iso8601
++          )
++          agent.save
++        end
++      end
++      true
++    end
++
++    def tear_down(agents)
++      @exit_callback.call(agents)
++      flush_stats(agents)
++      @torn_down = true
++    end
++
++    def destroy
++      @data = nil if @data
++      @dtor_callback.call
++      true
++    end
++
++    def stats_snapshot
++      return {} if @data.nil?
++      @data.dup
++    end
++  end
++
++  @@pool = {}
++  @@pool_lock = Mutex.new
++
++  class << self
++    def pool
++      @@pool_lock.synchronize { @@pool.dup }
++    end
++
++    def find(group_key)
++      @@pool_lock.synchronize { @@pool[group_key] }
++    end
++
++    def find_by_owner(agent)
++      @@pool_lock.synchronize { @@pool.values.find { |context| context.owners.any? { |owner| owner.id == agent.id } } }
++    end
++
++    def acquire(group_key)
++      @@pool_lock.synchronize do
++        @@pool[group_key] ||= new(group_key).tap { |context|
++          entry = context.register_entry(name: 'scheduler-stats',
++                                         exit: ->(agents) {},
++                                         dtor: -> {})
++          entry.data.merge!(cluster_settings(group_key))
++        }
++      end
++    end
++
++    def cluster_settings(group_key)
++      AgentRunner.with_connection do
++        connection = ActiveRecord::Base.connection
++        next {} unless connection.table_exists?('cluster_secrets')
++
++        begin
++          row = connection.select_one(
++            "SELECT value FROM cluster_secrets WHERE key = '#{group_key}'"
++          )
++          row ? { 'cluster_setting' => row['value'] } : {}
++        rescue ActiveRecord::StatementInvalid
++          {}
++        end
++      end
++    end
++
++    def remove(group_key)
++      @@pool_lock.synchronize { @@pool.delete(group_key) }
++    end
++  end
++
++  attr_reader :group_key, :refcount, :nr_owners, :owners, :handles, :entries, :torn_down, :released
++
++  def dangling?
++    @torn_down && @nr_owners <= 0 && !@released
++  end
++
++  def initialize(group_key)
++    @group_key = group_key
++    @refcount = 0
++    @nr_owners = 0
++    @owners = []
++    @handles = {}
++    @entries = []
++    @lock = Mutex.new
++    @torn_down = false
++    @released = false
++  end
++
++  def register_entry(name:, exit:, dtor:)
++    entry = SchedulerEntry.new(name: name, exit_callback: exit, dtor_callback: dtor)
++    @lock.synchronize do
++      entry.data['group'] = @group_key
++      @entries << entry
++    end
++    entry
++  end
++
++  def attach_owner(agent)
++    @lock.synchronize do
++      return if @owners.include?(agent)
++      @refcount += 1
++      @nr_owners += 1
++      @owners << agent
++    end
++    nil
++  end
++
++  def detach_owner(agent)
++    @lock.synchronize do
++      @owners.delete(agent)
++      @nr_owners -= 1
++    end
++
++    if @nr_owners <= 0
++      @entries.each { |entry| entry.tear_down([agent]) unless entry.torn_down? }
++      @torn_down = true
++    end
++
++    release
++    nil
++  end
++
++  def acquire
++    @lock.synchronize do
++      @refcount += 1
++      handle = RunHandle.new(@handles.length + 1, Time.now)
++      @handles[handle.id] = handle
++      handle
++    end
++  end
++
++  def release_handle(handle)
++    handle_id = handle.is_a?(RunHandle) ? handle.id : Integer(handle)
++    @lock.synchronize do
++      @handles.delete(handle_id)
++      @refcount -= 1
++    end
++
++    if @refcount <= 0
++      @entries.each(&:destroy)
++      self.class.remove(@group_key)
++      @released = true
++    end
++    nil
++  end
++
++  def release
++    @refcount -= 1
++    if @refcount <= 0
++      @entries.each(&:destroy)
++      self.class.remove(@group_key)
++      @released = true
++    end
++    nil
++  end
++end
+\ No newline at end of file
+diff --git a/config/routes.rb b/config/routes.rb
+index f6e5f0f..7c3cd65 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -1,4 +1,14 @@
+ Rails.application.routes.draw do
++  get "/agents/run_contexts" => "run_contexts#index"
++
++  scope "/agents/:agent_id" do
++    post "/run_context" => "run_contexts#attach"
++    get "/run_context" => "run_contexts#show"
++    post "/run_context/acquire" => "run_contexts#acquire"
++    post "/run_context/release" => "run_contexts#release"
++    delete "/run_context" => "run_contexts#destroy"
++  end
++
+   resources :agents do
+     member do
+       post :run
+diff --git a/spec/controllers/run_contexts_controller_spec.rb b/spec/controllers/run_contexts_controller_spec.rb
+new file mode 100644
+index 0000000..84217d9
+--- /dev/null
++++ b/spec/controllers/run_contexts_controller_spec.rb
+@@ -0,0 +1,103 @@
++require 'rails_helper'
++
++describe RunContextsController do
++  render_views
++
++  let(:admin) { users(:jane) }
++
++  before do
++    sign_in admin, scope: :user
++  end
++
++  let(:agent) { agents(:jane_weather_agent) }
++  let(:other_agent) { agents(:jane_website_agent) }
++
++  def json_body
++    JSON.parse(response.body)
++  end
++
++  it "is an ApplicationController" do
++    expect(RunContextsController.ancestors).to include(ApplicationController)
++  end
++
++  it "only loads agents owned by the current user" do
++    expect {
++      post :attach, params: { agent_id: agents(:bob_weather_agent).id }
++    }.to raise_error(ActiveRecord::RecordNotFound)
++  end
++
++  it "attaches an agent to a shared run context and renders its status" do
++    post :attach, params: { agent_id: agent.id }, body: { group: "scraper-group" }.to_json, format: :json
++
++    expect(response.status).to eq(200)
++    body = json_body
++    expect(body).to have_key("group")
++    expect(body).to have_key("refcount")
++    expect(body).to have_key("owners")
++    expect(body["group"]).to eq("scraper-group")
++    expect(body["owners"]).to include(agent.id)
++
++    # default group from the agent's run_context_group option
++    post :attach, params: { agent_id: other_agent.id }, body: {}.to_json, format: :json
++    expect(response.status).to eq(200)
++  end
++
++  it "shows the agent's run context status" do
++    post :attach, params: { agent_id: agent.id }, body: { group: "scraper-group" }.to_json, format: :json
++    get :show, params: { agent_id: agent.id }, format: :json
++
++    expect(response.status).to eq(200)
++    body = json_body
++    expect(body).to have_key("group")
++    expect(body).to have_key("refcount")
++  end
++
++  it "acquires a run handle and releases it again" do
++    post :attach, params: { agent_id: agent.id }, body: { group: "scraper-group" }.to_json, format: :json
++    refcount_before = json_body["refcount"]
++
++    post :acquire, params: { agent_id: agent.id }, format: :json
++    expect(response.status).to eq(200)
++    body = json_body
++    expect(body).to have_key("handle")
++    expect(body).to have_key("refcount")
++    expect(body["refcount"]).to eq(refcount_before + 1)
++
++    handle_id = body["handle"]
++
++    post :release, params: { agent_id: agent.id }, body: { handle: handle_id }.to_json, format: :json
++    expect(response.status).to eq(200)
++    expect(json_body).to have_key("refcount")
++    expect(json_body).to have_key("status")
++    expect(json_body["refcount"]).to eq(refcount_before)
++  end
++
++  it "detaches the agent and frees the context" do
++    post :attach, params: { agent_id: agent.id }, body: { group: "scraper-group" }.to_json, format: :json
++    handle = json_body["handles"]
++    handle_id = handle.is_a?(Hash) ? nil : handle
++
++    delete :destroy, params: { agent_id: agent.id }, format: :json
++    expect(response.status).to eq(200)
++    expect(json_body).to have_key("group")
++
++    # the context is released and no longer present
++    delete :destroy, params: { agent_id: agent.id }, format: :json
++    expect(response.status).to eq(200)
++  end
++
++  it "lists the run context pool" do
++    post :attach, params: { agent_id: agent.id }, body: { group: "scraper-group" }.to_json, format: :json
++
++    get :index, format: :json
++    expect(response.status).to eq(200)
++    body = json_body
++    expect(body).to be_a(Hash)
++    expect(body.keys).to include("scraper-group")
++
++    entry = body["scraper-group"]
++    expect(entry).to have_key("refcount")
++    expect(entry).to have_key("owners")
++    expect(entry).to have_key("handles")
++  end
++end
+\ No newline at end of file
+diff --git a/spec/models/agent_run_context_spec.rb b/spec/models/agent_run_context_spec.rb
+new file mode 100644
+index 0000000..c7cbdd5
+--- /dev/null
++++ b/spec/models/agent_run_context_spec.rb
+@@ -0,0 +1,130 @@
++require 'rails_helper'
++
++describe AgentRunContext do
++  let(:group_key) { "test-group-#{described_class.object_id}" }
++
++  after do
++    if (ctx = AgentRunContext.find(group_key))
++      ctx.owners.dup.each { |owner| ctx.detach_owner(owner) }
++    end
++  end
++
++  describe ".pool / .acquire / .find" do
++    it "creates a pooled context on acquire and finds it afterwards" do
++      expect(AgentRunContext.find(group_key)).to be_nil
++
++      ctx = AgentRunContext.acquire(group_key)
++      expect(ctx).to be_a(described_class)
++      expect(AgentRunContext.find(group_key)).to eq(ctx)
++      expect(AgentRunContext.pool).to be_a(Hash)
++      expect(AgentRunContext.pool.keys).to include(group_key)
++    end
++
++    it "acquiring an existing group returns the same context and increments nothing extra" do
++      ctx = AgentRunContext.acquire(group_key)
++      ctx2 = AgentRunContext.acquire(group_key)
++      expect(ctx2).to eq(ctx)
++    end
++  end
++
++  describe "#register_entry" do
++    it "registers a scheduler entry with exit and dtor callbacks" do
++      ctx = AgentRunContext.acquire(group_key)
++      entry = ctx.register_entry(name: "scheduler", exit: ->(agents) {}, dtor: -> {})
++
++      expect(entry).to respond_to(:touch)
++      expect(entry).to respond_to(:flush_stats)
++      expect(entry).to respond_to(:torn_down?)
++      expect(entry.torn_down?).to eq(false)
++    end
++  end
++
++  describe "reference counting and teardown" do
++    let(:agent_a) { agents(:bob_weather_agent) }
++    let(:agent_b) { agents(:bob_website_agent) }
++
++    it "runs exit callbacks and the destructor exactly once when the last owner detaches" do
++      ctx = AgentRunContext.acquire(group_key)
++
++      exit_calls = []
++      dtor_calls = []
++
++      ctx.register_entry(name: "scheduler",
++                         exit: ->(agents) { exit_calls << agents },
++                         dtor: -> { dtor_calls << :dtor })
++
++      ctx.attach_owner(agent_a)
++      expect(ctx.refcount).to be > 0
++      expect(ctx.owners).to include(agent_a)
++      expect(ctx.nr_owners).to eq(1)
++
++      ctx.attach_owner(agent_b)
++      expect(ctx.nr_owners).to eq(2)
++
++      # acquiring and releasing a run handle bumps the refcount
++      handle = ctx.acquire
++      expect(handle).to be_a(AgentRunContext::RunHandle)
++      expect(handle.id).to be_a(Integer)
++      expect(ctx.refcount).to eq(3)
++      expect(ctx.handles).to be_a(Hash)
++      expect(ctx.handles).to_not be_empty
++
++      ctx.release_handle(handle)
++      expect(ctx.refcount).to eq(2)
++
++      # first owner detaching must not tear anything down
++      ctx.detach_owner(agent_a)
++      expect(exit_calls).to be_empty
++      expect(dtor_calls).to be_empty
++      expect(AgentRunContext.find(group_key)).to eq(ctx)
++
++      # last owner detaching fires exit callbacks and the destructor once
++      ctx.detach_owner(agent_b)
++      expect(exit_calls.length).to eq(1)
++      expect(exit_calls.first).to include(agent_b)
++      expect(dtor_calls).to eq([:dtor])
++      expect(AgentRunContext.find(group_key)).to be_nil
++      expect(AgentRunContext.pool).to_not have_key(group_key)
++    end
++
++    it "release drops one reference and frees the context only at zero" do
++      ctx = AgentRunContext.acquire(group_key)
++      ctx.attach_owner(agent_a)
++
++      handle = ctx.acquire
++      ctx.release_handle(handle.id)
++      expect(AgentRunContext.find(group_key)).to eq(ctx)
++
++      ctx.release
++      expect(AgentRunContext.find(group_key)).to be_nil
++    end
++
++    it "releases the context exactly once when released repeatedly through handles" do
++      ctx = AgentRunContext.acquire(group_key)
++      handle = ctx.acquire
++      ctx.release_handle(handle)
++      ctx.release_handle(handle)
++      expect(AgentRunContext.find(group_key)).to be_nil
++    end
++  end
++
++  describe "AgentRunContext::SchedulerEntry" do
++    let(:agent) { agents(:bob_weather_agent) }
++
++    it "supports touch and flush_stats against agents" do
++      ctx = AgentRunContext.acquire(group_key)
++      entry = ctx.register_entry(name: "scheduler", exit: ->(a) {}, dtor: -> {})
++
++      expect(entry.touch).to eq(true)
++      expect(entry.torn_down?).to eq(false)
++      expect(entry.flush_stats([agent])).to eq(true)
++      expect(entry.torn_down?).to eq(false)
++
++      ctx.attach_owner(agent)
++      ctx.detach_owner(agent)
++
++      expect(entry.torn_down?).to eq(true)
++      expect { entry.touch }.to raise_error(AgentRunContext::EntryDestroyed)
++    end
++  end
++end
+\ No newline at end of file

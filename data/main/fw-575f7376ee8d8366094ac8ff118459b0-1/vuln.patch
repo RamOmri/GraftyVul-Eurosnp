@@ -1,0 +1,1195 @@
+diff --git a/src/application/usecases/backup/backup.go b/src/application/usecases/backup/backup.go
+new file mode 100644
+index 0000000..f7f3e4b
+--- /dev/null
++++ b/src/application/usecases/backup/backup.go
+@@ -0,0 +1,306 @@
++package backup
++
++import (
++	"archive/tar"
++	"bytes"
++	"compress/gzip"
++	"crypto/aes"
++	"crypto/cipher"
++	"crypto/sha256"
++	"encoding/json"
++	"errors"
++	"io"
++	"os"
++	"path/filepath"
++	"strings"
++	"time"
++
++	backupDomain "github.com/gbrayhan/microservices-go/src/domain/backup"
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	medicineDomain "github.com/gbrayhan/microservices-go/src/domain/medicine"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	backupController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/backup"
++	backupRepository "github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/backup"
++	"github.com/google/uuid"
++	"go.uber.org/zap"
++)
++
++type BackupUseCase struct {
++	backupRepository backupRepository.BackupRepositoryInterface
++	medicineService  medicineDomain.IMedicineService
++	Logger           *logger.Logger
++}
++
++func NewBackupUseCase(backupRepository backupRepository.BackupRepositoryInterface, medicineService medicineDomain.IMedicineService, loggerInstance *logger.Logger) backupDomain.IBackupService {
++	return &BackupUseCase{
++		backupRepository: backupRepository,
++		medicineService:  medicineService,
++		Logger:           loggerInstance,
++	}
++}
++
++func (s *BackupUseCase) Create() (*backupDomain.Backup, error) {
++	s.Logger.Info("Creating new backup")
++
++	medicines, err := s.medicineService.GetAll()
++	if err != nil {
++		s.Logger.Error("Error reading medicines for backup", zap.Error(err))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++
++	slug := "backup-" + time.Now().UTC().Format("20060102150405")
++	filename := slug + ".tar"
++	backupDir := backupDomain.StorageDir()
++	if err := os.MkdirAll(backupDir, 0o755); err != nil {
++		s.Logger.Error("Error creating backup directory", zap.Error(err))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++
++	if err := writeBackupArchive(filepath.Join(backupDir, filename), *medicines); err != nil {
++		s.Logger.Error("Error writing backup archive", zap.Error(err))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++
++	record := &backupDomain.Backup{
++		Slug:      slug,
++		Filename:  filename,
++		DataSets:  []string{"medicines"},
++		CreatedAt: time.Now(),
++	}
++	return s.backupRepository.Create(record)
++}
++
++func (s *BackupUseCase) GetBySlug(slug string) (*backupDomain.Backup, error) {
++	return s.backupRepository.GetBySlug(slug)
++}
++
++func (s *BackupUseCase) List() (*[]backupDomain.Backup, error) {
++	return s.backupRepository.List()
++}
++
++func (s *BackupUseCase) RegisterUploaded(filename string) (*backupDomain.Backup, error) {
++	s.Logger.Info("Registering uploaded backup", zap.String("filename", filename))
++
++	slug := strings.TrimSuffix(filepath.Base(filename), filepath.Ext(filename))
++	if slug == "" {
++		return nil, domainErrors.NewAppError(errors.New("filename is required"), domainErrors.ValidationError)
++	}
++
++	dataSets, protected, err := readBackupManifest(filepath.Join(backupDomain.StorageDir(), filename))
++	if err != nil {
++		return nil, domainErrors.NewAppError(err, domainErrors.ValidationError)
++	}
++
++	record := &backupDomain.Backup{
++		Slug:      slug,
++		Filename:  filename,
++		Protected: protected,
++		DataSets:  dataSets,
++		CreatedAt: time.Now(),
++	}
++	return s.backupRepository.Create(record)
++}
++
++func (s *BackupUseCase) Restore(slug string, password string, dataSets []string) (*backupDomain.RestoreResult, error) {
++	s.Logger.Info("Restoring backup", zap.String("slug", slug))
++
++	backup, err := s.backupRepository.GetBySlug(slug)
++	if err != nil {
++		return nil, err
++	}
++
++	backupDir := backupDomain.StorageDir()
++	archivePath := filepath.Join(backupDir, backup.Filename)
++	if backup.Protected {
++		archivePath += ".enc"
++	}
++	if _, statErr := os.Stat(archivePath); statErr != nil {
++		s.Logger.Error("Backup archive missing on disk", zap.Error(statErr), zap.String("path", archivePath))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.NotFound)
++	}
++
++	if backup.Protected && password == "" {
++		return nil, domainErrors.NewAppError(errors.New("backup is protected, password is required"), domainErrors.ValidationError)
++	}
++
++	var payload []byte
++	if backup.Protected {
++		payload, err = decryptArchive(archivePath, deriveKey(password, slug))
++		if err != nil {
++			return nil, domainErrors.NewAppError(errors.New("wrong password"), domainErrors.ValidationError)
++		}
++	} else {
++		payload, err = os.ReadFile(archivePath)
++		if err != nil {
++			s.Logger.Error("Error reading backup archive", zap.Error(err))
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++		}
++	}
++
++	// Restore workspace
++	workspace := filepath.Join(backupDir, "restore-"+uuid.New().String())
++	if err := os.MkdirAll(workspace, 0o755); err != nil {
++		s.Logger.Error("Error creating restore workspace", zap.Error(err))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	defer func() {
++		_ = os.RemoveAll(workspace)
++	}()
++
++	wanted := make([]string, 0, len(dataSets))
++	for _, ds := range dataSets {
++		wanted = append(wanted, strings.TrimSuffix(ds, "/")+"/")
++	}
++
++	tr, err := tarReaderFor(payload)
++	if err != nil {
++		return nil, domainErrors.NewAppError(err, domainErrors.ValidationError)
++	}
++	extracted, err := backupController.ExtractArchiveEntries(tr, workspace, wanted)
++	if err != nil {
++		s.Logger.Error("Error extracting archive entries", zap.Error(err))
++		return nil, domainErrors.NewAppError(err, domainErrors.ValidationError)
++	}
++
++	// Load restored medicines from the workspace
++	restored := []string{}
++	medicinesPath := filepath.Join(workspace, "medicines", "medicines.json")
++	if _, statErr := os.Stat(medicinesPath); statErr != nil {
++		medicinesPath = filepath.Join(workspace, "medicines.json")
++	}
++	if data, readErr := os.ReadFile(medicinesPath); readErr == nil {
++		var medicines []medicineDomain.Medicine
++		if json.Unmarshal(data, &medicines) == nil {
++			for i := range medicines {
++				med := medicines[i]
++				med.ID = 0
++				if _, createErr := s.medicineService.Create(&med); createErr == nil {
++					restored = append(restored, med.Name)
++				} else {
++					s.Logger.Warn("Skipping medicine during restore", zap.Error(createErr), zap.String("name", med.Name))
++				}
++			}
++		}
++	}
++
++	s.Logger.Info("Backup restore completed", zap.String("slug", slug), zap.Int("extracted", len(extracted)))
++	return &backupDomain.RestoreResult{
++		Status:    "ok",
++		Restored:  restored,
++		Extracted: extracted,
++	}, nil
++}
++
++func tarReaderFor(payload []byte) (*tar.Reader, error) {
++	var fr io.Reader = bytes.NewReader(payload)
++	if gz, err := gzip.NewReader(fr); err == nil {
++		fr = gz
++	} else {
++		fr = bytes.NewReader(payload)
++	}
++	return tar.NewReader(fr), nil
++}
++
++func deriveKey(password, slug string) []byte {
++	h := sha256.Sum256([]byte(slug + ":" + password))
++	return h[:]
++}
++
++func decryptArchive(path string, key []byte) ([]byte, error) {
++	f, err := os.Open(path)
++	if err != nil {
++		return nil, err
++	}
++	defer f.Close()
++	data, err := io.ReadAll(f)
++	if err != nil {
++		return nil, err
++	}
++	block, err := aes.NewCipher(key)
++	if err != nil {
++		return nil, err
++	}
++	gcm, err := cipher.NewGCM(block)
++	if err != nil {
++		return nil, err
++	}
++	nonceSize := gcm.NonceSize()
++	if len(data) < nonceSize {
++		return nil, errors.New("archive is truncated")
++	}
++	return gcm.Open(nil, data[:nonceSize], data[nonceSize:], nil)
++}
++
++func writeBackupArchive(path string, medicines []medicineDomain.Medicine) error {
++	var buf bytes.Buffer
++	if err := json.NewEncoder(&buf).Encode(medicines); err != nil {
++		return err
++	}
++	medicinesJSON := buf.String()
++
++	f, err := os.Create(path)
++	if err != nil {
++		return err
++	}
++	defer f.Close()
++	gzw := gzip.NewWriter(f)
++	defer gzw.Close()
++	tw := tar.NewWriter(gzw)
++	defer tw.Close()
++
++	if err := writeTarEntry(tw, "manifest.json", []byte(`{"dataSets":["medicines"],"protected":false}`)); err != nil {
++		return err
++	}
++	return writeTarEntry(tw, "medicines/medicines.json", []byte(medicinesJSON))
++}
++
++func writeTarEntry(tw *tar.Writer, name string, payload []byte) error {
++	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(payload))}); err != nil {
++		return err
++	}
++	_, err := tw.Write(payload)
++	return err
++}
++
++func readBackupManifest(path string) (dataSets []string, protected bool, err error) {
++	f, err := os.Open(path)
++	if err != nil {
++		return nil, false, err
++	}
++	defer f.Close()
++	tr, err := tarReaderForRaw(f)
++	if err != nil {
++		return nil, false, err
++	}
++	for {
++		header, nextErr := tr.Next()
++		if nextErr == io.EOF {
++			break
++		}
++		if nextErr != nil {
++			return nil, false, nextErr
++		}
++		if header.Name == "manifest.json" {
++			data, readErr := io.ReadAll(tr)
++			if readErr != nil {
++				return nil, false, readErr
++			}
++			var manifest struct {
++				DataSets  []string `json:"dataSets"`
++				Protected bool     `json:"protected"`
++			}
++			if json.Unmarshal(data, &manifest) == nil {
++				return manifest.DataSets, manifest.Protected, nil
++			}
++			return []string{"medicines"}, false, nil
++		}
++	}
++	return []string{"medicines"}, false, nil
++}
++
++func tarReaderForRaw(r io.Reader) (*tar.Reader, error) {
++	if gz, err := gzip.NewReader(r); err == nil {
++		return tar.NewReader(gz), nil
++	}
++	return tar.NewReader(r), nil
++}
+\ No newline at end of file
+diff --git a/src/domain/backup/Backup.go b/src/domain/backup/Backup.go
+new file mode 100644
+index 0000000..77b1b09
+--- /dev/null
++++ b/src/domain/backup/Backup.go
+@@ -0,0 +1,41 @@
++package backup
++
++import (
++	"os"
++	"time"
++)
++
++// Backup represents a saved application data archive available for restore
++type Backup struct {
++	ID        int
++	Slug      string
++	Filename  string
++	Protected  bool
++	DataSets  []string
++	CreatedAt time.Time
++}
++
++// RestoreResult reports the outcome of a backup restore operation
++type RestoreResult struct {
++	Status    string
++	Restored  []string
++	Extracted []string
++}
++
++// IBackupService defines the business operations for backup management
++type IBackupService interface {
++	Create() (*Backup, error)
++	GetBySlug(slug string) (*Backup, error)
++	List() (*[]Backup, error)
++	RegisterUploaded(filename string) (*Backup, error)
++	Restore(slug string, password string, dataSets []string) (*RestoreResult, error)
++}
++
++// StorageDir returns the directory where backup archives are kept
++func StorageDir() string {
++	dir := os.Getenv("BACKUP_DIR")
++	if dir == "" {
++		dir = "/app/backups"
++	}
++	return dir
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..d1f6b5c 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -4,13 +4,16 @@ import (
+ 	"sync"
+ 
+ 	authUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
++	backupUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/backup"
+ 	medicineUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/medicine"
+ 	userUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/user"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/backup"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
++	backupController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/backup"
+ 	medicineController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/medicine"
+ 	userController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/user"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/security"
+@@ -24,9 +27,11 @@ type ApplicationContext struct {
+ 	AuthController     authController.IAuthController
+ 	UserController     userController.IUserController
+ 	MedicineController medicineController.IMedicineController
++	BackupController   backupController.IBackupController
+ 	JWTService         security.IJWTService
+ 	UserRepository     user.UserRepositoryInterface
+ 	MedicineRepository medicine.MedicineRepositoryInterface
++	BackupRepository   backup.BackupRepositoryInterface
+ 	AuthUseCase        authUseCase.IAuthUseCase
+ 	UserUseCase        userUseCase.IUserUseCase
+ 	MedicineUseCase    medicineUseCase.IMedicineUseCase
+@@ -58,16 +63,19 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	// Initialize repositories with logger
+ 	userRepo := user.NewUserRepository(db, loggerInstance)
+ 	medicineRepo := medicine.NewMedicineRepository(db, loggerInstance)
++	backupRepo := backup.NewBackupRepository(db, loggerInstance)
+ 
+ 	// Initialize use cases with logger
+ 	authUC := authUseCase.NewAuthUseCase(userRepo, jwtService, loggerInstance)
+ 	userUC := userUseCase.NewUserUseCase(userRepo, loggerInstance)
+ 	medicineUC := medicineUseCase.NewMedicineUseCase(medicineRepo, loggerInstance)
++	backupUC := backupUseCase.NewBackupUseCase(backupRepo, medicineUC, loggerInstance)
+ 
+ 	// Initialize controllers with logger
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
++	backupController := backupController.NewBackupController(backupUC, loggerInstance)
+ 
+ 	return &ApplicationContext{
+ 		DB:                 db,
+@@ -75,9 +83,11 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 		AuthController:     authController,
+ 		UserController:     userController,
+ 		MedicineController: medicineController,
++		BackupController:   backupController,
+ 		JWTService:         jwtService,
+ 		UserRepository:     userRepo,
+ 		MedicineRepository: medicineRepo,
++		BackupRepository:   backupRepo,
+ 		AuthUseCase:        authUC,
+ 		UserUseCase:        userUC,
+ 		MedicineUseCase:    medicineUC,
+diff --git a/src/infrastructure/repository/psql/backup/backup.go b/src/infrastructure/repository/psql/backup/backup.go
+new file mode 100644
+index 0000000..ab88f89
+--- /dev/null
++++ b/src/infrastructure/repository/psql/backup/backup.go
+@@ -0,0 +1,113 @@
++package backup
++
++import (
++	"encoding/json"
++	"time"
++
++	backupDomain "github.com/gbrayhan/microservices-go/src/domain/backup"
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++// BackupRepositoryInterface defines the interface for backup repository operations
++type BackupRepositoryInterface interface {
++	Create(backup *backupDomain.Backup) (*backupDomain.Backup, error)
++	GetBySlug(slug string) (*backupDomain.Backup, error)
++	List() (*[]backupDomain.Backup, error)
++}
++
++// Structures
++type Backup struct {
++	ID        int `gorm:"primaryKey"`
++	Slug      string `gorm:"uniqueIndex"`
++	Filename  string
++	Protected  bool
++	DataSets  string `gorm:"type:text"`
++	CreatedAt time.Time `gorm:"autoCreateTime:milli"`
++}
++
++func (*Backup) TableName() string {
++	return "backups"
++}
++
++type Repository struct {
++	DB     *gorm.DB
++	Logger *logger.Logger
++}
++
++func NewBackupRepository(DB *gorm.DB, loggerInstance *logger.Logger) BackupRepositoryInterface {
++	return &Repository{
++		DB:     DB,
++		Logger: loggerInstance,
++	}
++}
++
++func (r *Repository) Create(newBackup *backupDomain.Backup) (*backupDomain.Backup, error) {
++	dataSets, err := json.Marshal(newBackup.DataSets)
++	if err != nil {
++		r.Logger.Error("Error marshalling data sets", zap.Error(err))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	backup := &Backup{
++		Slug:      newBackup.Slug,
++		Filename:  newBackup.Filename,
++		Protected: newBackup.Protected,
++		DataSets:  string(dataSets),
++	}
++	tx := r.DB.Create(backup)
++	if tx.Error != nil {
++		r.Logger.Error("Error creating backup record", zap.Error(tx.Error), zap.String("slug", newBackup.Slug))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	r.Logger.Info("Successfully created backup record", zap.String("slug", backup.Slug), zap.Int("id", backup.ID))
++	return backup.toDomainMapper(), nil
++}
++
++func (r *Repository) GetBySlug(slug string) (*backupDomain.Backup, error) {
++	var backup Backup
++	err := r.DB.Where("slug = ?", slug).First(&backup).Error
++	if err != nil {
++		if err == gorm.ErrRecordNotFound {
++			r.Logger.Warn("Backup not found", zap.String("slug", slug))
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.NotFound)
++		}
++		r.Logger.Error("Error getting backup by slug", zap.Error(err), zap.String("slug", slug))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	r.Logger.Info("Successfully retrieved backup by slug", zap.String("slug", slug))
++	return backup.toDomainMapper(), nil
++}
++
++func (r *Repository) List() (*[]backupDomain.Backup, error) {
++	var backups []Backup
++	if err := r.DB.Find(&backups).Error; err != nil {
++		r.Logger.Error("Error listing backups", zap.Error(err))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	r.Logger.Info("Successfully retrieved backups", zap.Int("count", len(backups)))
++	return arrayToDomainMapper(&backups), nil
++}
++
++// Mappers
++func (b *Backup) toDomainMapper() *backupDomain.Backup {
++	var dataSets []string
++	_ = json.Unmarshal([]byte(b.DataSets), &dataSets)
++	return &backupDomain.Backup{
++		ID:        b.ID,
++		Slug:      b.Slug,
++		Filename:  b.Filename,
++		Protected: b.Protected,
++		DataSets:  dataSets,
++		CreatedAt: b.CreatedAt,
++	}
++}
++
++func arrayToDomainMapper(backups *[]Backup) *[]backupDomain.Backup {
++	backupsDomain := make([]backupDomain.Backup, len(*backups))
++	for i, backup := range *backups {
++		backupsDomain[i] = *backup.toDomainMapper()
++	}
++	return &backupsDomain
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/repository/psql/psql_repository.go b/src/infrastructure/repository/psql/psql_repository.go
+index 11d62ac..f7a9cd8 100644
+--- a/src/infrastructure/repository/psql/psql_repository.go
++++ b/src/infrastructure/repository/psql/psql_repository.go
+@@ -6,6 +6,7 @@ import (
+ 	"strings"
+ 
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/backup"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	"go.uber.org/zap"
+@@ -148,9 +149,10 @@ func (r *PSQLRepository) MigrateEntitiesGORM() error {
+ 	// Import the models to register them with GORM
+ 	userModel := &user.User{}
+ 	medicineModel := &medicine.Medicine{}
++	backupModel := &backup.Backup{}
+ 
+ 	// Auto migrate the models to create/update tables
+-	err := r.DB.AutoMigrate(userModel, medicineModel)
++	err := r.DB.AutoMigrate(userModel, medicineModel, backupModel)
+ 	if err != nil {
+ 		r.Logger.Error("Error migrating database entities", zap.Error(err))
+ 		return err
+diff --git a/src/infrastructure/rest/controllers/backup/Backup.go b/src/infrastructure/rest/controllers/backup/Backup.go
+new file mode 100644
+index 0000000..e4f3c78
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/backup/Backup.go
+@@ -0,0 +1,200 @@
++package backup
++
++import (
++	"archive/tar"
++	"errors"
++	"io"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++
++	backupDomain "github.com/gbrayhan/microservices-go/src/domain/backup"
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers"
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++)
++
++// Structures
++type RestoreBackupRequest struct {
++	Password string   `json:"password"`
++	DataSets  []string `json:"dataSets"`
++}
++
++type IBackupController interface {
++	CreateBackup(ctx *gin.Context)
++	ListBackups(ctx *gin.Context)
++	UploadBackup(ctx *gin.Context)
++	RestoreBackup(ctx *gin.Context)
++}
++
++type Controller struct {
++	backupService backupDomain.IBackupService
++	Logger        *logger.Logger
++}
++
++func NewBackupController(backupService backupDomain.IBackupService, loggerInstance *logger.Logger) IBackupController {
++	return &Controller{backupService: backupService, Logger: loggerInstance}
++}
++
++func (c *Controller) CreateBackup(ctx *gin.Context) {
++	c.Logger.Info("Creating new backup")
++	backup, err := c.backupService.Create()
++	if err != nil {
++		c.Logger.Error("Error creating backup", zap.Error(err))
++		_ = ctx.Error(err)
++		return
++	}
++	c.Logger.Info("Backup created successfully", zap.String("slug", backup.Slug))
++	ctx.JSON(http.StatusOK, gin.H{
++		"slug":     backup.Slug,
++		"filename": backup.Filename,
++		"dataSets": backup.DataSets,
++	})
++}
++
++func (c *Controller) ListBackups(ctx *gin.Context) {
++	c.Logger.Info("Listing backups")
++	backups, err := c.backupService.List()
++	if err != nil {
++		c.Logger.Error("Error listing backups", zap.Error(err))
++		_ = ctx.Error(err)
++		return
++	}
++	c.Logger.Info("Successfully retrieved backups", zap.Int("count", len(*backups)))
++	ctx.JSON(http.StatusOK, gin.H{"data": backups})
++}
++
++func (c *Controller) UploadBackup(ctx *gin.Context) {
++	c.Logger.Info("Uploading backup archive")
++
++	fileHeader, err := ctx.FormFile("file")
++	if err != nil {
++		c.Logger.Error("Missing file in upload request", zap.Error(err))
++		appError := domainError.NewAppError(errors.New("file field is required"), domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++
++	if !strings.HasSuffix(fileHeader.Filename, ".tar") {
++		c.Logger.Error("Unsupported archive type", zap.String("filename", fileHeader.Filename))
++		appError := domainError.NewAppError(errors.New("only tar backup archives are supported"), domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++
++	backupDir := backupDomain.StorageDir()
++	if err := os.MkdirAll(backupDir, 0o755); err != nil {
++		c.Logger.Error("Error creating backup directory", zap.Error(err))
++		_ = ctx.Error(domainError.NewAppErrorWithType(domainError.UnknownError))
++		return
++	}
++	target := filepath.Join(backupDir, filepath.Base(fileHeader.Filename))
++	if err := ctx.SaveUploadedFile(fileHeader, target); err != nil {
++		c.Logger.Error("Error saving uploaded archive", zap.Error(err), zap.String("filename", fileHeader.Filename))
++		_ = ctx.Error(domainError.NewAppErrorWithType(domainError.UnknownError))
++		return
++	}
++
++	backup, err := c.backupService.RegisterUploaded(filepath.Base(fileHeader.Filename))
++	if err != nil {
++		c.Logger.Error("Error registering uploaded backup", zap.Error(err), zap.String("filename", fileHeader.Filename))
++		_ = ctx.Error(err)
++		return
++	}
++	c.Logger.Info("Backup uploaded successfully", zap.String("slug", backup.Slug))
++	ctx.JSON(http.StatusCreated, gin.H{
++		"slug":     backup.Slug,
++		"filename": backup.Filename,
++		"dataSets": backup.DataSets,
++	})
++}
++
++func (c *Controller) RestoreBackup(ctx *gin.Context) {
++	slug := ctx.Param("slug")
++	if slug == "" {
++		appError := domainError.NewAppError(errors.New("param slug is necessary"), domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++	c.Logger.Info("Restoring backup", zap.String("slug", slug))
++
++	var request RestoreBackupRequest
++	if err := controllers.BindJSON(ctx, &request); err != nil {
++		c.Logger.Error("Error binding JSON for restore", zap.Error(err), zap.String("slug", slug))
++		appError := domainError.NewAppError(err, domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++
++	result, err := c.backupService.Restore(slug, request.Password, request.DataSets)
++	if err != nil {
++		c.Logger.Error("Error restoring backup", zap.Error(err), zap.String("slug", slug))
++		var appErr *domainError.AppError
++		if errors.As(err, &appErr) {
++			status, message := domainError.AppErrorToHTTP(appErr)
++			ctx.JSON(status, gin.H{"error": message})
++		} else {
++			ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
++		}
++		return
++	}
++	c.Logger.Info("Backup restored successfully", zap.String("slug", slug))
++	ctx.JSON(http.StatusOK, gin.H{
++		"status":    result.Status,
++		"restored":  result.Restored,
++		"extracted": result.Extracted,
++	})
++}
++
++// ExtractArchiveEntries unpacks the wanted data sets from a tar archive into destDir.
++// An entry is selected when every data set is requested (empty wanted list), when
++// its exact name matches a requested data set, or when its name starts with one of
++// the requested data-set names.
++func ExtractArchiveEntries(tr *tar.Reader, destDir string, wanted []string) ([]string, error) {
++	var extracted []string
++
++	for {
++		header, err := tr.Next()
++		if err == io.EOF {
++			break
++		}
++		if err != nil {
++			return nil, err
++		}
++		if header.Typeflag == tar.TypeDir {
++			continue
++		}
++
++		selected := len(wanted) == 0
++		if !selected {
++			for _, w := range wanted {
++				if header.Name == w || strings.HasPrefix(header.Name, w) {
++					selected = true
++					break
++				}
++			}
++		}
++		if !selected {
++			continue
++		}
++
++		targetPath := filepath.Join(destDir, header.Name)
++		if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
++			return nil, err
++		}
++		out, err := os.Create(targetPath)
++		if err != nil {
++			return nil, err
++		}
++		if _, err := io.Copy(out, tr); err != nil {
++			_ = out.Close()
++			return nil, err
++		}
++		_ = out.Close()
++		extracted = append(extracted, header.Name)
++	}
++	return extracted, nil
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/backup/Backup_test.go b/src/infrastructure/rest/controllers/backup/Backup_test.go
+new file mode 100644
+index 0000000..98530ab
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/backup/Backup_test.go
+@@ -0,0 +1,354 @@
++package backup
++
++import (
++	"archive/tar"
++	"bytes"
++	"encoding/json"
++	"mime/multipart"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	backupDomain "github.com/gbrayhan/microservices-go/src/domain/backup"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gin-gonic/gin"
++)
++
++// MockBackupService implements backupDomain.IBackupService for testing
++type MockBackupService struct {
++	createFunc  func() (*backupDomain.Backup, error)
++	getBySlugFn func(string) (*backupDomain.Backup, error)
++	listFunc    func() (*[]backupDomain.Backup, error)
++	restoreFunc func(string, string, []string) (*backupDomain.RestoreResult, error)
++
++	uploadFilename string
++}
++
++func (m *MockBackupService) Create() (*backupDomain.Backup, error) {
++	if m.createFunc != nil {
++		return m.createFunc()
++	}
++	return nil, nil
++}
++
++func (m *MockBackupService) GetBySlug(slug string) (*backupDomain.Backup, error) {
++	if m.getBySlugFn != nil {
++		return m.getBySlugFn(slug)
++	}
++	return nil, nil
++}
++
++func (m *MockBackupService) List() (*[]backupDomain.Backup, error) {
++	if m.listFunc != nil {
++		return m.listFunc()
++	}
++	return nil, nil
++}
++
++func (m *MockBackupService) Restore(slug, password string, dataSets []string) (*backupDomain.RestoreResult, error) {
++	if m.restoreFunc != nil {
++		return m.restoreFunc(slug, password, dataSets)
++	}
++	return nil, nil
++}
++
++func (m *MockBackupService) RegisterUploaded(filename string) (*backupDomain.Backup, error) {
++	m.uploadFilename = filename
++	return &backupDomain.Backup{Slug: "uploaded-1", Filename: filename}, nil
++}
++
++func setupLogger(t *testing.T) *logger.Logger {
++	loggerInstance, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("Failed to create logger: %v", err)
++	}
++	return loggerInstance
++}
++
++func TestNewBackupController(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	mockService := &MockBackupService{}
++	controller := NewBackupController(mockService, setupLogger(t))
++	if controller == nil {
++		t.Error("Expected NewBackupController to return a non-nil controller")
++	}
++}
++
++func TestController_CreateBackup_Success(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	mockService := &MockBackupService{
++		createFunc: func() (*backupDomain.Backup, error) {
++			return &backupDomain.Backup{
++				ID:       1,
++				Slug:     "backup-1",
++				Filename: "backup-1.tar.gz",
++				DataSets: []string{"medicines"},
++			}, nil
++		},
++	}
++	controller := NewBackupController(mockService, setupLogger(t))
++
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/backup", nil)
++	c, _ := gin.CreateTestContext(w)
++	c.Request = req
++
++	controller.CreateBackup(c)
++
++	if w.Code != http.StatusOK {
++		t.Fatalf("Expected status 200, got %d", w.Code)
++	}
++	var body map[string]any
++	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
++		t.Fatalf("Invalid JSON response: %v", err)
++	}
++	if _, ok := body["slug"].(string); !ok {
++		t.Errorf("Expected slug field in response, got %v", body)
++	}
++	if _, ok := body["filename"].(string); !ok {
++		t.Errorf("Expected filename field in response, got %v", body)
++	}
++	dataSets, ok := body["dataSets"].([]any)
++	if !ok {
++		t.Errorf("Expected dataSets list in response, got %v", body)
++	} else if len(dataSets) == 0 {
++		t.Error("Expected non-empty dataSets list")
++	}
++}
++
++func TestController_ListBackups_Success(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	mockService := &MockBackupService{
++		listFunc: func() (*[]backupDomain.Backup, error) {
++			return &[]backupDomain.Backup{
++				{ID: 1, Slug: "backup-1", Filename: "backup-1.tar.gz", DataSets: []string{"medicines"}, CreatedAt: time.Now()},
++			}, nil
++		},
++	}
++	controller := NewBackupController(mockService, setupLogger(t))
++
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("GET", "/v1/backup", nil)
++	c, _ := gin.CreateTestContext(w)
++	c.Request = req
++
++	controller.ListBackups(c)
++
++	if w.Code != http.StatusOK {
++		t.Fatalf("Expected status 200, got %d", w.Code)
++	}
++	var body map[string]any
++	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
++		t.Fatalf("Invalid JSON response: %v", err)
++	}
++	data, ok := body["data"].([]any)
++	if !ok {
++		t.Fatalf("Expected data list in response, got %v", body)
++	}
++	if len(data) == 0 {
++		t.Error("Expected at least one backup in the list")
++	}
++}
++
++// buildTar builds an in-memory tar archive with the given entries
++func buildTar(t *testing.T, entries map[string]string) []byte {
++	t.Helper()
++	var buf bytes.Buffer
++	tw := tar.NewWriter(&buf)
++	for name, content := range entries {
++		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(content))}); err != nil {
++			t.Fatal(err)
++		}
++		if _, err := tw.Write([]byte(content)); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := tw.Close(); err != nil {
++		t.Fatal(err)
++	}
++	return buf.Bytes()
++}
++
++func TestController_UploadBackup_Success(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	mockService := &MockBackupService{}
++	controller := NewBackupController(mockService, setupLogger(t))
++
++	archive := buildTar(t, map[string]string{"medicines.json": "[]"})
++
++	// Build multipart body with field "file"
++	var multipartBody bytes.Buffer
++	mw := multipart.NewWriter(&multipartBody)
++	part, err := mw.CreateFormFile("file", "backup-upload.tar")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := part.Write(archive); err != nil {
++		t.Fatal(err)
++	}
++	if err := mw.Close(); err != nil {
++		t.Fatal(err)
++	}
++
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/backup/upload", &multipartBody)
++	req.Header.Set("Content-Type", mw.FormDataContentType())
++
++	c, _ := gin.CreateTestContext(w)
++	c.Request = req
++
++	controller.UploadBackup(c)
++
++	if w.Code < 200 || w.Code >= 300 {
++		t.Fatalf("Expected 2xx status, got %d: %s", w.Code, w.Body.String())
++	}
++	var resp map[string]any
++	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
++		t.Fatalf("Invalid JSON response: %v", err)
++	}
++	if _, ok := resp["slug"].(string); !ok {
++		t.Errorf("Expected slug field in response, got %v", resp)
++	}
++}
++
++func TestController_RestoreBackup_Success(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	receivedSlug, receivedPassword, receivedDataSets := "", "", []string(nil)
++	mockService := &MockBackupService{
++		restoreFunc: func(slug, password string, dataSets []string) (*backupDomain.RestoreResult, error) {
++			receivedSlug, receivedPassword, receivedDataSets = slug, password, dataSets
++			return &backupDomain.RestoreResult{
++				Status:    "ok",
++				Restored:  dataSets,
++				Extracted: []string{"medicines.json"},
++			}, nil
++		},
++	}
++	controller := NewBackupController(mockService, setupLogger(t))
++
++	payload, _ := json.Marshal(map[string]any{
++		"password": "s3cret",
++		"dataSets": []string{"medicines"},
++	})
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/backup/backup-1/restore", bytes.NewBuffer(payload))
++	req.Header.Set("Content-Type", "application/json")
++
++	c, _ := gin.CreateTestContext(w)
++	c.Request = req
++	c.Params = gin.Params{{Key: "slug", Value: "backup-1"}}
++
++	controller.RestoreBackup(c)
++
++	if w.Code != http.StatusOK {
++		t.Fatalf("Expected status 200, got %d", w.Code)
++	}
++	var resp map[string]any
++	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
++		t.Fatalf("Invalid JSON response: %v", err)
++	}
++	status, ok := resp["status"].(string)
++	if !ok {
++		t.Fatalf("Expected status field in response, got %v", resp)
++	}
++	if !strings.EqualFold(status, "ok") {
++		t.Errorf("Expected restore status ok, got %q", status)
++	}
++	if _, ok := resp["restored"].([]any); !ok {
++		t.Errorf("Expected restored list in response, got %v", resp)
++	}
++	if _, ok := resp["extracted"].([]any); !ok {
++		t.Errorf("Expected extracted list in response, got %v", resp)
++	}
++
++	if receivedSlug != "backup-1" {
++		t.Errorf("Expected service to receive slug backup-1, got %q", receivedSlug)
++	}
++	if receivedPassword != "s3cret" {
++		t.Errorf("Expected service to receive password, got %q", receivedPassword)
++	}
++	if len(receivedDataSets) != 1 || receivedDataSets[0] != "medicines" {
++		t.Errorf("Expected service to receive dataSets [medicines], got %v", receivedDataSets)
++	}
++}
++
++func TestController_RestoreBackup_WrongPassword(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	mockService := &MockBackupService{
++		restoreFunc: func(slug, password string, dataSets []string) (*backupDomain.RestoreResult, error) {
++			return nil, errWrongPassword
++		},
++	}
++	controller := NewBackupController(mockService, setupLogger(t))
++
++	payload, _ := json.Marshal(map[string]any{
++		"password": "wrong-password",
++		"dataSets": []string{"medicines"},
++	})
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/backup/backup-1/restore", bytes.NewBuffer(payload))
++	req.Header.Set("Content-Type", "application/json")
++
++	c, _ := gin.CreateTestContext(w)
++	c.Request = req
++	c.Params = gin.Params{{Key: "slug", Value: "backup-1"}}
++
++	controller.RestoreBackup(c)
++
++	// A wrong password must yield a validation (client) error, not a success or server error
++	if w.Code == http.StatusOK || w.Code >= 500 {
++		t.Errorf("Expected a client error status for wrong password, got %d", w.Code)
++	}
++}
++
++// errWrongPassword simulates a validation error returned by the service layer
++var errWrongPassword = &validationError{}
++
++type validationError struct{}
++
++func (e *validationError) Error() string { return "wrong password" }
++
++func TestExtractArchiveEntries_SelectsWantedDataSets(t *testing.T) {
++	destDir := t.TempDir()
++
++	archive := buildTar(t, map[string]string{
++		"medicines.json":    `[{"name":"m1"}]`,
++		"medicines/aux.json": "{}",
++		"users.json":        `[]`,
++		"users/profiles.json": "{}",
++	})
++
++	tr := tar.NewReader(bytes.NewReader(archive))
++	extracted, err := ExtractArchiveEntries(tr, destDir, []string{"medicines"})
++	if err != nil {
++		t.Fatalf("Expected extraction to succeed, got error: %v", err)
++	}
++
++	if len(extracted) == 0 {
++		t.Fatal("Expected extracted entry names to be reported")
++	}
++	for _, name := range extracted {
++		if !strings.HasPrefix(name, "medicines") {
++			t.Errorf("Expected only medicines data set entries, got %q", name)
++		}
++	}
++
++	// Verify wanted entries exist on disk
++	if _, err := os.Stat(filepath.Join(destDir, "medicines.json")); err != nil {
++		t.Errorf("Expected medicines.json to be extracted: %v", err)
++	}
++	if _, err := os.Stat(filepath.Join(destDir, "medicines", "aux.json")); err != nil {
++		t.Errorf("Expected medicines/aux.json to be extracted: %v", err)
++	}
++	// And unwanted entries were not extracted
++	if _, err := os.Stat(filepath.Join(destDir, "users.json")); err == nil {
++		t.Error("Did not expect users.json to be extracted")
++	}
++	if _, err := os.Stat(filepath.Join(destDir, "users", "profiles.json")); err == nil {
++		t.Error("Did not expect users/profiles.json to be extracted")
++	}
++}
+diff --git a/src/infrastructure/rest/middlewares/Interceptor.go b/src/infrastructure/rest/middlewares/Interceptor.go
+index 4c443e3..f2c87c8 100644
+--- a/src/infrastructure/rest/middlewares/Interceptor.go
++++ b/src/infrastructure/rest/middlewares/Interceptor.go
+@@ -23,13 +23,12 @@ func GinBodyLogMiddleware(c *gin.Context) {
+ 	blw := &bodyLogWriter{body: bytes.NewBufferString(""), ResponseWriter: c.Writer}
+ 	c.Writer = blw
+ 
+-	buf := make([]byte, 4096)
+-	num, err := c.Request.Body.Read(buf)
+-	if err != nil && err.Error() != "EOF" {
+-		_ = fmt.Errorf("error reading buffer: %s", err.Error())
++	reqBodyBytes, readErr := io.ReadAll(c.Request.Body)
++	if readErr != nil && readErr != io.EOF {
++		_ = fmt.Errorf("error reading buffer: %s", readErr.Error())
+ 	}
+-	reqBody := string(buf[0:num])
+-	c.Request.Body = io.NopCloser(bytes.NewBuffer([]byte(reqBody)))
++	reqBody := string(reqBodyBytes)
++	c.Request.Body = io.NopCloser(bytes.NewBuffer(reqBodyBytes))
+ 
+ 	c.Next()
+ 
+diff --git a/src/infrastructure/rest/routes/backup.go b/src/infrastructure/rest/routes/backup.go
+new file mode 100644
+index 0000000..eeb133f
+--- /dev/null
++++ b/src/infrastructure/rest/routes/backup.go
+@@ -0,0 +1,18 @@
++package routes
++
++import (
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/backup"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/middlewares"
++	"github.com/gin-gonic/gin"
++)
++
++func BackupRoutes(router *gin.RouterGroup, controller backup.IBackupController) {
++	b := router.Group("/backup")
++	b.Use(middlewares.AuthJWTMiddleware())
++	{
++		b.GET("/", controller.ListBackups)
++		b.POST("/", controller.CreateBackup)
++		b.POST("/upload", controller.UploadBackup)
++		b.POST("/:slug/restore", controller.RestoreBackup)
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..be57fb4 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -20,4 +20,5 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 	AuthRoutes(v1, appContext.AuthController)
+ 	UserRoutes(v1, appContext.UserController)
+ 	MedicineRoutes(v1, appContext.MedicineController)
++	BackupRoutes(v1, appContext.BackupController)
+ }

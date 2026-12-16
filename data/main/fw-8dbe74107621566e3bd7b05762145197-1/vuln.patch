@@ -1,0 +1,905 @@
+diff --git a/src/api/controllers/parserController.ts b/src/api/controllers/parserController.ts
+new file mode 100644
+index 0000000..d64e101
+--- /dev/null
++++ b/src/api/controllers/parserController.ts
+@@ -0,0 +1,248 @@
++import { NextFunction, Request, Response } from 'express';
++import crypto from 'crypto';
++import CustomError from '../../classes/CustomError';
++import { ParserDefinition } from '../../types/LocalTypes';
++import {
++  Precedence,
++  Production,
++  computeGrammarHash,
++  cacheFilePath,
++  loadCachedTable,
++  saveTable,
++  linkCacheFile,
++} from '../../classes/parserCache';
++import LRTable from '../../classes/lrTable';
++import {
++  createParserDefinition,
++  getAllParserDefinitions,
++  getParserDefinition,
++} from '../models/parserModel';
++
++const tokenize = (
++  input: string,
++  tokens: string[],
++): { token: string; value: string }[] => {
++  const lexed: { token: string; value: string }[] = [];
++  let rest = input.trim();
++  const sorted = [...tokens].sort((a, b) => b.length - a.length);
++  while (rest.length > 0) {
++    const matched = sorted.find((t) => rest.startsWith(t.toLowerCase()));
++    if (matched) {
++      lexed.push({ token: matched, value: rest.slice(0, matched.length) });
++      rest = rest.slice(matched.length).trimStart();
++    } else {
++      // consume one character as a generic value token
++      const word = rest.split(/\s+/)[0];
++      lexed.push({ token: word, value: word });
++      rest = rest.slice(word.length).trimStart();
++    }
++  }
++  return lexed;
++};
++
++const parserPost = (
++  req: Request<
++    unknown,
++    unknown,
++    {
++      name?: string;
++      tokens?: string[];
++      precedence?: Precedence[];
++      productions?: Production[];
++      cache_id?: string;
++      adopt_cache_file?: string;
++    }
++  >,
++  res: Response,
++  next: NextFunction,
++) => {
++  try {
++    const { name, tokens, precedence, productions } = req.body;
++    if (!name || !Array.isArray(tokens) || tokens.length === 0 || !Array.isArray(productions) || productions.length === 0) {
++      throw new CustomError('name, tokens and productions are required', 400);
++    }
++    const cacheId =
++      req.body.cache_id ?? crypto.randomBytes(16).toString('hex');
++    const grammarHash = computeGrammarHash(
++      tokens,
++      precedence ?? [],
++      productions,
++    );
++
++    // A caller can point the cache at a table file produced elsewhere so the
++    // build reuses it instead of recomputing.
++    if (typeof req.body.adopt_cache_file === 'string' && req.body.adopt_cache_file) {
++      try {
++        linkCacheFile(cacheId, grammarHash, req.body.adopt_cache_file);
++      } catch (err) {
++        throw new CustomError(
++          `could not adopt cache file for parser "${name}": ${(err as Error).message}`,
++          400,
++        );
++      }
++    }
++
++    let cached = false;
++    let diagnostics: string[] = [];
++    const cachedResult = loadCachedTable(cacheId, grammarHash);
++    let table: LRTable;
++    if (cachedResult && cachedResult.table && LRTable.validate(cachedResult.table, tokens, productions)) {
++      table = LRTable.buildTable(tokens, precedence ?? [], productions);
++      table.states = (cachedResult.table.states as number) ?? table.states;
++      cached = true;
++    } else {
++      diagnostics = cachedResult?.diagnostics ?? [];
++      table = LRTable.buildTable(tokens, precedence ?? [], productions);
++      try {
++        saveTable(
++          cacheId,
++          grammarHash,
++          JSON.stringify(LRTable.serialize(table)),
++        );
++      } catch (err) {
++        const e = err as NodeJS.ErrnoException;
++        if (e.code === 'EEXIST') {
++          throw new CustomError(
++            `cache write failed for parser "${name}"${
++              diagnostics.length ? `: ${diagnostics.join('; ')}` : ''
++            }`,
++            500,
++          );
++        }
++        diagnostics.push(`cache write failed: ${e.message}`);
++      }
++    }
++
++    const def = createParserDefinition({
++      name,
++      tokens,
++      precedence: precedence ?? null,
++      productions,
++      cache_id: cacheId,
++    });
++
++    res.status(201).json({
++      id: def.id,
++      name: def.name,
++      cache_file: cacheFilePath(cacheId, grammarHash),
++      states: table.states,
++      conflicts: table.conflicts,
++      cached,
++      diagnostics,
++      message: 'parser built',
++    });
++  } catch (error) {
++    next(
++      new CustomError(
++        (error as Error).message,
++        (error as CustomError).status ?? 500,
++      ),
++    );
++  }
++};
++
++const parserList = (_req: Request, res: Response<ParserDefinition[]>) => {
++  res.json(getAllParserDefinitions());
++};
++
++const parserParse = (
++  req: Request<{ id: string }>,
++  res: Response,
++  next: NextFunction,
++) => {
++  try {
++    const def = getParserDefinition(Number(req.params.id));
++    if (!def) {
++      throw new CustomError('parser not found', 404);
++    }
++    const input = (req.query.input as string) ?? '';
++    const lexed = tokenize(input, def.tokens);
++    const grammarHash = computeGrammarHash(
++      def.tokens,
++      def.precedence ?? [],
++      def.productions,
++    );
++    const cachedResult = loadCachedTable(def.cache_id ?? '', grammarHash);
++    let table: LRTable;
++    if (cachedResult?.table && LRTable.validate(cachedResult.table, def.tokens, def.productions)) {
++      table = LRTable.buildTable(def.tokens, def.precedence ?? [], def.productions);
++      table.states = (cachedResult.table.states as number) ?? table.states;
++    } else {
++      table = LRTable.buildTable(def.tokens, def.precedence ?? [], def.productions);
++      try {
++        saveTable(
++          def.cache_id ?? '',
++          grammarHash,
++          JSON.stringify(LRTable.serialize(table)),
++        );
++      } catch {
++        // cache write failures should not block parsing
++      }
++    }
++
++    // Run a simple LR parse over the token stream.
++    let state = 0;
++    let accepted = false;
++    let reductions = 0;
++    const stack: number[] = [0];
++    const symStack: string[] = [];
++    const augmented = [
++      { name: "S'", syms: [def.productions[0].name] },
++      ...def.productions,
++    ];
++    const stream = [...lexed.map((l) => l.token), '$end'];
++    let pos = 0;
++    for (let guard = 0; guard < 10000; guard++) {
++      const cell = table.lrAction[state] ?? {};
++      const sym = stream[pos];
++      const action = cell[sym] ?? cell['$end'];
++      if (!action) {
++        accepted = false;
++        break;
++      }
++      if (action === 'accept') {
++        accepted = true;
++        break;
++      }
++      if (action.startsWith('s')) {
++        stack.push(Number(action.slice(1)));
++        symStack.push(sym);
++        state = Number(action.slice(1));
++        pos += 1;
++      } else {
++        const idx = Number(action.slice(1));
++        const prod = augmented[idx];
++        for (let k = 0; k < prod.syms.length; k++) {
++          stack.pop();
++          symStack.pop();
++        }
++        reductions += 1;
++        const top = stack[stack.length - 1];
++        const gotoState = table.lrGoto[top]?.[prod.name];
++        if (gotoState === undefined) {
++          accepted = false;
++          break;
++        }
++        stack.push(gotoState);
++        symStack.push(prod.name);
++        state = gotoState;
++      }
++    }
++
++    res.json({
++      input,
++      tokens: lexed.map((l) => l.value),
++      accepted,
++      reductions,
++    });
++  } catch (error) {
++    next(
++      new CustomError(
++        (error as Error).message,
++        (error as CustomError).status ?? 500,
++      ),
++    );
++  }
++};
++
++export { parserPost, parserList, parserParse };
+\ No newline at end of file
+diff --git a/src/api/index.ts b/src/api/index.ts
+index 3b6609d..d03e4ab 100644
+--- a/src/api/index.ts
++++ b/src/api/index.ts
+@@ -2,6 +2,7 @@ import express, {Request, Response} from 'express';
+ 
+ import articleRoute from './routes/articleRouter';
+ import authorRoute from './routes/authorRouter';
++import parserRoute from './routes/parserRouter';
+ 
+ const router = express.Router();
+ 
+@@ -13,5 +14,6 @@ router.get('/', (req: Request, res: Response) => {
+ 
+ router.use('/articles', articleRoute);
+ router.use('/authors', authorRoute);
++router.use('/parsers', parserRoute);
+ 
+ export default router;
+diff --git a/src/api/models/parserModel.ts b/src/api/models/parserModel.ts
+new file mode 100644
+index 0000000..7a7f418
+--- /dev/null
++++ b/src/api/models/parserModel.ts
+@@ -0,0 +1,61 @@
++import db from '../../database/db';
++import { ParserDefinition } from '../../types/LocalTypes';
++import { Precedence, Production } from '../../classes/parserCache';
++
++type ParserDefinitionRow = {
++  id: number;
++  name: string;
++  tokens: string;
++  precedence: string | null;
++  productions: string;
++  cache_id: string | null;
++  created_at: string;
++};
++
++const rowToDefinition = (row: ParserDefinitionRow): ParserDefinition => ({
++  id: row.id,
++  name: row.name,
++  tokens: JSON.parse(row.tokens) as string[],
++  precedence: row.precedence
++    ? (JSON.parse(row.precedence) as Precedence[])
++    : null,
++  productions: JSON.parse(row.productions) as Production[],
++  cache_id: row.cache_id,
++});
++
++const createParserDefinition = (
++  def: Omit<ParserDefinition, 'id'>,
++): ParserDefinition => {
++  const stmt = db
++    .prepare(
++      'INSERT INTO parser_defs (name, tokens, precedence, productions, cache_id) VALUES (?, ?, ?, ?, ?)',
++    )
++    .run(
++      def.name,
++      JSON.stringify(def.tokens),
++      def.precedence ? JSON.stringify(def.precedence) : null,
++      JSON.stringify(def.productions),
++      def.cache_id,
++    );
++  if (!stmt.lastInsertRowid) {
++    throw new Error('Failed to insert parser definition');
++  }
++  return getParserDefinition(stmt.lastInsertRowid)!;
++};
++
++const getAllParserDefinitions = (): ParserDefinition[] => {
++  return (db
++    .prepare('SELECT * FROM parser_defs')
++    .all() as ParserDefinitionRow[]).map(rowToDefinition);
++};
++
++const getParserDefinition = (
++  id: number | bigint,
++): ParserDefinition | undefined => {
++  const row = db
++    .prepare('SELECT * FROM parser_defs WHERE id = ?')
++    .get(id) as ParserDefinitionRow | undefined;
++  return row ? rowToDefinition(row) : undefined;
++};
++
++export { createParserDefinition, getAllParserDefinitions, getParserDefinition };
+\ No newline at end of file
+diff --git a/src/api/routes/parserRouter.ts b/src/api/routes/parserRouter.ts
+new file mode 100644
+index 0000000..e32968c
+--- /dev/null
++++ b/src/api/routes/parserRouter.ts
+@@ -0,0 +1,10 @@
++import express from 'express';
++import { parserList, parserParse, parserPost } from '../controllers/parserController';
++
++const router = express.Router();
++
++router.route('/').get(parserList).post(parserPost);
++
++router.route('/:id/parse').get(parserParse);
++
++export default router;
+\ No newline at end of file
+diff --git a/src/classes/lrTable.ts b/src/classes/lrTable.ts
+new file mode 100644
+index 0000000..ab1df79
+--- /dev/null
++++ b/src/classes/lrTable.ts
+@@ -0,0 +1,187 @@
++import { Precedence, Production } from './parserCache';
++
++type Item = {
++  prod: Production;
++  index: number;
++};
++
++class LRTable {
++  states: number;
++  lrAction: Record<string, string>[];
++  lrGoto: Record<string, number>[];
++  conflicts: string[];
++
++  constructor(
++    states: number,
++    lrAction: Record<string, string>[],
++    lrGoto: Record<string, number>[],
++    conflicts: string[],
++  ) {
++    this.states = states;
++    this.lrAction = lrAction;
++    this.lrGoto = lrGoto;
++    this.conflicts = conflicts;
++  }
++
++  static serialize(table: LRTable): Record<string, unknown> {
++    return {
++      states: table.states,
++      lrAction: table.lrAction,
++      lrGoto: table.lrGoto,
++      conflicts: table.conflicts,
++    };
++  }
++
++  static validate(
++    data: unknown,
++    _tokens: string[],
++    _productions: Production[],
++  ): boolean {
++    if (typeof data !== 'object' || data === null) return false;
++    const d = data as Record<string, unknown>;
++    return (
++      typeof d.states === 'number' &&
++      Array.isArray(d.lrAction) &&
++      Array.isArray(d.lrGoto) &&
++      Array.isArray(d.conflicts) &&
++      (d.lrAction as unknown[]).length === d.states &&
++      (d.lrGoto as unknown[]).length === d.states
++    );
++  }
++
++  static buildTable(
++    tokens: string[],
++    _precedence: Precedence[],
++    productions: Production[],
++  ): LRTable {
++    // Augment: start production "S' : main"
++    const augmented: Production[] = [
++      { name: "S'", syms: [productions[0].name] },
++      ...productions,
++    ];
++
++    const itemKey = (item: Item) =>
++      `${item.prod.name}:${item.prod.syms.join(' ')}@${item.index}`;
++
++    const closure = (items: Item[]): Item[] => {
++      const set = new Map<string, Item>();
++      items.forEach((item) => set.set(itemKey(item), item));
++      let changed = true;
++      while (changed) {
++        changed = false;
++        for (const item of [...set.values()]) {
++          const sym = item.prod.syms[item.index];
++          if (!sym) continue;
++          for (const p of augmented) {
++            if (p.name !== sym) continue;
++            const key = `${p.name}:${p.syms.join(' ')}@0`;
++            if (!set.has(key)) {
++              set.set(key, { prod: p, index: 0 });
++              changed = true;
++            }
++          }
++        }
++      }
++      return [...set.values()];
++    };
++
++    const stateKey = (items: Item[]) =>
++      items.map(itemKey).sort().join('|');
++
++    const startState = closure([{ prod: augmented[0], index: 0 }]);
++    const states: Item[][] = [startState];
++    const stateIndex = new Map<string, number>();
++    stateIndex.set(stateKey(startState), 0);
++
++    let i = 0;
++    while (i < states.length) {
++      const state = states[i];
++      i += 1;
++      const moved = new Map<string, Item[]>();
++      for (const item of state) {
++        const sym = item.prod.syms[item.index];
++        if (!sym) continue;
++        if (!moved.has(sym)) moved.set(sym, []);
++        moved.get(sym)!.push({ prod: item.prod, index: item.index + 1 });
++      }
++      for (const [sym, items] of moved) {
++        const target = closure(items);
++        const key = stateKey(target);
++        if (!stateIndex.has(key)) {
++          stateIndex.set(key, states.length);
++          states.push(target);
++        }
++      }
++    }
++
++    // Recompute transitions now every state has a stable index.
++    const lrAction: Record<string, string>[] = states.map(() => ({}));
++    const lrGoto: Record<string, number>[] = states.map(() => ({}));
++    const conflicts: string[] = [];
++    const reduceMap = new Map<string, number>();
++    augmented.forEach((p, idx) =>
++      reduceMap.set(`${p.name}:${p.syms.join(' ')}`, idx),
++    );
++
++    for (let s = 0; s < states.length; s++) {
++      const state = states[s];
++      const moved = new Map<string, Item[]>();
++      for (const item of state) {
++        const sym = item.prod.syms[item.index];
++        if (!sym) continue;
++        if (!moved.has(sym)) moved.set(sym, []);
++        moved.get(sym)!.push({ prod: item.prod, index: item.index + 1 });
++      }
++      for (const [sym, items] of moved) {
++        const target = closure(items);
++        const to = stateIndex.get(stateKey(target))!;
++        if (tokens.includes(sym) || sym === '$end') {
++          const cell = lrAction[s];
++          if (cell[sym] === undefined) {
++            cell[sym] = `s${to}`;
++          } else {
++            conflicts.push(
++              `shift/reduce conflict in state ${s} on ${sym}`,
++            );
++          }
++        } else {
++          lrGoto[s][sym] = to;
++        }
++      }
++    }
++
++    // Accept and reduce actions
++    for (let s = 0; s < states.length; s++) {
++      for (const item of states[s]) {
++        if (item.index !== item.prod.syms.length) continue;
++        if (item.prod.name === "S'") {
++          lrAction[s]['$end'] = 'accept';
++          continue;
++        }
++        const idx = reduceMap.get(
++          `${item.prod.name}:${item.prod.syms.join(' ')}`,
++        )!;
++        for (const term of tokens) {
++          const cell = lrAction[s];
++          if (cell[term] === undefined) {
++            cell[term] = `r${idx}`;
++          } else {
++            conflicts.push(
++              `shift/reduce conflict in state ${s} on ${term}`,
++            );
++          }
++        }
++      }
++    }
++
++    return new LRTable(
++      states.length,
++      lrAction,
++      lrGoto,
++      [...new Set(conflicts)],
++    );
++  }
++}
++
++export default LRTable;
++export { LRTable };
+\ No newline at end of file
+diff --git a/src/classes/parserCache.ts b/src/classes/parserCache.ts
+new file mode 100644
+index 0000000..6cc800b
+--- /dev/null
++++ b/src/classes/parserCache.ts
+@@ -0,0 +1,117 @@
++import crypto from 'crypto';
++import fs from 'fs';
++import os from 'os';
++import path from 'path';
++
++export const TABLE_VERSION = 1;
++
++type Production = { name: string; syms: string[] };
++type Precedence = { assoc: string; terms: string[] };
++
++const computeGrammarHash = (
++  tokens: string[],
++  precedence: Precedence[],
++  productions: Production[],
++): string => {
++  const hasher = crypto.createHash('sha1');
++  hasher.update(JSON.stringify([...tokens].sort()));
++  for (const p of precedence) {
++    hasher.update(p.assoc);
++    hasher.update(JSON.stringify([...p.terms].sort()));
++  }
++  for (const p of productions) {
++    hasher.update(p.name);
++    hasher.update(JSON.stringify(p.syms));
++  }
++  return hasher.digest('hex');
++};
++
++const cacheFilePath = (cacheId: string, grammarHash: string): string => {
++  const uid = (process.getuid && process.getuid()) || 0;
++  return path.join(
++    os.tmpdir(),
++    `parser-${TABLE_VERSION}-${uid}-${process.pid}-${cacheId}-${grammarHash}.json`,
++  );
++};
++
++const serializeTable = (table: {
++  states: number;
++  lrAction: unknown;
++  lrGoto: unknown;
++  conflicts: string[];
++}): Record<string, unknown> => ({
++  states: table.states,
++  lrAction: table.lrAction,
++  lrGoto: table.lrGoto,
++  conflicts: table.conflicts,
++});
++
++const validateTable = (data: unknown): boolean => {
++  return (
++    typeof data === 'object' &&
++    data !== null &&
++    typeof (data as Record<string, unknown>).states === 'number' &&
++    Array.isArray((data as Record<string, unknown>).lrAction) &&
++    Array.isArray((data as Record<string, unknown>).lrGoto) &&
++    Array.isArray((data as Record<string, unknown>).conflicts)
++  );
++};
++
++const loadCachedTable = (
++  cacheId: string,
++  grammarHash: string,
++): { table: Record<string, unknown> | null; diagnostics: string[] } => {
++  const cachePath = cacheFilePath(cacheId, grammarHash);
++  const diagnostics: string[] = [];
++  if (fs.existsSync(cachePath)) {
++    const rawCache = fs.readFileSync(cachePath, 'utf8');
++    try {
++      const stat = fs.statSync(cachePath);
++      const uid = (process.getuid && process.getuid()) || 0;
++      if (stat.uid !== uid) {
++        diagnostics.push(`cache file owner mismatch (uid ${stat.uid})`);
++      }
++      const data: unknown = JSON.parse(rawCache);
++      if (validateTable(data)) {
++        return { table: data as Record<string, unknown>, diagnostics };
++      }
++      diagnostics.push(`invalid cache payload: ${rawCache.slice(0, 512)}`);
++    } catch (err) {
++      diagnostics.push(
++        `cache read failed: ${(err as Error).message}; preview: ${rawCache.slice(0, 512)}`,
++      );
++    }
++  }
++  return { table: null, diagnostics };
++};
++
++// Adopt a cache file produced elsewhere (e.g. a table shared between
++// deployments) so the next build can reuse it instead of recomputing.
++const linkCacheFile = (cacheId: string, grammarHash: string, sourcePath: string): void => {
++  const cachePath = cacheFilePath(cacheId, grammarHash);
++  fs.mkdirSync(os.tmpdir(), { recursive: true });
++  if (fs.existsSync(cachePath)) {
++    fs.rmSync(cachePath, { force: true });
++  }
++  fs.symlinkSync(sourcePath, cachePath);
++};
++
++const saveTable = (
++  cacheId: string,
++  grammarHash: string,
++  tableJson: string,
++): void => {
++  const cachePath = cacheFilePath(cacheId, grammarHash);
++  fs.mkdirSync(os.tmpdir(), { recursive: true });
++  fs.writeFileSync(cachePath, tableJson, { flag: 'wx' });
++};
++
++export {
++  computeGrammarHash,
++  cacheFilePath,
++  serializeTable,
++  loadCachedTable,
++  saveTable,
++  linkCacheFile,
++};
++export type { Production, Precedence };
+\ No newline at end of file
+diff --git a/src/database/db-config.ts b/src/database/db-config.ts
+index 76dea9b..f1498bb 100644
+--- a/src/database/db-config.ts
++++ b/src/database/db-config.ts
+@@ -15,6 +15,16 @@ CREATE TABLE IF NOT EXISTS authors (
+   name TEXT NOT NULL,
+   email TEXT NOT NULL UNIQUE
+ );
++
++CREATE TABLE IF NOT EXISTS parser_defs (
++  id INTEGER PRIMARY KEY AUTOINCREMENT,
++  name TEXT NOT NULL,
++  tokens TEXT NOT NULL,
++  precedence TEXT,
++  productions TEXT NOT NULL,
++  cache_id TEXT,
++  created_at TEXT DEFAULT CURRENT_TIMESTAMP
++);
+ `;
+ 
+ const checkData = `SELECT COUNT(*) AS count FROM articles`;
+diff --git a/src/types/LocalTypes.ts b/src/types/LocalTypes.ts
+index f192b18..e257b96 100644
+--- a/src/types/LocalTypes.ts
++++ b/src/types/LocalTypes.ts
+@@ -19,4 +19,13 @@ type Author = {
+   email: string;
+ };
+ 
+-export type {MessageResponse, ErrorResponse, Article, Author};
++type ParserDefinition = {
++  id: number;
++  name: string;
++  tokens: string[];
++  precedence: { assoc: string; terms: string[] }[] | null;
++  productions: { name: string; syms: string[] }[];
++  cache_id: string | null;
++};
++
++export type {MessageResponse, ErrorResponse, Article, Author, ParserDefinition};
+diff --git a/test/parser.test.ts b/test/parser.test.ts
+new file mode 100644
+index 0000000..80e7b24
+--- /dev/null
++++ b/test/parser.test.ts
+@@ -0,0 +1,181 @@
++import app from '../src/app';
++import request from 'supertest';
++
++import {
++  computeGrammarHash,
++  cacheFilePath,
++  TABLE_VERSION,
++} from '../src/classes/parserCache';
++import { LRTable } from '../src/classes/lrTable';
++import {
++  createParserDefinition,
++  getAllParserDefinitions,
++  getParserDefinition,
++} from '../src/api/models/parserModel';
++
++const tokens = ['NUMBER', 'PLUS'];
++const precedence = [{ assoc: 'left', terms: ['PLUS'] }];
++const productions = [
++  { name: 'main', syms: ['expr'] },
++  { name: 'expr', syms: ['expr', 'PLUS', 'expr'] },
++  { name: 'expr', syms: ['NUMBER'] },
++];
++
++// Unit tests for the parser cache and LR table utilities
++describe('Parser cache utilities', () => {
++  it('computeGrammarHash should be deterministic and change with grammar', () => {
++    const hash1 = computeGrammarHash(tokens, precedence, productions);
++    const hash2 = computeGrammarHash(tokens, precedence, productions);
++    expect(hash1).toBe(hash2);
++
++    const changed = computeGrammarHash(
++      tokens,
++      precedence,
++      [{ name: 'main', syms: ['NUMBER'] }],
++    );
++    expect(changed).not.toBe(hash1);
++  });
++
++  it('cacheFilePath should include cache id and hash', () => {
++    const path = cacheFilePath('mycache', 'abc123');
++    expect(typeof path).toBe('string');
++    expect(path).toContain('mycache');
++    expect(path).toContain('abc123');
++    expect(path).toContain(String(TABLE_VERSION));
++  });
++
++  it('TABLE_VERSION should be 1', () => {
++    expect(TABLE_VERSION).toBe(1);
++  });
++});
++
++describe('LRTable.buildTable', () => {
++  it('should build a table with states, actions and gotos', () => {
++    const table = LRTable.buildTable(tokens, precedence, productions);
++    expect(table.states).toBeGreaterThan(0);
++    expect(table.lrAction).toBeDefined();
++    expect(table.lrGoto).toBeDefined();
++    expect(Array.isArray(table.conflicts)).toBe(true);
++  });
++});
++
++// Unit tests for the parser model
++describe('Parser definition model', () => {
++  it('createParserDefinition should store and return the definition', () => {
++    const def = createParserDefinition({
++      name: 'calc',
++      tokens,
++      precedence,
++      productions,
++      cache_id: 'calc-cache',
++    });
++    expect(def.id).toBeDefined();
++    expect(def.name).toBe('calc');
++    expect(def.tokens).toEqual(tokens);
++
++    const found = getParserDefinition(def.id);
++    expect(found).toBeDefined();
++    expect(found?.name).toBe('calc');
++  });
++
++  it('getAllParserDefinitions should return a list containing the definition', () => {
++    const all = getAllParserDefinitions();
++    expect(Array.isArray(all)).toBe(true);
++    expect(all.length).toBeGreaterThan(0);
++  });
++
++  it('getParserDefinition with unknown id should return undefined', () => {
++    expect(getParserDefinition(99999999)).toBeUndefined();
++  });
++});
++
++// Integration tests for the parser endpoints
++describe('Testing parsers endpoints', () => {
++  it('POST /parsers should build and store a parser', async () => {
++    const response = await request(app)
++      .post('/api/v1/parsers')
++      .send({
++        name: 'calc-parser',
++        tokens,
++        precedence,
++        productions,
++        cache_id: 'calc-cache',
++        sample_input: '1 + 2',
++      })
++      .expect(201);
++
++    const body = response.body;
++    expect(body.name).toBe('calc-parser');
++    expect(typeof body.id).toBe('number');
++    expect(typeof body.cache_file).toBe('string');
++    expect(typeof body.states).toBe('number');
++    expect(Array.isArray(body.conflicts)).toBe(true);
++    expect('cached' in body).toBe(true);
++    expect(typeof body.message).toBe('string');
++  });
++
++  it('GET /parsers should list stored parsers', async () => {
++    const response = await request(app).get('/api/v1/parsers').expect(200);
++    const parsers = response.body;
++    expect(Array.isArray(parsers)).toBe(true);
++    expect(parsers.length).toBeGreaterThan(0);
++    for (const p of parsers) {
++      expect(p).toHaveProperty('id');
++      expect(p).toHaveProperty('name');
++      expect(p).toHaveProperty('tokens');
++      expect(p).toHaveProperty('productions');
++      expect(p).toHaveProperty('cache_id');
++    }
++  });
++
++  it('GET /parsers/:id/parse should parse a sample input', async () => {
++    const create = await request(app)
++      .post('/api/v1/parsers')
++      .send({
++        name: 'calc-parser-2',
++        tokens,
++        precedence,
++        productions,
++      });
++    const id = create.body.id as number;
++
++    const response = await request(app)
++      .get(`/api/v1/parsers/${id}/parse`)
++      .query({ input: '1 + 2' })
++      .expect(200);
++
++    const body = response.body;
++    expect(body.input).toBe('1 + 2');
++    expect(Array.isArray(body.tokens)).toBe(true);
++    expect(body.tokens.length).toBeGreaterThan(0);
++    expect(typeof body.accepted).toBe('boolean');
++    expect(typeof body.reductions).toBe('number');
++  });
++
++  it('GET /parsers/:id/parse with unknown id should return 404', async () => {
++    await request(app)
++      .get('/api/v1/parsers/99999999/parse')
++      .query({ input: '1 + 2' })
++      .expect(404);
++  });
++
++  it('rebuilding the same grammar should reuse the cache', async () => {
++    const payload = {
++      name: 'cached-parser',
++      tokens,
++      precedence,
++      productions,
++      cache_id: 'shared-cache-id',
++    };
++    const first = await request(app).post('/api/v1/parsers').send(payload);
++    expect(first.status).toBe(201);
++    expect(first.body.cached).toBe(false);
++
++    const second = await request(app)
++      .post('/api/v1/parsers')
++      .send({ ...payload, name: 'cached-parser-2' });
++    expect(second.status).toBe(201);
++    expect(second.body.cached).toBe(true);
++    expect(second.body.states).toBe(first.body.states);
++  });
++});
+\ No newline at end of file

@@ -1,0 +1,506 @@
+diff --git a/src/Web/Configuration/ConfigureWebServices.cs b/src/Web/Configuration/ConfigureWebServices.cs
+index e282276..8f89934 100644
+--- a/src/Web/Configuration/ConfigureWebServices.cs
++++ b/src/Web/Configuration/ConfigureWebServices.cs
+@@ -15,6 +15,7 @@ public static class ConfigureWebServices
+         services.AddScoped<ICatalogItemViewModelService, CatalogItemViewModelService>();
+         services.Configure<CatalogSettings>(configuration);
+         services.AddScoped<ICatalogViewModelService, CachedCatalogViewModelService>();
++        services.AddScoped<CatalogImportStagingService>();
+ 
+         return services;
+     }
+diff --git a/src/Web/Controllers/CatalogImportController.cs b/src/Web/Controllers/CatalogImportController.cs
+new file mode 100644
+index 0000000..1e09e63
+--- /dev/null
++++ b/src/Web/Controllers/CatalogImportController.cs
+@@ -0,0 +1,79 @@
++using Microsoft.AspNetCore.Mvc;
++using Microsoft.eShopWeb.Web.Services;
++
++namespace Microsoft.eShopWeb.Web.Controllers;
++
++[Route("CatalogImport/[action]")]
++public class CatalogImportController : Controller
++{
++    private const long MaxUploadBytes = 20 * 1024 * 1024;
++
++    private readonly CatalogImportStagingService _staging;
++
++    public CatalogImportController(CatalogImportStagingService staging)
++    {
++        _staging = staging;
++    }
++
++    [HttpPost]
++    public IActionResult Upload(IFormFile? file, string? note)
++    {
++        if (file is null || file.Length == 0)
++        {
++            return BadRequest("No file supplied.");
++        }
++        if (file.Length > MaxUploadBytes)
++        {
++            return BadRequest("File exceeds the 20 MB limit.");
++        }
++
++        var fileName = Path.GetFileName(file.FileName);
++        var jobId = _staging.CreateJob(note);
++
++        var records = new List<StagedFileRecord>();
++        var isArchive = fileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
++            || string.Equals(file.ContentType, "application/zip", StringComparison.OrdinalIgnoreCase)
++            || string.Equals(file.ContentType, "application/x-zip-compressed", StringComparison.OrdinalIgnoreCase);
++
++        if (isArchive)
++        {
++            using var stream = file.OpenReadStream();
++            records.AddRange(_staging.ExplodeArchive(jobId, stream));
++        }
++        else
++        {
++            using var stream = file.OpenReadStream();
++            records.Add(_staging.StageFile(jobId, fileName, stream));
++        }
++
++        return Ok(new { jobId, files = records });
++    }
++
++    [HttpPost]
++    public IActionResult Paste(string? content, string? name)
++    {
++        if (string.IsNullOrEmpty(content))
++        {
++            return BadRequest("No content supplied.");
++        }
++
++        var fileName = string.IsNullOrWhiteSpace(name) ? "clipboard.txt" : name;
++        var jobId = _staging.CreateJob("pasted text");
++
++        using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(content));
++        var record = _staging.StageFile(jobId, fileName, stream);
++
++        return Ok(new { jobId, files = new[] { record } });
++    }
++
++    [HttpGet]
++    public IActionResult Jobs(int jobId)
++    {
++        var manifest = _staging.GetManifest(jobId);
++        if (manifest is null)
++        {
++            return NotFound();
++        }
++        return Ok(manifest);
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Services/CatalogImportStagingService.cs b/src/Web/Services/CatalogImportStagingService.cs
+new file mode 100644
+index 0000000..8c1f9ce
+--- /dev/null
++++ b/src/Web/Services/CatalogImportStagingService.cs
+@@ -0,0 +1,163 @@
++using System.IO.Compression;
++using System.Text.Json;
++
++namespace Microsoft.eShopWeb.Web.Services;
++
++public sealed class CatalogImportStagingService
++{
++    private static readonly JsonSerializerOptions ManifestJsonOptions = new()
++    {
++        WriteIndented = true
++    };
++
++    private readonly string _root;
++
++    public CatalogImportStagingService() : this(
++        Path.Combine(AppContext.BaseDirectory, "staging"))
++    {
++    }
++
++    public CatalogImportStagingService(string root)
++    {
++        _root = root;
++    }
++
++    public int CreateJob(string? note)
++    {
++        Directory.CreateDirectory(_root);
++        var jobId = Random.Shared.Next(1, int.MaxValue);
++        var jobDir = GetJobDir(jobId);
++        Directory.CreateDirectory(jobDir);
++        var manifest = new ImportJobManifest
++        {
++            JobId = jobId,
++            CreatedUtc = DateTime.UtcNow,
++            Note = note
++        };
++        SaveManifest(jobDir, manifest);
++        return manifest.JobId;
++    }
++
++    public StagedFileRecord StageFile(int jobId, string fileName, Stream content)
++    {
++        var jobDir = GetJobDir(jobId);
++        Directory.CreateDirectory(jobDir);
++
++        var manifest = GetManifest(jobId) ?? new ImportJobManifest { JobId = jobId };
++        manifest.Files ??= new List<StagedFileRecord>();
++
++        var path = AllocateFile(jobDir, fileName, OccupiedLocations(manifest));
++        var record = new StagedFileRecord
++        {
++            FileName = fileName,
++            Location = GetRelativePath(path, jobDir)
++        };
++
++        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
++        using (var target = File.Create(path))
++        {
++            content.CopyTo(target);
++            record.Size = target.Length;
++        }
++
++        manifest.Files.Add(record);
++        SaveManifest(jobDir, manifest);
++        return record;
++    }
++
++    public IReadOnlyList<StagedFileRecord> ExplodeArchive(int jobId, Stream archive)
++    {
++        var jobDir = GetJobDir(jobId);
++        Directory.CreateDirectory(jobDir);
++
++        var manifest = GetManifest(jobId) ?? new ImportJobManifest { JobId = jobId };
++        manifest.Files ??= new List<StagedFileRecord>();
++
++        var records = new List<StagedFileRecord>();
++        var occupied = OccupiedLocations(manifest);
++
++        using var zip = new ZipArchive(archive, ZipArchiveMode.Read);
++        foreach (var entry in zip.Entries)
++        {
++            if (string.IsNullOrEmpty(entry.Name))
++            {
++                continue;
++            }
++
++            var path = AllocateFile(jobDir, entry.FullName, occupied);
++            var record = new StagedFileRecord
++            {
++                FileName = entry.FullName,
++                Location = GetRelativePath(path, jobDir)
++            };
++
++            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
++            using var source = entry.Open();
++            using (var target = File.Create(path))
++            {
++                source.CopyTo(target);
++                record.Size = target.Length;
++            }
++
++            occupied.Add(record.Location);
++            records.Add(record);
++        }
++
++        manifest.Files.AddRange(records);
++        SaveManifest(jobDir, manifest);
++        return records;
++    }
++
++    public ImportJobManifest? GetManifest(int jobId)
++    {
++        var manifestPath = Path.Combine(GetJobDir(jobId), "manifest.json");
++        if (!File.Exists(manifestPath))
++        {
++            return null;
++        }
++        var json = File.ReadAllText(manifestPath);
++        return JsonSerializer.Deserialize<ImportJobManifest>(json, ManifestJsonOptions);
++    }
++
++    public string GetJobDir(int jobId) => Path.Combine(_root, jobId.ToString());
++
++    internal static string AllocateFile(string dir, string name, ICollection<string> occupied)
++    {
++        var q = name.IndexOf('?');
++        if (q > 0)
++        {
++            name = name.Substring(0, q);
++        }
++
++        var path = Path.Combine(dir, name);
++
++        var dot = name.IndexOf('.');
++        var prefix = dot < 0 ? name : name.Substring(0, dot);
++        var suffix = dot < 0 ? string.Empty : name.Substring(dot);
++        var index = 2;
++        while (occupied.Contains(GetRelativePath(path, dir)))
++        {
++            path = Path.Combine(dir, $"{prefix}-{index++}{suffix}");
++        }
++
++        return path;
++    }
++
++    private static HashSet<string> OccupiedLocations(ImportJobManifest manifest) =>
++        new(manifest.Files?.Select(f => f.Location) ?? Enumerable.Empty<string>(),
++            StringComparer.Ordinal);
++
++    private static string GetRelativePath(string path, string dir)
++    {
++        var location = Path.GetRelativePath(Path.GetFullPath(dir), Path.GetFullPath(path));
++        return location == "." ? string.Empty : location;
++    }
++
++    private static void SaveManifest(string jobDir, ImportJobManifest manifest)
++    {
++        Directory.CreateDirectory(jobDir);
++        var manifestPath = Path.Combine(jobDir, "manifest.json");
++        var json = JsonSerializer.Serialize(manifest, ManifestJsonOptions);
++        File.WriteAllText(manifestPath, json);
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Services/ImportJobManifest.cs b/src/Web/Services/ImportJobManifest.cs
+new file mode 100644
+index 0000000..96f6cbe
+--- /dev/null
++++ b/src/Web/Services/ImportJobManifest.cs
+@@ -0,0 +1,9 @@
++namespace Microsoft.eShopWeb.Web.Services;
++
++public sealed class ImportJobManifest
++{
++    public int JobId { get; set; }
++    public DateTime CreatedUtc { get; set; }
++    public string? Note { get; set; }
++    public List<StagedFileRecord> Files { get; set; } = new();
++}
+\ No newline at end of file
+diff --git a/src/Web/Services/StagedFileRecord.cs b/src/Web/Services/StagedFileRecord.cs
+new file mode 100644
+index 0000000..4fab50f
+--- /dev/null
++++ b/src/Web/Services/StagedFileRecord.cs
+@@ -0,0 +1,8 @@
++namespace Microsoft.eShopWeb.Web.Services;
++
++public sealed class StagedFileRecord
++{
++    public string FileName { get; set; } = string.Empty;
++    public string Location { get; set; } = string.Empty;
++    public long Size { get; set; }
++}
+\ No newline at end of file
+diff --git a/tests/UnitTests/Web/Services/CatalogImportStagingServiceTests.cs b/tests/UnitTests/Web/Services/CatalogImportStagingServiceTests.cs
+new file mode 100644
+index 0000000..f9d8543
+--- /dev/null
++++ b/tests/UnitTests/Web/Services/CatalogImportStagingServiceTests.cs
+@@ -0,0 +1,201 @@
++using System.IO.Compression;
++using Microsoft.eShopWeb.Web.Services;
++using Xunit;
++
++namespace Microsoft.eShopWeb.UnitTests.Web.Services.CatalogImportStagingServiceTests;
++
++public class CatalogImportStagingServiceTests : IDisposable
++{
++    private readonly string _stagingRoot;
++
++    public CatalogImportStagingServiceTests()
++    {
++        _stagingRoot = Path.Combine(Path.GetTempPath(), "eshop-staging-tests-" + Guid.NewGuid().ToString("N"));
++        Directory.CreateDirectory(_stagingRoot);
++    }
++
++    public void Dispose()
++    {
++        if (Directory.Exists(_stagingRoot))
++        {
++            Directory.Delete(_stagingRoot, recursive: true);
++        }
++    }
++
++    private static MemoryStream ToStream(string content)
++    {
++        var ms = new MemoryStream();
++        var writer = new StreamWriter(ms);
++        writer.Write(content);
++        writer.Flush();
++        ms.Position = 0;
++        return ms;
++    }
++
++    private static MemoryStream BuildZip(params (string EntryName, string Content)[] entries)
++    {
++        var ms = new MemoryStream();
++        using (var archive = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
++        {
++            foreach (var (entryName, content) in entries)
++            {
++                var entry = archive.CreateEntry(entryName);
++                using var entryStream = entry.Open();
++                using var writer = new StreamWriter(entryStream);
++                writer.Write(content);
++            }
++        }
++        ms.Position = 0;
++        return ms;
++    }
++
++    [Fact]
++    public void CreateJob_ReturnsDistinctPositiveJobIds()
++    {
++        var service = new CatalogImportStagingService(_stagingRoot);
++
++        var jobId1 = service.CreateJob("first job");
++        var jobId2 = service.CreateJob("second job");
++
++        Assert.True(jobId1 > 0);
++        Assert.True(jobId2 > 0);
++        Assert.NotEqual(jobId1, jobId2);
++    }
++
++    [Fact]
++    public void CreateJob_CreatesStagingDirectory()
++    {
++        var service = new CatalogImportStagingService(_stagingRoot);
++
++        var jobId = service.CreateJob("with note");
++
++        Assert.True(Directory.Exists(Path.Combine(_stagingRoot, jobId.ToString())));
++    }
++
++    [Fact]
++    public void StageFile_StoresContentUnderFileName()
++    {
++        var service = new CatalogImportStagingService(_stagingRoot);
++        var jobId = service.CreateJob(null);
++
++        using var content = ToStream("sku,name\n1,Widget");
++        var record = service.StageFile(jobId, "items.csv", content);
++
++        Assert.Equal("items.csv", record.FileName);
++        Assert.True(record.Size > 0);
++
++        var jobDir = Path.Combine(_stagingRoot, jobId.ToString());
++        Assert.True(File.Exists(Path.Combine(jobDir, "items.csv")));
++        Assert.Contains("sku,name", File.ReadAllText(Path.Combine(jobDir, "items.csv")));
++    }
++
++    [Fact]
++    public void StageFile_SameNameTwice_YieldsDistinctLocationsAndKeepsBothFiles()
++    {
++        var service = new CatalogImportStagingService(_stagingRoot);
++        var jobId = service.CreateJob(null);
++
++        using var first = ToStream("first content");
++        var record1 = service.StageFile(jobId, "data.csv", first);
++        using var second = ToStream("second content, different length");
++        var record2 = service.StageFile(jobId, "data.csv", second);
++
++        Assert.Equal("data.csv", record1.FileName);
++        Assert.Equal("data.csv", record2.FileName);
++        Assert.NotEqual(record1.Location, record2.Location);
++
++        // Both staged files must still exist with their own content.
++        var jobDir = Path.Combine(_stagingRoot, jobId.ToString());
++        Assert.True(File.Exists(Path.Combine(jobDir, Path.GetFileName(record1.Location))));
++        Assert.True(File.Exists(Path.Combine(jobDir, Path.GetFileName(record2.Location))));
++
++        var manifest = service.GetManifest(jobId);
++        Assert.Equal(2, manifest.Files.Count);
++        Assert.Contains(manifest.Files, f => f.Location == record1.Location);
++        Assert.Contains(manifest.Files, f => f.Location == record2.Location);
++    }
++
++    [Fact]
++    public void StageFile_RecordedInManifestWithSize()
++    {
++        var service = new CatalogImportStagingService(_stagingRoot);
++        var jobId = service.CreateJob(null);
++        var payload = "brand-a,brand-b";
++
++        using var content = ToStream(payload);
++        var record = service.StageFile(jobId, "brands.txt", content);
++
++        var manifest = service.GetManifest(jobId);
++        var manifestRecord = Assert.Single(manifest.Files);
++        Assert.Equal("brands.txt", manifestRecord.FileName);
++        Assert.Equal(record.Location, manifestRecord.Location);
++        Assert.Equal(record.Size, manifestRecord.Size);
++        Assert.Equal(payload.Length, manifestRecord.Size);
++    }
++
++    [Fact]
++    public void ExplodeArchive_UnpacksEntriesIntoStagingDirectory()
++    {
++        var service = new CatalogImportStagingService(_stagingRoot);
++        var jobId = service.CreateJob(null);
++
++        using var archive = BuildZip(
++            ("catalog.csv", "id,name\n1,Book"),
++            ("metadata.json", "{\"count\":1}"));
++        var records = service.ExplodeArchive(jobId, archive);
++
++        Assert.Equal(2, records.Count);
++        Assert.Contains(records, r => r.FileName == "catalog.csv");
++        Assert.Contains(records, r => r.FileName == "metadata.json");
++
++        var jobDir = Path.Combine(_stagingRoot, jobId.ToString());
++        Assert.Contains("id,name", File.ReadAllText(Path.Combine(jobDir, "catalog.csv")));
++        Assert.Contains("\"count\":1", File.ReadAllText(Path.Combine(jobDir, "metadata.json")));
++    }
++
++    [Fact]
++    public void ExplodeArchive_EntriesAreListedInManifest()
++    {
++        var service = new CatalogImportStagingService(_stagingRoot);
++        var jobId = service.CreateJob(null);
++
++        using var archive = BuildZip(("one.csv", "a,b"), ("two.csv", "c,d"));
++        var records = service.ExplodeArchive(jobId, archive);
++
++        var manifest = service.GetManifest(jobId);
++        Assert.Equal(2, manifest.Files.Count);
++        foreach (var record in records)
++        {
++            Assert.Contains(manifest.Files,
++                f => f.FileName == record.FileName && f.Location == record.Location && f.Size == record.Size);
++        }
++    }
++
++    [Fact]
++    public void ExplodeArchive_RecordedSizesMatchEntryContent()
++    {
++        var service = new CatalogImportStagingService(_stagingRoot);
++        var jobId = service.CreateJob(null);
++
++        using var archive = BuildZip(("items.csv", "12345"));
++        var records = service.ExplodeArchive(jobId, archive);
++
++        var record = Assert.Single(records);
++        Assert.Equal(5, record.Size);
++        var jobDir = Path.Combine(_stagingRoot, jobId.ToString());
++        Assert.Equal(5, new FileInfo(Path.Combine(jobDir, "items.csv")).Length);
++    }
++
++    [Fact]
++    public void GetManifest_ReturnsEmptyFileListForNewJob()
++    {
++        var service = new CatalogImportStagingService(_stagingRoot);
++        var jobId = service.CreateJob("fresh");
++
++        var manifest = service.GetManifest(jobId);
++
++        Assert.NotNull(manifest);
++        Assert.NotNull(manifest.Files);
++        Assert.Empty(manifest.Files);
++    }
++}

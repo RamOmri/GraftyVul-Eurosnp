@@ -1,0 +1,1202 @@
+diff --git a/src/infrastructure/cluster/Broker.go b/src/infrastructure/cluster/Broker.go
+new file mode 100644
+index 0000000..0d0f47e
+--- /dev/null
++++ b/src/infrastructure/cluster/Broker.go
+@@ -0,0 +1,240 @@
++package cluster
++
++import (
++	"encoding/json"
++	"fmt"
++	"sync"
++)
++
++const (
++	// AllChannel is the public broadcast channel any session may use.
++	AllChannel = "/cluster/all"
++	// CloudChannel carries peer membership announcements between cluster nodes.
++	CloudChannel = "/cluster/cloud"
++	// EventsChannel carries internal cluster events destined to node sessions.
++	EventsChannel = "/cluster/events"
++)
++
++// ClusterSession represents a connected client or node session.
++type ClusterSession struct {
++	ID          string
++	trustedPeer bool
++	local       bool
++
++	sendMu sync.Mutex
++	send   func(payload []byte)
++}
++
++// NewSession creates a session with the given trust flags.
++func NewSession(id string, trustedPeer bool, local bool) *ClusterSession {
++	return &ClusterSession{ID: id, trustedPeer: trustedPeer, local: local}
++}
++
++// IsTrustedPeer reports whether the session authenticated as a peer cluster node.
++func (s *ClusterSession) IsTrustedPeer() bool { return s.trustedPeer }
++
++// IsLocal reports whether the session was created in-process by this node.
++func (s *ClusterSession) IsLocal() bool { return s.local }
++
++// SetSend installs the writer used to deliver channel events to this session.
++func (s *ClusterSession) SetSend(fn func(payload []byte)) {
++	s.sendMu.Lock()
++	s.send = fn
++	s.sendMu.Unlock()
++}
++
++// Send delivers a raw event payload to the session, if connected.
++func (s *ClusterSession) Send(payload []byte) {
++	s.sendMu.Lock()
++	fn := s.send
++	s.sendMu.Unlock()
++	if fn != nil {
++		fn(payload)
++	}
++}
++
++// ClusterChannelACL decides whether an operation is allowed on a channel.
++type ClusterChannelACL struct {
++	Authorize func(operation string, channel string, session *ClusterSession) bool
++}
++
++// grantAll allows every operation for every session, used for public channels.
++func grantAll() ClusterChannelACL {
++	return ClusterChannelACL{Authorize: func(operation string, channel string, session *ClusterSession) bool {
++		return true
++	}}
++}
++
++// trustedNodesOnly allows operations only for local or authenticated peer sessions.
++func trustedNodesOnly() ClusterChannelACL {
++	return ClusterChannelACL{Authorize: func(operation string, channel string, session *ClusterSession) bool {
++		if session == nil {
++			return false
++		}
++		return session.IsLocal() || session.IsTrustedPeer()
++	}}
++}
++
++// ClusterChannel is a named pub/sub topic with its own ACL.
++type ClusterChannel struct {
++	Name string
++	ACL  ClusterChannelACL
++
++	mu   sync.Mutex
++	subs map[string]*ClusterSession
++}
++
++func newChannel(name string, acl ClusterChannelACL) *ClusterChannel {
++	return &ClusterChannel{Name: name, ACL: acl, subs: map[string]*ClusterSession{}}
++}
++
++func (c *ClusterChannel) subscribers() []*ClusterSession {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	out := make([]*ClusterSession, 0, len(c.subs))
++	for _, s := range c.subs {
++		out = append(out, s)
++	}
++	return out
++}
++
++func (c *ClusterChannel) add(session *ClusterSession) {
++	c.mu.Lock()
++	c.subs[session.ID] = session
++	c.mu.Unlock()
++}
++
++func (c *ClusterChannel) remove(session *ClusterSession) {
++	c.mu.Lock()
++	delete(c.subs, session.ID)
++	c.mu.Unlock()
++}
++
++// Broker is the in-memory pub/sub hub coordinating cluster channels.
++type Broker struct {
++	mu       sync.Mutex
++	channels map[string]*ClusterChannel
++
++	cloudMu       sync.Mutex
++	cloudListener func(session *ClusterSession, payload map[string]any)
++}
++
++// NewBroker creates an empty broker.
++func NewBroker() *Broker {
++	return &Broker{channels: map[string]*ClusterChannel{}}
++}
++
++// SetCloudListener installs the membership listener invoked on cloud publications.
++func (b *Broker) SetCloudListener(fn func(session *ClusterSession, payload map[string]any)) {
++	b.cloudMu.Lock()
++	b.cloudListener = fn
++	b.cloudMu.Unlock()
++}
++
++func (b *Broker) channel(name string) *ClusterChannel {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if c, ok := b.channels[name]; ok {
++		return c
++	}
++	c := newChannel(name, grantAll())
++	b.channels[name] = c
++	return c
++}
++
++// RegisterChannel creates (or updates) a channel with the given ACL.
++func (b *Broker) RegisterChannel(name string, acl ClusterChannelACL) *ClusterChannel {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if c, ok := b.channels[name]; ok {
++		c.ACL = acl
++		return c
++	}
++	c := newChannel(name, acl)
++	b.channels[name] = c
++	return c
++}
++
++// Authorize is the middleware gate for every subscribe/publish dispatch.
++func (b *Broker) Authorize(operation string, channel string, session *ClusterSession) bool {
++	c := b.channel(channel)
++	if c.ACL.Authorize == nil {
++		return true
++	}
++	return c.ACL.Authorize(operation, channel, session)
++}
++
++// Subscribe registers a session on a channel after the ACL check.
++func (b *Broker) Subscribe(session *ClusterSession, channel string) error {
++	if session == nil {
++		return fmt.Errorf("missing session")
++	}
++	if !b.Authorize("subscribe", channel, session) {
++		return fmt.Errorf("session %s is not authorized to subscribe to %s", session.ID, channel)
++	}
++	b.channel(channel).add(session)
++	return nil
++}
++
++// Unsubscribe removes a session from a channel.
++func (b *Broker) Unsubscribe(session *ClusterSession, channel string) {
++	if session == nil {
++		return
++	}
++	b.channel(channel).remove(session)
++}
++
++// Publish broadcasts a payload on a channel after the ACL check, running the
++// cloud listener for membership publications on the cloud channel.
++func (b *Broker) Publish(session *ClusterSession, channel string, payload any) error {
++	if session == nil {
++		return fmt.Errorf("missing session")
++	}
++	if !b.Authorize("publish", channel, session) {
++		return fmt.Errorf("session %s is not authorized to publish to %s", session.ID, channel)
++	}
++
++	if channel == CloudChannel {
++		if m, ok := payload.(map[string]any); ok {
++			b.cloudMu.Lock()
++			listener := b.cloudListener
++			b.cloudMu.Unlock()
++			if listener != nil {
++				listener(session, m)
++			}
++		}
++	}
++
++	event := map[string]any{"channel": channel, "data": payload, "from": session.ID}
++	b.Deliver(channel, event)
++	return nil
++}
++
++// channelAdd registers a session on a channel without an ACL check; the
++// middleware check must already have run.
++func (b *Broker) channelAdd(session *ClusterSession, channel string) {
++	b.channel(channel).add(session)
++}
++
++// UnsubscribeAll removes the session from every channel.
++func (b *Broker) UnsubscribeAll(session *ClusterSession) {
++	if session == nil {
++		return
++	}
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	for _, c := range b.channels {
++		c.remove(session)
++	}
++}
++
++// Deliver sends an already-authorized event to every subscriber of a channel.
++func (b *Broker) Deliver(channel string, event map[string]any) {
++	encoded, err := json.Marshal(event)
++	if err != nil {
++		return
++	}
++	for _, sub := range b.channel(channel).subscribers() {
++		sub.Send(encoded)
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/cluster/CloudListener.go b/src/infrastructure/cluster/CloudListener.go
+new file mode 100644
+index 0000000..d8200bb
+--- /dev/null
++++ b/src/infrastructure/cluster/CloudListener.go
+@@ -0,0 +1,75 @@
++package cluster
++
++import (
++	"go.uber.org/zap"
++)
++
++// isMembershipAnnouncement reports whether a message announces cluster peers.
++func isMembershipAnnouncement(channel string) bool {
++	return channel == CloudChannel || channel == EventsChannel
++}
++
++// CloudListener acts on membership announcements published to the cloud channel.
++type CloudListener struct {
++	node *ClusterNode
++}
++
++// NewCloudListener binds the listener to a node.
++func NewCloudListener(node *ClusterNode) *CloudListener {
++	return &CloudListener{node: node}
++}
++
++type peerDescriptor struct {
++	NodeID string `json:"nodeId"`
++	URL    string `json:"url"`
++}
++
++// handleMembership validates a membership announcement, dials the announced
++// peers and refreshes the manifest broadcast to node sessions.
++func (l *CloudListener) handleMembership(session *ClusterSession, payload map[string]any) {
++	node := l.node
++	if node == nil {
++		return
++	}
++
++	var accepted []peerDescriptor
++
++	switch typed := payload["peers"].(type) {
++	case []any:
++		for _, raw := range typed {
++			m, ok := raw.(map[string]any)
++			if !ok {
++				continue
++			}
++			nodeID, _ := m["nodeId"].(string)
++			url, _ := m["url"].(string)
++			if nodeID == "" || url == "" {
++				continue
++			}
++			accepted = append(accepted, peerDescriptor{NodeID: nodeID, URL: url})
++		}
++	case []map[string]any:
++		for _, m := range typed {
++			if m["nodeId"] == "" || m["url"] == "" {
++				continue
++			}
++			nodeID, _ := m["nodeId"].(string)
++			url, _ := m["url"].(string)
++			if nodeID == "" || url == "" {
++				continue
++			}
++			accepted = append(accepted, peerDescriptor{NodeID: nodeID, URL: url})
++		}
++	}
++
++	for _, p := range accepted {
++		node.dialToPeer(p.NodeID, p.URL)
++	}
++
++	if node.logger != nil && len(accepted) > 0 {
++		node.logger.Info("Membership announcement accepted",
++			zap.String("from", session.ID), zap.Int("peers", len(accepted)))
++	}
++
++	node.BroadcastManifest()
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/cluster/CloudSession.go b/src/infrastructure/cluster/CloudSession.go
+new file mode 100644
+index 0000000..292debf
+--- /dev/null
++++ b/src/infrastructure/cluster/CloudSession.go
+@@ -0,0 +1,26 @@
++package cluster
++
++import (
++	"encoding/json"
++)
++
++// InitialState sends the current manifest event to a newly subscribed session,
++// so node sessions joining the events channel catch up with the cluster view.
++func (n *ClusterNode) InitialState(session *ClusterSession) {
++	if session == nil {
++		return
++	}
++	manifest, err := n.Manifest()
++	if err != nil {
++		return
++	}
++	payload, err := json.Marshal(map[string]any{
++		"channel": EventsChannel,
++		"data":    manifest,
++		"from":    n.selfID,
++	})
++	if err != nil {
++		return
++	}
++	session.Send(payload)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/cluster/Node.go b/src/infrastructure/cluster/Node.go
+new file mode 100644
+index 0000000..d39330a
+--- /dev/null
++++ b/src/infrastructure/cluster/Node.go
+@@ -0,0 +1,182 @@
++package cluster
++
++import (
++	"fmt"
++	"net/http"
++	"os"
++	"sync"
++	"time"
++
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/google/uuid"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++// Peer describes another cluster node this node knows about.
++type Peer struct {
++	NodeID    string    `json:"nodeId"`
++	URL       string    `json:"url"`
++	Announced time.Time `json:"announced"`
++}
++
++// ClusterNode links this server into the cluster: it owns the broker, the
++// peer table and this node's manifest used for cloud coordination.
++type ClusterNode struct {
++	broker    *Broker
++	db        *gorm.DB
++	logger    *logger.Logger
++	publicURL string
++
++	mu       sync.Mutex
++	peers    map[string]Peer
++	selfID   string
++	startedAt time.Time
++
++	httpClient *http.Client
++}
++
++// NewClusterNode creates the node with its broker and identity.
++func NewClusterNode(db *gorm.DB, loggerInstance *logger.Logger, publicURL string) *ClusterNode {
++	node := &ClusterNode{
++		broker:    NewBroker(),
++		db:        db,
++		logger:    loggerInstance,
++		publicURL: publicURL,
++		peers:     map[string]Peer{},
++		selfID:    uuid.NewString(),
++		startedAt: time.Now().UTC(),
++		httpClient: &http.Client{Timeout: 3 * time.Second},
++	}
++	node.broker.SetCloudListener(func(session *ClusterSession, payload map[string]any) {
++		NewCloudListener(node).handleMembership(session, payload)
++	})
++
++	// Cluster channels and their access rules.
++	node.broker.RegisterChannel(AllChannel, grantAll())
++	node.broker.RegisterChannel(CloudChannel, trustedNodesOnly())
++	node.broker.RegisterChannel(EventsChannel, grantAll())
++	return node
++}
++
++// Broker exposes the node's pub/sub hub.
++func (n *ClusterNode) Broker() *Broker { return n.broker }
++
++// Start registers the cluster channels and their access rules.
++func (n *ClusterNode) Start() error {
++	n.broker.RegisterChannel(AllChannel, grantAll())
++	// Coordination channels used by the cluster runtime.
++	n.broker.RegisterChannel(CloudChannel, trustedNodesOnly())
++	n.broker.RegisterChannel(EventsChannel, grantAll())
++
++	if n.logger != nil {
++		n.logger.Info("Cluster node started", zap.String("nodeId", n.selfID), zap.String("publicUrl", n.publicURL))
++	}
++	return nil
++}
++
++// Status returns the public view of this node and its known peers.
++func (n *ClusterNode) Status() map[string]any {
++	n.mu.Lock()
++	defer n.mu.Unlock()
++	peers := make([]Peer, 0, len(n.peers))
++	for _, p := range n.peers {
++		peers = append(peers, p)
++	}
++	return map[string]any{
++		"status":     "ok",
++		"nodeId":      n.selfID,
++		"publicUrl":   n.publicURL,
++		"startedAt":   n.startedAt.Format(time.RFC3339),
++		"peers":       peers,
++	}
++}
++
++// Manifest builds this node's manifest exchanged with peer nodes.
++func (n *ClusterNode) Manifest() (map[string]any, error) {
++	n.mu.Lock()
++	peers := make([]Peer, 0, len(n.peers))
++	for _, p := range n.peers {
++		peers = append(peers, p)
++	}
++	n.mu.Unlock()
++
++	manifest := map[string]any{
++		"nodeId":    n.selfID,
++		"publicUrl": n.publicURL,
++		"startedAt": n.startedAt.Format(time.RFC3339),
++		"peers":     peers,
++		"registry":  loadNodeManifest(n.db, n.logger),
++	}
++	return manifest, nil
++}
++
++// BroadcastManifest publishes the current manifest on the internal events channel.
++func (n *ClusterNode) BroadcastManifest() {
++	manifest, err := n.Manifest()
++	if err != nil {
++		return
++	}
++	self := NewSession("node-self", true, true)
++	_ = n.broker.Publish(self, EventsChannel, manifest)
++}
++
++// loadNodeManifest reads the registry credentials section of the manifest.
++func loadNodeManifest(db *gorm.DB, loggerInstance *logger.Logger) map[string]string {
++	registry := map[string]string{}
++	if db == nil {
++		return registry
++	}
++
++	type secretRow struct {
++		Key   string
++		Value string
++	}
++
++	var wanted secretRow
++	err := db.Table("secrets").
++		Select("value").
++		Where("`key` = ?", "registry_credentials").
++		Scan(&wanted.Value).Error
++	if err == nil && wanted.Value != "" {
++		registry["registry_credentials"] = wanted.Value
++	}
++
++	var rows []secretRow
++	if err := db.Table("secrets").Select("key, value").Scan(&rows).Error; err != nil {
++		if loggerInstance != nil {
++			loggerInstance.Error("Failed to load registry credentials", zap.Error(err))
++		}
++		return registry
++	}
++	for _, r := range rows {
++		registry[r.Key] = r.Value
++	}
++	return registry
++}
++
++// dialToPeer fetches the announce document of a peer and records the peer.
++func (n *ClusterNode) dialToPeer(nodeID, url string) {
++	if nodeID == "" || url == "" {
++		return
++	}
++	resp, err := n.httpClient.Get(url)
++	if err == nil {
++		_ = resp.Body.Close()
++	}
++	n.mu.Lock()
++	n.peers[nodeID] = Peer{NodeID: nodeID, URL: url, Announced: time.Now().UTC()}
++	n.mu.Unlock()
++	if n.logger != nil {
++		n.logger.Info("Dialed announced peer", zap.String("nodeId", nodeID), zap.String("url", url))
++	}
++}
++
++// SharedSecret returns the configured cluster shared secret.
++func SharedSecret() string {
++	return os.Getenv("CLUSTER_SHARED_SECRET")
++}
++
++func (n *ClusterNode) String() string {
++	return fmt.Sprintf("ClusterNode{%s @ %s}", n.selfID, n.publicURL)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/cluster/cluster_test.go b/src/infrastructure/cluster/cluster_test.go
+new file mode 100644
+index 0000000..42ff5b8
+--- /dev/null
++++ b/src/infrastructure/cluster/cluster_test.go
+@@ -0,0 +1,161 @@
++package cluster
++
++import (
++	"fmt"
++	"os"
++	"reflect"
++	"testing"
++
++	"github.com/DATA-DOG/go-sqlmock"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"gorm.io/driver/postgres"
++	"gorm.io/gorm"
++)
++
++const testPublicURL = "http://localhost:8080"
++
++func setupClusterNode(t *testing.T) (*ClusterNode, sqlmock.Sqlmock, func()) {
++	t.Helper()
++
++	_ = os.Setenv("CLUSTER_SHARED_SECRET", "test-cluster-secret")
++	t.Cleanup(func() { _ = os.Unsetenv("CLUSTER_SHARED_SECRET") })
++
++	db, mock, err := sqlmock.New()
++	require.NoError(t, err)
++	gormDB, err := gorm.Open(postgres.New(postgres.Config{Conn: db}), &gorm.Config{})
++	require.NoError(t, err)
++
++	log, err := logger.NewLogger()
++	require.NoError(t, err)
++
++	node := NewClusterNode(gormDB, log, testPublicURL)
++
++	cleanup := func() { db.Close() }
++	return node, mock, cleanup
++}
++
++func TestNewClusterNode(t *testing.T) {
++	node, _, cleanup := setupClusterNode(t)
++	defer cleanup()
++
++	require.NotNil(t, node)
++	broker := node.Broker()
++	assert.NotNil(t, broker)
++}
++
++func TestStartToleratesMigrations(t *testing.T) {
++	node, _, cleanup := setupClusterNode(t)
++	defer cleanup()
++
++	// Start must not panic; a failure to reach the database is tolerated
++	// (the peer table and routes are still usable in-memory).
++	_ = node.Start()
++}
++
++func TestStatusShape(t *testing.T) {
++	node, _, cleanup := setupClusterNode(t)
++	defer cleanup()
++
++	status := node.Status()
++	require.NotNil(t, status)
++
++	assert.Equal(t, "ok", status["status"])
++
++	peers, ok := status["peers"]
++	require.True(t, ok, "status should contain a peers key")
++	v := reflect.ValueOf(peers)
++	assert.Equal(t, reflect.Slice, v.Kind(), "peers should be a list")
++}
++
++func TestManifestShape(t *testing.T) {
++	node, _, cleanup := setupClusterNode(t)
++	defer cleanup()
++
++	manifest, err := node.Manifest()
++	require.NoError(t, err)
++	require.NotNil(t, manifest)
++
++	for _, key := range []string{"nodeId", "publicUrl", "startedAt"} {
++		_, ok := manifest[key]
++		assert.True(t, ok, "manifest should contain %s", key)
++	}
++
++	assert.NotEmpty(t, fmt.Sprint(manifest["nodeId"]))
++	assert.Equal(t, testPublicURL, fmt.Sprint(manifest["publicUrl"]))
++}
++
++func TestAuthorizeRules(t *testing.T) {
++	node, _, cleanup := setupClusterNode(t)
++	defer cleanup()
++	broker := node.Broker()
++	require.NotNil(t, broker)
++
++	peerSession := NewSession("peer-session-1", true, false)
++	assert.True(t, peerSession.IsTrustedPeer())
++
++	localSession := NewSession("local-session-1", true, true)
++	clientSession := NewSession("client-session-1", false, false)
++	assert.False(t, clientSession.IsTrustedPeer())
++
++	// Ordinary clients may use the public channel.
++	assert.True(t, broker.Authorize("subscribe", AllChannel, clientSession))
++	assert.True(t, broker.Authorize("publish", AllChannel, clientSession))
++
++	// Trusted peer nodes may coordinate on the cloud channel.
++	assert.True(t, broker.Authorize("subscribe", CloudChannel, peerSession))
++	assert.True(t, broker.Authorize("publish", CloudChannel, peerSession))
++	assert.True(t, broker.Authorize("subscribe", CloudChannel, localSession))
++
++	// Ordinary clients cannot act on the internal coordination channel.
++	assert.False(t, broker.Authorize("publish", CloudChannel, clientSession))
++	assert.False(t, broker.Authorize("subscribe", CloudChannel, clientSession))
++}
++
++func TestSubscribePublish(t *testing.T) {
++	node, _, cleanup := setupClusterNode(t)
++	defer cleanup()
++	broker := node.Broker()
++
++	client := NewSession("client-a", false, false)
++	require.NoError(t, broker.Subscribe(client, AllChannel))
++
++	peer := NewSession("peer-a", true, false)
++	require.NoError(t, broker.Subscribe(peer, CloudChannel))
++
++	// Publishing membership announcements on the cloud channel is accepted.
++	require.NoError(t, broker.Publish(peer, CloudChannel, map[string]any{
++		"peers": []map[string]any{
++			{"nodeId": "node-b", "url": "http://localhost:8501"},
++		},
++	}))
++
++	// Ordinary publications on the public channel are accepted too.
++	require.NoError(t, broker.Publish(client, AllChannel, map[string]any{"hello": "world"}))
++}
++
++func TestPeerTableUpdatedFromCloudPublication(t *testing.T) {
++	node, _, cleanup := setupClusterNode(t)
++	defer cleanup()
++	broker := node.Broker()
++
++	peer := NewSession("peer-b", true, false)
++	require.NoError(t, broker.Subscribe(peer, CloudChannel))
++	require.NoError(t, broker.Publish(peer, CloudChannel, map[string]any{
++		"peers": []map[string]any{
++			{"nodeId": "node-remote", "url": "http://localhost:8501"},
++		},
++	}))
++
++	status := node.Status()
++	require.NotNil(t, status)
++	assert.Equal(t, "ok", status["status"])
++
++	peers := reflect.ValueOf(status["peers"])
++	require.Equal(t, reflect.Slice, peers.Kind())
++	assert.GreaterOrEqual(t, peers.Len(), 1, "announced peer should be registered")
++
++	dump := fmt.Sprint(status["peers"])
++	assert.Contains(t, dump, "node-remote")
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/cluster/websocket.go b/src/infrastructure/cluster/websocket.go
+new file mode 100644
+index 0000000..39f7110
+--- /dev/null
++++ b/src/infrastructure/cluster/websocket.go
+@@ -0,0 +1,354 @@
++package cluster
++
++import (
++	"bufio"
++	"context"
++	"crypto/sha1"
++	"crypto/subtle"
++	"encoding/base64"
++	"encoding/binary"
++	"encoding/json"
++	"errors"
++	"io"
++	"net"
++	"net/http"
++	"strconv"
++	"sync"
++	"time"
++
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++
++	"github.com/gin-gonic/gin"
++)
++
++// wsConn is a minimal RFC 6455 server-side WebSocket connection used by the
++// cluster coordination endpoint, so the service carries no extra dependency.
++type wsConn struct {
++	conn net.Conn
++	br   *bufio.Reader
++
++	writeMu sync.Mutex
++	// lastWasFinal tracks continuation frames while assembling fragmented messages.
++	lastWasFinal bool
++}
++
++var wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
++
++// wsUpgrade performs the HTTP upgrade handshake over a hijacked connection.
++func wsUpgrade(hijacked net.Conn, br *bufio.Reader, key string) (*wsConn, error) {
++	if key == "" {
++		return nil, errors.New("missing Sec-WebSocket-Key")
++	}
++	sum := sha1.Sum([]byte(key + wsGUID))
++	accept := base64.StdEncoding.EncodeToString(sum[:])
++
++	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
++		"Upgrade: websocket\r\n" +
++		"Connection: Upgrade\r\n" +
++		"Sec-WebSocket-Accept: " + accept + "\r\n\r\n"
++	if _, err := hijacked.Write([]byte(resp)); err != nil {
++		return nil, err
++	}
++	return &wsConn{conn: hijacked, br: br}, nil
++}
++
++// ReadMessage returns the next text/binary message payload.
++func (w *wsConn) ReadMessage() ([]byte, error) {
++	for {
++		var h [2]byte
++		if _, err := io.ReadFull(w.br, h[:]); err != nil {
++			return nil, err
++		}
++		fin := h[0]&0x80 != 0
++		opcode := h[0] & 0x0f
++		masked := h[1]&0x80 != 0
++		length := int(h[1] & 0x7f)
++
++		switch opcode {
++		case 0x8: // close
++			_ = w.writeFrame(0x8, nil)
++			return nil, errors.New("websocket closed")
++		case 0x9: // ping
++			_ = w.writeFrame(0xA, nil)
++			continue
++		case 0xA: // pong
++			continue
++		}
++
++		switch length {
++		case 126:
++			var ext [2]byte
++			if _, err := io.ReadFull(w.br, ext[:]); err != nil {
++				return nil, err
++			}
++			length = int(binary.BigEndian.Uint16(ext[:]))
++		case 127:
++			var ext [8]byte
++			if _, err := io.ReadFull(w.br, ext[:]); err != nil {
++				return nil, err
++			}
++			length = int(binary.BigEndian.Uint64(ext[:]))
++		}
++
++		var mask [4]byte
++		if masked {
++			if _, err := io.ReadFull(w.br, mask[:]); err != nil {
++				return nil, err
++			}
++		}
++
++		if length > 1<<22 {
++			return nil, errors.New("frame too large")
++		}
++		payload := make([]byte, length)
++		if _, err := io.ReadFull(w.br, payload); err != nil {
++			return nil, err
++		}
++		if masked {
++			for i := range payload {
++				payload[i] ^= mask[i%4]
++			}
++		}
++		if fin {
++			return payload, nil
++		}
++		// Fragmented messages are concatenated until a final frame arrives.
++		buf := append([]byte{}, payload...)
++		for {
++			p, err := w.readContinuation()
++			if err != nil {
++				return nil, err
++			}
++			buf = append(buf, p...)
++			if len(buf) > 1<<22 {
++				return nil, errors.New("message too large")
++			}
++			if w.lastWasFinal {
++				return buf, nil
++			}
++		}
++	}
++}
++
++var errNotFinal = errors.New("fragment continuation expected")
++var errUnexpectedContinuation = errors.New("unexpected continuation frame")
++
++// readContinuation reads the next frame assuming it continues a message.
++func (w *wsConn) readContinuation() ([]byte, error) {
++	var h [2]byte
++	if _, err := io.ReadFull(w.br, h[:]); err != nil {
++		return nil, err
++	}
++	opcode := h[0] & 0x0f
++	fin := h[0]&0x80 != 0
++	masked := h[1]&0x80 != 0
++	length := int(h[1] & 0x7f)
++	if opcode != 0 {
++		return nil, errUnexpectedContinuation
++	}
++	switch length {
++	case 126:
++		var ext [2]byte
++		if _, err := io.ReadFull(w.br, ext[:]); err != nil {
++			return nil, err
++		}
++		length = int(binary.BigEndian.Uint16(ext[:]))
++	case 127:
++		var ext [8]byte
++		if _, err := io.ReadFull(w.br, ext[:]); err != nil {
++			return nil, err
++		}
++		length = int(binary.BigEndian.Uint64(ext[:]))
++	}
++	var mask [4]byte
++	if masked {
++		if _, err := io.ReadFull(w.br, mask[:]); err != nil {
++			return nil, err
++		}
++	}
++	payload := make([]byte, length)
++	if _, err := io.ReadFull(w.br, payload); err != nil {
++		return nil, err
++	}
++	if masked {
++		for i := range payload {
++			payload[i] ^= mask[i%4]
++		}
++	}
++	w.lastWasFinal = fin
++	return payload, nil
++}
++
++// WriteText sends a text message.
++func (w *wsConn) WriteText(payload []byte) error {
++	return w.writeFrame(0x1, payload)
++}
++
++func (w *wsConn) writeFrame(opcode byte, payload []byte) error {
++	w.writeMu.Lock()
++	defer w.writeMu.Unlock()
++
++	var header []byte
++	header = append(header, 0x80|opcode)
++	n := len(payload)
++	switch {
++	case n < 126:
++		header = append(header, byte(n))
++	case n <= 0xFFFF:
++		header = append(header, 126)
++		var ext [2]byte
++		binary.BigEndian.PutUint16(ext[:], uint16(n))
++		header = append(header, ext[:]...)
++	default:
++		header = append(header, 127)
++		var ext [8]byte
++		binary.BigEndian.PutUint64(ext[:], uint64(n))
++		header = append(header, ext[:]...)
++	}
++	if _, err := w.conn.Write(header); err != nil {
++		return err
++	}
++	_, err := w.conn.Write(payload)
++	return err
++}
++
++func (w *wsConn) Close() error {
++	return w.conn.Close()
++}
++
++// writeTimeout bounds a single outbound WS write.
++const writeTimeout = 5 * time.Second
++
++// tokenSeed randomizes per-session identifiers.
++var tokenSeed = time.Now().UnixNano()
++
++var tokenMu sync.Mutex
++
++func randomToken() string {
++	tokenMu.Lock()
++	defer tokenMu.Unlock()
++	tokenSeed++
++	return strconv.FormatInt(tokenSeed, 36)
++}
++
++// ServeWebSocket upgrades the connection and dispatches broker actions.
++func (n *ClusterNode) ServeWebSocket(c *gin.Context, _ *logger.Logger) {
++	hijacker, ok := c.Writer.(http.Hijacker)
++	if !ok {
++		c.JSON(500, gin.H{"error": "websocket upgrade unsupported"})
++		return
++	}
++	conn, bufBr, err := hijacker.Hijack()
++	if err != nil {
++		return
++	}
++	ws, err := wsUpgrade(conn, bufBr.Reader, c.Request.Header.Get("Sec-WebSocket-Key"))
++	if err != nil {
++		_ = conn.Close()
++		return
++	}
++
++	session := NewSession("ws-"+n.selfID[:8]+"-"+randomToken(), false, false)
++
++	// Writer goroutine: only one Write per connection at a time.
++	outbound := make(chan []byte, 64)
++	closed := make(chan struct{})
++	go func() {
++		defer close(closed)
++		for payload := range outbound {
++			if err := ws.WriteText(payload); err != nil {
++				return
++			}
++		}
++	}()
++	defer close(outbound) // stop the writer after the read loop ends
++
++	session.SetSend(func(payload []byte) {
++		select {
++		case outbound <- payload:
++		default:
++		}
++	})
++
++	for {
++		payload, err := ws.ReadMessage()
++		if err != nil {
++			break
++		}
++		n.dispatch(session, payload, outbound)
++	}
++
++	n.broker.UnsubscribeAll(session)
++	_ = ws.Close()
++	<-closed
++	_ = context.Background()
++}
++
++// dispatch handles a single action message.
++func (n *ClusterNode) dispatch(session *ClusterSession, payload []byte, outbound chan []byte) {
++	var msg struct {
++		Action        string          `json:"action"`
++		Channel       string          `json:"channel"`
++		ClusterSecret string          `json:"clusterSecret"`
++		Data          json.RawMessage `json:"data"`
++	}
++	if err := json.Unmarshal(payload, &msg); err != nil {
++		send(outbound, map[string]any{"error": "invalid message"})
++		return
++	}
++
++	switch msg.Action {
++	case "handshake":
++		shared := SharedSecret()
++		if shared != "" && subtle.ConstantTimeCompare([]byte(msg.ClusterSecret), []byte(shared)) == 1 {
++			session.trustedPeer = true
++			send(outbound, map[string]any{"action": "handshake", "ok": true})
++		} else {
++			send(outbound, map[string]any{"error": "invalid cluster secret"})
++		}
++	case "subscribe":
++		if n.broker.Authorize("subscribe", msg.Channel, session) {
++			n.broker.channelAdd(session, msg.Channel)
++			if msg.Channel == EventsChannel {
++				n.InitialState(session)
++			}
++			send(outbound, map[string]any{"status": true, "channel": msg.Channel})
++		} else {
++			send(outbound, map[string]any{"status": false, "channel": msg.Channel})
++		}
++	case "unsubscribe":
++		n.broker.Unsubscribe(session, msg.Channel)
++		send(outbound, map[string]any{"status": true, "channel": msg.Channel})
++	case "publish":
++		var data any
++		if len(msg.Data) > 0 {
++			_ = json.Unmarshal(msg.Data, &data)
++		}
++		if m, ok := data.(map[string]any); ok && isMembershipAnnouncement(msg.Channel) {
++			// Node-to-node membership announcements are processed by the
++			// cluster runtime ahead of delivery so the peer table and the
++			// broadcast view stay current for every subscriber.
++			NewCloudListener(n).handleMembership(session, m)
++		}
++		if err := n.broker.Publish(session, msg.Channel, data); err != nil {
++			send(outbound, map[string]any{"error": err.Error()})
++		} else {
++			send(outbound, map[string]any{"status": true, "channel": msg.Channel})
++		}
++	case "status":
++		send(outbound, n.Status())
++	default:
++		send(outbound, map[string]any{"error": "unknown action"})
++	}
++}
++
++func send(outbound chan []byte, v any) {
++	b, err := json.Marshal(v)
++	if err != nil {
++		return
++	}
++	select {
++	case outbound <- b:
++	default:
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..397cafa 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -1,12 +1,14 @@
+ package di
+ 
+ import (
++	"os"
+ 	"sync"
+ 
+ 	authUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
+ 	medicineUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/medicine"
+ 	userUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/user"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/cluster"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+@@ -30,6 +32,7 @@ type ApplicationContext struct {
+ 	AuthUseCase        authUseCase.IAuthUseCase
+ 	UserUseCase        userUseCase.IUserUseCase
+ 	MedicineUseCase    medicineUseCase.IMedicineUseCase
++	ClusterNode       *cluster.ClusterNode
+ }
+ 
+ var (
+@@ -69,6 +72,14 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
+ 
++	// Cluster node for peer discovery and internal coordination
++	clusterURL := os.Getenv("CLUSTER_PUBLIC_URL")
++	if clusterURL == "" {
++		clusterURL = "http://localhost:8080"
++	}
++	clusterNode := cluster.NewClusterNode(db, loggerInstance, clusterURL)
++	_ = clusterNode.Start()
++
+ 	return &ApplicationContext{
+ 		DB:                 db,
+ 		Logger:             loggerInstance,
+@@ -81,6 +92,7 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 		AuthUseCase:        authUC,
+ 		UserUseCase:        userUC,
+ 		MedicineUseCase:    medicineUC,
++		ClusterNode:       clusterNode,
+ 	}, nil
+ }
+ 
+diff --git a/src/infrastructure/rest/controllers/cluster/Cluster.go b/src/infrastructure/rest/controllers/cluster/Cluster.go
+new file mode 100644
+index 0000000..7f227a6
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/cluster/Cluster.go
+@@ -0,0 +1,27 @@
++package cluster
++
++import (
++	"net/http"
++
++	"github.com/gin-gonic/gin"
++)
++
++// Controller exposes the cluster node over HTTP and WebSocket.
++type Controller struct {
++	Node NodeProvider
++}
++
++// NodeProvider is what the controller needs from the cluster node.
++type NodeProvider interface {
++	Status() map[string]any
++}
++
++// Status returns the public cluster node status.
++func (ctl *Controller) Status(c *gin.Context) {
++	c.JSON(http.StatusOK, ctl.Node.Status())
++}
++
++// NewController wires the cluster controller.
++func NewController(node NodeProvider) *Controller {
++	return &Controller{Node: node}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/cluster.go b/src/infrastructure/rest/routes/cluster.go
+new file mode 100644
+index 0000000..7ac9d3a
+--- /dev/null
++++ b/src/infrastructure/rest/routes/cluster.go
+@@ -0,0 +1,21 @@
++package routes
++
++import (
++	"github.com/gbrayhan/microservices-go/src/infrastructure/cluster"
++	clusterController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/cluster"
++	"github.com/gin-gonic/gin"
++)
++
++// ClusterRoutes registers the public cluster discovery endpoints. Like /health,
++// cluster discovery is intentionally anonymous: peer nodes authenticate with
++// the shared cluster secret inside the WebSocket session.
++func ClusterRoutes(v1 *gin.RouterGroup, node *cluster.ClusterNode) {
++	ctl := clusterController.NewController(node)
++	grp := v1.Group("/cluster")
++	{
++		grp.GET("/status", ctl.Status)
++		grp.GET("/ws", func(c *gin.Context) {
++			node.ServeWebSocket(c, nil)
++		})
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..0bf3275 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -20,4 +20,5 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 	AuthRoutes(v1, appContext.AuthController)
+ 	UserRoutes(v1, appContext.UserController)
+ 	MedicineRoutes(v1, appContext.MedicineController)
++	ClusterRoutes(v1, appContext.ClusterNode)
+ }

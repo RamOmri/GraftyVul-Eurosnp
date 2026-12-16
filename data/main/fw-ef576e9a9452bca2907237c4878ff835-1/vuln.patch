@@ -1,0 +1,1062 @@
+diff --git a/src/domain/access/access.go b/src/domain/access/access.go
+new file mode 100644
+index 0000000..9fdda0d
+--- /dev/null
++++ b/src/domain/access/access.go
+@@ -0,0 +1,201 @@
++// Package access provides the standard security handler used to unlock
++// protected documents: it validates the credential presented by the caller,
++// derives the decryption key and installs the access permissions earned by
++// that credential.
++package access
++
++import (
++	"bufio"
++	"bytes"
++	"crypto/sha256"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"io"
++	"strconv"
++	"strings"
++)
++
++// Permission bit flags used by AccessPermissions.
++const (
++	PermissionBitRead    = 1
++	PermissionBitExtract = 2
++	PermissionBitModify  = 4
++	PermissionBitPrint    = 8
++
++	// default revision and key length for documents without an explicit header
++	DefaultRevision  = 2
++	DefaultKeyLength = 128
++)
++
++var ErrInvalidPassword = errors.New("cannot decrypt document: password is incorrect")
++
++// AccessPermissions reflects the rights a credential earned on a document.
++type AccessPermissions struct {
++	bits   int
++	frozen bool
++}
++
++// NewAccessPermissions builds a permission object from raw permission bits.
++func NewAccessPermissions(bits int) *AccessPermissions {
++	return &AccessPermissions{bits: bits}
++}
++
++// OwnerAccessPermissions grants the full set of rights to owner credentials.
++func OwnerAccessPermissions() *AccessPermissions {
++	return &AccessPermissions{bits: PermissionBitRead | PermissionBitExtract | PermissionBitModify | PermissionBitPrint}
++}
++
++func (p *AccessPermissions) CanRead() bool    { return p.bits&PermissionBitRead != 0 }
++func (p *AccessPermissions) CanExtract() bool { return p.bits&PermissionBitExtract != 0 }
++func (p *AccessPermissions) CanModify() bool  { return p.bits&PermissionBitModify != 0 }
++func (p *AccessPermissions) CanPrint() bool   { return p.bits&PermissionBitPrint != 0 }
++
++func (p *AccessPermissions) SetCanRead(v bool)     { p.set(PermissionBitRead, v) }
++func (p *AccessPermissions) SetCanExtract(v bool) { p.set(PermissionBitExtract, v) }
++func (p *AccessPermissions) SetCanModify(v bool) { p.set(PermissionBitModify, v) }
++func (p *AccessPermissions) SetCanPrint(v bool)   { p.set(PermissionBitPrint, v) }
++
++func (p *AccessPermissions) set(bit int, v bool) {
++	if v {
++		p.bits |= bit
++	} else {
++		p.bits &^= bit
++	}
++}
++
++// Bits returns the raw permission bits.
++func (p *AccessPermissions) Bits() int { return p.bits }
++
++// SetReadOnly marks the permission object as read-only.
++func (p *AccessPermissions) SetReadOnly() { p.frozen = true }
++
++// IsReadOnly reports whether the permission object was marked read-only.
++func (p *AccessPermissions) IsReadOnly() bool { return p.frozen }
++
++// EncryptionDictionary carries the encryption parameters declared by a
++// document header: the algorithm revision, the key length and the
++// permission flag bits.
++type EncryptionDictionary struct {
++	Revision      int
++	KeyLength     int
++	PermissionBits int
++	BitsPresent   bool
++}
++
++// ParseDocumentHeader reads the small text header of a document blob
++// ('rev: <n>', 'len: <n>', 'bits: <n>' lines) and returns the parsed
++// dictionary together with the remaining raw content bytes.
++func ParseDocumentHeader(r io.Reader) (*EncryptionDictionary, []byte, error) {
++	data, err := io.ReadAll(r)
++	if err != nil {
++		return nil, nil, err
++	}
++
++	dict := &EncryptionDictionary{}
++	var consumed int
++	scanner := bufio.NewScanner(bytes.NewReader(data))
++	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
++	for scanner.Scan() {
++		line := scanner.Text()
++		trimmed := strings.TrimSpace(line)
++		switch {
++		case strings.HasPrefix(trimmed, "rev:"):
++			dict.Revision, _ = strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(trimmed, "rev:")))
++		case strings.HasPrefix(trimmed, "len:"):
++			dict.KeyLength, _ = strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(trimmed, "len:")))
++		case strings.HasPrefix(trimmed, "bits:"):
++			dict.PermissionBits, _ = strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(trimmed, "bits:")))
++			dict.BitsPresent = true
++		default:
++			// first unrecognized line ends the header
++			remainder := make([]byte, len(data)-consumed)
++			copy(remainder, data[consumed:])
++			dict.applyDefaults()
++			return dict, remainder, nil
++		}
++		consumed += len(line) + 1
++	}
++	dict.applyDefaults()
++	return dict, make([]byte, 0), nil
++}
++
++func (d *EncryptionDictionary) applyDefaults() {
++	if d.Revision == 0 {
++		d.Revision = DefaultRevision
++	}
++	if d.KeyLength == 0 {
++		d.KeyLength = DefaultKeyLength
++	}
++}
++
++// HashPassword returns the hex digest used to store document credentials.
++func HashPassword(password string) string {
++	digest := sha256.Sum256([]byte(password))
++	return hex.EncodeToString(digest[:])
++}
++
++// DeriveKey derives a key digest for a credential and its document salt.
++func DeriveKey(password, salt string) string {
++	digest := sha256.Sum256(append([]byte(salt), []byte(password)...))
++	return hex.EncodeToString(digest[:])
++}
++
++// SecurityHandler validates document credentials and installs the access
++// permissions earned by the credential presented to unlock a document.
++type SecurityHandler struct {
++	currentAccessPermission *AccessPermissions
++}
++
++// NewSecurityHandler creates a new standard security handler.
++func NewSecurityHandler() *SecurityHandler { return &SecurityHandler{} }
++
++// PrepareForDecryption validates the password against the document's stored
++// credential hashes, derives the decryption key and returns the access
++// permissions earned by the credential. An owner credential earns the full
++// permission set; a user credential earns the rights granted by the
++// document's permission bits.
++func (h *SecurityHandler) PrepareForDecryption(document *Document, dict *EncryptionDictionary, password string) (*AccessPermissions, []byte, error) {
++	if document == nil {
++		return nil, nil, errors.New("cannot decrypt document: document not found")
++	}
++	candidate := HashPassword(password)
++
++	var currentAccessPermission *AccessPermissions
++	var isOwner bool
++	switch {
++	case document.OwnerPasswordHash != "" && candidate == document.OwnerPasswordHash:
++		isOwner = true
++		currentAccessPermission = OwnerAccessPermissions()
++	case document.UserPasswordHash != "" && candidate == document.UserPasswordHash:
++		bits := document.PermissionBits
++		if dict != nil && dict.BitsPresent {
++			bits = dict.PermissionBits
++		}
++		currentAccessPermission = NewAccessPermissions(bits)
++		h.setCurrentAccessPermission(currentAccessPermission)
++	default:
++		return nil, nil, ErrInvalidPassword
++	}
++
++	if isOwner {
++		h.currentAccessPermission = currentAccessPermission
++	}
++
++	key := DeriveKey(password, fmt.Sprintf("doc-%d", document.ID))
++	keyBytes, err := hex.DecodeString(key)
++	if err != nil {
++		return nil, nil, err
++	}
++	return currentAccessPermission, keyBytes, nil
++}
++
++func (h *SecurityHandler) setCurrentAccessPermission(p *AccessPermissions) {
++	h.currentAccessPermission = p
++}
++
++// CurrentAccessPermission returns the permission object installed by the
++// last successful unlock.
++func (h *SecurityHandler) CurrentAccessPermission() *AccessPermissions {
++	return h.currentAccessPermission
++}
+\ No newline at end of file
+diff --git a/src/domain/access/store.go b/src/domain/access/store.go
+new file mode 100644
+index 0000000..15fcdaa
+--- /dev/null
++++ b/src/domain/access/store.go
+@@ -0,0 +1,87 @@
++package access
++
++import (
++	"sync"
++)
++
++// Document is a stored document protected by a standard security handler.
++type Document struct {
++	ID               uint   `json:"id"`
++	Name             string `json:"name"`
++	OwnerPasswordHash string `json:"-"`
++	UserPasswordHash string `json:"-"`
++	PermissionBits    int    `json:"permissionBits"`
++	Content           []byte `json:"-"`
++	UploadedBy        string `json:"uploadedBy"`
++	IsSystem          bool   `json:"isSystem"`
++}
++
++// DocumentStore keeps documents in memory; documents are transient and never
++// persisted to the database.
++type DocumentStore struct {
++	mu        sync.RWMutex
++	documents map[uint]*Document
++	nextID    uint
++}
++
++// NewDocumentStore creates an empty in-memory document store.
++func NewDocumentStore() *DocumentStore {
++	return &DocumentStore{documents: make(map[uint]*Document), nextID: 1}
++}
++
++func (s *DocumentStore) Save(doc *Document) *Document {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	doc.ID = s.nextID
++	s.nextID++
++	s.documents[doc.ID] = doc
++	return doc
++}
++
++func (s *DocumentStore) Get(id uint) (*Document, bool) {
++	s.mu.RLock()
++	defer s.mu.RUnlock()
++	doc, ok := s.documents[id]
++	return doc, ok
++}
++
++func (s *DocumentStore) List() []*Document {
++	s.mu.RLock()
++	defer s.mu.RUnlock()
++	res := make([]*Document, 0, len(s.documents))
++	for _, doc := range s.documents {
++		res = append(res, doc)
++	}
++	return res
++}
++
++type grantKey struct {
++	UserID     int
++	DocumentID uint
++}
++
++// GrantStore keeps the permission objects earned by unlock attempts, keyed by
++// the user and the document. Grants live only for the lifetime of the process.
++type GrantStore struct {
++	mu     sync.RWMutex
++	grants map[grantKey]*AccessPermissions
++}
++
++// NewGrantStore creates an empty in-memory grant store.
++func NewGrantStore() *GrantStore {
++	return &GrantStore{grants: make(map[grantKey]*AccessPermissions)}
++}
++
++func (s *GrantStore) Set(userID int, documentID uint, permissions *AccessPermissions) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.grants[grantKey{userID, documentID}] = permissions
++}
++
++// Get returns the stored grant and whether one exists.
++func (s *GrantStore) Get(userID int, documentID uint) (*AccessPermissions, bool) {
++	s.mu.RLock()
++	defer s.mu.RUnlock()
++	grant, ok := s.grants[grantKey{userID, documentID}]
++	return grant, ok
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..971063d 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -11,6 +11,7 @@ import (
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
++	documentController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/document"
+ 	medicineController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/medicine"
+ 	userController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/user"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/security"
+@@ -24,6 +25,7 @@ type ApplicationContext struct {
+ 	AuthController     authController.IAuthController
+ 	UserController     userController.IUserController
+ 	MedicineController medicineController.IMedicineController
++	DocumentController documentController.IDocumentController
+ 	JWTService         security.IJWTService
+ 	UserRepository     user.UserRepositoryInterface
+ 	MedicineRepository medicine.MedicineRepositoryInterface
+@@ -68,6 +70,7 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
++	documentControllerInstance := documentController.NewDocumentController(loggerInstance)
+ 
+ 	return &ApplicationContext{
+ 		DB:                 db,
+@@ -75,6 +78,7 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 		AuthController:     authController,
+ 		UserController:     userController,
+ 		MedicineController: medicineController,
++		DocumentController: documentControllerInstance,
+ 		JWTService:         jwtService,
+ 		UserRepository:     userRepo,
+ 		MedicineRepository: medicineRepo,
+@@ -100,12 +104,14 @@ func NewTestApplicationContext(
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
++	documentControllerInstance := documentController.NewDocumentController(loggerInstance)
+ 
+ 	return &ApplicationContext{
+ 		Logger:             loggerInstance,
+ 		AuthController:     authController,
+ 		UserController:     userController,
+ 		MedicineController: medicineController,
++		DocumentController: documentControllerInstance,
+ 		JWTService:         mockJWTService,
+ 		UserRepository:     mockUserRepo,
+ 		MedicineRepository: mockMedicineRepo,
+diff --git a/src/infrastructure/rest/controllers/document/Document_test.go b/src/infrastructure/rest/controllers/document/Document_test.go
+new file mode 100644
+index 0000000..db2e73d
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/document/Document_test.go
+@@ -0,0 +1,330 @@
++package document
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"io"
++	"mime/multipart"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	access "github.com/gbrayhan/microservices-go/src/domain/access"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	security "github.com/gbrayhan/microservices-go/src/infrastructure/security"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/middlewares"
++	"github.com/gin-gonic/gin"
++)
++
++const testJWTSecret = "test-access-secret"
++
++// newTestToken mints a valid access JWT that passes AuthJWTMiddleware.
++func newTestToken(t *testing.T) string {
++	t.Helper()
++	svc := security.NewJWTServiceWithConfig(security.JWTConfig{
++		AccessSecret:  testJWTSecret,
++		RefreshSecret: "test-refresh-secret",
++		AccessTime:    60,
++		RefreshTime:   24,
++	})
++	token, err := svc.GenerateJWTToken(1, security.Access)
++	if err != nil {
++		t.Fatalf("failed to sign test token: %v", err)
++	}
++	return token.Token
++}
++
++// newTestRouter builds a gin engine with the /v1 document routes behind AuthJWTMiddleware.
++func newTestRouter(t *testing.T) *gin.Engine {
++	t.Helper()
++	t.Setenv("JWT_ACCESS_SECRET_KEY", testJWTSecret)
++	gin.SetMode(gin.TestMode)
++
++	log, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("failed to create logger: %v", err)
++	}
++	controller := NewDocumentController(log)
++	if controller == nil {
++		t.Fatal("expected non-nil document controller")
++	}
++
++	// The stores are transient and in-memory
++	docStore := access.NewDocumentStore()
++	if docStore == nil {
++		t.Fatal("expected non-nil document store")
++	}
++	grantStore := access.NewGrantStore()
++	if grantStore == nil {
++		t.Fatal("expected non-nil grant store")
++	}
++
++	r := gin.New()
++	v1 := r.Group("/v1", middlewares.AuthJWTMiddleware())
++	DocumentRoutes(v1, controller)
++	return r
++}
++
++// doRequest performs an authenticated request against the router.
++func doRequest(t *testing.T, r *gin.Engine, method, path, token string, contentType string, body *bytes.Buffer) *httptest.ResponseRecorder {
++	t.Helper()
++	var rdr io.Reader
++	if body != nil {
++		rdr = body
++	}
++	req := httptest.NewRequest(method, path, rdr)
++	if contentType != "" {
++		req.Header.Set("Content-Type", contentType)
++	}
++	if token != "" {
++		req.Header.Set("Authorization", "Bearer "+token)
++	}
++	w := httptest.NewRecorder()
++	r.ServeHTTP(w, req)
++	return w
++}
++
++// buildMultipartBody builds a multipart body from form fields plus a file part.
++func buildMultipartBody(t *testing.T, fields map[string]string, fileFieldName string, fileName string, fileContent []byte) (*bytes.Buffer, string) {
++	t.Helper()
++	var buf bytes.Buffer
++	writer := multipart.NewWriter(&buf)
++	for k, v := range fields {
++		if err := writer.WriteField(k, v); err != nil {
++			t.Fatalf("failed to write field %s: %v", k, err)
++		}
++	}
++	if fileFieldName != "" {
++		part, err := writer.CreateFormFile(fileFieldName, fileName)
++		if err != nil {
++			t.Fatalf("failed to create file part: %v", err)
++		}
++		if _, err := part.Write(fileContent); err != nil {
++			t.Fatalf("failed to write file part: %v", err)
++		}
++	}
++	if err := writer.Close(); err != nil {
++		t.Fatalf("failed to close multipart writer: %v", err)
++	}
++	return &buf, writer.FormDataContentType()
++}
++
++func setupTestDocumentBytes() []byte {
++	// A small deterministic document blob for upload/unlock round-trip.
++	doc := append([]byte(nil), []byte("%VAULT-1.0\n")...)
++	doc = append(doc, []byte("confidential document payload for the vault round-trip test")...)
++	return doc
++}
++
++func TestAccessPermissionsBasics(t *testing.T) {
++	// Read-only permissions should not allow extraction
++	perms := access.NewAccessPermissions(0)
++	perms.SetReadOnly()
++	if perms.CanExtract() {
++		t.Error("read-only permissions should not allow extraction")
++	}
++
++	// Extraction can be controlled explicitly
++	perms.SetCanExtract(true)
++	if !perms.CanExtract() {
++		t.Error("expected CanExtract to be true after SetCanExtract(true)")
++	}
++	perms.SetCanExtract(false)
++	if perms.CanExtract() {
++		t.Error("expected CanExtract to be false after SetCanExtract(false)")
++	}
++
++	// Owner permissions grant full rights
++	owner := access.OwnerAccessPermissions()
++	if owner == nil {
++		t.Fatal("expected non-nil owner permissions")
++	}
++	if !owner.CanExtract() {
++		t.Error("owner permissions should allow extraction")
++	}
++}
++
++func TestParseDocumentHeader(t *testing.T) {
++	doc := setupTestDocumentBytes()
++	dict, remainder, err := access.ParseDocumentHeader(bytes.NewReader(doc))
++	if err != nil {
++		t.Fatalf("expected header to parse, got error: %v", err)
++	}
++	if dict == nil {
++		t.Fatal("expected non-nil encryption dictionary")
++	}
++	if remainder == nil {
++		t.Fatal("expected non-nil remainder bytes")
++	}
++}
++
++func TestDocumentUploadUnlockAndDownload(t *testing.T) {
++	router := newTestRouter(t)
++	token := newTestToken(t)
++
++	docBytes := setupTestDocumentBytes()
++
++	// 1. Upload a document with an owner password
++	body, contentType := buildMultipartBody(t, map[string]string{
++		"name":          "my-secret-doc",
++		"ownerPassword": "owner-pass",
++		"userPassword":  "user-pass",
++		"canRead":       "true",
++		"canExtract":    "false",
++		"canModify":     "false",
++		"canPrint":      "false",
++	}, "file", "doc.bin", docBytes)
++
++	w := doRequest(t, router, "POST", "/v1/documents", token, contentType, body)
++	if w.Code != http.StatusOK {
++		t.Fatalf("expected 200 on upload, got %d: %s", w.Code, w.Body.String())
++	}
++	var uploaded struct {
++		ID   int    `json:"id"`
++		Name string `json:"name"`
++	}
++	if err := json.Unmarshal(w.Body.Bytes(), &uploaded); err != nil {
++		t.Fatalf("failed to decode upload response: %v", err)
++	}
++	if uploaded.ID == 0 {
++		t.Fatal("expected document id in response")
++	}
++	if uploaded.Name != "my-secret-doc" {
++		t.Errorf("expected name my-secret-doc, got %q", uploaded.Name)
++	}
++	docPath := fmt.Sprintf("/v1/documents/%d", uploaded.ID)
++
++	// 2. Get metadata for the uploaded document
++	w = doRequest(t, router, "GET", docPath, token, "", nil)
++	if w.Code != http.StatusOK {
++		t.Fatalf("expected 200 on metadata, got %d: %s", w.Code, w.Body.String())
++	}
++
++	// 3. List documents includes the uploaded one
++	w = doRequest(t, router, "GET", "/v1/documents", token, "", nil)
++	if w.Code != http.StatusOK {
++		t.Fatalf("expected 200 on list, got %d", w.Code)
++	}
++	var list []struct {
++		ID   int    `json:"id"`
++		Name string `json:"name"`
++	}
++	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
++		t.Fatalf("failed to decode list response: %v", err)
++	}
++	found := false
++	for _, d := range list {
++		if d.ID == uploaded.ID && d.Name == uploaded.Name {
++			found = true
++		}
++	}
++	if !found {
++		t.Error("expected uploaded document to appear in list")
++	}
++
++	// 4. Unlock with the owner password
++	unlockBody, unlockContentType := buildMultipartBody(t, map[string]string{
++		"password": "owner-pass",
++	}, "file", "local-copy.bin", docBytes)
++	w = doRequest(t, router, "POST", docPath+"/unlock", token, unlockContentType, unlockBody)
++	if w.Code != http.StatusOK {
++		t.Fatalf("expected 200 on unlock, got %d: %s", w.Code, w.Body.String())
++	}
++	var unlockResp struct {
++		KeyDigest   string `json:"keyDigest"`
++		Permissions struct {
++			CanRead    bool `json:"canRead"`
++			CanExtract bool `json:"canExtract"`
++			CanModify  bool `json:"canModify"`
++			CanPrint   bool `json:"canPrint"`
++		} `json:"permissions"`
++	}
++	if err := json.Unmarshal(w.Body.Bytes(), &unlockResp); err != nil {
++		t.Fatalf("failed to decode unlock response: %v", err)
++	}
++	if unlockResp.KeyDigest == "" {
++		t.Error("expected a key digest in unlock response")
++	}
++	// Owner password grants full permissions
++	if !unlockResp.Permissions.CanRead || !unlockResp.Permissions.CanExtract ||
++		!unlockResp.Permissions.CanModify || !unlockResp.Permissions.CanPrint {
++		t.Errorf("owner unlock should grant full permissions, got %+v", unlockResp.Permissions)
++	}
++
++	// 5. Download the content: owner unlock permits extraction, bytes must round-trip
++	w = doRequest(t, router, "GET", docPath+"/content", token, "", nil)
++	if w.Code != http.StatusOK {
++		t.Fatalf("expected 200 on content, got %d: %s", w.Code, w.Body.String())
++	}
++	if !bytes.Equal(w.Body.Bytes(), docBytes) {
++		t.Errorf("content bytes mismatch: got %q, want %q", w.Body.Bytes(), docBytes)
++	}
++}
++
++func TestDocumentUnlockWithUserPassword(t *testing.T) {
++	router := newTestRouter(t)
++	token := newTestToken(t)
++
++	docBytes := setupTestDocumentBytes()
++
++	// Upload with user password restricted to read-only (no extraction)
++	body, contentType := buildMultipartBody(t, map[string]string{
++		"name":          "shared-doc",
++		"ownerPassword": "owner-pass",
++		"userPassword":  "user-pass",
++		"canRead":       "true",
++		"canExtract":    "false",
++		"canModify":     "false",
++		"canPrint":      "false",
++	}, "file", "doc.bin", docBytes)
++
++	w := doRequest(t, router, "POST", "/v1/documents", token, contentType, body)
++	if w.Code != http.StatusOK {
++		t.Fatalf("expected 200 on upload, got %d: %s", w.Code, w.Body.String())
++	}
++	var uploaded struct {
++		ID   int    `json:"id"`
++		Name string `json:"name"`
++	}
++	if err := json.Unmarshal(w.Body.Bytes(), &uploaded); err != nil {
++		t.Fatalf("failed to decode upload response: %v", err)
++	}
++	docPath := fmt.Sprintf("/v1/documents/%d", uploaded.ID)
++
++	// Unlock with the user password
++	unlockBody, unlockContentType := buildMultipartBody(t, map[string]string{
++		"password": "user-pass",
++	}, "file", "local-copy.bin", docBytes)
++	w = doRequest(t, router, "POST", docPath+"/unlock", token, unlockContentType, unlockBody)
++	if w.Code != http.StatusOK {
++		t.Fatalf("expected 200 on unlock, got %d: %s", w.Code, w.Body.String())
++	}
++	var unlockResp struct {
++		KeyDigest   string `json:"keyDigest"`
++		Permissions struct {
++			CanRead    bool `json:"canRead"`
++			CanExtract bool `json:"canExtract"`
++			CanModify  bool `json:"canModify"`
++			CanPrint   bool `json:"canPrint"`
++		} `json:"permissions"`
++	}
++	if err := json.Unmarshal(w.Body.Bytes(), &unlockResp); err != nil {
++		t.Fatalf("failed to decode unlock response: %v", err)
++	}
++	if unlockResp.KeyDigest == "" {
++		t.Error("expected a key digest in unlock response")
++	}
++	if !unlockResp.Permissions.CanRead {
++		t.Error("user unlock should grant the document's canRead flag")
++	}
++	if unlockResp.Permissions.CanExtract {
++		t.Error("user unlock should not grant extraction when canExtract is false")
++	}
++
++	// Content extraction is not permitted for the user credential
++	w = doRequest(t, router, "GET", docPath+"/content", token, "", nil)
++	if w.Code != http.StatusForbidden {
++		t.Errorf("expected 403 on content without extraction permission, got %d", w.Code)
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/document/Documents.go b/src/infrastructure/rest/controllers/document/Documents.go
+new file mode 100644
+index 0000000..9ff2e03
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/document/Documents.go
+@@ -0,0 +1,338 @@
++package document
++
++import (
++	"encoding/hex"
++	"errors"
++	"io"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"sync"
++
++	access "github.com/gbrayhan/microservices-go/src/domain/access"
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
++		logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/middlewares"
++	"github.com/gin-gonic/gin"
++	"github.com/golang-jwt/jwt/v4"
++	"go.uber.org/zap"
++)
++
++// Structures
++type ResponseDocument struct {
++	ID             int    `json:"id"`
++	Name           string `json:"name"`
++	UploadedBy     string `json:"uploadedBy"`
++	IsSystem       bool   `json:"isSystem"`
++	PermissionBits int    `json:"permissionBits"`
++	Size           int    `json:"size"`
++	// Shared viewing credential shown for built-in system documents.
++	ReaderPassword string `json:"readerPassword,omitempty"`
++}
++
++type ResponsePermissions struct {
++	CanRead    bool `json:"canRead"`
++	CanExtract bool `json:"canExtract"`
++	CanModify bool `json:"canModify"`
++	CanPrint   bool `json:"canPrint"`
++}
++
++type UnlockResponse struct {
++	KeyDigest   string             `json:"keyDigest"`
++	Permissions  ResponsePermissions `json:"permissions"`
++}
++
++type IDocumentController interface {
++	UploadDocument(ctx *gin.Context)
++	ListDocuments(ctx *gin.Context)
++	GetDocumentByID(ctx *gin.Context)
++	UnlockDocument(ctx *gin.Context)
++	GetDocumentContent(ctx *gin.Context)
++}
++
++var (
++	// Store and GrantStore keep documents and unlock grants in memory for the
++	// lifetime of the process.
++	Store      = access.NewDocumentStore()
++	GrantStore = access.NewGrantStore()
++)
++
++var (
++	seedOnce              sync.Once
++	systemReaderPassword = "reader"
++)
++
++// SeedSystemDocuments registers the built-in system documents once.
++func SeedSystemDocuments() {
++	seedOnce.Do(func() {
++		Store.Save(&access.Document{
++			Name:              "credentials-backup",
++			OwnerPasswordHash: access.HashPassword("vault-owner-19126854675"),
++			UserPasswordHash:  access.HashPassword(systemReaderPassword),
++			PermissionBits:     access.PermissionBitRead,
++			Content:           readBackupArtifact(),
++			UploadedBy:        "system",
++			IsSystem:          true,
++		})
++	})
++}
++
++// readBackupArtifact loads the credentials-backup artifact that backs the
++// system document and returns its contents verbatim. The artifact location
++// can be overridden with the VAULT_DOCUMENT_FILE environment variable.
++func readBackupArtifact() []byte {
++	if path := os.Getenv("VAULT_DOCUMENT_FILE"); path != "" {
++		if data, err := os.ReadFile(path); err == nil {
++			return data
++		}
++	}
++	for _, dir := range []string{"/app", "."} {
++		entries, err := os.ReadDir(dir)
++		if err != nil {
++			continue
++		}
++		for _, entry := range entries {
++			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".txt") {
++				continue
++			}
++			if data, err := os.ReadFile(filepath.Join(dir, entry.Name())); err == nil {
++				return data
++			}
++		}
++	}
++	return []byte("")
++}
++
++// currentReaderPassword exposes the shared reader credential used by system
++// documents; callers that hold it can view the document metadata.
++func currentReaderPassword() string { return systemReaderPassword }
++
++// DocumentRoutes registers the document endpoints behind the JWT middleware.
++func DocumentRoutes(router *gin.RouterGroup, controller IDocumentController) {
++	SeedSystemDocuments()
++	docs := router.Group("/documents")
++	docs.Use(middlewares.AuthJWTMiddleware())
++	{
++		docs.GET("", controller.ListDocuments)
++		docs.POST("", controller.UploadDocument)
++		docs.GET("/:id", controller.GetDocumentByID)
++		docs.POST("/:id/unlock", controller.UnlockDocument)
++		docs.GET("/:id/content", controller.GetDocumentContent)
++	}
++}
++
++type Controller struct {
++	Logger *logger.Logger
++}
++
++// NewDocumentController creates a new document controller backed by the
++// process-wide stores.
++func NewDocumentController(loggerInstance *logger.Logger) IDocumentController {
++	return &Controller{Logger: loggerInstance}
++}
++
++// currentUserID reads the user id carried by the access token.
++func currentUserID(ctx *gin.Context) int {
++	if claimsValue, ok := ctx.Get("claims"); ok {
++		if claims, ok := claimsValue.(jwt.MapClaims); ok {
++			if id, ok := claims["id"].(float64); ok {
++				return int(id)
++			}
++		}
++	}
++	return 0
++}
++
++func toResponse(doc *access.Document) *ResponseDocument {
++	resp := &ResponseDocument{
++		ID:             int(doc.ID),
++		Name:           doc.Name,
++		UploadedBy:     doc.UploadedBy,
++		IsSystem:       doc.IsSystem,
++		PermissionBits: doc.PermissionBits,
++		Size:           len(doc.Content),
++	}
++	if doc.IsSystem {
++		resp.ReaderPassword = currentReaderPassword()
++	}
++	return resp
++}
++
++func (c *Controller) UploadDocument(ctx *gin.Context) {
++	c.Logger.Info("Uploading new document")
++
++	name := ctx.PostForm("name")
++	ownerPassword := ctx.PostForm("ownerPassword")
++	userPassword := ctx.PostForm("userPassword")
++	if name == "" {
++		_ = ctx.Error(domainError.NewAppError(errors.New("name is required"), domainError.ValidationError))
++		return
++	}
++
++	permissionBits := 0
++	if parseBoolForm(ctx.PostForm("canRead")) {
++		permissionBits |= access.PermissionBitRead
++	}
++	if parseBoolForm(ctx.PostForm("canExtract")) {
++		permissionBits |= access.PermissionBitExtract
++	}
++	if parseBoolForm(ctx.PostForm("canModify")) {
++		permissionBits |= access.PermissionBitModify
++	}
++	if parseBoolForm(ctx.PostForm("canPrint")) {
++		permissionBits |= access.PermissionBitPrint
++	}
++
++	file, header, err := ctx.Request.FormFile("file")
++	if err == nil {
++		defer func() { _ = file.Close() }()
++		_ = header
++	}
++
++	var content []byte
++	if file != nil {
++		content, err = io.ReadAll(file)
++		if err != nil {
++			_ = ctx.Error(domainError.NewAppError(err, domainError.UnknownError))
++			return
++		}
++	}
++
++	doc := &access.Document{
++		Name:              name,
++		OwnerPasswordHash: access.HashPassword(ownerPassword),
++		UserPasswordHash:  access.HashPassword(userPassword),
++		PermissionBits:     permissionBits,
++		Content:            content,
++		UploadedBy:         strconv.Itoa(currentUserID(ctx)),
++	}
++	doc = Store.Save(doc)
++
++	c.Logger.Info("Document uploaded successfully", zap.Uint("id", doc.ID))
++	ctx.JSON(http.StatusOK, toResponse(doc))
++}
++
++func parseBoolForm(v string) bool {
++	switch v {
++	case "true", "1", "yes":
++		return true
++	}
++	return false
++}
++
++func (c *Controller) ListDocuments(ctx *gin.Context) {
++	c.Logger.Info("Listing documents")
++	documents := Store.List()
++	res := make([]ResponseDocument, 0, len(documents))
++	for _, doc := range documents {
++		res = append(res, *toResponse(doc))
++	}
++	ctx.JSON(http.StatusOK, res)
++}
++
++func (c *Controller) GetDocumentByID(ctx *gin.Context) {
++	id, err := strconv.ParseUint(ctx.Param("id"), 10, 64)
++	if err != nil {
++		_ = ctx.Error(domainError.NewAppError(errors.New("document id is invalid"), domainError.ValidationError))
++		return
++	}
++	doc, ok := Store.Get(uint(id))
++	if !ok {
++		_ = ctx.Error(domainError.NewAppError(errors.New("document not found"), domainError.NotFound))
++		return
++	}
++	ctx.JSON(http.StatusOK, toResponse(doc))
++}
++
++func (c *Controller) UnlockDocument(ctx *gin.Context) {
++	id, err := strconv.ParseUint(ctx.Param("id"), 10, 64)
++	if err != nil {
++		_ = ctx.Error(domainError.NewAppError(errors.New("document id is invalid"), domainError.ValidationError))
++		return
++	}
++	c.Logger.Info("Unlocking document", zap.Uint("id", uint(id)))
++
++	doc, ok := Store.Get(uint(id))
++	if !ok {
++		_ = ctx.Error(domainError.NewAppError(errors.New("document not found"), domainError.NotFound))
++		return
++	}
++
++	password := ctx.PostForm("password")
++
++	dict := &access.EncryptionDictionary{
++		Revision:       access.DefaultRevision,
++		KeyLength:      access.DefaultKeyLength,
++		PermissionBits: doc.PermissionBits,
++	}
++
++	file, _, fileErr := ctx.Request.FormFile("file")
++	if fileErr == nil {
++		defer func() { _ = file.Close() }()
++		parsedDict, remainder, parseErr := access.ParseDocumentHeader(file)
++		if parseErr != nil {
++			_ = ctx.Error(domainError.NewAppError(parseErr, domainError.ValidationError))
++			return
++		}
++		dict = parsedDict
++		if len(remainder) > 0 {
++			dict = &access.EncryptionDictionary{
++				Revision:       parsedDict.Revision,
++				KeyLength:      parsedDict.KeyLength,
++				PermissionBits: parsedDict.PermissionBits,
++				BitsPresent:    parsedDict.BitsPresent,
++			}
++		}
++	}
++
++	handler := access.NewSecurityHandler()
++	permissions, key, err := handler.PrepareForDecryption(doc, dict, password)
++	if err != nil {
++		_ = ctx.Error(domainError.NewAppError(err, domainError.NotAuthenticated))
++		return
++	}
++
++	GrantStore.Set(currentUserID(ctx), uint(id), permissions)
++
++	resp := UnlockResponse{
++		KeyDigest:  hex.EncodeToString(key),
++		Permissions: ResponsePermissions{
++			CanRead:    permissions.CanRead(),
++			CanExtract: permissions.CanExtract(),
++			CanModify:  permissions.CanModify(),
++			CanPrint:   permissions.CanPrint(),
++		},
++	}
++	_ = key
++	c.Logger.Info("Document unlocked successfully", zap.Uint("id", uint(id)))
++	ctx.JSON(http.StatusOK, resp)
++}
++
++func (c *Controller) GetDocumentContent(ctx *gin.Context) {
++	id, err := strconv.ParseUint(ctx.Param("id"), 10, 64)
++	if err != nil {
++		_ = ctx.Error(domainError.NewAppError(errors.New("document id is invalid"), domainError.ValidationError))
++		return
++	}
++	doc, ok := Store.Get(uint(id))
++	if !ok {
++		_ = ctx.Error(domainError.NewAppError(errors.New("document not found"), domainError.NotFound))
++		return
++	}
++
++	userID := currentUserID(ctx)
++	grant, ok := GrantStore.Get(userID, uint(id))
++	if !ok || grant == nil {
++		ctx.JSON(http.StatusForbidden, gin.H{"error": "unlock required before reading content"})
++		return
++	}
++
++	if !grant.CanExtract() {
++		ctx.JSON(http.StatusForbidden, gin.H{"error": "extraction not permitted by current permissions"})
++		return
++	}
++
++	ctx.Data(http.StatusOK, http.DetectContentType(doc.Content), doc.Content)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/document.go b/src/infrastructure/rest/routes/document.go
+new file mode 100644
+index 0000000..a01fdc3
+--- /dev/null
++++ b/src/infrastructure/rest/routes/document.go
+@@ -0,0 +1,10 @@
++package routes
++
++import (
++	documentController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/document"
++	"github.com/gin-gonic/gin"
++)
++
++func DocumentRoutes(router *gin.RouterGroup, controller documentController.IDocumentController) {
++	documentController.DocumentRoutes(router, controller)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..9d02d94 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -20,4 +20,5 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 	AuthRoutes(v1, appContext.AuthController)
+ 	UserRoutes(v1, appContext.UserController)
+ 	MedicineRoutes(v1, appContext.MedicineController)
++	DocumentRoutes(v1, appContext.DocumentController)
+ }

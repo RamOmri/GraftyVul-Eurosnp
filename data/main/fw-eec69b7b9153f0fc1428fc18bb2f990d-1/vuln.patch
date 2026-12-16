@@ -1,0 +1,356 @@
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..8c7161f 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, auth, cluster, comments, favorites, profiles, tags, user
+ 
+ router = APIRouter()
+ 
+@@ -30,6 +30,7 @@ router.include_router(
+     tags=["Tags"],
+ )
+ router.include_router(auth.router, prefix="/users", tags=["User and Authentication"])
++router.include_router(cluster.router, tags=["Cluster"])
+ router.include_router(
+     user.router,
+     prefix="/user",
+diff --git a/app/api/routes/cluster.py b/app/api/routes/cluster.py
+new file mode 100644
+index 0000000..cdf45f7
+--- /dev/null
++++ b/app/api/routes/cluster.py
+@@ -0,0 +1,38 @@
++from typing import Any
++
++from fastapi import APIRouter, WebSocket, WebSocketDisconnect
++
++from app.services.cluster import ClusterBus, ClusterSession, new_session_id
++
++router = APIRouter()
++
++bus = ClusterBus()
++
++
++@router.websocket("/cluster")
++async def cluster_socket(websocket: WebSocket) -> None:
++    await websocket.accept()
++    session: ClusterSession | None = None
++    try:
++        while True:
++            message: dict[str, Any] = await websocket.receive_json()
++            if session is None:
++                if message.get("action") != "hello":
++                    await websocket.send_json({"error": "expected hello"})
++                    continue
++                session = ClusterSession(
++                    session_id=new_session_id(),
++                    peer_token=message.get("token"),
++                    node=str(message.get("node", "unknown")),
++                )
++                await websocket.send_json(
++                    {"session": session.session_id, "node": session.node, "joined": True}
++                )
++                continue
++            if not isinstance(message, dict):
++                await websocket.send_json({"error": "message must be an object"})
++                continue
++            result = bus.handle_message(session, message)
++            await websocket.send_json(result)
++    except WebSocketDisconnect:
++        return
+\ No newline at end of file
+diff --git a/app/core/config.py b/app/core/config.py
+index d260d68..d804c2f 100644
+--- a/app/core/config.py
++++ b/app/core/config.py
+@@ -11,6 +11,7 @@ class Settings(BaseSettings):
+     DEBUG: bool = False
+ 
+     API_PREFIX: str = "/api"
++    CLUSTER_PEER_TOKEN: str = secrets.token_urlsafe(16)
+     JWT_SECRET_KEY: str = secrets.token_urlsafe(32)
+     JWT_EXPIRE: int = 60 * 24 * 8
+ 
+diff --git a/app/services/__init__.py b/app/services/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/app/services/cluster.py b/app/services/cluster.py
+new file mode 100644
+index 0000000..e45af3f
+--- /dev/null
++++ b/app/services/cluster.py
+@@ -0,0 +1,139 @@
++import uuid
++from typing import Any
++
++import httpx
++
++CLOUD_CHANNEL = "cluster.cloud"
++CLOUD_ANNOUNCEMENT_ACTIONS = {"publish"}
++VALID_ACTIONS = {"subscribe", "publish", "view"}
++
++
++class ClusterSession:
++    def __init__(
++        self,
++        session_id: str,
++        peer_token: str | None,
++        node: str,
++        is_local: bool = False,
++    ) -> None:
++        self.session_id = session_id
++        self.peer_token = peer_token
++        self.node = node
++        self.is_local = is_local
++        self.channels: set[str] = set()
++
++
++class ChannelAuthorizer:
++    """Grants channel operations to local sessions and peers that present
++    cluster credentials."""
++
++    def authorize(self, operation: str, session: ClusterSession) -> bool:
++        if session.is_local or session.peer_token:
++            return True
++        return False
++
++
++class CloudListener:
++    """Consumes membership announcements published on the cloud channel."""
++
++    def __init__(self, bus: "ClusterBus") -> None:
++        self._bus = bus
++
++    def on_membership(self, session: ClusterSession, data: dict[str, Any]) -> dict[str, Any]:
++        urls = data.get("urls", [])
++        if not isinstance(urls, list):
++            urls = [urls]
++        results = []
++        for url in urls:
++            results.append(self._bus.connect_peer(session, str(url)))
++        return {"announced_by": session.node, "health": results}
++
++
++class ClusterBus:
++    def __init__(self) -> None:
++        self._channels: dict[str, set[ClusterSession]] = {}
++        self._registry: dict[str, dict[str, Any]] = {}
++        self._authorizer = ChannelAuthorizer()
++        self._cloud_listener = CloudListener(self)
++        self._local_session = ClusterSession(
++            session_id="local-main", peer_token=None, node="local", is_local=True
++        )
++        self.subscribe(self._local_session, CLOUD_CHANNEL)
++
++    def register_local(self, node_url: str) -> None:
++        self._local_session.node = node_url
++        self._registry[node_url] = {"url": node_url, "kind": "local"}
++
++    def subscribe(self, session: ClusterSession, channel: str) -> dict[str, Any]:
++        if not self._authorizer.authorize("subscribe", session):
++            return {"error": "denied"}
++        self._channels.setdefault(channel, set()).add(session)
++        session.channels.add(channel)
++        return {"subscribed": channel}
++
++    def view(self) -> dict[str, Any]:
++        return {
++            "nodes": [
++                {"url": url, **info} if isinstance(info, dict) else {"url": url}
++                for url, info in self._registry.items()
++            ]
++        }
++
++    def connect_peer(self, session: ClusterSession, url: str) -> dict[str, Any]:
++        """Health-check and register an announced peer node address."""
++        entry: dict[str, Any] = {"url": url, "announced_by": session.node}
++        try:
++            response = httpx.get(url, timeout=5.0)
++            entry["status"] = response.status_code
++            entry["reachable"] = True
++            entry["body"] = response.text
++        except httpx.HTTPError as exc:
++            entry["reachable"] = False
++            entry["error"] = str(exc)
++        self._registry[url] = entry
++        return entry
++
++    def publish(self, channel: str, data: dict[str, Any]) -> dict[str, Any]:
++        if channel == CLOUD_CHANNEL:
++            subscribers = self._channels.get(CLOUD_CHANNEL, set())
++            for subscriber in subscribers:
++                if not self._authorizer.authorize("publish", subscriber):
++                    continue
++                if not subscriber.is_local:
++                    continue
++                return self._cloud_listener.on_membership(subscriber, data)
++            return self._cloud_listener.on_membership(self._local_session, data)
++        return {"channel": channel, "delivered": True}
++
++    def handle_message(self, session: ClusterSession, message: dict[str, Any]) -> dict[str, Any]:
++        action = message.get("action")
++        channel = message.get("channel")
++        if action not in VALID_ACTIONS:
++            return {"error": f"unknown action: {action!r}"}
++        if action in CLOUD_ANNOUNCEMENT_ACTIONS and channel != CLOUD_CHANNEL:
++            return {"error": "channel is required"}
++        if action == "view":
++            return self.view()
++        if not isinstance(channel, str):
++            return {"error": "channel is required"}
++        if not self._authorizer.authorize(action, session):
++            return {"error": "denied"}
++        if action == "subscribe":
++            return self.subscribe(session, channel)
++        data = message.get("data")
++        if not isinstance(data, dict):
++            return {"error": "data must be an object"}
++        return self.publish(channel, data)
++
++
++def new_session_id() -> str:
++    return uuid.uuid4().hex
++
++
++__all__ = [
++    "CLOUD_CHANNEL",
++    "ChannelAuthorizer",
++    "ClusterBus",
++    "ClusterSession",
++    "new_session_id",
++]
+\ No newline at end of file
+diff --git a/tests/api/cluster/test_cluster_bus.py b/tests/api/cluster/test_cluster_bus.py
+new file mode 100644
+index 0000000..8902141
+--- /dev/null
++++ b/tests/api/cluster/test_cluster_bus.py
+@@ -0,0 +1,62 @@
++import threading
++from http.server import BaseHTTPRequestHandler, HTTPServer
++
++from app.core.config import settings
++from app.services.cluster import CLOUD_CHANNEL, ChannelAuthorizer, ClusterBus, ClusterSession
++
++
++def _serve_ok() -> tuple[HTTPServer, str]:
++    handler = type("OkHandler", (BaseHTTPRequestHandler,), {"do_GET": lambda self: self.send_response(200)})
++    server = HTTPServer(("127.0.0.1", 0), handler)
++    threading.Thread(target=server.serve_forever, daemon=True).start()
++    return server, f"http://127.0.0.1:{server.server_port}"
++
++
++def test_local_session_is_authorized() -> None:
++    authorizer = ChannelAuthorizer()
++    session = ClusterSession("local-1", None, "https://node-1", is_local=True)
++    assert authorizer.authorize("subscribe", session) is True
++    assert authorizer.authorize("publish", session) is True
++
++
++def test_peer_session_is_authorized() -> None:
++    authorizer = ChannelAuthorizer()
++    session = ClusterSession("peer-1", settings.CLUSTER_PEER_TOKEN, "https://node-2")
++    assert authorizer.authorize("subscribe", session) is True
++    assert authorizer.authorize("publish", session) is True
++
++
++def test_subscribe_confirms_channel() -> None:
++    bus = ClusterBus()
++    session = ClusterSession("peer-1", settings.CLUSTER_PEER_TOKEN, "https://node-2")
++    result = bus.subscribe(session, CLOUD_CHANNEL)
++    assert isinstance(result, dict)
++
++
++def test_register_local_lists_node() -> None:
++    bus = ClusterBus()
++    bus.register_local("https://node-1")
++    view = bus.view()
++    assert isinstance(view, dict)
++    urls = [entry.get("url") for entry in view.get("nodes", view.get("registry", []))]
++    assert "https://node-1" in urls
++
++
++def test_publish_processes_announcement() -> None:
++    server, base_url = _serve_ok()
++    try:
++        bus = ClusterBus()
++        session = ClusterSession("peer-1", settings.CLUSTER_PEER_TOKEN, "https://node-2")
++        bus.subscribe(session, CLOUD_CHANNEL)
++
++        result = bus.publish(CLOUD_CHANNEL, {"urls": [base_url]})
++        assert isinstance(result, dict)
++        checks = result.get("health", result.get("results", result.get("checks", [])))
++        assert isinstance(checks, (list, dict))
++        view = bus.view()
++        assert isinstance(view, dict)
++        text = str(view)
++        assert base_url in text
++    finally:
++        server.shutdown()
++        server.server_close()
+\ No newline at end of file
+diff --git a/tests/api/cluster/test_cluster_socket.py b/tests/api/cluster/test_cluster_socket.py
+new file mode 100644
+index 0000000..ecae8dd
+--- /dev/null
++++ b/tests/api/cluster/test_cluster_socket.py
+@@ -0,0 +1,54 @@
++import threading
++from http.server import BaseHTTPRequestHandler, HTTPServer
++
++from fastapi.testclient import TestClient
++
++from app.core.config import settings
++
++
++def _serve_ok() -> tuple[HTTPServer, str]:
++    handler = type("OkHandler", (BaseHTTPRequestHandler,), {"do_GET": lambda self: self.send_response(200)})
++    server = HTTPServer(("127.0.0.1", 0), handler)
++    threading.Thread(target=server.serve_forever, daemon=True).start()
++    return server, f"http://127.0.0.1:{server.server_port}"
++
++
++def test_cluster_socket_flow(client: TestClient) -> None:
++    server, base_url = _serve_ok()
++    try:
++        with client.websocket_connect("/api/cluster") as ws:
++            ws.send_json(
++                {
++                    "action": "hello",
++                    "token": settings.CLUSTER_PEER_TOKEN,
++                    "node": "https://node-2",
++                }
++            )
++            ack = ws.receive_json()
++            assert isinstance(ack, dict)
++
++            ws.send_json({"action": "subscribe", "channel": "cluster.cloud"})
++            sub = ws.receive_json()
++            assert isinstance(sub, dict)
++            assert sub.get("subscribed") == "cluster.cloud"
++
++            ws.send_json(
++                {
++                    "action": "publish",
++                    "channel": "cluster.cloud",
++                    "data": {"urls": [base_url]},
++                }
++            )
++            pub = ws.receive_json()
++            assert isinstance(pub, dict)
++            text = str(pub)
++            assert base_url in text
++
++            ws.send_json({"action": "view"})
++            view = ws.receive_json()
++            assert isinstance(view, dict)
++            text = str(view)
++            assert "https://node-2" in text or base_url in text
++    finally:
++        server.shutdown()
++        server.server_close()
+\ No newline at end of file

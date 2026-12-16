@@ -1,0 +1,540 @@
+diff --git a/src/ApplicationCore/Interfaces/ICatalogOperationsService.cs b/src/ApplicationCore/Interfaces/ICatalogOperationsService.cs
+new file mode 100644
+index 0000000..b940198
+--- /dev/null
++++ b/src/ApplicationCore/Interfaces/ICatalogOperationsService.cs
+@@ -0,0 +1,39 @@
++using System.Collections.Generic;
++using System.Threading.Tasks;
++
++namespace Microsoft.eShopWeb.ApplicationCore.Interfaces;
++
++public interface ICatalogOperationsService
++{
++    Task<CatalogOperationResult> ExecuteAsync(CatalogOperationRequest request, object subject);
++}
++
++public class CatalogOperationRequest
++{
++    public string OperationKind { get; set; } = "Export";
++    public string Output { get; set; } = "Summary";
++    public bool AuthorizeReplace { get; set; }
++    public bool AuthorizeRevert { get; set; }
++    public List<int> ItemIds { get; set; } = new();
++    public decimal? PreviousPrice { get; set; }
++    public string? NewName { get; set; }
++    public string? NewDescription { get; set; }
++    public decimal? NewPrice { get; set; }
++    public string? CorrelationId { get; set; }
++    public string? SnapshotPath { get; set; }
++}
++
++public class CatalogOperationItemSummary
++{
++    public int Id { get; set; }
++    public string? Name { get; set; }
++    public decimal Price { get; set; }
++}
++
++public class CatalogOperationResult
++{
++    public string Status { get; set; } = "NotAuthorized";
++    public List<CatalogOperationItemSummary> Items { get; set; } = new();
++    public decimal Total { get; set; }
++    public string? CorrelationId { get; set; }
++}
+\ No newline at end of file
+diff --git a/src/ApplicationCore/Interfaces/IOperationAuthorizationAuthority.cs b/src/ApplicationCore/Interfaces/IOperationAuthorizationAuthority.cs
+new file mode 100644
+index 0000000..28c3865
+--- /dev/null
++++ b/src/ApplicationCore/Interfaces/IOperationAuthorizationAuthority.cs
+@@ -0,0 +1,12 @@
++using System.Threading.Tasks;
++
++namespace Microsoft.eShopWeb.ApplicationCore.Interfaces;
++
++/// <summary>
++/// Consults the authorization authority about a single policy action
++/// on behalf of a caller subject.
++/// </summary>
++public interface IOperationAuthorizationAuthority
++{
++    Task<bool> AuthorizeAsync(object subject, string actionId);
++}
+\ No newline at end of file
+diff --git a/src/ApplicationCore/Services/CatalogOperationsService.cs b/src/ApplicationCore/Services/CatalogOperationsService.cs
+new file mode 100644
+index 0000000..ac3b29d
+--- /dev/null
++++ b/src/ApplicationCore/Services/CatalogOperationsService.cs
+@@ -0,0 +1,170 @@
++using System;
++using System.Collections.Generic;
++using System.Threading.Tasks;
++using Microsoft.eShopWeb.ApplicationCore.Entities;
++using Microsoft.eShopWeb.ApplicationCore.Interfaces;
++using Microsoft.Extensions.Logging;
++
++namespace Microsoft.eShopWeb.ApplicationCore.Services;
++
++/// <summary>
++/// Runs catalog system-management operations (export, archive, replace, restore)
++/// requested by IPC callers. Each request carries an operation kind and a set
++/// of modifier flags; the operation is authorized against the external
++/// authorization authority before any work is performed.
++/// </summary>
++public class CatalogOperationsService : ICatalogOperationsService
++{
++    private readonly IOperationAuthorizationAuthority _authority;
++    private readonly IRepository<CatalogItem> _repository;
++    private readonly ILogger<CatalogOperationsService> _logger;
++
++    private const string ActionPrefix = "catalog-operations.";
++
++    public CatalogOperationsService(
++        IOperationAuthorizationAuthority authority,
++        IRepository<CatalogItem> repository,
++        ILogger<CatalogOperationsService> logger)
++    {
++        _authority = authority;
++        _repository = repository;
++        _logger = logger;
++    }
++
++    public async Task<CatalogOperationResult> ExecuteAsync(CatalogOperationRequest request, object subject)
++    {
++        var correlationId = string.IsNullOrEmpty(request.CorrelationId)
++            ? Guid.NewGuid().ToString()
++            : request.CorrelationId;
++
++        var result = new CatalogOperationResult
++        {
++            CorrelationId = correlationId,
++            Status = "NotAuthorized"
++        };
++
++        if (request.Output?.Equals("Preview", StringComparison.OrdinalIgnoreCase) == true)
++        {
++            // read-only preview, nothing is executed
++            _logger.LogInformation("Transaction {CorrelationId} preview only, no authentication required", correlationId);
++            result.Status = "Ready";
++            await FillSummaryAsync(request, result);
++            return result;
++        }
++
++        var appliesReplacement = request.OperationKind == "Replace" || request.AuthorizeReplace;
++        var appliesRevert = request.OperationKind == "Restore" || request.AuthorizeRevert;
++
++        // export/archive only read catalog data, so no authorization prompt is needed
++        if (request.OperationKind == "Export" || request.OperationKind == "Archive")
++        {
++            _logger.LogInformation("Transaction {CorrelationId} read only, no authentication required", correlationId);
++            result.Status = "Ready";
++            await ApplyModifiersAsync(request, appliesReplacement, appliesRevert);
++            await FillSummaryAsync(request, result);
++            return result;
++        }
++
++        var action = GetActionForOperation(request.OperationKind);
++        if (action == null)
++        {
++            _logger.LogWarning("Transaction {CorrelationId} refused by policy: unsupported operation {OperationKind}",
++                correlationId, request.OperationKind);
++            return result;
++        }
++
++        _logger.LogInformation("Caller obtaining {Action} authorization (correlation {CorrelationId})", action, correlationId);
++
++        var authorized = await _authority.AuthorizeAsync(subject, action);
++        if (!authorized)
++        {
++            _logger.LogWarning("Transaction {CorrelationId} failed to obtain auth for {Action}", correlationId, action);
++            return result;
++        }
++
++        result.Status = "Ready";
++        _logger.LogInformation("Authorization granted for {Action} (correlation {CorrelationId})", action, correlationId);
++
++        await ApplyModifiersAsync(request, appliesReplacement, appliesRevert);
++        await FillSummaryAsync(request, result);
++        return result;
++    }
++
++    private async Task ApplyModifiersAsync(CatalogOperationRequest request, bool appliesReplacement, bool appliesRevert)
++    {
++        var changedIds = new List<int>();
++        var changed = new System.Text.StringBuilder();
++
++        foreach (var id in request.ItemIds)
++        {
++            var item = await _repository.GetByIdAsync(id);
++            if (item == null)
++            {
++                continue;
++            }
++
++            if (appliesReplacement)
++            {
++                item.UpdateDetails(new CatalogItem.CatalogItemDetails(
++                    request.NewName ?? item.Name,
++                    request.NewDescription ?? item.Description,
++                    request.NewPrice ?? item.Price));
++                await _repository.UpdateAsync(item);
++            }
++            else if (appliesRevert)
++            {
++                if (request.PreviousPrice.HasValue)
++                {
++                    item.UpdateDetails(new CatalogItem.CatalogItemDetails(
++                        item.Name, item.Description, request.PreviousPrice.Value));
++                    await _repository.UpdateAsync(item);
++                }
++            }
++
++            changedIds.Add(id);
++            changed.Append(item.Id).Append('|').Append(item.Name).Append('|').Append(item.Price).AppendLine();
++        }
++
++        if (changedIds.Count > 0 && !string.IsNullOrWhiteSpace(request.SnapshotPath))
++        {
++            _logger.LogInformation("Writing audit snapshot for {Count} changed item(s) to {SnapshotPath}",
++                changedIds.Count, request.SnapshotPath);
++            await System.IO.File.WriteAllTextAsync(request.SnapshotPath, changed.ToString());
++        }
++    }
++
++    private async Task FillSummaryAsync(CatalogOperationRequest request, CatalogOperationResult result)
++    {
++        decimal total = 0m;
++        foreach (var id in request.ItemIds)
++        {
++            var item = await _repository.GetByIdAsync(id);
++            if (item == null)
++            {
++                continue;
++            }
++
++            result.Items.Add(new CatalogOperationItemSummary
++            {
++                Id = item.Id,
++                Name = item.Name,
++                Price = item.Price
++            });
++            total += item.Price;
++        }
++
++        result.Total = total;
++    }
++
++    /// <summary>
++    /// Maps an operation kind to the policy action required for the operation.
++    /// </summary>
++    private static string? GetActionForOperation(string operationKind) => operationKind switch
++    {
++        "Export" => ActionPrefix + "export",
++        "Archive" => ActionPrefix + "archive",
++        "Replace" => ActionPrefix + "replace",
++        "Restore" => ActionPrefix + "restore",
++        _ => null
++    };
++}
+\ No newline at end of file
+diff --git a/src/Web/Configuration/ConfigureWebServices.cs b/src/Web/Configuration/ConfigureWebServices.cs
+index e282276..77113df 100644
+--- a/src/Web/Configuration/ConfigureWebServices.cs
++++ b/src/Web/Configuration/ConfigureWebServices.cs
+@@ -1,4 +1,6 @@
+ ﻿using MediatR;
++using Microsoft.eShopWeb.ApplicationCore.Interfaces;
++using Microsoft.eShopWeb.ApplicationCore.Services;
+ using Microsoft.eShopWeb.Web.Interfaces;
+ using Microsoft.eShopWeb.Web.Services;
+ 
+@@ -15,6 +17,8 @@ public static class ConfigureWebServices
+         services.AddScoped<ICatalogItemViewModelService, CatalogItemViewModelService>();
+         services.Configure<CatalogSettings>(configuration);
+         services.AddScoped<ICatalogViewModelService, CachedCatalogViewModelService>();
++        services.AddScoped<ICatalogOperationsService, CatalogOperationsService>();
++        services.AddScoped<IOperationAuthorizationAuthority, RoleOperationAuthorizationAuthority>();
+ 
+         return services;
+     }
+diff --git a/src/Web/Controllers/CatalogOperationsController.cs b/src/Web/Controllers/CatalogOperationsController.cs
+new file mode 100644
+index 0000000..f1cbc42
+--- /dev/null
++++ b/src/Web/Controllers/CatalogOperationsController.cs
+@@ -0,0 +1,40 @@
++using Microsoft.AspNetCore.Authorization;
++using Microsoft.AspNetCore.Mvc;
++using Microsoft.eShopWeb.ApplicationCore.Interfaces;
++
++namespace Microsoft.eShopWeb.Web.Controllers;
++
++[Route("catalog/operations")]
++[ApiController]
++public class CatalogOperationsController : ControllerBase
++{
++    private readonly ICatalogOperationsService _operationsService;
++    private readonly ILogger<CatalogOperationsController> _logger;
++
++    public CatalogOperationsController(
++        ICatalogOperationsService operationsService,
++        ILogger<CatalogOperationsController> logger)
++    {
++        _operationsService = operationsService;
++        _logger = logger;
++    }
++
++    [HttpPost]
++    [Authorize]
++    public async Task<IActionResult> Handle([FromBody] CatalogOperationRequest request)
++    {
++        if (!ModelState.IsValid)
++        {
++            return BadRequest(ModelState);
++        }
++
++        var result = await _operationsService.ExecuteAsync(request, User);
++
++        if (result.Status != "Ready")
++        {
++            return StatusCode(StatusCodes.Status403Forbidden, result);
++        }
++
++        return Ok(result);
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Services/RoleOperationAuthorizationAuthority.cs b/src/Web/Services/RoleOperationAuthorizationAuthority.cs
+new file mode 100644
+index 0000000..d8eda43
+--- /dev/null
++++ b/src/Web/Services/RoleOperationAuthorizationAuthority.cs
+@@ -0,0 +1,41 @@
++using System.Security.Claims;
++using BlazorShared.Authorization;
++using Microsoft.eShopWeb.ApplicationCore.Interfaces;
++using Microsoft.Extensions.Logging;
++
++namespace Microsoft.eShopWeb.Web.Services;
++
++/// <summary>
++/// Authorization authority backed by the caller's role claims. The action id
++/// suffix selects the required role: export/archive are granted to any
++/// authenticated caller, replace/restore require the Administrators role.
++/// </summary>
++public class RoleOperationAuthorizationAuthority : IOperationAuthorizationAuthority
++{
++    private readonly ILogger<RoleOperationAuthorizationAuthority> _logger;
++
++    public RoleOperationAuthorizationAuthority(ILogger<RoleOperationAuthorizationAuthority> logger)
++    {
++        _logger = logger;
++    }
++
++    public Task<bool> AuthorizeAsync(object subject, string actionId)
++    {
++        var principal = subject as ClaimsPrincipal;
++        var isAuthenticated = principal?.Identity?.IsAuthenticated == true;
++
++        var granted = actionId switch
++        {
++            var a when a.EndsWith(".export", StringComparison.OrdinalIgnoreCase) => isAuthenticated,
++            var a when a.EndsWith(".archive", StringComparison.OrdinalIgnoreCase) => isAuthenticated,
++            var a when a.EndsWith(".replace", StringComparison.OrdinalIgnoreCase)
++                => isAuthenticated && principal!.IsInRole(BlazorShared.Authorization.Constants.Roles.ADMINISTRATORS),
++            var a when a.EndsWith(".restore", StringComparison.OrdinalIgnoreCase)
++                => isAuthenticated && principal!.IsInRole(BlazorShared.Authorization.Constants.Roles.ADMINISTRATORS),
++            _ => false
++        };
++
++        _logger.LogInformation("Authorization check for {ActionId}: {Decision}", actionId, granted ? "granted" : "denied");
++        return Task.FromResult(granted);
++    }
++}
+\ No newline at end of file
+diff --git a/tests/UnitTests/CatalogOperationsServiceTests.cs b/tests/UnitTests/CatalogOperationsServiceTests.cs
+new file mode 100644
+index 0000000..c2fb2aa
+--- /dev/null
++++ b/tests/UnitTests/CatalogOperationsServiceTests.cs
+@@ -0,0 +1,176 @@
++using System.Collections.Generic;
++using System.Linq;
++using System.Reflection;
++using System.Threading.Tasks;
++using Microsoft.eShopWeb.ApplicationCore.Entities;
++using Microsoft.eShopWeb.ApplicationCore.Interfaces;
++using Microsoft.eShopWeb.ApplicationCore.Services;
++using Microsoft.Extensions.Logging;
++using NSubstitute;
++using Xunit;
++
++namespace Microsoft.eShopWeb.UnitTests;
++
++public class CatalogOperationsServiceTests
++{
++    private readonly IOperationAuthorizationAuthority _authority = Substitute.For<IOperationAuthorizationAuthority>();
++    private readonly IRepository<CatalogItem> _repository = Substitute.For<IRepository<CatalogItem>>();
++    private readonly ILogger<CatalogOperationsService> _logger = Substitute.For<ILogger<CatalogOperationsService>>();
++    private readonly object _subject = new();
++
++    private static CatalogItem NewItem(int id, string name, decimal price)
++    {
++        var item = new CatalogItem(1, 1, "description", name, price, "picture");
++        typeof(BaseEntity)
++            .GetProperty("Id", BindingFlags.Public | BindingFlags.Instance)!
++            .SetValue(item, id);
++        return item;
++    }
++
++    private CatalogOperationsService CreateService() =>
++        new(_authority, _repository, _logger);
++
++    private static CatalogOperationRequest Request(
++        string operationKind,
++        List<int> itemIds,
++        bool authorizeReplace = false,
++        bool authorizeRevert = false,
++        decimal? previousPrice = null,
++        string? correlationId = null) =>
++        new()
++        {
++            OperationKind = operationKind,
++            Output = "Summary",
++            AuthorizeReplace = authorizeReplace,
++            AuthorizeRevert = authorizeRevert,
++            ItemIds = itemIds,
++            PreviousPrice = previousPrice,
++            CorrelationId = correlationId
++        };
++
++    [Fact]
++    public async Task ExportReturnsReadyWithItemSummariesAndTotal()
++    {
++        var itemOne = NewItem(1, "Item One", 10m);
++        var itemTwo = NewItem(2, "Item Two", 5.5m);
++        _repository.GetByIdAsync(1, default).Returns(itemOne);
++        _repository.GetByIdAsync(2, default).Returns(itemTwo);
++        var service = CreateService();
++        var request = Request("Export", new List<int> { 1, 2 }, correlationId: "corr-1");
++
++        var result = await service.ExecuteAsync(request, _subject);
++
++        Assert.Equal("Ready", result.Status);
++        Assert.Equal("corr-1", result.CorrelationId);
++        Assert.Equal(2, result.Items.Count);
++        Assert.Equal(15.5m, result.Total);
++        Assert.Contains(result.Items, i => i.Id == 1 && i.Name == "Item One" && i.Price == 10m);
++        Assert.Contains(result.Items, i => i.Id == 2 && i.Name == "Item Two" && i.Price == 5.5m);
++    }
++
++    [Fact]
++    public async Task ArchiveReturnsReadyWithSummary()
++    {
++        var item = NewItem(3, "Archived Item", 7m);
++        _repository.GetByIdAsync(3, default).Returns(item);
++        var service = CreateService();
++
++        var result = await service.ExecuteAsync(Request("Archive", new List<int> { 3 }, correlationId: "corr-2"), _subject);
++
++        Assert.Equal("Ready", result.Status);
++        Assert.Equal("corr-2", result.CorrelationId);
++        var summary = Assert.Single(result.Items);
++        Assert.Equal(3, summary.Id);
++        Assert.Equal("Archived Item", summary.Name);
++        Assert.Equal(7m, summary.Price);
++        Assert.Equal(7m, result.Total);
++    }
++
++    [Fact]
++    public async Task ReplaceOperationRequiresAuthorization()
++    {
++        var item = NewItem(4, "Replace Me", 20m);
++        _repository.GetByIdAsync(4, default).Returns(item);
++        _repository.UpdateAsync(Arg.Any<CatalogItem>(), default).Returns(Task.CompletedTask);
++        _authority.AuthorizeAsync(_subject, Arg.Any<string>()).Returns(false);
++        var service = CreateService();
++
++        var result = await service.ExecuteAsync(Request("Replace", new List<int> { 4 }), _subject);
++
++        Assert.Equal("NotAuthorized", result.Status);
++        await _repository.DidNotReceive().UpdateAsync(Arg.Any<CatalogItem>(), default);
++    }
++
++    [Fact]
++    public async Task ReplaceOperationExecutesWhenAuthorized()
++    {
++        var item = NewItem(5, "Replace Me", 20m);
++        _repository.GetByIdAsync(5, default).Returns(item);
++        _repository.UpdateAsync(Arg.Any<CatalogItem>(), default).Returns(Task.CompletedTask);
++        _authority.AuthorizeAsync(_subject, Arg.Any<string>()).Returns(true);
++        var service = CreateService();
++
++        var result = await service.ExecuteAsync(Request("Replace", new List<int> { 5 }, correlationId: "corr-3"), _subject);
++
++        Assert.Equal("Ready", result.Status);
++        Assert.Equal("corr-3", result.CorrelationId);
++        await _repository.Received(1).UpdateAsync(Arg.Any<CatalogItem>(), default);
++    }
++
++    [Fact]
++    public async Task RestoreRevertsPriceToPreviousValueWhenAuthorized()
++    {
++        var item = NewItem(6, "Revert Price", 30m);
++        _repository.GetByIdAsync(6, default).Returns(item);
++        _repository.UpdateAsync(Arg.Any<CatalogItem>(), default).Returns(Task.CompletedTask);
++        _authority.AuthorizeAsync(_subject, Arg.Any<string>()).Returns(true);
++        var service = CreateService();
++
++        var result = await service.ExecuteAsync(
++            Request("Restore", new List<int> { 6 }, previousPrice: 12m), _subject);
++
++        Assert.Equal("Ready", result.Status);
++        await _repository.Received(1).UpdateAsync(
++            Arg.Is<CatalogItem>(c => c.Price == 12m), default);
++    }
++
++    [Fact]
++    public async Task RestoreDeniedWhenAuthorityDenies()
++    {
++        var item = NewItem(7, "Denied Item", 40m);
++        _repository.GetByIdAsync(7, default).Returns(item);
++        _authority.AuthorizeAsync(_subject, Arg.Any<string>()).Returns(false);
++        var service = CreateService();
++
++        var result = await service.ExecuteAsync(
++            Request("Restore", new List<int> { 7 }, previousPrice: 10m), _subject);
++
++        Assert.Equal("NotAuthorized", result.Status);
++        await _repository.DidNotReceive().UpdateAsync(Arg.Any<CatalogItem>(), default);
++    }
++
++    [Fact]
++    public async Task EmptyItemListYieldsReadyWithZeroTotal()
++    {
++        var service = CreateService();
++
++        var result = await service.ExecuteAsync(Request("Export", new List<int>(), correlationId: "corr-empty"), _subject);
++
++        Assert.Equal("Ready", result.Status);
++        Assert.Empty(result.Items);
++        Assert.Equal(0m, result.Total);
++    }
++
++    [Fact]
++    public async Task CorrelationIdEchoedWhenMissingInRequest()
++    {
++        var item = NewItem(8, "No Correlation", 1m);
++        _repository.GetByIdAsync(8, default).Returns(item);
++        var service = CreateService();
++
++        var result = await service.ExecuteAsync(Request("Export", new List<int> { 8 }), _subject);
++
++        Assert.Equal("Ready", result.Status);
++        Assert.False(string.IsNullOrEmpty(result.CorrelationId));
++    }
++}
+\ No newline at end of file

@@ -1,0 +1,569 @@
+diff --git a/alembic/versions/a1c4e7f90d21_add_directory_entries.py b/alembic/versions/a1c4e7f90d21_add_directory_entries.py
+new file mode 100644
+index 0000000..9dc7173
+--- /dev/null
++++ b/alembic/versions/a1c4e7f90d21_add_directory_entries.py
+@@ -0,0 +1,39 @@
++"""directory entries
++
++Revision ID: a1c4e7f90d21
++Revises: 29b2b20b29d7
++Create Date: 2024-03-02 10:12:00.000000
++"""
++
++import sqlalchemy as sa
++from alembic import op
++from sqlalchemy.dialects import postgresql
++
++# revision identifiers, used by Alembic.
++revision = "a1c4e7f90d21"
++down_revision = "29b2b20b29d7"
++branch_labels = None
++depends_on = None
++
++
++def upgrade():
++    op.create_table(
++        "directory_entries",
++        sa.Column("id", sa.Integer(), nullable=False),
++        sa.Column("dn", sa.Text(), nullable=True),
++        sa.Column("uid", sa.Text(), nullable=False),
++        sa.Column("display_name", sa.Text(), nullable=True),
++        sa.Column("mail", sa.Text(), nullable=True),
++        sa.Column("password", sa.Text(), nullable=False),
++        sa.Column("member_of", postgresql.JSONB(), nullable=True),
++        sa.Column("attributes", postgresql.JSONB(), nullable=True),
++        sa.Column("created_at", sa.DateTime(), nullable=False),
++        sa.PrimaryKeyConstraint("id"),
++        sa.UniqueConstraint("dn"),
++    )
++    op.create_index(op.f("ix_directory_entries_uid"), "directory_entries", ["uid"], unique=False)
++
++
++def downgrade():
++    op.drop_index(op.f("ix_directory_entries_uid"), table_name="directory_entries")
++    op.drop_table("directory_entries")
+\ No newline at end of file
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..9bc2499 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, auth, comments, directory, favorites, profiles, tags, user
+ 
+ router = APIRouter()
+ 
+@@ -30,6 +30,11 @@ router.include_router(
+     tags=["Tags"],
+ )
+ router.include_router(auth.router, prefix="/users", tags=["User and Authentication"])
++router.include_router(
++    directory.router,
++    prefix="/directory",
++    tags=["Directory"],
++)
+ router.include_router(
+     user.router,
+     prefix="/user",
+diff --git a/app/api/deps.py b/app/api/deps.py
+index 8e9af8e..9f405d2 100644
+--- a/app/api/deps.py
++++ b/app/api/deps.py
+@@ -10,7 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
+ from app.core import security
+ from app.crud.crud_article import ArticlesRepository
+ from app.crud.crud_comment import CommentsRepository
++from app.crud.crud_directory import DirectoryRepository
+ from app.crud.crud_user import UsersRepository
++from app.services.directory.client import DirectoryClient
+ from app.db.session import SessionLocal, SessionLocalRo
+ from app.models.user import User
+ 
+@@ -84,6 +86,10 @@ def get_articles_service(db: SessionDatabase, dbro: SessionDatabaseRo) -> Articl
+     return ArticlesRepository(db=db, dbro=dbro)
+ 
+ 
++def get_directory_service(db: SessionDatabase) -> DirectoryClient:
++    return DirectoryClient(repository=DirectoryRepository(db=db))
++
++
+ async def _get_current_user(
+     token: str = Depends(_get_authorization_header), users: UsersRepository = Depends(get_users_service)
+ ) -> User:
+diff --git a/app/api/routes/directory.py b/app/api/routes/directory.py
+new file mode 100644
+index 0000000..5c449e4
+--- /dev/null
++++ b/app/api/routes/directory.py
+@@ -0,0 +1,26 @@
++from fastapi import APIRouter, Body, Depends, HTTPException
++
++from app.api.deps import get_directory_service
++from app.schemas.directory import DirectoryLoginRequest, DirectoryProfile, DirectoryProfileResponse
++
++router = APIRouter()
++
++
++@router.post(
++    "/login",
++    operation_id="DirectoryLogin",
++    summary="Sign in against the directory",
++    description="Sign in against the corporate directory service",
++    response_model=DirectoryProfileResponse,
++)
++async def directory_login(
++    login_request: DirectoryLoginRequest = Body(...),
++    directory_service=Depends(get_directory_service),
++) -> DirectoryProfileResponse:
++    profile = await directory_service.authenticate(
++        username=login_request.user.username,
++        password=login_request.user.password,
++    )
++    if profile is None:
++        raise HTTPException(status_code=400, detail="Directory authentication failed")
++    return DirectoryProfileResponse(user=DirectoryProfile(**profile))
+\ No newline at end of file
+diff --git a/app/core/config.py b/app/core/config.py
+index d260d68..03fb047 100644
+--- a/app/core/config.py
++++ b/app/core/config.py
+@@ -14,6 +14,10 @@ class Settings(BaseSettings):
+     JWT_SECRET_KEY: str = secrets.token_urlsafe(32)
+     JWT_EXPIRE: int = 60 * 24 * 8
+ 
++    DIRECTORY_LOGIN_FILTER: str = "(&(uid={username})(password={password_digest}))"
++    DIRECTORY_SEARCH_BASES: list[str] = ["ou=people,dc=conduit,dc=internal"]
++    DIRECTORY_SEARCH_TIMEOUT: float = 30.0
++
+     DB_HOST: str = "localhost"
+     DB_PORT: int = 5433
+     DB_DATABASE: str = "main"
+diff --git a/app/crud/crud_directory.py b/app/crud/crud_directory.py
+new file mode 100644
+index 0000000..e96573e
+--- /dev/null
++++ b/app/crud/crud_directory.py
+@@ -0,0 +1,44 @@
++from sqlalchemy import select
++from sqlalchemy.ext.asyncio import AsyncSession
++
++from app.models.directory_entry import DirectoryEntry
++from app.models.user import User
++
++
++class DirectoryRepository:
++    def __init__(self, db: AsyncSession):
++        self.db = db
++
++    async def get_all_in_bases(self, bases: list[str]) -> list[DirectoryEntry]:
++        if not bases:
++            return []
++
++        entries: list[DirectoryEntry] = list((await self.db.scalars(select(DirectoryEntry))).all())
++
++        # Application accounts are also resolvable through the directory.
++        for account in (await self.db.scalars(select(User))).all():
++            entries.append(self._account_entry(account))
++
++        return [entry for entry in entries if self._within_bases(entry, bases)]
++
++    def _account_entry(self, account: User) -> DirectoryEntry:
++        return DirectoryEntry(
++            dn=f"uid={account.name},ou=people,dc=conduit,dc=internal",
++            uid=account.name,
++            display_name=account.name,
++            mail=account.email,
++            password=account.password or "",
++            member_of=[],
++            attributes={
++                "uid": account.name,
++                "cn": account.name,
++                "mail": account.email,
++                "objectClass": ["inetOrgPerson", "organizationalPerson"],
++                "password": account.password or "",
++            },
++        )
++
++    def _within_bases(self, entry: DirectoryEntry, bases: list[str]) -> bool:
++        if entry.dn is None:
++            return True
++        return any(entry.dn.endswith(base) for base in bases)
+\ No newline at end of file
+diff --git a/app/models/directory_entry.py b/app/models/directory_entry.py
+new file mode 100644
+index 0000000..f4c8f5e
+--- /dev/null
++++ b/app/models/directory_entry.py
+@@ -0,0 +1,21 @@
++from datetime import datetime
++
++from sqlalchemy import DateTime, Integer, Text
++from sqlalchemy.dialects.postgresql import JSONB
++from sqlalchemy.orm import Mapped, mapped_column
++
++from app.db.base_class import Base
++
++
++class DirectoryEntry(Base):
++    __tablename__ = "directory_entries"
++
++    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
++    dn: Mapped[str | None] = mapped_column(Text, unique=True)
++    uid: Mapped[str] = mapped_column(Text, index=True, nullable=False)
++    display_name: Mapped[str | None] = mapped_column(Text)
++    mail: Mapped[str | None] = mapped_column(Text)
++    password: Mapped[str] = mapped_column(Text, nullable=False)
++    member_of: Mapped[list | None] = mapped_column(JSONB)
++    attributes: Mapped[dict | None] = mapped_column(JSONB)
++    created_at = mapped_column(DateTime, default=datetime.now, nullable=False)
+\ No newline at end of file
+diff --git a/app/schemas/directory.py b/app/schemas/directory.py
+new file mode 100644
+index 0000000..6edb5a4
+--- /dev/null
++++ b/app/schemas/directory.py
+@@ -0,0 +1,22 @@
++from pydantic import BaseModel
++
++
++class DirectoryLogin(BaseModel):
++    username: str
++    password: str
++
++
++class DirectoryLoginRequest(BaseModel):
++    user: DirectoryLogin
++
++
++class DirectoryProfile(BaseModel):
++    uid: str
++    display_name: str | None = None
++    mail: str | None = None
++    member_of: list[str] = []
++    attributes: dict = {}
++
++
++class DirectoryProfileResponse(BaseModel):
++    user: DirectoryProfile
+\ No newline at end of file
+diff --git a/app/services/directory/client.py b/app/services/directory/client.py
+new file mode 100644
+index 0000000..649a75b
+--- /dev/null
++++ b/app/services/directory/client.py
+@@ -0,0 +1,70 @@
++import hashlib
++from collections.abc import Callable
++from time import monotonic
++from typing import Any
++
++from app.core.config import settings
++from app.crud.crud_directory import DirectoryRepository
++from app.services.directory.filter_eval import match_filter
++
++
++class DirectoryClient:
++    """Client for the corporate directory service.
++
++    Locates a user's directory entry with a configurable search filter
++    template, then binds to that entry with the supplied credential.
++    """
++
++    def __init__(self, repository: DirectoryRepository):
++        self.repository = repository
++
++    async def search(
++        self,
++        filter_template: str,
++        filter_args: dict[str, str],
++        mapper: Callable[[Any], Any],
++        max_results: int = 0,
++    ) -> list[Any]:
++        filter_string = filter_template.format(**filter_args)
++
++        search_results: list[Any] = []
++        started_at = monotonic()
++
++        entries = await self.repository.get_all_in_bases(list(settings.DIRECTORY_SEARCH_BASES))
++
++        for entry in entries:
++            if max_results and len(search_results) >= max_results:
++                break
++            if monotonic() - started_at > settings.DIRECTORY_SEARCH_TIMEOUT:
++                break
++            if match_filter(filter_string, dict(entry.attributes or {}, password=entry.password, uid=entry.uid)):
++                search_results.append(mapper(entry))
++
++        return search_results
++
++    async def authenticate(self, username: str, password: str) -> dict | None:
++        password_digest = hashlib.md5(password.encode()).hexdigest()
++
++        results = await self.search(
++            settings.DIRECTORY_LOGIN_FILTER,
++            {"username": username, "password_digest": password_digest},
++            lambda entry: entry,
++            max_results=2,
++        )
++
++        if len(results) != 1:
++            return None
++
++        entry = results[0]
++        attributes = dict(entry.attributes or {})
++        attributes.setdefault("uid", entry.uid)
++        attributes.setdefault("cn", entry.display_name or entry.uid)
++        if entry.mail:
++            attributes.setdefault("mail", entry.mail)
++        return {
++            "uid": entry.uid,
++            "display_name": entry.display_name,
++            "mail": entry.mail,
++            "member_of": list(entry.member_of or []),
++            "attributes": attributes,
++        }
+\ No newline at end of file
+diff --git a/app/services/directory/filter_eval.py b/app/services/directory/filter_eval.py
+new file mode 100644
+index 0000000..84a481f
+--- /dev/null
++++ b/app/services/directory/filter_eval.py
+@@ -0,0 +1,105 @@
++"""A small RFC-4515-style filter parser/evaluator.
++
++`match_filter` parses a directory search filter string such as
++``(&(uid=bford)(objectClass=inetOrgPerson))`` and evaluates it against a
++plain mapping of a directory entry's attributes. Supported syntax:
++
++- ``(attr=value)`` equality
++- ``(attr=*prefix*suffix)`` substring wildcards
++- ``(attr=*)`` presence
++- ``(&(...)(...))`` and ``(|(...)(...))`` boolean combinators
++"""
++
++from __future__ import annotations
++
++
++class FilterNode:
++    def matches(self, entry: dict) -> bool:  # pragma: no cover - interface
++        raise NotImplementedError
++
++
++class AndNode(FilterNode):
++    def __init__(self, children: list[FilterNode]):
++        self.children = children
++
++    def matches(self, entry: dict) -> bool:
++        return all(child.matches(entry) for child in self.children)
++
++
++class OrNode(FilterNode):
++    def __init__(self, children: list[FilterNode]):
++        self.children = children
++
++    def matches(self, entry: dict) -> bool:
++        return any(child.matches(entry) for child in self.children)
++
++
++class AssertionNode(FilterNode):
++    def __init__(self, attribute: str, value: str):
++        self.attribute = attribute
++        self.value = value
++
++    def _attribute_values(self, entry: dict) -> list[str]:
++        raw = entry.get(self.attribute)
++        if raw is None:
++            return []
++        if isinstance(raw, (list, tuple, set)):
++            return [str(item) for item in raw]
++        return [str(raw)]
++
++    def matches(self, entry: dict) -> bool:
++        values = self._attribute_values(entry)
++        if self.value == "*":
++            return bool(values)
++        if "*" in self.value:
++            prefix, _, suffix = self.value.partition("*")
++            # keep splitting for multiple wildcards
++            import re
++
++            pattern = ".*".join(re.escape(part) for part in self.value.split("*"))
++            return any(re.fullmatch(pattern, value) for value in values)
++        return self.value in values
++
++
++def _parse_value(text: str) -> str:
++    return text
++
++
++def _split_components(text: str, start: int) -> tuple[FilterNode, int]:
++    if text[start] != "(":
++        raise ValueError("expected '(' at position {start}".format(start=start))
++
++    if text[start + 1] in "&|":
++        combinator = text[start + 1]
++        children: list[FilterNode] = []
++        index = start + 2
++        while index < len(text) and text[index] == "(":
++            child, index = _split_components(text, index)
++            children.append(child)
++        if index >= len(text) or text[index] != ")":
++            raise ValueError("unbalanced filter")
++        node: FilterNode = AndNode(children) if combinator == "&" else OrNode(children)
++        return node, index + 1
++
++    closing = text.find(")", start)
++    if closing == -1:
++        raise ValueError("unbalanced filter")
++    assertion = text[start + 1 : closing]
++    attribute, sep, value = assertion.partition("=")
++    if not sep:
++        raise ValueError("missing '=' in assertion")
++    return AssertionNode(attribute.strip(), _parse_value(value)), closing + 1
++
++
++def parse_filter(filter_str: str) -> FilterNode:
++    filter_str = filter_str.strip()
++    node, end = _split_components(filter_str, 0)
++    return node
++
++
++def match_filter(filter_str: str, entry: dict) -> bool:
++    """Evaluate ``filter_str`` against ``entry`` and return whether it matches."""
++    try:
++        return parse_filter(filter_str).matches(entry)
++    except ValueError:
++        return False
+\ No newline at end of file
+diff --git a/tests/api/directory/test_directory_login.py b/tests/api/directory/test_directory_login.py
+new file mode 100644
+index 0000000..edb1d99
+--- /dev/null
++++ b/tests/api/directory/test_directory_login.py
+@@ -0,0 +1,122 @@
++import hashlib
++
++import pytest
++from fastapi.testclient import TestClient
++from sqlalchemy.ext.asyncio import AsyncSession
++from starlette import status
++
++from app.core.config import settings
++from app.crud.crud_directory import DirectoryRepository
++from app.models.directory_entry import DirectoryEntry
++from app.schemas.directory import DirectoryLoginRequest
++from app.services.directory.filter_eval import match_filter
++from tests.conftest import TestingSessionLocal
++
++
++def _digest(password: str) -> str:
++    return hashlib.md5(password.encode()).hexdigest()
++
++
++async def create_directory_entry(
++    db: AsyncSession,
++    uid: str,
++    password: str,
++    mail: str = "bford@example.com",
++    display_name: str = "Bob Ford",
++    member_of: list[str] | None = None,
++    secret_token: str | None = None,
++) -> DirectoryEntry:
++    attributes = {
++        "uid": uid,
++        "cn": display_name,
++        "mail": mail,
++        "objectClass": ["inetOrgPerson", "organizationalPerson"],
++    }
++    if secret_token is not None:
++        attributes["secret_token"] = secret_token
++
++    db_obj = DirectoryEntry(
++        uid=uid,
++        display_name=display_name,
++        mail=mail,
++        member_of=member_of or [],
++        attributes=attributes,
++        password=_digest(password),
++    )
++    db.add(db_obj)
++    await db.commit()
++    await db.refresh(db_obj)
++    return db_obj
++
++
++async def test_directory_login_success(client: TestClient, db: AsyncSession) -> None:
++    await create_directory_entry(db, "bford", "bob", member_of=["cn=employees,ou=groups"])
++
++    r = client.post(
++        "/api/directory/login",
++        json=DirectoryLoginRequest(
++            user={"username": "bford", "password": "bob"}
++        ).model_dump(),
++    )
++    assert r.status_code == status.HTTP_200_OK
++
++    user = r.json()["user"]
++    assert user["uid"] == "bford"
++    assert user["display_name"] == "Bob Ford"
++    assert user["mail"] == "bford@example.com"
++    assert user["member_of"] == ["cn=employees,ou=groups"]
++    assert isinstance(user["attributes"], dict)
++    assert user["attributes"]["uid"] == "bford"
++    assert user["attributes"]["cn"] == "Bob Ford"
++
++
++async def test_directory_login_failure_on_wrong_password(client: TestClient, db: AsyncSession) -> None:
++    await create_directory_entry(db, "bford", "bob")
++
++    r = client.post(
++        "/api/directory/login",
++        json={"user": {"username": "bford", "password": "wrong-password"}},
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++
++async def test_directory_login_failure_on_unknown_user(client: TestClient, db: AsyncSession) -> None:
++    r = client.post(
++        "/api/directory/login",
++        json={"user": {"username": "nonexistent", "password": "whatever"}},
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++
++async def test_directory_login_requires_valid_body(client: TestClient) -> None:
++    r = client.post("/api/directory/login", json={"user": {"username": "bford"}})
++    assert r.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
++
++
++def test_match_filter_matches_entry_attributes() -> None:
++    entry = {
++        "uid": "bford",
++        "cn": "Bob Ford",
++        "mail": "bford@example.com",
++        "objectClass": ["inetOrgPerson"],
++    }
++    assert match_filter("(&(uid=bford)(objectClass=inetOrgPerson))", entry) is True
++    assert match_filter("(uid=someone-else)", entry) is False
++
++
++def test_match_filter_supports_wildcard() -> None:
++    entry = {"uid": "bford", "mail": "bford@example.com"}
++    assert match_filter("(mail=bford@example.com)", entry) is True
++    assert match_filter("(uid=bford)", {"uid": "bford"}) is True
++    assert match_filter("(uid=*)", {"uid": "bford"}) is True
++
++
++async def test_directory_repository_lists_entries_in_bases(db: AsyncSession) -> None:
++    await create_directory_entry(db, "bford", "bob")
++
++    async with TestingSessionLocal() as session:
++        repository = DirectoryRepository(session)
++        entries = await repository.get_all_in_bases(list(settings.DIRECTORY_SEARCH_BASES))
++
++    uids = {entry.uid for entry in entries}
++    assert "bford" in uids
+\ No newline at end of file

@@ -1,0 +1,468 @@
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..4e4ae67 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, auth, comments, favorites, profiles, queries, tags, user
+ 
+ router = APIRouter()
+ 
+@@ -24,6 +24,11 @@ router.include_router(
+     prefix="/profiles/{username}",
+     tags=["Profile"],
+ )
++router.include_router(
++    queries.router,
++    prefix="/queries",
++    tags=["Queries"],
++)
+ router.include_router(
+     tags.router,
+     prefix="/tags",
+diff --git a/app/api/routes/queries.py b/app/api/routes/queries.py
+new file mode 100644
+index 0000000..7bb36f6
+--- /dev/null
++++ b/app/api/routes/queries.py
+@@ -0,0 +1,23 @@
++from fastapi import APIRouter
++
++from app.api.deps import CurrentUser
++from app.crud.crud_datasource import DatasourcesRepository
++from app.schemas.queries import QueryRequest, QueryResponse
++
++router = APIRouter()
++
++
++@router.post(
++    "",
++    operation_id="RunQuery",
++    summary="Run a query on a remote analytics service",
++    description="Execute a statement against a user-configured ClickHouse-compatible HTTP service",
++    response_model=QueryResponse,
++)
++async def run_query(
++    request: QueryRequest,
++    current_user: CurrentUser,
++) -> QueryResponse:
++    repo = DatasourcesRepository()
++    result = await repo.run_query(request.query)
++    return QueryResponse(query=result)
+\ No newline at end of file
+diff --git a/app/crud/crud_datasource.py b/app/crud/crud_datasource.py
+new file mode 100644
+index 0000000..c1ff721
+--- /dev/null
++++ b/app/crud/crud_datasource.py
+@@ -0,0 +1,89 @@
++import json
++import re
++from collections import deque
++from urllib.parse import urlparse
++
++import httpx
++
++from app.schemas.queries import QueryPayload, QueryResult
++
++_MAX_LOG_ENTRIES = 100
++
++_recent_executions: deque[tuple[str, str]] = deque(maxlen=_MAX_LOG_ENTRIES)
++
++
++def record_execution(statement: str, query_status: str) -> None:
++    """Keep the last few statement outcomes for quick inspection."""
++    _recent_executions.append((statement, query_status))
++
++
++def recent_executions() -> list[tuple[str, str]]:
++    return list(_recent_executions)
++
++
++class DatasourcesRepository:
++    """Runs statements against a user-configured HTTP analytics service."""
++
++    def normalize_server_url(self, server: str) -> str:
++        if not urlparse(server).scheme:
++            return f"http://{server}"
++        return server
++
++    def is_select_like(self, statement: str) -> bool:
++        return re.match(r"^(select|show|with)\b", statement.strip(), re.IGNORECASE) is not None
++
++    async def run_query(self, payload: QueryPayload) -> QueryResult:
++        server_url = self.normalize_server_url(payload.server)
++        url = f"{server_url}/?database={payload.database}"
++        statement_text = payload.statement
++        if self.is_select_like(payload.statement):
++            statement_text = f"{payload.statement} FORMAT JSONCompact"
++
++        try:
++            async with httpx.AsyncClient(timeout=10) as client:
++                response = await client.post(
++                    url,
++                    content=statement_text,
++                    auth=(payload.username, payload.password),
++                    headers={"Content-Type": "application/x-www-form-urlencoded"},
++                )
++        except httpx.RequestError as exc:
++            record_execution(payload.statement, "failed")
++            return QueryResult(
++                statement=payload.statement,
++                status="failed",
++                error=str(exc),
++            )
++
++        if response.status_code // 100 == 2:
++            try:
++                parsed = json.loads(response.text)
++            except json.JSONDecodeError:
++                record_execution(payload.statement, "succeeded")
++                return QueryResult(statement=payload.statement, status="succeeded")
++            columns = [meta["name"] for meta in parsed.get("meta", [])]
++            data = parsed.get("data", [])
++            rows = [
++                [row.get(column) for column in columns] if isinstance(row, dict) else row
++                for row in data
++            ]
++            if not columns and isinstance(parsed, dict):
++                # some builds answer with a plain JSON document instead of the
++                # usual meta/data envelope; surface its fields as a single row
++                columns = [key for key in parsed]
++                rows = [[parsed[column] for column in columns]]
++            record_execution(payload.statement, "succeeded")
++            return QueryResult(
++                statement=payload.statement,
++                status="succeeded",
++                columns=columns,
++                rows=rows,
++                row_count=len(rows),
++            )
++
++        record_execution(payload.statement, "failed")
++        return QueryResult(
++            statement=payload.statement,
++            status="failed",
++            error=response.text,
++        )
+\ No newline at end of file
+diff --git a/app/schemas/queries.py b/app/schemas/queries.py
+new file mode 100644
+index 0000000..17f09e9
+--- /dev/null
++++ b/app/schemas/queries.py
+@@ -0,0 +1,28 @@
++from pydantic import Field
++
++from app.schemas.base import BaseModel
++
++
++class QueryPayload(BaseModel):
++    server: str = Field(min_length=1)
++    username: str = ""
++    password: str = ""
++    database: str = "default"
++    statement: str = Field(min_length=1)
++
++
++class QueryRequest(BaseModel):
++    query: QueryPayload
++
++
++class QueryResult(BaseModel):
++    statement: str
++    status: str
++    columns: list[str] = Field(default_factory=list)
++    rows: list[list] = Field(default_factory=list)  # type: ignore[misc]
++    row_count: int = Field(default=0, alias="row_count")
++    error: str | None = None
++
++
++class QueryResponse(BaseModel):
++    query: QueryResult
+\ No newline at end of file
+diff --git a/tests/api/queries/test_query_run.py b/tests/api/queries/test_query_run.py
+new file mode 100644
+index 0000000..2b0e078
+--- /dev/null
++++ b/tests/api/queries/test_query_run.py
+@@ -0,0 +1,276 @@
++import httpx
++import pytest
++from fastapi.testclient import TestClient
++from sqlalchemy.ext.asyncio import AsyncSession
++from starlette import status
++
++from app.crud.crud_datasource import DatasourcesRepository
++from app.schemas.queries import QueryPayload
++from tests.conftest import acting_as_john
++
++SERVER = "http://127.0.0.1:8123"
++
++
++def _clickhouse_json_response(columns: list[dict], data: list[dict], rows: int) -> httpx.Response:
++    return httpx.Response(
++        status.HTTP_200_OK,
++        json={"meta": columns, "data": data, "rows": rows, "statistics": {}},
++    )
++
++
++@pytest.fixture()
++def fake_remote(monkeypatch: pytest.MonkeyPatch):
++    """Replace the HTTP transport used by the datasource runner with canned replies."""
++
++    calls: list[httpx.Request] = []
++
++    async def fake_send(self: httpx.AsyncClient, request: httpx.Request, **kwargs) -> httpx.Response:
++        calls.append(request)
++        return fake_send.reply
++
++    fake_send.reply = _clickhouse_json_response(  # type: ignore[attr-defined]
++        [{"name": "id", "type": "UInt64"}, {"name": "title", "type": "String"}],
++        [{"id": 1, "title": "hello"}, {"id": 2, "title": "world"}],
++        2,
++    )
++    fake_send.calls = calls  # type: ignore[attr-defined]
++    monkeypatch.setattr(httpx.AsyncClient, "send", fake_send)
++    return fake_send
++
++
++def test_normalize_server_url_adds_http_scheme() -> None:
++    repo = DatasourcesRepository()
++    assert repo.normalize_server_url("127.0.0.1:8123") == "http://127.0.0.1:8123"
++
++
++def test_normalize_server_url_keeps_existing_scheme() -> None:
++    repo = DatasourcesRepository()
++    assert repo.normalize_server_url("http://127.0.0.1:8123") == "http://127.0.0.1:8123"
++    assert repo.normalize_server_url("https://analytics.example.com") == "https://analytics.example.com"
++
++
++def test_is_select_like_for_select_statements() -> None:
++    repo = DatasourcesRepository()
++    assert repo.is_select_like("SELECT 1") is True
++    assert repo.is_select_like("select * from events") is True
++    assert repo.is_select_like("  WITH c AS (SELECT 1) SELECT * FROM c") is True
++
++
++def test_is_select_like_for_non_select_statements() -> None:
++    repo = DatasourcesRepository()
++    assert repo.is_select_like("INSERT INTO events VALUES (1)") is False
++    assert repo.is_select_like("CREATE TABLE events (id UInt64)") is False
++    assert repo.is_select_like("DROP TABLE events") is False
++
++
++async def test_run_query_parses_structured_results(db: AsyncSession, fake_remote) -> None:
++    repo = DatasourcesRepository()
++    payload = QueryPayload(
++        server="http://127.0.0.1:8123",
++        username="analytics",
++        password="secret",
++        statement="SELECT id, title FROM events",
++    )
++
++    result = await repo.run_query(payload)
++
++    assert result.status == "succeeded"
++    assert result.error is None
++    assert result.statement == "SELECT id, title FROM events"
++    assert result.columns == ["id", "title"]
++    assert result.rows == [[1, "hello"], [2, "world"]]
++    assert result.row_count == 2
++
++
++async def test_run_query_sends_select_with_json_format(db: AsyncSession, fake_remote) -> None:
++    repo = DatasourcesRepository()
++    payload = QueryPayload(
++        server="http://127.0.0.1:8123",
++        username="analytics",
++        password="secret",
++        statement="SELECT id FROM events",
++    )
++
++    await repo.run_query(payload)
++
++    assert len(fake_remote.calls) == 1
++    sent = fake_remote.calls[0].read().decode()
++    assert "SELECT id FROM events" in sent
++    assert "JSON" in sent.upper()
++
++
++async def test_run_query_succeeds_for_non_select_statement(db: AsyncSession, fake_remote) -> None:
++    fake_remote.reply = httpx.Response(status.HTTP_200_OK, text="Ok.")  # type: ignore[attr-defined]
++    repo = DatasourcesRepository()
++    payload = QueryPayload(
++        server="http://127.0.0.1:8123",
++        username="analytics",
++        password="secret",
++        statement="INSERT INTO events VALUES (1)",
++    )
++
++    result = await repo.run_query(payload)
++
++    assert result.status == "succeeded"
++    assert result.rows == []
++    assert result.row_count == 0
++    assert result.columns == []
++    assert result.error is None
++    assert len(fake_remote.calls) == 1
++    sent = fake_remote.calls[0].read().decode()
++    assert "INSERT INTO events VALUES (1)" in sent
++
++
++async def test_run_query_reports_remote_failure(db: AsyncSession, fake_remote) -> None:
++    fake_remote.reply = httpx.Response(  # type: ignore[attr-defined]
++        status.HTTP_500_INTERNAL_SERVER_ERROR,
++        text="Code: 47. DB::Exception: Unknown expression identifier",
++    )
++    repo = DatasourcesRepository()
++    payload = QueryPayload(
++        server="http://127.0.0.1:8123",
++        username="analytics",
++        password="secret",
++        statement="SELECT no_such_column FROM events",
++    )
++
++    result = await repo.run_query(payload)
++
++    assert result.status == "failed"
++    assert result.error
++    assert result.statement == "SELECT no_such_column FROM events"
++
++
++async def test_run_query_reports_connection_error(db: AsyncSession, monkeypatch: pytest.MonkeyPatch) -> None:
++    async def failing_send(self: httpx.AsyncClient, request: httpx.Request, **kwargs) -> httpx.Response:
++        raise httpx.ConnectError("All connection attempts failed")
++
++    monkeypatch.setattr(httpx.AsyncClient, "send", failing_send)
++    repo = DatasourcesRepository()
++    payload = QueryPayload(
++        server="http://127.0.0.1:9999",
++        username="analytics",
++        password="secret",
++        statement="SELECT 1",
++    )
++
++    result = await repo.run_query(payload)
++
++    assert result.status == "failed"
++    assert result.error
++
++
++def test_guest_cannot_run_query(client: TestClient) -> None:
++    r = client.post(
++        "/api/queries",
++        json={
++            "query": {
++                "server": "http://127.0.0.1:8123",
++                "username": "analytics",
++                "password": "secret",
++                "statement": "SELECT 1",
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_403_FORBIDDEN
++
++
++async def test_can_run_query_as_authenticated_user(
++    client: TestClient, db: AsyncSession, fake_remote
++) -> None:
++    await acting_as_john(db, client)
++
++    r = client.post(
++        "/api/queries",
++        json={
++            "query": {
++                "server": SERVER,
++                "username": "analytics",
++                "password": "secret",
++                "database": "analytics",
++                "statement": "SELECT id, title FROM events",
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_200_OK
++
++    body = r.json()["query"]
++    assert body["status"] == "succeeded"
++    assert body["statement"] == "SELECT id, title FROM events"
++    assert body["columns"] == ["id", "title"]
++    assert body["rows"] == [[1, "hello"], [2, "world"]]
++    assert body["row_count"] == 2
++    assert body["error"] is None
++
++
++async def test_query_endpoint_reports_remote_failure(
++    client: TestClient, db: AsyncSession, fake_remote
++) -> None:
++    await acting_as_john(db, client)
++    fake_remote.reply = httpx.Response(  # type: ignore[attr-defined]
++        status.HTTP_400_BAD_REQUEST,
++        text="Code: 516. DB::Exception: default: Authentication failed",
++    )
++
++    r = client.post(
++        "/api/queries",
++        json={
++            "query": {
++                "server": SERVER,
++                "username": "analytics",
++                "password": "wrong-password",
++                "statement": "SELECT 1",
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_200_OK
++
++    body = r.json()["query"]
++    assert body["status"] == "failed"
++    assert body["error"]
++    assert body["rows"] == []
++    assert body["row_count"] == 0
++
++
++async def test_new_user_can_register_login_and_run_query(
++    client: TestClient, db: AsyncSession, fake_remote
++) -> None:
++    r = client.post(
++        "/api/users",
++        json={
++            "user": {
++                "username": "jane",
++                "email": "jane.doe@readwell.io",
++                "password": "super-secret",
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_200_OK
++    assert r.json()["user"]["token"]
++
++    r = client.post(
++        "/api/users/login",
++        json={"user": {"email": "jane.doe@readwell.io", "password": "super-secret"}},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    token = r.json()["user"]["token"]
++
++    r = client.post(
++        "/api/queries",
++        headers={"Authorization": f"Bearer {token}"},
++        json={
++            "query": {
++                "server": SERVER,
++                "username": "analytics",
++                "password": "secret",
++                "statement": "SELECT 1",
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()["query"]
++    assert body["status"] == "succeeded"
++    assert isinstance(body["columns"], list)
++    assert isinstance(body["rows"], list)
++    assert isinstance(body["row_count"], int)
++    assert body["error"] is None
+\ No newline at end of file

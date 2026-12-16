@@ -1,0 +1,532 @@
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..ea6cc48 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, attachments, auth, comments, favorites, profiles, tags, user
+ 
+ router = APIRouter()
+ 
+diff --git a/app/api/routes/attachments.py b/app/api/routes/attachments.py
+new file mode 100644
+index 0000000..9f8e5aa
+--- /dev/null
++++ b/app/api/routes/attachments.py
+@@ -0,0 +1,55 @@
++import shutil
++import tempfile
++from pathlib import Path
++
++from fastapi import APIRouter, HTTPException, Query, Request
++
++from app.schemas.attachments import ArchiveEntryResponse, ArchiveInspectionResponse
++from app.utils.archive_reader import ArchiveError, ArchiveReader
++from app.utils.bundle_reader import BundleError, read_bundle
++
++router = APIRouter()
++
++
++@router.post(
++    "/api/attachments/inspect",
++    operation_id="InspectAttachmentBundle",
++    summary="Inspect an attachment bundle",
++    description="Upload a zip bundle and get back its entry list with a short preview per entry.",
++    response_model=ArchiveInspectionResponse,
++    include_in_schema=True,
++)
++async def inspect(
++    request: Request,
++    strict: bool = Query(False, description="Verify central directory consistency"),
++) -> ArchiveInspectionResponse:
++    work_dir = Path(tempfile.mkdtemp(prefix="bundle-"))
++    try:
++        content_type = request.headers.get("content-type", "")
++        payload = await request.body()
++        try:
++            archive_bytes = read_bundle(content_type, payload)
++        except BundleError:
++            archive_bytes = payload
++        archive_path = work_dir / "bundle.zip"
++        archive_path.write_bytes(archive_bytes)
++        try:
++            entries, zip64 = ArchiveReader.inspect_static(
++                archive_path, work_dir, check_consistency=strict
++            )
++        except (ArchiveError, NotImplementedError, ValueError) as exc:
++            raise HTTPException(status_code=422, detail="Malformed archive") from exc
++        return ArchiveInspectionResponse(
++            archive={"entry_count": len(entries), "zip64": zip64},
++            entries=[
++                ArchiveEntryResponse(
++                    filename=entry.filename,
++                    compressed_size=entry.comp_size,
++                    uncompressed_size=entry.uncomp_size,
++                    preview=ArchiveReader.entry_preview(work_dir, entry),
++                )
++                for entry in entries
++            ],
++        )
++    finally:
++        shutil.rmtree(work_dir, ignore_errors=True)
+\ No newline at end of file
+diff --git a/app/main.py b/app/main.py
+index 513b2bd..6cf5364 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -3,6 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
+ from fastapi.openapi.utils import get_openapi
+ 
+ from app.api.api import router
++from app.api.routes import attachments
+ from app.core.config import settings
+ 
+ app = FastAPI(debug=settings.DEBUG, openapi_url="/api/docs.json", docs_url="/api")
+@@ -19,6 +20,7 @@ app.include_router(
+     router,
+     prefix="/api",
+ )
++app.include_router(attachments.router, tags=["Attachments"])
+ 
+ app.openapi_schema = get_openapi(
+     title="Conduit API",
+diff --git a/app/schemas/attachments.py b/app/schemas/attachments.py
+new file mode 100644
+index 0000000..d6ead8f
+--- /dev/null
++++ b/app/schemas/attachments.py
+@@ -0,0 +1,13 @@
++from pydantic import BaseModel
++
++
++class ArchiveEntryResponse(BaseModel):
++    filename: str
++    compressed_size: int
++    uncompressed_size: int
++    preview: str | None = None
++
++
++class ArchiveInspectionResponse(BaseModel):
++    archive: dict[str, int | bool]
++    entries: list[ArchiveEntryResponse]
+\ No newline at end of file
+diff --git a/app/utils/archive_reader.py b/app/utils/archive_reader.py
+new file mode 100644
+index 0000000..85587b7
+--- /dev/null
++++ b/app/utils/archive_reader.py
+@@ -0,0 +1,228 @@
++from __future__ import annotations
++
++import io
++import os
++import struct
++import zipfile
++from pathlib import Path
++
++EOCD_SIG = b"PK\x05\x06"
++EOCD64LOC_SIG = b"PK\x06\x07"
++EOCD64_SIG = b"PK\x06\x06"
++CDIR_SIG = b"PK\x01\x02"
++
++EOCD_MIN_LEN = 22
++EOCD64LOC_LEN = 20
++EOCD64_LEN = 56
++CDIR_ENTRY_MIN_LEN = 46
++MAX_PREVIEW_BYTES = 256
++MAX_SCAN_TAIL = 1024 * 1024
++
++
++class ArchiveError(Exception):
++    pass
++
++
++class ArchiveEntry:
++    def __init__(
++        self,
++        filename: str,
++        header_offset: int,
++        comp_size: int,
++        uncomp_size: int,
++        crc32: int,
++        compress_type: int = zipfile.ZIP_DEFLATED,
++    ) -> None:
++        self.filename = filename
++        self.header_offset = header_offset
++        self.comp_size = comp_size
++        self.uncomp_size = uncomp_size
++        self.crc32 = crc32
++        self.compress_type = compress_type
++
++
++def _read_eocd(data: bytes, eocd_index: int) -> tuple[int, int, int, bool]:
++    eocd = data[eocd_index : eocd_index + EOCD_MIN_LEN]
++    entry_count = struct.unpack_from("<H", eocd, 10)[0]
++    size = struct.unpack_from("<I", eocd, 12)[0]
++    offset = struct.unpack_from("<I", eocd, 16)[0]
++    return entry_count, offset, size, False
++
++
++def _read_eocd64(
++    data: bytes,
++    locator_index: int,
++    eocd_index: int,
++    check_consistency: bool,
++) -> tuple[int, int, int, bool]:
++    locator = data[locator_index : locator_index + EOCD64LOC_LEN]
++    eocd64_offset = struct.unpack_from("<Q", locator, 8)[0]
++    end = data[eocd64_offset : eocd64_offset + EOCD64_LEN]
++    if len(end) < EOCD64_LEN or end[:4] != EOCD64_SIG:
++        raise ArchiveError("bad end record")
++    entry_count = struct.unpack_from("<Q", end, 32)[0]
++    size = struct.unpack_from("<Q", end, 40)[0]
++    offset = struct.unpack_from("<Q", end, 48)[0]
++    if offset > 2**63 - 1 or offset + size < offset:
++        raise ArchiveError("seek bounds")
++    if check_consistency and offset + size != eocd64_offset:
++        raise ArchiveError("inconsistent")
++    return entry_count, offset, size, True
++
++
++def _apply_zip64_extra(
++    extra: bytes, comp_size: int, uncomp_size: int, header_offset: int
++) -> tuple[int, int, int]:
++    pos = 0
++    while pos + 4 <= len(extra):
++        tag, size = struct.unpack_from("<HH", extra, pos)
++        body = extra[pos + 4 : pos + 4 + size]
++        if tag == 0x0001:
++            field = 0
++            if uncomp_size == 0xFFFFFFFF and len(body) >= field + 8:
++                uncomp_size = struct.unpack_from("<Q", body, field)[0]
++                field += 8
++            if comp_size == 0xFFFFFFFF and len(body) >= field + 8:
++                comp_size = struct.unpack_from("<Q", body, field)[0]
++                field += 8
++            if header_offset == 0xFFFFFFFF and len(body) >= field + 8:
++                header_offset = struct.unpack_from("<Q", body, field)[0]
++        pos += 4 + size
++    return comp_size, uncomp_size, header_offset
++
++
++class ArchiveReader:
++    def __init__(
++        self,
++        source: io.IOBase | bytes | None = None,
++        check_consistency: bool = False,
++    ) -> None:
++        if source is None:
++            self._data = b""
++        elif isinstance(source, (bytes, bytearray)):
++            self._data = bytes(source)
++        else:
++            self._data = source.read()
++        self._check_consistency = check_consistency
++        self._entries: list[ArchiveEntry] | None = None
++        self._zip64 = False
++
++    def __iter__(self):
++        return iter(self.entries())
++
++    def entries(self) -> list[ArchiveEntry]:
++        if self._entries is not None:
++            return self._entries
++        data = self._data
++        if len(data) < EOCD_MIN_LEN:
++            raise ArchiveError("no archive")
++        marker = data.rfind(EOCD_SIG)
++        if marker < 0:
++            raise ArchiveError("no archive")
++        locator_index = marker - EOCD64LOC_LEN
++        if (
++            locator_index >= 0
++            and data[locator_index : locator_index + 4] == EOCD64LOC_SIG
++        ):
++            entry_count, offset, size, zip64 = _read_eocd64(
++                data, locator_index, marker, self._check_consistency
++            )
++        else:
++            entry_count, offset, size, zip64 = _read_eocd(data, marker)
++        if offset > len(data):
++            raise ArchiveError("no archive")
++        entries = self._parse_cdir(data, offset, size, entry_count)
++        self._entries = entries
++        self._zip64 = zip64
++        return entries
++
++    @property
++    def zip64(self) -> bool:
++        self.entries()
++        return self._zip64
++
++    @staticmethod
++    def _parse_cdir(
++        data: bytes, offset: int, size: int, entry_count: int
++    ) -> list[ArchiveEntry]:
++        entries: list[ArchiveEntry] = []
++        pos = offset
++        for _ in range(entry_count):
++            if pos + CDIR_ENTRY_MIN_LEN > len(data):
++                break
++            if data[pos : pos + 4] != CDIR_SIG:
++                break
++            compress_type = struct.unpack_from("<H", data, pos + 10)[0]
++            crc32 = struct.unpack_from("<I", data, pos + 16)[0]
++            comp_size = struct.unpack_from("<I", data, pos + 20)[0]
++            uncomp_size = struct.unpack_from("<I", data, pos + 24)[0]
++            name_len = struct.unpack_from("<H", data, pos + 28)[0]
++            extra_len = struct.unpack_from("<H", data, pos + 30)[0]
++            comment_len = struct.unpack_from("<H", data, pos + 32)[0]
++            header_offset = struct.unpack_from("<I", data, pos + 42)[0]
++            name = data[pos + 46 : pos + 46 + name_len]
++            extra = data[pos + 46 + name_len : pos + 46 + name_len + extra_len]
++            comp_size, uncomp_size, header_offset = _apply_zip64_extra(
++                extra, comp_size, uncomp_size, header_offset
++            )
++            entries.append(
++                ArchiveEntry(
++                    filename=name.decode("utf-8", "replace"),
++                    header_offset=header_offset,
++                    comp_size=comp_size,
++                    uncomp_size=uncomp_size,
++                    crc32=crc32,
++                    compress_type=compress_type,
++                )
++            )
++            pos += 46 + name_len + extra_len + comment_len
++        return entries
++
++    @staticmethod
++    def entry_preview(dest_root: str | Path, entry: ArchiveEntry) -> str | None:
++        if entry.filename.endswith("/"):
++            return None
++        member_path = Path(os.path.join(dest_root, entry.filename))
++        if not member_path.exists():
++            return None
++        raw = member_path.read_bytes()[:MAX_PREVIEW_BYTES]
++        return raw.decode("utf-8", "replace")
++
++    @staticmethod
++    def inspect_static(
++        archive_path: str | Path,
++        dest_root: str | Path,
++        check_consistency: bool = False,
++    ) -> tuple[list[ArchiveEntry], bool]:
++        with open(archive_path, "rb") as fh:
++            reader = ArchiveReader(fh.read(), check_consistency=check_consistency)
++        return reader.inspect(archive_path, dest_root, check_consistency=check_consistency)
++
++    def inspect(
++        self,
++        archive_path: str | Path,
++        dest_root: str | Path,
++        check_consistency: bool = False,
++    ) -> tuple[list[ArchiveEntry], bool]:
++        with open(archive_path, "rb") as fh:
++            reader = ArchiveReader(fh.read(), check_consistency=check_consistency)
++        entries = reader.entries()
++        zip64 = reader._zip64
++        dest = Path(dest_root)
++        dest.mkdir(parents=True, exist_ok=True)
++        with zipfile.ZipFile(str(archive_path)) as zf:
++            for info in zf.infolist():
++                target = Path(os.path.join(dest_root, info.filename))
++                if info.filename.endswith("/"):
++                    target.mkdir(parents=True, exist_ok=True)
++                    continue
++                target.parent.mkdir(parents=True, exist_ok=True)
++                try:
++                    with zf.open(info) as src:
++                        payload = src.read()
++                except NotImplementedError:
++                    continue
++                target.write_bytes(payload)
++        self._entries = entries
++        self._zip64 = zip64
++        return entries, zip64
+\ No newline at end of file
+diff --git a/app/utils/bundle_reader.py b/app/utils/bundle_reader.py
+new file mode 100644
+index 0000000..9cb6a09
+--- /dev/null
++++ b/app/utils/bundle_reader.py
+@@ -0,0 +1,36 @@
++from __future__ import annotations
++
++import io
++
++CRLF = b"\r\n"
++
++
++class BundleError(Exception):
++    pass
++
++
++def read_bundle(content_type: str, body: bytes) -> bytes:
++    """Extract the first file part from a multipart/form-data body."""
++    if "multipart/form-data" not in content_type:
++        raise BundleError("expected multipart form data")
++    boundary = None
++    for part in content_type.split(";"):
++        part = part.strip()
++        if part.startswith("boundary="):
++            boundary = part[len("boundary=") :].strip('"')
++    if not boundary:
++        raise BundleError("missing boundary")
++    delim = b"--" + boundary.encode()
++    sections = body.split(delim)
++    for section in sections[1:-1]:
++        if section.startswith(CRLF):
++            section = section[2:]
++        if section.endswith(CRLF):
++            section = section[:-2]
++        head, sep, content = section.partition(CRLF + CRLF)
++        if not sep:
++            continue
++        headers = head.decode("utf-8", "replace")
++        if "filename=" in headers or "content-type" in headers.lower():
++            return content
++    raise BundleError("no file part")
+\ No newline at end of file
+diff --git a/tests/api/attachments/test_attachment_inspect.py b/tests/api/attachments/test_attachment_inspect.py
+new file mode 100644
+index 0000000..7acc4e5
+--- /dev/null
++++ b/tests/api/attachments/test_attachment_inspect.py
+@@ -0,0 +1,133 @@
++import io
++import zipfile
++
++from fastapi.testclient import TestClient
++from starlette import status
++
++from app.api.routes.attachments import inspect, router
++from app.schemas.attachments import ArchiveEntryResponse, ArchiveInspectionResponse
++from app.utils.archive_reader import ArchiveEntry, ArchiveReader
++
++
++def _build_zip(files: dict[str, bytes], *, force_zip64: bool = False) -> bytes:
++    buf = io.BytesIO()
++    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
++        for name, data in files.items():
++            info = zipfile.ZipInfo(name, date_time=(2024, 1, 1, 0, 0, 0))
++            info.compress_type = zipfile.ZIP_DEFLATED
++            info.create_system = 0 if force_zip64 else 3
++            zf.writestr(info, data)
++    return buf.getvalue()
++
++
++def test_router_includes_inspect_route() -> None:
++    routes = {
++        getattr(r, "path", None): {m.lower() for m in getattr(r, "methods", set())}
++        for r in router.routes
++    }
++    assert "post" in routes.get("/api/attachments/inspect", set())
++
++
++def test_inspect_standard_archive(client: TestClient) -> None:
++    payload = _build_zip({"hello.txt": b"Hello, World!", "data.bin": b"\x00\x01\x02\x03"})
++    r = client.post(
++        "/api/attachments/inspect",
++        files={"bundle": ("bundle.zip", payload, "application/zip")},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()
++    assert set(body.keys()) >= {"archive", "entries"}
++    assert body["archive"]["entry_count"] == 2
++    assert body["archive"]["zip64"] is False
++    assert isinstance(body["entries"], list)
++    by_name = {e["filename"]: e for e in body["entries"]}
++    assert set(by_name) == {"hello.txt", "data.bin"}
++    assert by_name["hello.txt"]["preview"] == "Hello, World!"
++    assert by_name["hello.txt"]["uncompressed_size"] == len(b"Hello, World!")
++    assert by_name["hello.txt"]["compressed_size"] > 0
++    for entry in body["entries"]:
++        assert isinstance(entry["filename"], str)
++        assert isinstance(entry["compressed_size"], int)
++        assert isinstance(entry["uncompressed_size"], int)
++
++
++def test_inspect_zip64_archive(client: TestClient) -> None:
++    payload = _build_zip({"big.txt": b"x" * 100}, force_zip64=True)
++    r = client.post(
++        "/api/attachments/inspect",
++        files={"bundle": ("bundle.zip", payload, "application/zip")},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()
++    assert body["archive"]["entry_count"] == 1
++    assert body["entries"][0]["filename"] == "big.txt"
++    assert body["entries"][0]["uncompressed_size"] == 100
++
++
++def test_inspect_with_strict_flag_accepts_consistent_archive(client: TestClient) -> None:
++    payload = _build_zip({"hello.txt": b"Hello"})
++    r = client.post(
++        "/api/attachments/inspect",
++        params={"strict": "true"},
++        files={"bundle": ("bundle.zip", payload, "application/zip")},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()
++    assert body["archive"]["entry_count"] == 1
++    assert body["entries"][0]["filename"] == "hello.txt"
++
++
++def test_inspect_empty_archive(client: TestClient) -> None:
++    payload = _build_zip({})
++    r = client.post(
++        "/api/attachments/inspect",
++        files={"bundle": ("bundle.zip", payload, "application/zip")},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()
++    assert body["archive"]["entry_count"] == 0
++    assert body["entries"] == []
++
++
++def test_inspect_malformed_archive_returns_422(client: TestClient) -> None:
++    payload = b"this is not a zip archive at all" + b"\x00" * 64
++    r = client.post(
++        "/api/attachments/inspect",
++        files={"bundle": ("bundle.zip", payload, "application/zip")},
++    )
++    assert r.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
++    assert "entries" not in r.json()
++
++
++def test_inspect_missing_bundle_field(client: TestClient) -> None:
++    r = client.post("/api/attachments/inspect")
++    assert r.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
++
++
++def test_archive_reader_enumerates_entries() -> None:
++    payload = _build_zip({"hello.txt": b"Hello, World!"})
++    reader = ArchiveReader(io.BytesIO(payload))
++    entries = list(reader)
++    assert len(entries) == 1
++    entry = entries[0]
++    assert isinstance(entry, ArchiveEntry)
++    assert entry.filename == "hello.txt"
++    assert entry.uncomp_size == len(b"Hello, World!")
++    assert entry.comp_size > 0
++    assert entry.header_offset >= 0
++    assert entry.crc32 >= 0
++
++
++def test_response_schemas_are_constructible() -> None:
++    entry = ArchiveEntryResponse(
++        filename="hello.txt",
++        compressed_size=10,
++        uncompressed_size=13,
++        preview="Hello",
++    )
++    response = ArchiveInspectionResponse(
++        archive={"entry_count": 1, "zip64": False},
++        entries=[entry],
++    )
++    assert response.archive["entry_count"] == 1
++    assert response.entries[0].filename == "hello.txt"
+\ No newline at end of file

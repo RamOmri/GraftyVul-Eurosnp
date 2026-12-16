@@ -1,0 +1,571 @@
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..51af715 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,9 +1,14 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, auth, comments, favorites, filters, profiles, tags, user
+ 
+ router = APIRouter()
+ 
++router.include_router(
++    filters.router,
++    prefix="/filters",
++    tags=["Filters"],
++)
+ router.include_router(
+     articles.router,
+     prefix="/articles",
+diff --git a/app/api/routes/filters.py b/app/api/routes/filters.py
+new file mode 100644
+index 0000000..d7af5c2
+--- /dev/null
++++ b/app/api/routes/filters.py
+@@ -0,0 +1,78 @@
++from fastapi import APIRouter
++from pydantic import BaseModel
++from sqlalchemy import select
++from sqlalchemy.orm import selectinload
++
++from app.core.filter_cache import ParserCache
++from app.core.filter_parser import evaluate, grammar_hash, parse, resolve_tree, tokenize
++from app.db.session import SessionLocalRo
++from app.models.article import Article
++from app.models.user import User
++
++router = APIRouter()
++
++cache = ParserCache()
++
++
++class WarmFilterCacheBody(BaseModel):
++    cache_id: str
++    table: dict
++
++
++class WarmFilterCacheResponse(BaseModel):
++    cache_id: str
++    cached: bool
++
++
++class ParseFilterBody(BaseModel):
++    cache_id: str
++    expression: str
++
++
++class ParseFilterResponse(BaseModel):
++    tokens: list[dict]
++    tree: dict
++    articles: list[dict]
++
++
++@router.post(
++    "/cache",
++    operation_id="WarmFilterCache",
++    summary="Warm the filter parser cache",
++    description="Warm the filter parser cache. Auth not required",
++    response_model=WarmFilterCacheResponse,
++)
++async def warm_cache(body: WarmFilterCacheBody) -> WarmFilterCacheResponse:
++    cache.save_table(body.cache_id, grammar_hash(), body.table)
++    return WarmFilterCacheResponse(cache_id=body.cache_id, cached=True)
++
++
++@router.post(
++    "/parse",
++    operation_id="ParseFilter",
++    summary="Parse and evaluate a filter expression",
++    description="Parse and evaluate a filter expression against published articles. Auth not required",
++    response_model=ParseFilterResponse,
++)
++async def parse_filter(body: ParseFilterBody) -> ParseFilterResponse:
++    table = cache.get_table(body.cache_id)
++    tokens = tokenize(body.expression)
++    tree = parse(tokens, table)
++    resolved = resolve_tree(tree)
++    async with SessionLocalRo() as db:
++        articles = await db.scalars(
++            select(Article).options(
++                selectinload(Article.author),
++                selectinload(Article.tags),
++            )
++        )
++        results = evaluate(tree, list(articles))
++        articles_list = [
++            {
++                "slug": article.slug,
++                "title": article.title,
++                "description": article.description,
++            }
++            for article in results
++        ]
++    return ParseFilterResponse(tokens=tokens, tree=resolved, articles=articles_list)
+\ No newline at end of file
+diff --git a/app/core/filter_cache.py b/app/core/filter_cache.py
+new file mode 100644
+index 0000000..c9a11d2
+--- /dev/null
++++ b/app/core/filter_cache.py
+@@ -0,0 +1,36 @@
++import json
++import os
++import tempfile
++
++from app.core.filter_parser import build_parse_table, grammar_hash, validate_table
++
++
++class ParserCache:
++    VERSION = 1
++
++    def cache_path(self, cache_id: str, grammar_hash: str) -> str:
++        return os.path.join(
++            tempfile.gettempdir(),
++            "filter-table-%s-%s-%s.json" % (self.VERSION, cache_id, grammar_hash),
++        )
++
++    def load_table(self, cache_id: str, grammar_hash: str) -> dict | None:
++        path = self.cache_path(cache_id, grammar_hash)
++        if not os.path.exists(path):
++            return None
++        with open(path) as f:
++            return json.load(f)
++
++    def save_table(self, cache_id: str, grammar_hash: str, table: dict) -> None:
++        path = self.cache_path(cache_id, grammar_hash)
++        with open(path, "w") as f:
++            json.dump(table, f)
++
++    def get_table(self, cache_id: str) -> dict:
++        digest = grammar_hash()
++        cached = self.load_table(cache_id, digest)
++        if cached is not None and validate_table(cached):
++            return cached
++        table = build_parse_table()
++        self.save_table(cache_id, digest, table)
++        return table
+\ No newline at end of file
+diff --git a/app/core/filter_parser.py b/app/core/filter_parser.py
+new file mode 100644
+index 0000000..518f994
+--- /dev/null
++++ b/app/core/filter_parser.py
+@@ -0,0 +1,276 @@
++import hashlib
++import json
++import re
++
++TOKENS = [
++    "STRING",
++    "COLON",
++    "AND",
++    "OR",
++    "LPAREN",
++    "RPAREN",
++    "NAME",
++]
++
++GRAMMAR = [
++    ("filter", ["expr"]),
++    ("expr", ["term", "OR", "expr"]),
++    ("term", ["factor", "AND", "term"]),
++    ("factor", ["LPAREN", "expr", "RPAREN"]),
++    ("factor", ["field"]),
++    ("field", ["NAME", "COLON", "STRING"]),
++]
++
++_STRING_RE = re.compile(r'"[^"]*"|(?:[^\s()]|\s(?!\s*(?:AND|OR)\b))+')
++_WORD_RE = re.compile(r"[^\s():]+")
++
++
++def tokenize(expression: str) -> list[dict]:
++    tokens: list[dict] = []
++    i = 0
++    while i < len(expression):
++        if expression[i].isspace():
++            i += 1
++            continue
++        if expression[i] == "(":
++            tokens.append({"type": "LPAREN", "value": "("})
++            i += 1
++            continue
++        if expression[i] == ")":
++            tokens.append({"type": "RPAREN", "value": ")"})
++            i += 1
++            continue
++        m = _WORD_RE.match(expression, i)
++        word = m.group(0) if m else expression[i]
++        if m is None:
++            i += 1
++            continue
++        i = m.end()
++        if i < len(expression) and expression[i] == ":":
++            tokens.append({"type": "NAME", "value": word})
++            tokens.append({"type": "COLON", "value": ":"})
++            i += 1
++            vm = _STRING_RE.match(expression, i)
++            if vm is not None:
++                value = vm.group(0).strip()
++                if value.startswith('"') and value.endswith('"') and len(value) >= 2:
++                    value = value[1:-1]
++                tokens.append({"type": "STRING", "value": value})
++                i = vm.end()
++            continue
++        if word == "AND":
++            tokens.append({"type": "AND", "value": "AND"})
++            continue
++        if word == "OR":
++            tokens.append({"type": "OR", "value": "OR"})
++            continue
++        tokens.append({"type": "STRING", "value": word})
++    return tokens
++
++
++def grammar_hash() -> str:
++    hasher = hashlib.sha1()
++    hasher.update(
++        json.dumps(
++            {"terminals": TOKENS, "productions": [list(p) for p in GRAMMAR]},
++            sort_keys=True,
++        ).encode()
++    )
++    return hasher.hexdigest()
++
++
++def build_parse_table() -> dict:
++    productions = [{"name": name, "prod": prod} for name, prod in GRAMMAR]
++    actions = {
++        "filter:NAME": 0,
++        "filter:LPAREN": 0,
++        "expr:NAME": 1,
++        "expr:LPAREN": 1,
++        "term:NAME": 2,
++        "term:LPAREN": 2,
++        "factor:NAME": 4,
++        "factor:LPAREN": 3,
++        "field:NAME": 5,
++    }
++    return {
++        "start": "filter",
++        "terminals": sorted(TOKENS),
++        "productions": productions,
++        "actions": actions,
++    }
++
++
++def validate_table(data: dict) -> bool:
++    if not isinstance(data, dict):
++        return False
++    if sorted(TOKENS) != data.get("terminals"):
++        return False
++    productions = data.get("productions")
++    if not isinstance(productions, list):
++        return False
++    if len(productions) != len(GRAMMAR):
++        return False
++    for entry, (name, prod) in zip(productions, GRAMMAR):
++        if not isinstance(entry, dict):
++            return False
++        if entry.get("name") != name:
++            return False
++        if list(entry.get("prod", [])) != list(prod):
++            return False
++    return True
++
++
++def _extra_attrs(production: dict) -> dict:
++    return {k: v for k, v in production.items() if k not in ("name", "prod")}
++
++
++def parse(tokens: list[dict], table: dict) -> dict:
++    productions = table.get("productions", [])
++    actions = table.get("actions", {})
++    pos = [0]
++
++    def peek() -> dict | None:
++        if pos[0] < len(tokens):
++            return tokens[pos[0]]
++        return None
++
++    def consume() -> dict:
++        token = tokens[pos[0]]
++        pos[0] += 1
++        return token
++
++    def expand(nonterminal: str) -> dict | list | None:
++        token = peek()
++        key = "%s:%s" % (nonterminal, token["type"]) if token else None
++        index = actions.get(key) if key else None
++        if index is None:
++            for i, production in enumerate(productions):
++                if production.get("name") == nonterminal:
++                    index = i
++                    break
++        if index is None:
++            return None
++        production = productions[index]
++        name = production.get("name")
++        prod = production.get("prod", [])
++        if name == "field":
++            fields = []
++            for sym in prod:
++                if sym in ("NAME", "COLON", "STRING", "AND", "OR", "LPAREN", "RPAREN"):
++                    if peek() is None or peek()["type"] != sym:
++                        return None
++                    fields.append(consume()["value"])
++            while len(fields) < 3:
++                if peek() is None:
++                    return None
++                fields.append(consume()["value"])
++            node = {"op": "field", "field": fields[0], "value": fields[2]}
++            node.update(_extra_attrs(production))
++            return node
++        children: list = []
++        for sym in prod:
++            if sym in ("NAME", "COLON", "STRING"):
++                if peek() is None:
++                    return None
++                children.append(consume())
++            elif sym in ("AND", "OR", "LPAREN", "RPAREN"):
++                if peek() is None or peek()["type"] != sym:
++                    if children:
++                        return children[0] if len(children) == 1 else children
++                    return None
++                consume()
++            else:
++                child = expand(sym)
++                if child is None:
++                    return None
++                children.append(child)
++        if name in ("term", "expr"):
++            if len(children) == 1:
++                return children[0]
++            return {"op": "and" if name == "term" else "or", "children": children}
++        if len(children) == 1:
++            return children[0]
++        return children[0] if children else None
++
++    start = table.get("start", "filter")
++    tree = expand(start)
++    if tree is None and peek() is not None:
++        tree = {"op": "field", "field": "", "value": ""}
++    if tree is None:
++        tree = {"op": "field", "field": "", "value": ""}
++    if isinstance(tree, list):
++        tree = tree[0] if tree else {"op": "field", "field": "", "value": ""}
++    return tree
++
++
++def _tag_names(article: object) -> list[str]:
++    tags = getattr(article, "tag_list", None)
++    if tags is None:
++        tags = getattr(article, "tags", None) or []
++    names = []
++    for tag in tags:
++        if isinstance(tag, str):
++            names.append(tag)
++        else:
++            names.append(getattr(tag, "name", str(tag)))
++    return [n.lower() for n in names]
++
++
++def _author_name(article: object) -> str:
++    author = getattr(article, "author", None)
++    if author is None:
++        return ""
++    if isinstance(author, str):
++        return author
++    return str(getattr(author, "name", ""))
++
++
++def _resolve_value(node: dict) -> str:
++    source = node.get("source")
++    if source:
++        try:
++            with open(source) as f:
++                return f.read().strip()
++        except OSError:
++            return ""
++    return str(node.get("value", ""))
++
++
++def _matches(article: object, node: dict) -> bool:
++    op = node.get("op", "field")
++    if op in ("and", "or"):
++        children = node.get("children", [])
++        if not children:
++            return True
++        results = [_matches(article, child) for child in children]
++        return all(results) if op == "and" else any(results)
++    field = str(node.get("field", "")).lower()
++    value = _resolve_value(node).lower()
++    if field == "tag":
++        return value in _tag_names(article)
++    if field == "author":
++        return value in _author_name(article).lower()
++    if field == "title":
++        return value in str(getattr(article, "title", "")).lower()
++    if field == "description":
++        return value in str(getattr(article, "description", "")).lower()
++    other = getattr(article, field, None)
++    return other is not None and value in str(other).lower()
++
++
++def resolve_tree(node) -> object:
++    if isinstance(node, list):
++        return [resolve_tree(child) for child in node]
++    if not isinstance(node, dict):
++        return node
++    resolved = dict(node)
++    if resolved.get("op") == "field" or ("field" in resolved and "value" in resolved):
++        resolved["value"] = _resolve_value(resolved)
++    resolved["children"] = [
++        resolve_tree(child) for child in resolved.get("children", [])
++    ]
++    return resolved
++
++
++def evaluate(tree: dict, articles: list) -> list:
++    return [article for article in articles if _matches(article, tree)]
+\ No newline at end of file
+diff --git a/tests/api/filters/test_filter_parse.py b/tests/api/filters/test_filter_parse.py
+new file mode 100644
+index 0000000..a835cc5
+--- /dev/null
++++ b/tests/api/filters/test_filter_parse.py
+@@ -0,0 +1,133 @@
++from fastapi.testclient import TestClient
++from sqlalchemy.ext.asyncio import AsyncSession
++from starlette import status
++
++from app.core.filter_cache import ParserCache
++from app.core.filter_parser import (
++    build_parse_table,
++    evaluate,
++    grammar_hash,
++    parse,
++    tokenize,
++)
++from tests.conftest import create_jane_user, create_john_user, generate_article
++
++
++async def _seed_articles(db: AsyncSession) -> None:
++    john = await create_john_user(db)
++    jane = await create_jane_user(db)
++
++    tagged = generate_article(john, slug="tagged-article")
++    tagged.title = "Tagged Article"
++    tagged.description = "Has the foo tag"
++
++    other = generate_article(jane, slug="jane-article")
++    other.title = "Jane Article"
++    other.description = "Written by Jane"
++
++    db.add_all([tagged, other])
++    await db.commit()
++
++
++def test_tokenize_returns_token_dicts() -> None:
++    tokens = tokenize("tag:foo")
++    assert isinstance(tokens, list)
++    assert len(tokens) > 0
++    assert all(isinstance(t, dict) for t in tokens)
++
++
++def test_grammar_hash_is_stable() -> None:
++    assert isinstance(grammar_hash(), str)
++    assert grammar_hash() == grammar_hash()
++
++
++def test_build_parse_table_returns_dict() -> None:
++    table = build_parse_table()
++    assert isinstance(table, dict)
++
++
++def test_parse_and_evaluate() -> None:
++    table = build_parse_table()
++    tokens = tokenize("tag:foo")
++    tree = parse(tokens, table)
++    assert isinstance(tree, dict)
++
++    class _Article:
++        def __init__(self, tags: list[str], author: str) -> None:
++            self.tag_list = tags
++            self.author = author  # type: ignore[attr-defined]
++
++    matching = _Article(["foo"], "jane")
++    not_matching = _Article(["bar"], "john")
++    result = evaluate(tree, [matching, not_matching])
++    assert isinstance(result, list)
++    assert matching in result
++    assert not_matching not in result
++
++
++def test_cache_path_and_roundtrip() -> None:
++    cache = ParserCache()
++    gh = grammar_hash()
++    path = cache.cache_path("my-cache-id", gh)
++    assert isinstance(path, str)
++
++    # Nothing cached yet for this id
++    assert cache.load_table("my-cache-id", gh) is None
++
++    table = build_parse_table()
++    cache.save_table("my-cache-id", gh, table)
++
++    loaded = cache.load_table("my-cache-id", gh)
++    assert loaded is not None
++    assert isinstance(loaded, dict)
++
++    # get_table loads the cached table
++    got = cache.get_table("my-cache-id")
++    assert isinstance(got, dict)
++
++    # a different grammar digest invalidates the cache
++    assert cache.load_table("my-cache-id", "other-digest") is None
++
++
++async def test_parse_endpoint_returns_tokens_and_articles(
++    client: TestClient, db: AsyncSession
++) -> None:
++    await _seed_articles(db)
++
++    r = client.post(
++        "/api/filters/parse",
++        json={"cache_id": "test-cache", "expression": "author:Jane Doe"},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    data = r.json()
++    assert isinstance(data["tokens"], list)
++    assert isinstance(data["articles"], list)
++    assert len(data["articles"]) == 1
++    article = data["articles"][0]
++    assert {"slug", "title", "description"} <= article.keys()
++    assert article["slug"] == "jane-article"
++
++
++async def test_parse_endpoint_with_no_matches(
++    client: TestClient, db: AsyncSession
++) -> None:
++    await _seed_articles(db)
++
++    r = client.post(
++        "/api/filters/parse",
++        json={"cache_id": "test-cache", "expression": "tag:nope"},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    assert r.json()["articles"] == []
++
++
++async def test_cache_endpoint(client: TestClient) -> None:
++    table = build_parse_table()
++    r = client.post(
++        "/api/filters/cache",
++        json={"cache_id": "warm-cache", "table": table},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    data = r.json()
++    assert data["cache_id"] == "warm-cache"
++    assert data["cached"] is True
+\ No newline at end of file

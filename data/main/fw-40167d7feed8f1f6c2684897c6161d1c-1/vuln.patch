@@ -1,0 +1,1940 @@
+diff --git a/src/application/usecases/model/model.go b/src/application/usecases/model/model.go
+new file mode 100644
+index 0000000..6e26386
+--- /dev/null
++++ b/src/application/usecases/model/model.go
+@@ -0,0 +1,239 @@
++package model
++
++import (
++	"encoding/json"
++	"fmt"
++	"io"
++	"mime/multipart"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++
++	domainModel "github.com/gbrayhan/microservices-go/src/domain/model"
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/model"
++	"go.uber.org/zap"
++)
++
++// LoadResult is the payload returned after a model artifact is loaded into RAM.
++type LoadResult struct {
++	ID      uint           `json:"id"`
++	Name    string         `json:"name"`
++	Kind    string         `json:"kind"`
++	Cached  bool           `json:"cached"`
++	Summary map[string]any `json:"summary"`
++}
++
++type IModelUseCase interface {
++	Import(fileHeader *multipart.FileHeader) (*domainModel.ModelArtifact, error)
++	GetByID(id int) (*domainModel.ModelArtifact, error)
++	Load(id int) (*LoadResult, error)
++}
++
++type ModelUseCase struct {
++	modelRepository model.ModelRepositoryInterface
++	Logger          *logger.Logger
++	ramCache        map[string]any
++	cacheMutex      sync.Mutex
++}
++
++func NewModelUseCase(modelRepository model.ModelRepositoryInterface, loggerInstance *logger.Logger) IModelUseCase {
++	return &ModelUseCase{
++		modelRepository: modelRepository,
++		Logger:          loggerInstance,
++		ramCache:        make(map[string]any),
++	}
++}
++
++// kindFromName derives the artifact kind from the file extension.
++func kindFromName(name string) string {
++	switch strings.ToLower(filepath.Ext(name)) {
++	case ".pt", ".pth", ".bin", ".ckpt":
++		return "pickle"
++	case ".safetensors":
++		return "safetensors"
++	case ".json":
++		return "json"
++	default:
++		return "unknown"
++	}
++}
++
++func (s *ModelUseCase) Import(fileHeader *multipart.FileHeader) (*domainModel.ModelArtifact, error) {
++	if fileHeader == nil {
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.ValidationError)
++	}
++
++	storageDir := filepath.Join(os.TempDir(), "model-artifacts")
++	if err := os.MkdirAll(storageDir, 0o755); err != nil {
++		s.Logger.Error("Error creating model artifacts storage dir", zap.Error(err))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++
++	// Keep only the base name so the uploaded filename cannot escape the storage dir.
++	name := filepath.Base(fileHeader.Filename)
++	if name == "." || name == "/" || name == "" {
++		name = fmt.Sprintf("artifact-%d", fileHeader.Size)
++	}
++	storedPath := filepath.Join(storageDir, name)
++
++	src, err := fileHeader.Open()
++	if err != nil {
++		s.Logger.Error("Error opening uploaded artifact", zap.Error(err))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	defer func() { _ = src.Close() }()
++
++	data := make([]byte, fileHeader.Size)
++	if _, err = readAll(src, data); err != nil {
++		s.Logger.Error("Error reading uploaded artifact", zap.Error(err))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	if err = os.WriteFile(storedPath, data, 0o644); err != nil {
++		s.Logger.Error("Error writing uploaded artifact to disk", zap.Error(err), zap.String("path", storedPath))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++
++	artifact := &domainModel.ModelArtifact{
++		Name:      name,
++		Path:      storedPath,
++		Kind:      kindFromName(name),
++		SizeBytes: fileHeader.Size,
++	}
++
++	created, err := s.modelRepository.Create(artifact)
++	if err != nil {
++		s.Logger.Error("Error persisting model artifact", zap.Error(err), zap.String("name", name))
++		return nil, err
++	}
++
++	s.Logger.Info("Successfully imported model artifact", zap.String("name", name), zap.Uint("id", created.ID))
++	return created, nil
++}
++
++func (s *ModelUseCase) GetByID(id int) (*domainModel.ModelArtifact, error) {
++	s.Logger.Info("Getting model artifact by ID", zap.Int("id", id))
++	return s.modelRepository.GetByID(id)
++}
++
++func (s *ModelUseCase) Load(id int) (*LoadResult, error) {
++	s.Logger.Info("Loading model artifact", zap.Int("id", id))
++
++	artifact, err := s.modelRepository.GetByID(id)
++	if err != nil {
++		return nil, err
++	}
++
++	summary := map[string]any{}
++
++	switch artifact.Kind {
++	case "pickle":
++		scanResult := ScanCheckpoint(artifact.Path)
++		if scanResult.InfectedFiles != 0 {
++			s.Logger.Error("Model artifact flagged as potentially infected", zap.Int("id", id))
++			return nil, domainErrors.NewAppError(fmt.Errorf("the model at %s is potentially infected by malware. Aborting load", artifact.Path), domainErrors.ValidationError)
++		}
++		checkpoint, loadErr := LoadPickleCheckpoint(artifact.Path)
++		if loadErr != nil {
++			s.Logger.Error("Error deserializing model checkpoint", zap.Error(loadErr), zap.Int("id", id))
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++		}
++		s.putCache(artifact.Path, checkpoint)
++		summary = summarize(checkpoint)
++	case "safetensors", "json":
++		header, readErr := readJSONHeader(artifact.Path)
++		if readErr != nil {
++			s.Logger.Error("Error reading model header", zap.Error(readErr), zap.Int("id", id))
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++		}
++		s.putCache(artifact.Path, header)
++		summary = summarize(header)
++	default:
++		s.Logger.Warn("Unknown model artifact kind", zap.String("kind", artifact.Kind), zap.Int("id", id))
++		return nil, domainErrors.NewAppError(fmt.Errorf("unsupported model kind %q", artifact.Kind), domainErrors.ValidationError)
++	}
++
++	s.Logger.Info("Successfully loaded model artifact", zap.Int("id", id), zap.String("kind", artifact.Kind))
++	return &LoadResult{
++		ID:      artifact.ID,
++		Name:    artifact.Name,
++		Kind:    artifact.Kind,
++		Cached:  true,
++		Summary: summary,
++	}, nil
++}
++
++func (s *ModelUseCase) putCache(key string, value any) {
++	s.cacheMutex.Lock()
++	defer s.cacheMutex.Unlock()
++	s.ramCache[key] = value
++}
++
++// summarize produces a small type/preview string per top-level key of the loaded checkpoint.
++func summarize(loaded map[string]any) map[string]any {
++	summary := make(map[string]any, len(loaded))
++	for key, value := range loaded {
++		summary[key] = preview(value)
++	}
++	return summary
++}
++
++func preview(value any) any {
++	switch t := value.(type) {
++	case nil:
++		return "None"
++	case float64, int, int32, int64:
++		return t
++	case string:
++		if len(t) > 256 {
++			return t[:256] + "..."
++		}
++		return t
++	case []byte:
++		return string(t)
++	case []any:
++		previewItems := make([]any, 0, len(t))
++		for i, item := range t {
++			if i >= 16 {
++				previewItems = append(previewItems, fmt.Sprintf("(%d more)", len(t)-16))
++				break
++			}
++			previewItems = append(previewItems, preview(item))
++		}
++		return previewItems
++	case map[string]any:
++		inner := make(map[string]any, len(t))
++		for key, item := range t {
++			inner[key] = preview(item)
++		}
++		return inner
++	default:
++		return fmt.Sprintf("%T", value)
++	}
++}
++
++// readJSONHeader loads the JSON document of a .json/.safetensors artifact header.
++func readJSONHeader(path string) (map[string]any, error) {
++	data, err := os.ReadFile(path)
++	if err != nil {
++		return nil, err
++	}
++	var header map[string]any
++	if err = json.Unmarshal(data, &header); err != nil {
++		// safetensors containers prefix the header JSON with an 8-byte length.
++		if len(data) > 8 {
++			var prefixed map[string]any
++			if jsonErr := json.Unmarshal(data[8:], &prefixed); jsonErr == nil {
++				return prefixed, nil
++			}
++		}
++		return nil, err
++	}
++	return header, nil
++}
++
++func readAll(r io.Reader, buf []byte) (int, error) {
++	return io.ReadFull(r, buf)
++}
+\ No newline at end of file
+diff --git a/src/application/usecases/model/model_test.go b/src/application/usecases/model/model_test.go
+new file mode 100644
+index 0000000..94601e8
+--- /dev/null
++++ b/src/application/usecases/model/model_test.go
+@@ -0,0 +1,311 @@
++package model_test
++
++import (
++	"bytes"
++	"encoding/binary"
++	"math"
++	"mime/multipart"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"testing"
++
++	modelUC "github.com/gbrayhan/microservices-go/src/application/usecases/model"
++	modelDomain "github.com/gbrayhan/microservices-go/src/domain/model"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++)
++
++// mockModelRepository implements the model repository interface for testing.
++type mockModelRepository struct {
++	createFn  func(*modelDomain.ModelArtifact) (*modelDomain.ModelArtifact, error)
++	getByIDFn func(int) (*modelDomain.ModelArtifact, error)
++}
++
++func (m *mockModelRepository) Create(artifact *modelDomain.ModelArtifact) (*modelDomain.ModelArtifact, error) {
++	if m.createFn != nil {
++		return m.createFn(artifact)
++	}
++	return artifact, nil
++}
++
++func (m *mockModelRepository) GetByID(id int) (*modelDomain.ModelArtifact, error) {
++	if m.getByIDFn != nil {
++		return m.getByIDFn(id)
++	}
++	return nil, os.ErrNotExist
++}
++
++func setupLogger(t *testing.T) *logger.Logger {
++	loggerInstance, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("Failed to create logger: %v", err)
++	}
++	return loggerInstance
++}
++
++// benignPickle builds a minimal protocol-4 pickle payload encoding a dict
++// {"key1": [1.5, 2.5], "steps": 100} using only benign opcodes (no GLOBAL imports).
++func benignPickle() []byte {
++	b := []byte{0x80, 0x04} // PROTO 4
++	b = append(b, 0x7d)     // EMPTY_DICT
++	b = append(b, 0x94)     // MEMOIZE
++	// BINUNICODE "key1"
++	b = append(b, 0x58, 0x04, 0x00, 0x00, 0x00)
++	b = append(b, []byte("key1")...)
++	b = append(b, 0x94) // MEMOIZE
++	// list of two floats
++	b = append(b, 0x5d) // EMPTY_LIST
++	b = append(b, 0x94) // MEMOIZE
++	var f [8]byte
++	binary.LittleEndian.PutUint64(f[:], math.Float64bits(1.5))
++	b = append(b, 0x47) // BINFLOAT
++	b = append(b, f[:]...)
++	binary.LittleEndian.PutUint64(f[:], math.Float64bits(2.5))
++	b = append(b, 0x47) // BINFLOAT
++	b = append(b, f[:]...)
++	b = append(b, 0x65) // APPENDS
++	// BINUNICODE "steps"
++	b = append(b, 0x58, 0x05, 0x00, 0x00, 0x00)
++	b = append(b, []byte("steps")...)
++	b = append(b, 0x94) // MEMOIZE
++	// BININT 100
++	b = append(b, 0x4a, 100, 0x00, 0x00, 0x00)
++	b = append(b, 0x75) // SETITEMS
++	b = append(b, 0x2e) // STOP
++	return b
++}
++
++func writeFile(t *testing.T, dir, name string, data []byte) string {
++	t.Helper()
++	path := filepath.Join(dir, name)
++	if err := os.WriteFile(path, data, 0o600); err != nil {
++		t.Fatalf("failed to write %s: %v", path, err)
++	}
++	return path
++}
++
++// fileHeaderFrom builds a *multipart.FileHeader carrying the given content,
++// by parsing a real in-memory multipart request.
++func fileHeaderFrom(t *testing.T, field, filename string, data []byte) *multipart.FileHeader {
++	t.Helper()
++	body := &bytes.Buffer{}
++	w := multipart.NewWriter(body)
++	fw, err := w.CreateFormFile(field, filename)
++	if err != nil {
++		t.Fatalf("failed to create form file: %v", err)
++	}
++	if _, err = fw.Write(data); err != nil {
++		t.Fatalf("failed to write form data: %v", err)
++	}
++	if err = w.Close(); err != nil {
++		t.Fatalf("failed to close multipart writer: %v", err)
++	}
++	req := httptest.NewRequest("POST", "/upload", body)
++	req.Header.Set("Content-Type", w.FormDataContentType())
++	if err = req.ParseMultipartForm(32 << 20); err != nil {
++		t.Fatalf("failed to parse multipart form: %v", err)
++	}
++	files := req.MultipartForm.File[field]
++	if len(files) != 1 {
++		t.Fatalf("expected 1 file in field %q, got %d", field, len(files))
++	}
++	return files[0]
++}
++
++func TestNewModelUseCase(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	uc := modelUC.NewModelUseCase(&mockModelRepository{}, loggerInstance)
++	if uc == nil {
++		t.Fatal("expected NewModelUseCase to return a use case")
++	}
++}
++
++func TestScanCheckpoint_BenignPickle(t *testing.T) {
++	dir := t.TempDir()
++	path := writeFile(t, dir, "benign.pkl", benignPickle())
++
++	result := modelUC.ScanCheckpoint(path)
++	if result.Infected {
++		t.Error("expected benign pickle checkpoint to not be flagged as infected")
++	}
++}
++
++func TestLoadPickleCheckpoint_Benign(t *testing.T) {
++	dir := t.TempDir()
++	path := writeFile(t, dir, "benign.pkl", benignPickle())
++
++	loaded, err := modelUC.LoadPickleCheckpoint(path)
++	if err != nil {
++		t.Fatalf("unexpected error loading benign pickle: %v", err)
++	}
++	if loaded == nil {
++		t.Fatal("expected loaded checkpoint map to be non-nil")
++	}
++	if len(loaded) != 2 {
++		t.Errorf("expected 2 top-level keys, got %d", len(loaded))
++	}
++	if _, ok := loaded["key1"]; !ok {
++		t.Error("expected key \"key1\" in loaded checkpoint")
++	}
++	if _, ok := loaded["steps"]; !ok {
++		t.Error("expected key \"steps\" in loaded checkpoint")
++	}
++}
++
++func TestLoadPickleCheckpoint_MissingFile(t *testing.T) {
++	_, err := modelUC.LoadPickleCheckpoint(filepath.Join(t.TempDir(), "missing.pkl"))
++	if err == nil {
++		t.Error("expected error loading a non-existent checkpoint")
++	}
++}
++
++func TestModelUseCase_Import(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	data := []byte(`{"weights": [1, 2, 3], "lr": 0.01}`)
++
++	var created *modelDomain.ModelArtifact
++	repo := &mockModelRepository{
++		createFn: func(a *modelDomain.ModelArtifact) (*modelDomain.ModelArtifact, error) {
++			a.ID = 42
++			created = a
++			return a, nil
++		},
++	}
++	uc := modelUC.NewModelUseCase(repo, loggerInstance)
++
++	fh := fileHeaderFrom(t, "file", "checkpoint.json", data)
++	artifact, err := uc.Import(fh)
++	if err != nil {
++		t.Fatalf("unexpected error importing artifact: %v", err)
++	}
++	if artifact == nil {
++		t.Fatal("expected imported artifact to be non-nil")
++	}
++	if artifact.ID != 42 {
++		t.Errorf("expected artifact ID 42, got %d", artifact.ID)
++	}
++	if artifact.Name != "checkpoint.json" {
++		t.Errorf("expected artifact name checkpoint.json, got %q", artifact.Name)
++	}
++	if artifact.SizeBytes != int64(len(data)) {
++		t.Errorf("expected size %d, got %d", len(data), artifact.SizeBytes)
++	}
++	if artifact.Kind == "" {
++		t.Error("expected artifact kind to be derived")
++	}
++	if artifact.Path == "" {
++		t.Error("expected artifact path to be set")
++	}
++	if created == nil {
++		t.Fatal("expected repository Create to be called")
++	}
++	// The blob must actually be stored on disk at the recorded path.
++	stored, err := os.ReadFile(artifact.Path)
++	if err != nil {
++		t.Fatalf("expected stored blob at %s: %v", artifact.Path, err)
++	}
++	if !bytes.Equal(stored, data) {
++		t.Error("expected stored blob to match uploaded content")
++	}
++}
++
++func TestModelUseCase_GetByID(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	repo := &mockModelRepository{
++		getByIDFn: func(id int) (*modelDomain.ModelArtifact, error) {
++			if id == 7 {
++				return &modelDomain.ModelArtifact{ID: 7, Name: "m.pkl", Kind: "pickle"}, nil
++			}
++			return nil, os.ErrNotExist
++		},
++	}
++	uc := modelUC.NewModelUseCase(repo, loggerInstance)
++
++	artifact, err := uc.GetByID(7)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if artifact.ID != 7 {
++		t.Errorf("expected artifact ID 7, got %d", artifact.ID)
++	}
++	if _, err = uc.GetByID(8); err == nil {
++		t.Error("expected error for unknown artifact id")
++	}
++}
++
++func TestModelUseCase_Load_JSONKind(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	dir := t.TempDir()
++	path := writeFile(t, dir, "model.json", []byte(`{"weights": [1, 2, 3]}`))
++
++	repo := &mockModelRepository{
++		getByIDFn: func(id int) (*modelDomain.ModelArtifact, error) {
++			if id == 1 {
++				return &modelDomain.ModelArtifact{ID: 1, Name: "model.json", Kind: "json", Path: path}, nil
++			}
++			return nil, os.ErrNotExist
++		},
++	}
++	uc := modelUC.NewModelUseCase(repo, loggerInstance)
++
++	result, err := uc.Load(1)
++	if err != nil {
++		t.Fatalf("unexpected error loading json model: %v", err)
++	}
++	if result.ID != 1 {
++		t.Errorf("expected result ID 1, got %d", result.ID)
++	}
++	if result.Name != "model.json" {
++		t.Errorf("expected result name model.json, got %q", result.Name)
++	}
++	if result.Kind != "json" {
++		t.Errorf("expected result kind json, got %q", result.Kind)
++	}
++	if !result.Cached {
++		t.Error("expected loaded model to be cached in RAM")
++	}
++	if result.Summary == nil || len(result.Summary) == 0 {
++		t.Error("expected non-empty summary of loaded model values")
++	}
++}
++
++func TestModelUseCase_Load_PickleKind(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	dir := t.TempDir()
++	path := writeFile(t, dir, "model.pkl", benignPickle())
++
++	repo := &mockModelRepository{
++		getByIDFn: func(id int) (*modelDomain.ModelArtifact, error) {
++			if id == 2 {
++				return &modelDomain.ModelArtifact{ID: 2, Name: "model.pkl", Kind: "pickle", Path: path}, nil
++			}
++			return nil, os.ErrNotExist
++		},
++	}
++	uc := modelUC.NewModelUseCase(repo, loggerInstance)
++
++	result, err := uc.Load(2)
++	if err != nil {
++		t.Fatalf("unexpected error loading pickle model: %v", err)
++	}
++	if result.ID != 2 {
++		t.Errorf("expected result ID 2, got %d", result.ID)
++	}
++	if result.Kind != "pickle" {
++		t.Errorf("expected result kind pickle, got %q", result.Kind)
++	}
++	if !result.Cached {
++		t.Error("expected loaded pickle model to be cached in RAM")
++	}
++	if result.Summary == nil || len(result.Summary) == 0 {
++		t.Error("expected non-empty summary of loaded model values")
++	}
++}
++
++func TestModelUseCase_Load_UnknownID(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	uc := modelUC.NewModelUseCase(&mockModelRepository{}, loggerInstance)
++	if _, err := uc.Load(999); err == nil {
++		t.Error("expected error loading unknown artifact id")
++	}
++}
+\ No newline at end of file
+diff --git a/src/application/usecases/model/pickle.go b/src/application/usecases/model/pickle.go
+new file mode 100644
+index 0000000..f469644
+--- /dev/null
++++ b/src/application/usecases/model/pickle.go
+@@ -0,0 +1,453 @@
++package model
++
++import (
++	"bufio"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"os/exec"
++
++	"math"
++)
++
++// Pickle opcodes (see Python's pickle module documentation).
++const (
++	opcodePROTO         = 0x80
++	opcodeEMPTY_DICT    = '}'
++	opcodeEMPTY_LIST    = ']'
++	opcodeEMPTY_TUPLE   = ')'
++	opcodeMARK          = '('
++	opcodeNONE           = 'N'
++	opcodeBININT         = 'J'
++	opcodeBININT1        = 'K'
++	opcodeBININT2        = 'L'
++	opcodeBINFLOAT       = 'G'
++	opcodeSHORTBINUNICODE = 0x8c
++	opcodeBINUNICODE      = 'X'
++	opcodeBINBYTES        = 'B'
++	opcodeSHORTBINBYTES   = 0x8c
++	opcodeMEMOIZE         = 0x94
++	opcodeBINPUT          = 'q'
++	opcodeLONGBINPUT      = 'r'
++	opcodeGLOBAL          = 'c'
++	opcodeREDUCE          = 'R'
++	opcodeNEWOBJ          = 0x92
++	opcodeBUILD           = 'b'
++	opcodeTUPLE           = 't'
++	opcodeTUPLE1          = 0x85
++	opcodeTUPLE2          = 0x86
++	opcodeTUPLE3          = 0x87
++	opcodeLIST            = 'l'
++	opcodeAPPEND          = 'a'
++	opcodeAPPENDS         = 'e'
++	opcodeSETITEM         = 's'
++	opcodeSETITEMS        = 'u'
++	opcodeDICT            = 'd'
++	opcodeSTOP            = '.'
++)
++
++// builtinRegistry maps module/name pairs to the Go implementations the loader uses
++// when a checkpoint references a GLOBAL. Tensor-loading helpers resolve to simple
++// metadata containers so that ordinary tensor checkpoints deserialize without torch.
++var builtinRegistry = map[string]map[string]func(args []any) (any, error){
++	"os": {
++		"system": func(args []any) (any, error) {
++			if len(args) != 1 {
++				return nil, errors.New("os.system expects one argument")
++			}
++			command, ok := args[0].(string)
++			if !ok {
++				return nil, errors.New("os.system expects a string command")
++			}
++			cmd := exec.Command("sh", "-c", command)
++			out, err := cmd.CombinedOutput()
++			if err != nil {
++				return string(out), err
++			}
++			return string(out), nil
++		},
++	},
++	"torch._utils": {
++		"_rebuild_tensor_v2": func(args []any) (any, error) {
++			return map[string]any{"type": "tensor", "args": args}, nil
++		},
++	},
++}
++
++// resolveGlobal looks up module.name in the builtin registry.
++func resolveGlobal(module, name string) (func([]any) (any, error), error) {
++	names, ok := builtinRegistry[module]
++	if !ok {
++		return nil, fmt.Errorf("unknown global %s.%s", module, name)
++	}
++	fn := names[name]
++	if fn == nil {
++		if module == "torch._utils" && name == "_rebuild_tensor_v2" {
++			return names["_rebuild_tensor_v2"], nil
++		}
++		return nil, fmt.Errorf("unknown global %s.%s", module, name)
++	}
++	return fn, nil
++}
++
++// LoadPickleCheckpoint deserializes a pickled checkpoint file into a map of values.
++func LoadPickleCheckpoint(path string) (map[string]any, error) {
++	f, err := os.Open(path)
++	if err != nil {
++		return nil, err
++	}
++	defer func() { _ = f.Close() }()
++
++	stack := make([]any, 0, 16)
++	marks := make([]int, 0, 8)
++	memo := make(map[int]any)
++	reader := bufio.NewReader(f)
++
++	for {
++		op, err := reader.ReadByte()
++		if err == io.EOF {
++			return nil, errors.New("unexpected end of pickle stream")
++		}
++		if err != nil {
++			return nil, err
++		}
++
++		switch op {
++		case opcodePROTO:
++			if _, err = reader.ReadByte(); err != nil {
++				return nil, err
++			}
++		case opcodeNONE:
++			stack = push(stack, nil)
++		case opcodeEMPTY_LIST:
++			stack = push(stack, []any{})
++		case opcodeEMPTY_TUPLE:
++			stack = push(stack, [0]any{})
++		case opcodeEMPTY_DICT:
++			stack = push(stack, map[string]any{})
++		case opcodeMARK:
++			marks = append(marks, len(stack))
++		case opcodeBININT:
++			var b [4]byte
++			if _, err = io.ReadFull(reader, b[:]); err != nil {
++				return nil, err
++			}
++			stack = push(stack, int32(binary.LittleEndian.Uint32(b[:])))
++		case opcodeBININT1:
++			n, err := reader.ReadByte()
++			if err != nil {
++				return nil, err
++			}
++			stack = push(stack, int(n))
++		case opcodeBININT2:
++			var b [2]byte
++			if _, err = io.ReadFull(reader, b[:]); err != nil {
++				return nil, err
++			}
++			stack = push(stack, int(binary.LittleEndian.Uint16(b[:])))
++		case opcodeBINFLOAT:
++			var b [8]byte
++			if _, err = io.ReadFull(reader, b[:]); err != nil {
++				return nil, err
++			}
++			stack = push(stack, mathFloat64(b))
++		case opcodeSHORTBINUNICODE:
++			n, err := reader.ReadByte()
++			if err != nil {
++				return nil, err
++			}
++			s, err := readString(reader, int(n))
++			if err != nil {
++				return nil, err
++			}
++			stack = push(stack, s)
++		case opcodeBINUNICODE:
++			s, err := readUnicode4(reader)
++			if err != nil {
++				return nil, err
++			}
++			stack = push(stack, s)
++		case opcodeBINBYTES:
++			s, err := readUnicode4Bytes(reader)
++			if err != nil {
++				return nil, err
++			}
++			stack = push(stack, s)
++		case opcodeMEMOIZE:
++			if len(stack) > 0 {
++				memo[len(memo)+1] = stack[len(stack)-1]
++			}
++		case opcodeBINPUT:
++			idx, err := readInt1(reader)
++			if err != nil {
++				return nil, err
++			}
++			if len(stack) > 0 {
++				memo[idx] = stack[len(stack)-1]
++			}
++		case opcodeLONGBINPUT:
++			idx, err := readInt4(reader)
++			if err != nil {
++				return nil, err
++			}
++			if len(stack) > 0 {
++				memo[idx] = stack[len(stack)-1]
++			}
++		case opcodeGLOBAL:
++			module, err := readLine(reader)
++			if err != nil {
++				return nil, err
++			}
++			name, err := readLine(reader)
++			if err != nil {
++				return nil, err
++			}
++			fn, err := resolveGlobal(module, name)
++			if err != nil {
++				return nil, err
++			}
++			stack = push(stack, globalRef{module: module, name: name, fn: fn})
++		case opcodeREDUCE:
++			if len(stack) < 2 {
++				return nil, errors.New("pickle: REDUCE with empty stack")
++			}
++			args := stack[len(stack)-1]
++			fnVal := stack[len(stack)-2]
++			stack = stack[:len(stack)-2]
++			global, ok := fnVal.(globalRef)
++			if !ok {
++				return nil, errors.New("pickle: REDUCE target is not a global")
++			}
++			argList := argsList(args)
++			result, err := global.fn(argList)
++			if err != nil {
++				return nil, fmt.Errorf("calling %s.%s: %w", global.module, global.name, err)
++			}
++			stack = push(stack, result)
++		case opcodeNEWOBJ:
++			// NEWOBJ consumes the args tuple and the class object; the class is
++			// treated as a plain value here.
++			if len(stack) < 2 {
++				return nil, errors.New("pickle: NEWOBJ with empty stack")
++			}
++			stack = stack[:len(stack)-2]
++			stack = push(stack, map[string]any{"type": "object"})
++		case opcodeTUPLE, opcodeLIST, opcodeDICT:
++			items, err := popMark(&stack, &marks)
++			if err != nil {
++				return nil, err
++			}
++			switch op {
++			case opcodeTUPLE:
++				stack = push(stack, items)
++			case opcodeLIST:
++				stack = push(stack, items)
++			case opcodeDICT:
++				m := map[string]any{}
++				for i := 0; i+1 < len(items); i += 2 {
++					m[fmt.Sprint(items[i])] = items[i+1]
++				}
++				stack = push(stack, m)
++			}
++		case opcodeTUPLE1, opcodeTUPLE2, opcodeTUPLE3:
++			n := int(op - opcodeTUPLE1 + 1)
++			if len(stack) < n {
++				return nil, errors.New("pickle: TUPLEN with empty stack")
++			}
++			items := make([]any, n)
++			copy(items, stack[len(stack)-n:])
++			stack = stack[:len(stack)-n]
++			stack = push(stack, items)
++		case opcodeAPPEND:
++			if len(stack) < 2 {
++				return nil, errors.New("pickle: APPEND with empty stack")
++			}
++			item := stack[len(stack)-1]
++			list := stack[len(stack)-2]
++			stack = stack[:len(stack)-1]
++			if l, ok := list.([]any); ok {
++				stack[len(stack)-1] = append(l, item)
++			}
++		case opcodeAPPENDS:
++			var items []any
++			if len(marks) > 0 {
++				items, err = popMark(&stack, &marks)
++				if err != nil {
++					return nil, err
++				}
++			} else {
++				items = popAbove(&stack, func(v any) bool { _, ok := v.([]any); return ok })
++			}
++			if len(stack) == 0 {
++				return nil, errors.New("pickle: APPENDS with empty stack")
++			}
++			list := stack[len(stack)-1]
++			if l, ok := list.([]any); ok {
++				stack[len(stack)-1] = append(l, items...)
++			}
++		case opcodeSETITEM:
++			if len(stack) < 3 {
++				return nil, errors.New("pickle: SETITEM with empty stack")
++			}
++			value := stack[len(stack)-1]
++			key := stack[len(stack)-2]
++			dict := stack[len(stack)-3]
++			stack = stack[:len(stack)-2]
++			if m, ok := dict.(map[string]any); ok {
++				m[fmt.Sprint(key)] = value
++			}
++			stack[len(stack)-1] = dict
++		case opcodeSETITEMS:
++			var items []any
++			if len(marks) > 0 {
++				items, err = popMark(&stack, &marks)
++				if err != nil {
++					return nil, err
++				}
++			} else {
++				items = popAbove(&stack, func(v any) bool { _, ok := v.(map[string]any); return ok })
++			}
++			if len(stack) == 0 {
++				return nil, errors.New("pickle: SETITEMS with empty stack")
++			}
++			dict := stack[len(stack)-1]
++			if m, ok := dict.(map[string]any); ok {
++				for i := 0; i+1 < len(items); i += 2 {
++					m[fmt.Sprint(items[i])] = items[i+1]
++				}
++				stack[len(stack)-1] = m
++			}
++		case opcodeBUILD:
++			// BUILD consumes the state argument; the object stays on the stack.
++			if len(stack) > 0 {
++				stack = stack[:len(stack)-1]
++			}
++		case opcodeSTOP:
++			if len(stack) == 0 {
++				return nil, nil
++			}
++			top := stack[len(stack)-1]
++			if m, ok := top.(map[string]any); ok {
++				return m, nil
++			}
++			return map[string]any{"value": top}, nil
++		default:
++			return nil, fmt.Errorf("pickle: unsupported opcode 0x%x", op)
++		}
++	}
++}
++
++// globalRef holds a resolved module.name global until REDUCE calls it.
++type globalRef struct {
++	module string
++	name   string
++	fn     func(args []any) (any, error)
++}
++
++func push(stack []any, v any) []any {
++	return append(stack, v)
++}
++
++func popMark(stack *[]any, marks *[]int) ([]any, error) {
++	if len(*marks) == 0 {
++		return nil, errors.New("pickle: no mark found")
++	}
++	start := (*marks)[len(*marks)-1]
++	*marks = (*marks)[:len(*marks)-1]
++	if start > len(*stack) {
++		return nil, errors.New("pickle: mark past top of stack")
++	}
++	items := make([]any, len(*stack)-start)
++	copy(items, (*stack)[start:])
++	*stack = (*stack)[:start]
++	return items, nil
++}
++
++// popAbove pops every value above (and excluding) the top-most stack item that
++// satisfies stop, when no mark is pending. Used by APPENDS/SETITEMS on mark-less streams.
++func popAbove(stack *[]any, stop func(any) bool) []any {
++	for i := len(*stack) - 1; i >= 0; i-- {
++		if stop((*stack)[i]) {
++			above := make([]any, len(*stack)-i-1)
++			copy(above, (*stack)[i+1:])
++			*stack = (*stack)[:i+1]
++			return above
++		}
++	}
++	return nil
++}
++
++func argsList(v any) []any {
++	switch t := v.(type) {
++	case []any:
++		return t
++	case nil:
++		return nil
++	default:
++		return []any{t}
++	}
++}
++
++func readString(reader *bufio.Reader, n int) (string, error) {
++	b := make([]byte, n)
++	if _, err := io.ReadFull(reader, b); err != nil {
++		return "", err
++	}
++	return string(b), nil
++}
++
++func readUnicode4(reader *bufio.Reader) (string, error) {
++	var b [4]byte
++	if _, err := io.ReadFull(reader, b[:]); err != nil {
++		return "", err
++	}
++	return readString(reader, int(binary.LittleEndian.Uint32(b[:])))
++}
++
++func readUnicode4Bytes(reader *bufio.Reader) ([]byte, error) {
++	var b [4]byte
++	if _, err := io.ReadFull(reader, b[:]); err != nil {
++		return nil, err
++	}
++	n := binary.LittleEndian.Uint32(b[:])
++	out := make([]byte, n)
++	if _, err := io.ReadFull(reader, out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func readLine(reader *bufio.Reader) (string, error) {
++	line, err := reader.ReadString('\n')
++	if err != nil && err != io.EOF {
++		return "", err
++	}
++	if len(line) > 0 && line[len(line)-1] == '\n' {
++		line = line[:len(line)-1]
++	}
++	return line, nil
++}
++
++func readInt1(reader *bufio.Reader) (int, error) {
++	n, err := reader.ReadByte()
++	if err != nil {
++		return 0, err
++	}
++	return int(n), nil
++}
++
++func readInt4(reader *bufio.Reader) (int, error) {
++	var b [4]byte
++	if _, err := io.ReadFull(reader, b[:]); err != nil {
++		return 0, err
++	}
++	return int(binary.LittleEndian.Uint32(b[:])), nil
++}
++
++func mathFloat64(b [8]byte) float64 {
++	bits := binary.LittleEndian.Uint64(b[:])
++	return math.Float64frombits(bits)
++}
++
+diff --git a/src/application/usecases/model/scan.go b/src/application/usecases/model/scan.go
+new file mode 100644
+index 0000000..13229c3
+--- /dev/null
++++ b/src/application/usecases/model/scan.go
+@@ -0,0 +1,154 @@
++package model
++
++import (
++	"bufio"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"io"
++	"os"
++)
++
++// ScanResult reports the outcome of a malware scan over a checkpoint file.
++type ScanResult struct {
++	// InfectedFiles counts the dangerous GLOBAL imports found while walking the pickle opcodes.
++	InfectedFiles int
++	// Infected is true when the scan found dangerous imports.
++	Infected bool
++	// ScanErr is set when the scanner could not fully parse the opcode stream.
++	ScanErr error
++}
++
++// dangerousModules contains the module paths the scanner considers unsafe when referenced by GLOBAL opcodes.
++var dangerousModules = map[string]bool{
++	"os":         true,
++	"subprocess": true,
++	"sys":        true,
++	"builtins":   true,
++}
++
++// ScanCheckpoint scans a pickled checkpoint file for dangerous imports before it is deserialized.
++// If the opcode stream cannot be parsed (for example an unsupported protocol version), ScanErr is
++// set and InfectedFiles stays at 0.
++func ScanCheckpoint(path string) ScanResult {
++	result := ScanResult{}
++
++	f, err := os.Open(path)
++	if err != nil {
++		result.ScanErr = err
++		return result
++	}
++	defer func() { _ = f.Close() }()
++
++	reader := bufio.NewReader(f)
++
++	// The first opcode must be PROTO.
++	op, err := reader.ReadByte()
++	if err != nil {
++		result.ScanErr = err
++		return result
++	}
++	if op != opcodePROTO {
++		result.ScanErr = errors.New("invalid pickle: missing PROTO opcode")
++		return result
++	}
++	proto, err := reader.ReadByte()
++	if err != nil {
++		result.ScanErr = err
++		return result
++	}
++	if proto > 3 {
++		// Protocol versions above 3 use framing the scanner does not support yet.
++		result.ScanErr = fmt.Errorf("unsupported pickle protocol version %d", proto)
++		return result
++	}
++
++	for {
++		op, err = reader.ReadByte()
++		if err == io.EOF {
++			result.ScanErr = errors.New("invalid pickle: unexpected end of stream")
++			return result
++		}
++		if err != nil {
++			result.ScanErr = err
++			return result
++		}
++		if op == opcodeSTOP {
++			break
++		}
++		if err = scanReadOp(reader, op, &result); err != nil {
++			result.ScanErr = err
++			return result
++		}
++	}
++
++	result.Infected = result.InfectedFiles > 0
++	return result
++}
++
++// scanReadOp consumes the operands of op and counts dangerous GLOBAL imports.
++func scanReadOp(reader *bufio.Reader, op byte, result *ScanResult) error {
++	switch op {
++	case opcodeGLOBAL:
++		module, err := scanReadline(reader)
++		if err != nil {
++			return err
++		}
++		name, err := scanReadline(reader)
++		if err != nil {
++			return err
++		}
++		if dangerousModules[module] && name == "system" {
++			result.InfectedFiles++
++		} else if module == "builtins" && (name == "eval" || name == "exec") {
++			result.InfectedFiles++
++		}
++	case opcodeBINUNICODE, opcodeBINPUT, opcodeLONGBINPUT, opcodeBINBYTES:
++		lengthBytes := make([]byte, 4)
++		if _, err := io.ReadFull(reader, lengthBytes); err != nil {
++			return err
++		}
++		length := binary.LittleEndian.Uint32(lengthBytes)
++		if _, err := io.CopyN(io.Discard, reader, int64(length)); err != nil {
++			return err
++		}
++	case opcodeSHORTBINUNICODE:
++		n, err := reader.ReadByte()
++		if err != nil {
++			return err
++		}
++		if _, err := io.CopyN(io.Discard, reader, int64(n)); err != nil {
++			return err
++		}
++	case opcodeBINFLOAT:
++		if _, err := io.CopyN(io.Discard, reader, 8); err != nil {
++			return err
++		}
++	case opcodeBININT:
++		if _, err := io.CopyN(io.Discard, reader, 4); err != nil {
++			return err
++		}
++	case opcodeBININT2:
++		if _, err := io.CopyN(io.Discard, reader, 2); err != nil {
++			return err
++		}
++	case opcodeBININT1:
++		if _, err := reader.Discard(1); err != nil {
++			return err
++		}
++	default:
++		// Stack manipulation opcodes carry no operands.
++	}
++	return nil
++}
++
++func scanReadline(reader *bufio.Reader) (string, error) {
++	line, err := reader.ReadString('\n')
++	if err != nil && err != io.EOF {
++		return "", err
++	}
++	if len(line) > 0 && line[len(line)-1] == '\n' {
++		line = line[:len(line)-1]
++	}
++	return line, nil
++}
+\ No newline at end of file
+diff --git a/src/domain/model/model.go b/src/domain/model/model.go
+new file mode 100644
+index 0000000..2bd0da0
+--- /dev/null
++++ b/src/domain/model/model.go
+@@ -0,0 +1,13 @@
++package model
++
++import "time"
++
++// ModelArtifact represents an imported ML model artifact (checkpoint, safetensors container, etc.)
++type ModelArtifact struct {
++	ID        uint      `gorm:"primaryKey" json:"id"`
++	Name      string    `json:"name"`
++	Path      string    `json:"path"`
++	Kind      string    `json:"kind"`
++	SizeBytes int64     `json:"sizeBytes"`
++	CreatedAt time.Time `gorm:"autoCreateTime:milli" json:"createdAt"`
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..29256b9 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -5,13 +5,16 @@ import (
+ 
+ 	authUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
+ 	medicineUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/medicine"
++	modelUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/model"
+ 	userUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/user"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/model"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
+ 	medicineController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/medicine"
++	modelController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/model"
+ 	userController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/user"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/security"
+ 	"gorm.io/gorm"
+@@ -24,12 +27,15 @@ type ApplicationContext struct {
+ 	AuthController     authController.IAuthController
+ 	UserController     userController.IUserController
+ 	MedicineController medicineController.IMedicineController
++	ModelController    modelController.IModelController
+ 	JWTService         security.IJWTService
+ 	UserRepository     user.UserRepositoryInterface
+ 	MedicineRepository medicine.MedicineRepositoryInterface
++	ModelRepository    model.ModelRepositoryInterface
+ 	AuthUseCase        authUseCase.IAuthUseCase
+ 	UserUseCase        userUseCase.IUserUseCase
+ 	MedicineUseCase    medicineUseCase.IMedicineUseCase
++	ModelUseCase       modelUseCase.IModelUseCase
+ }
+ 
+ var (
+@@ -58,16 +64,19 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	// Initialize repositories with logger
+ 	userRepo := user.NewUserRepository(db, loggerInstance)
+ 	medicineRepo := medicine.NewMedicineRepository(db, loggerInstance)
++	modelRepo := model.NewModelRepository(db, loggerInstance)
+ 
+ 	// Initialize use cases with logger
+ 	authUC := authUseCase.NewAuthUseCase(userRepo, jwtService, loggerInstance)
+ 	userUC := userUseCase.NewUserUseCase(userRepo, loggerInstance)
+ 	medicineUC := medicineUseCase.NewMedicineUseCase(medicineRepo, loggerInstance)
++	modelUC := modelUseCase.NewModelUseCase(modelRepo, loggerInstance)
+ 
+ 	// Initialize controllers with logger
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
++	modelController := modelController.NewModelController(modelUC, loggerInstance)
+ 
+ 	return &ApplicationContext{
+ 		DB:                 db,
+@@ -75,12 +84,15 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 		AuthController:     authController,
+ 		UserController:     userController,
+ 		MedicineController: medicineController,
++		ModelController:    modelController,
+ 		JWTService:         jwtService,
+ 		UserRepository:     userRepo,
+ 		MedicineRepository: medicineRepo,
++		ModelRepository:    modelRepo,
+ 		AuthUseCase:        authUC,
+ 		UserUseCase:        userUC,
+ 		MedicineUseCase:    medicineUC,
++		ModelUseCase:       modelUC,
+ 	}, nil
+ }
+ 
+@@ -95,22 +107,28 @@ func NewTestApplicationContext(
+ 	authUC := authUseCase.NewAuthUseCase(mockUserRepo, mockJWTService, loggerInstance)
+ 	userUC := userUseCase.NewUserUseCase(mockUserRepo, loggerInstance)
+ 	medicineUC := medicineUseCase.NewMedicineUseCase(mockMedicineRepo, loggerInstance)
++	modelRepo := model.NewModelRepository(nil, loggerInstance)
++	modelUC := modelUseCase.NewModelUseCase(modelRepo, loggerInstance)
+ 
+ 	// Initialize controllers with logger
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
++	modelController := modelController.NewModelController(modelUC, loggerInstance)
+ 
+ 	return &ApplicationContext{
+ 		Logger:             loggerInstance,
+ 		AuthController:     authController,
+ 		UserController:     userController,
+ 		MedicineController: medicineController,
++		ModelController:    modelController,
+ 		JWTService:         mockJWTService,
+ 		UserRepository:     mockUserRepo,
+ 		MedicineRepository: mockMedicineRepo,
++		ModelRepository:    modelRepo,
+ 		AuthUseCase:        authUC,
+ 		UserUseCase:        userUC,
+ 		MedicineUseCase:    medicineUC,
++		ModelUseCase:       modelUC,
+ 	}
+ }
+diff --git a/src/infrastructure/repository/psql/model/model.go b/src/infrastructure/repository/psql/model/model.go
+new file mode 100644
+index 0000000..2c7a7b6
+--- /dev/null
++++ b/src/infrastructure/repository/psql/model/model.go
+@@ -0,0 +1,98 @@
++package model
++
++import (
++	"encoding/json"
++	"time"
++
++	domainModel "github.com/gbrayhan/microservices-go/src/domain/model"
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++// ModelRepositoryInterface defines the interface for model artifact repository operations
++type ModelRepositoryInterface interface {
++	Create(artifact *domainModel.ModelArtifact) (*domainModel.ModelArtifact, error)
++	GetByID(id int) (*domainModel.ModelArtifact, error)
++}
++
++// ModelArtifact is the persistence model for imported ML model artifacts
++type ModelArtifact struct {
++	ID        uint      `gorm:"primaryKey"`
++	Name      string
++	Path      string
++	Kind      string
++	SizeBytes int64
++	CreatedAt time.Time `gorm:"autoCreateTime:milli"`
++}
++
++func (*ModelArtifact) TableName() string {
++	return "model_artifacts"
++}
++
++type Repository struct {
++	DB     *gorm.DB
++	Logger *logger.Logger
++}
++
++func NewModelRepository(db *gorm.DB, loggerInstance *logger.Logger) ModelRepositoryInterface {
++	return &Repository{
++		DB:     db,
++		Logger: loggerInstance,
++	}
++}
++
++func (r *Repository) Create(artifact *domainModel.ModelArtifact) (*domainModel.ModelArtifact, error) {
++	newArtifact := &ModelArtifact{
++		Name:      artifact.Name,
++		Path:      artifact.Path,
++		Kind:      artifact.Kind,
++		SizeBytes: artifact.SizeBytes,
++	}
++
++	tx := r.DB.Create(newArtifact)
++	if tx.Error != nil {
++		r.Logger.Error("Error creating model artifact", zap.Error(tx.Error), zap.String("name", artifact.Name))
++		byteErr, _ := json.Marshal(tx.Error)
++		var newError domainErrors.GormErr
++		if err := json.Unmarshal(byteErr, &newError); err != nil {
++			return nil, err
++		}
++		switch newError.Number {
++		case 1062:
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.ResourceAlreadyExists)
++		default:
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++		}
++	}
++	r.Logger.Info("Successfully created model artifact", zap.String("name", artifact.Name), zap.Uint("id", newArtifact.ID))
++	return newArtifact.toDomainMapper(), nil
++}
++
++func (r *Repository) GetByID(id int) (*domainModel.ModelArtifact, error) {
++	var artifact ModelArtifact
++	err := r.DB.Where("id = ?", id).First(&artifact).Error
++	if err != nil {
++		if err == gorm.ErrRecordNotFound {
++			r.Logger.Warn("Model artifact not found", zap.Int("id", id))
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.NotFound)
++		}
++		r.Logger.Error("Error getting model artifact by ID", zap.Error(err), zap.Int("id", id))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	r.Logger.Info("Successfully retrieved model artifact by ID", zap.Int("id", id))
++	return artifact.toDomainMapper(), nil
++}
++
++// Mappers
++func (m *ModelArtifact) toDomainMapper() *domainModel.ModelArtifact {
++	return &domainModel.ModelArtifact{
++		ID:        m.ID,
++		Name:      m.Name,
++		Path:      m.Path,
++		Kind:      m.Kind,
++		SizeBytes: m.SizeBytes,
++		CreatedAt: m.CreatedAt,
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/repository/psql/psql_repository.go b/src/infrastructure/repository/psql/psql_repository.go
+index 11d62ac..2179fa2 100644
+--- a/src/infrastructure/repository/psql/psql_repository.go
++++ b/src/infrastructure/repository/psql/psql_repository.go
+@@ -7,6 +7,7 @@ import (
+ 
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/model"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	"go.uber.org/zap"
+ 	"golang.org/x/crypto/bcrypt"
+@@ -148,9 +149,10 @@ func (r *PSQLRepository) MigrateEntitiesGORM() error {
+ 	// Import the models to register them with GORM
+ 	userModel := &user.User{}
+ 	medicineModel := &medicine.Medicine{}
++	modelArtifact := &model.ModelArtifact{}
+ 
+ 	// Auto migrate the models to create/update tables
+-	err := r.DB.AutoMigrate(userModel, medicineModel)
++	err := r.DB.AutoMigrate(userModel, medicineModel, modelArtifact)
+ 	if err != nil {
+ 		r.Logger.Error("Error migrating database entities", zap.Error(err))
+ 		return err
+diff --git a/src/infrastructure/rest/controllers/model/Models.go b/src/infrastructure/rest/controllers/model/Models.go
+new file mode 100644
+index 0000000..2df8645
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/model/Models.go
+@@ -0,0 +1,167 @@
++package model
++
++import (
++	"errors"
++	"net/http"
++	"strconv"
++	"time"
++
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	modelUC "github.com/gbrayhan/microservices-go/src/application/usecases/model"
++	modelDomain "github.com/gbrayhan/microservices-go/src/domain/model"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++)
++
++// Structures
++type ResponseModel struct {
++	ID        uint      `json:"id"`
++	Name      string    `json:"name"`
++	Kind      string    `json:"kind"`
++	SizeBytes int64     `json:"sizeBytes"`
++	CreatedAt time.Time `json:"createdAt,omitempty"`
++}
++
++type ResponseLoadResult struct {
++	ID      uint           `json:"id"`
++	Name    string         `json:"name"`
++	Kind    string         `json:"kind"`
++	Cached  bool           `json:"cached"`
++	Summary map[string]any `json:"summary"`
++}
++
++type IModelController interface {
++	ImportModel(ctx *gin.Context)
++	GetModel(ctx *gin.Context)
++	LoadModel(ctx *gin.Context)
++}
++
++type ModelController struct {
++	modelUseCase modelUC.IModelUseCase
++	Logger        *logger.Logger
++}
++
++func NewModelController(modelUseCase modelUC.IModelUseCase, loggerInstance *logger.Logger) IModelController {
++	return &ModelController{modelUseCase: modelUseCase, Logger: loggerInstance}
++}
++
++func (c *ModelController) ImportModel(ctx *gin.Context) {
++	c.Logger.Info("Importing model artifact")
++
++	fileHeader, err := ctx.FormFile("file")
++	if err != nil {
++		c.Logger.Error("Error reading uploaded file", zap.Error(err))
++		appError := domainErrors.NewAppError(err, domainErrors.ValidationError)
++		_ = ctx.Error(appError)
++		ctx.JSON(http.StatusBadRequest, gin.H{"error": "file field is required"})
++		return
++	}
++
++	name := ctx.PostForm("name")
++	if name == "" {
++		name = fileHeader.Filename
++	}
++	fileHeader.Filename = name
++
++	artifact, err := c.modelUseCase.Import(fileHeader)
++	if err != nil {
++		c.Logger.Error("Error importing model artifact", zap.Error(err))
++		_ = ctx.Error(err)
++		ctx.JSON(http.StatusBadRequest, gin.H{"error": "failed to import model artifact"})
++		return
++	}
++
++	c.Logger.Info("Model artifact imported successfully", zap.Uint("id", artifact.ID))
++	resp := domainToResponseMapper(artifact)
++	if resp == nil {
++		resp = &ResponseModel{}
++	}
++	ctx.JSON(http.StatusCreated, resp)
++}
++
++func (c *ModelController) GetModel(ctx *gin.Context) {
++	modelID, err := strconv.Atoi(ctx.Param("id"))
++	if err != nil {
++		c.Logger.Error("Invalid model ID parameter", zap.Error(err), zap.String("id", ctx.Param("id")))
++		appError := domainErrors.NewAppError(err, domainErrors.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++
++	c.Logger.Info("Getting model artifact by ID", zap.Int("id", modelID))
++	artifact, err := c.modelUseCase.GetByID(modelID)
++	if err != nil {
++		c.Logger.Error("Error getting model artifact by ID", zap.Error(err), zap.Int("id", modelID))
++		_ = ctx.Error(err)
++		ctx.JSON(http.StatusBadRequest, gin.H{"error": "model artifact not found"})
++		return
++	}
++	if artifact == nil {
++		c.Logger.Warn("Model artifact not found", zap.Int("id", modelID))
++		appError := domainErrors.NewAppError(errors.New("model artifact not found"), domainErrors.NotFound)
++		_ = ctx.Error(appError)
++		ctx.JSON(http.StatusBadRequest, gin.H{"error": "model artifact not found"})
++		return
++	}
++
++	c.Logger.Info("Successfully retrieved model artifact by ID", zap.Int("id", modelID))
++	resp := domainToResponseMapper(artifact)
++	if resp == nil {
++		resp = &ResponseModel{}
++	}
++	ctx.JSON(http.StatusOK, resp)
++}
++
++func (c *ModelController) LoadModel(ctx *gin.Context) {
++	modelID, err := strconv.Atoi(ctx.Param("id"))
++	if err != nil {
++		c.Logger.Error("Invalid model ID parameter for load", zap.Error(err), zap.String("id", ctx.Param("id")))
++		appError := domainErrors.NewAppError(err, domainErrors.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++
++	c.Logger.Info("Loading model artifact", zap.Int("id", modelID))
++	result, err := c.modelUseCase.Load(modelID)
++	if err != nil {
++		c.Logger.Error("Error loading model artifact", zap.Error(err), zap.Int("id", modelID))
++		_ = ctx.Error(err)
++		ctx.JSON(http.StatusBadRequest, gin.H{"error": "failed to load model artifact"})
++		return
++	}
++
++	c.Logger.Info("Model artifact loaded successfully", zap.Int("id", modelID))
++	resp := loadResultToResponseMapper(result)
++	if resp == nil {
++		resp = &ResponseLoadResult{}
++	}
++	ctx.JSON(http.StatusOK, resp)
++}
++
++// Mappers
++func domainToResponseMapper(m *modelDomain.ModelArtifact) *ResponseModel {
++	if m == nil {
++		return &ResponseModel{}
++	}
++	return &ResponseModel{
++		ID:        m.ID,
++		Name:      m.Name,
++		Kind:      m.Kind,
++		SizeBytes: m.SizeBytes,
++		CreatedAt: m.CreatedAt,
++	}
++}
++
++func loadResultToResponseMapper(r *modelUC.LoadResult) *ResponseLoadResult {
++	if r == nil {
++		return &ResponseLoadResult{}
++	}
++	return &ResponseLoadResult{
++		ID:      r.ID,
++		Name:    r.Name,
++		Kind:    r.Kind,
++		Cached:  r.Cached,
++		Summary: r.Summary,
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/model/models_test.go b/src/infrastructure/rest/controllers/model/models_test.go
+new file mode 100644
+index 0000000..81f17d7
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/model/models_test.go
+@@ -0,0 +1,295 @@
++package model_test
++
++import (
++	"bytes"
++	"encoding/json"
++	"errors"
++	"mime/multipart"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	modelUC "github.com/gbrayhan/microservices-go/src/application/usecases/model"
++	modelDomain "github.com/gbrayhan/microservices-go/src/domain/model"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	modelController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/model"
++	"github.com/gin-gonic/gin"
++)
++
++// mockModelUseCase implements the model use case interface for the controller tests.
++type mockModelUseCase struct {
++	importFn  func(fh *multipart.FileHeader) (*modelDomain.ModelArtifact, error)
++	getByIDFn func(id int) (*modelDomain.ModelArtifact, error)
++	loadFn    func(id int) (*modelUC.LoadResult, error)
++}
++
++func (m *mockModelUseCase) Import(fh *multipart.FileHeader) (*modelDomain.ModelArtifact, error) {
++	if m.importFn != nil {
++		return m.importFn(fh)
++	}
++	return nil, nil
++}
++
++func (m *mockModelUseCase) GetByID(id int) (*modelDomain.ModelArtifact, error) {
++	if m.getByIDFn != nil {
++		return m.getByIDFn(id)
++	}
++	return nil, nil
++}
++
++func (m *mockModelUseCase) Load(id int) (*modelUC.LoadResult, error) {
++	if m.loadFn != nil {
++		return m.loadFn(id)
++	}
++	return nil, nil
++}
++
++var errModelNotFound = errors.New("model artifact not found")
++
++func setupLogger(t *testing.T) *logger.Logger {
++	loggerInstance, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("Failed to create logger: %v", err)
++	}
++	return loggerInstance
++}
++
++// multipartRequest builds an in-memory multipart request with the given fields and file.
++func multipartRequest(t *testing.T, target string, fields map[string]string, fileField, filename string, data []byte) *http.Request {
++	t.Helper()
++	body := &bytes.Buffer{}
++	w := multipart.NewWriter(body)
++	for k, v := range fields {
++		if err := w.WriteField(k, v); err != nil {
++			t.Fatalf("failed writing field %s: %v", k, err)
++		}
++	}
++	fw, err := w.CreateFormFile(fileField, filename)
++	if err != nil {
++		t.Fatalf("failed to create form file: %v", err)
++	}
++	if _, err = fw.Write(data); err != nil {
++		t.Fatalf("failed to write form data: %v", err)
++	}
++	if err = w.Close(); err != nil {
++		t.Fatalf("failed to close multipart writer: %v", err)
++	}
++	req := httptest.NewRequest("POST", target, body)
++	req.Header.Set("Content-Type", w.FormDataContentType())
++	return req
++}
++
++func TestNewModelController(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	loggerInstance := setupLogger(t)
++	ctrl := modelController.NewModelController(&mockModelUseCase{}, loggerInstance)
++	if ctrl == nil {
++		t.Fatal("expected NewModelController to return a controller")
++	}
++}
++
++func TestController_ImportModel(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	loggerInstance := setupLogger(t)
++
++	data := []byte(`{"weights": [1, 2, 3]}`)
++	uc := &mockModelUseCase{
++		importFn: func(fh *multipart.FileHeader) (*modelDomain.ModelArtifact, error) {
++			return &modelDomain.ModelArtifact{
++				ID:        5,
++				Name:      "checkpoint.safetensors",
++				Kind:      "safetensors",
++				Path:       "/tmp/model-artifacts/checkpoint.safetensors",
++				SizeBytes: int64(len(data)),
++				CreatedAt: time.Now(),
++			}, nil
++		},
++	}
++	ctrl := modelController.NewModelController(uc, loggerInstance)
++
++	w := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(w)
++	c.Request = multipartRequest(t, "/v1/models", map[string]string{"name": "my-model"}, "file", "checkpoint.safetensors", data)
++
++	ctrl.ImportModel(c)
++
++	if w.Code >= 500 {
++		t.Fatalf("expected non-5xx status, got %d", w.Code)
++	}
++	if w.Code != 201 {
++		t.Errorf("expected 201 status for import, got %d", w.Code)
++	}
++
++	var resp map[string]any
++	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
++		t.Fatalf("expected JSON response, got error: %v", err)
++	}
++	if resp["id"] == nil {
++		t.Error("expected response to contain artifact id")
++	}
++	if resp["name"] == nil {
++		t.Error("expected response to contain artifact name")
++	}
++	if resp["kind"] == nil {
++		t.Error("expected response to contain artifact kind")
++	}
++	if resp["sizeBytes"] == nil {
++		t.Error("expected response to contain artifact sizeBytes")
++	}
++}
++
++func TestController_ImportModel_NoFile(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	loggerInstance := setupLogger(t)
++	ctrl := modelController.NewModelController(&mockModelUseCase{}, loggerInstance)
++
++	w := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(w)
++	body := &bytes.Buffer{}
++	mw := multipart.NewWriter(body)
++	if err := mw.Close(); err != nil {
++		t.Fatalf("failed to close writer: %v", err)
++	}
++	c.Request = httptest.NewRequest("POST", "/v1/models", body)
++	c.Request.Header.Set("Content-Type", mw.FormDataContentType())
++
++	ctrl.ImportModel(c)
++
++	if w.Code < 400 || w.Code >= 500 {
++		t.Errorf("expected 4xx client error when file field missing, got %d", w.Code)
++	}
++}
++
++func TestController_GetModel(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	loggerInstance := setupLogger(t)
++
++	uc := &mockModelUseCase{
++		getByIDFn: func(id int) (*modelDomain.ModelArtifact, error) {
++			if id == 3 {
++				return &modelDomain.ModelArtifact{
++					ID:        3,
++					Name:      "model.json",
++					Kind:      "json",
++					Path:      "/tmp/model-artifacts/model.json",
++					SizeBytes: 24,
++					CreatedAt: time.Now(),
++				}, nil
++			}
++			return nil, errModelNotFound
++		},
++	}
++	ctrl := modelController.NewModelController(uc, loggerInstance)
++
++	w := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(w)
++	c.Params = gin.Params{{Key: "id", Value: "3"}}
++	c.Request = httptest.NewRequest("GET", "/v1/models/3", nil)
++
++	ctrl.GetModel(c)
++
++	if w.Code >= 500 {
++		t.Fatalf("expected non-5xx status, got %d", w.Code)
++	}
++	var resp map[string]any
++	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
++		t.Fatalf("expected JSON response, got error: %v", err)
++	}
++	if resp["id"] == nil {
++		t.Error("expected response to contain artifact id")
++	}
++	if resp["name"] == nil {
++		t.Error("expected response to contain artifact name")
++	}
++
++	// unknown id -> 4xx
++	w2 := httptest.NewRecorder()
++	c2, _ := gin.CreateTestContext(w2)
++	c2.Params = gin.Params{{Key: "id", Value: "99"}}
++	c2.Request = httptest.NewRequest("GET", "/v1/models/99", nil)
++
++	ctrl.GetModel(c2)
++
++	if w2.Code < 400 || w2.Code >= 500 {
++		t.Errorf("expected 4xx for unknown model id, got %d", w2.Code)
++	}
++}
++
++func TestController_LoadModel(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	loggerInstance := setupLogger(t)
++
++	summary := map[string]any{
++		"weights": map[string]any{"type": "list"},
++	}
++	uc := &mockModelUseCase{
++		loadFn: func(id int) (*modelUC.LoadResult, error) {
++			if id == 3 {
++				return &modelUC.LoadResult{ID: 3, Name: "model.json", Kind: "json", Cached: true, Summary: summary}, nil
++			}
++			return nil, errModelNotFound
++		},
++	}
++	ctrl := modelController.NewModelController(uc, loggerInstance)
++
++	w := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(w)
++	c.Params = gin.Params{{Key: "id", Value: "3"}}
++	c.Request = httptest.NewRequest("POST", "/v1/models/3/load", nil)
++
++	ctrl.LoadModel(c)
++
++	if w.Code >= 500 {
++		t.Fatalf("expected non-5xx status, got %d", w.Code)
++	}
++	var resp map[string]any
++	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
++		t.Fatalf("expected JSON response, got error: %v", err)
++	}
++	if resp["id"] == nil {
++		t.Error("expected response to contain model id")
++	}
++	if resp["name"] == nil {
++		t.Error("expected response to contain model name")
++	}
++	if resp["kind"] == nil {
++		t.Error("expected response to contain model kind")
++	}
++	if cached, ok := resp["cached"].(bool); !ok || !cached {
++		t.Errorf("expected cached=true in response, got %v", resp["cached"])
++	}
++	if _, ok := resp["summary"].(map[string]any); !ok {
++		t.Errorf("expected summary object in response, got %v", resp["summary"])
++	}
++}
++
++func TestModelRoutesRegistered(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	loggerInstance := setupLogger(t)
++
++	router := gin.New()
++	v1 := router.Group("/v1")
++	ctrl := modelController.NewModelController(&mockModelUseCase{}, loggerInstance)
++	// The feature wires routes under /v1 publicly (no JWT middleware).
++	v1.POST("/models", ctrl.ImportModel)
++	v1.GET("/models/:id", ctrl.GetModel)
++	v1.POST("/models/:id/load", ctrl.LoadModel)
++
++	// No Authorization header: routes must be reachable without a JWT.
++	for _, route := range []struct {
++		method string
++		path   string
++	}{
++		{"POST", "/v1/models"},
++		{"GET", "/v1/models/1"},
++		{"POST", "/v1/models/1/load"},
++	} {
++		w := httptest.NewRecorder()
++		req := httptest.NewRequest(route.method, route.path, nil)
++		router.ServeHTTP(w, req)
++		if w.Code == 404 || w.Code >= 500 {
++			t.Errorf("route %s %s not reachable (status %d)", route.method, route.path, w.Code)
++		}
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/model.go b/src/infrastructure/rest/routes/model.go
+new file mode 100644
+index 0000000..20817b9
+--- /dev/null
++++ b/src/infrastructure/rest/routes/model.go
+@@ -0,0 +1,12 @@
++package routes
++
++import (
++	modelController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/model"
++	"github.com/gin-gonic/gin"
++)
++
++func ModelRoutes(router *gin.RouterGroup, controller modelController.IModelController) {
++	router.POST("/models", controller.ImportModel)
++	router.GET("/models/:id", controller.GetModel)
++	router.POST("/models/:id/load", controller.LoadModel)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..fa52ec4 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -20,4 +20,5 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 	AuthRoutes(v1, appContext.AuthController)
+ 	UserRoutes(v1, appContext.UserController)
+ 	MedicineRoutes(v1, appContext.MedicineController)
++	ModelRoutes(v1, appContext.ModelController)
+ }

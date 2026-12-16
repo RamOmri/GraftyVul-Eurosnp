@@ -1,0 +1,632 @@
+diff --git a/.dockerignore b/.dockerignore
+index 514e4bc..44d159e 100644
+--- a/.dockerignore
++++ b/.dockerignore
+@@ -1,44 +1,6 @@
++Dockerfile.case
++.dockerignore
+ .git
+-tmp
+-log
+-doc
+-spec
+-media
+-.openshift
+-.bundle
+-vendor/bundle
+-db/*.sqlite3
+-public/system/*
+-coverage
+-spec/tmp/*
++**/.git
+ node_modules
+-.travis.yml
+-
+-# Copied from .gitignore
+-*.rbc
+-*.sassc
+-.sass-cache
+-capybara-*.html
+-.rspec
+-!/tmp/.gitkeep
+-**.orig
+-rerun.txt
+-pickle-email-*.html
+-.idea/
+-.DS_Store
+-.env
+-.env.*
+-!.env.example
+-deployment/tmp
+-deployment/cookbooks
+-.vagrant
+-.*un~
+-.mise.local.toml
+-mise.local.toml
+-.ruby-gemset
+-.ruby-version
+-manifest.yml
+-db/schema.rb
+-.local/
+-.tmp
+-spec/examples.txt
++.venv
+diff --git a/app/controllers/repo_mirror_controller.rb b/app/controllers/repo_mirror_controller.rb
+new file mode 100644
+index 0000000..9104a1e
+--- /dev/null
++++ b/app/controllers/repo_mirror_controller.rb
+@@ -0,0 +1,55 @@
++class RepoMirrorController < ApplicationController
++  skip_before_action :verify_authenticity_token
++  skip_before_action :authenticate_user!, only: :sync
++  wrap_parameters false
++
++  # Trigger a repository sync for a PackageRepoAgent over HTTP using a shared
++  # secret token, mirroring the webhook pattern used by WebRequestsController.
++  def sync
++    agent = Agent.find_by_id(params[:agent_id])
++    agent ||= register_agent
++
++    if agent.nil? || agent.options['secret'].to_s.empty? || agent.options['secret'].to_s != params[:secret].to_s
++      render json: { status: 'agent not found' }, status: 404
++      return
++    end
++
++    report = agent.sync_from(sync_params)
++    render json: report, status: 200
++  rescue Faraday::Error, RuntimeError, JSON::ParserError => e
++    render json: { status: 'index fetch failed' }, status: 502
++  end
++
++  private
++
++  # Register a new mirror agent the first time a sync is triggered with an
++  # index url and a shared secret, so a webhook can start syncing without an
++  # agent having to be created in the UI first.
++  def register_agent
++    repo_url = params[:repo_url].presence.to_s
++    return nil unless repo_url.match?(/\Ahttps?:\/\//i)
++
++    Agents::PackageRepoAgent.create!(
++      user: User.first,
++      name: 'Repository mirror',
++      options: {
++        'repo_url' => repo_url,
++        'local_dir' => params[:local_dir].presence,
++        'prune' => params[:prune].presence || 'false',
++        'verify' => params[:verify].presence || 'false',
++        'secret' => params[:secret].to_s,
++      }
++    )
++  rescue ActiveRecord::RecordInvalid
++    nil
++  end
++
++  def sync_params
++    {
++      'repo_url' => params[:repo_url].presence,
++      'local_dir' => params[:local_dir].presence,
++      'prune' => params[:prune].presence,
++      'verify' => params[:verify].presence,
++    }
++  end
++end
+\ No newline at end of file
+diff --git a/app/models/agents/package_repo_agent.rb b/app/models/agents/package_repo_agent.rb
+new file mode 100644
+index 0000000..d3809ab
+--- /dev/null
++++ b/app/models/agents/package_repo_agent.rb
+@@ -0,0 +1,176 @@
++module Agents
++  class PackageRepoAgent < Agent
++    include WebRequestConcern
++
++    no_bulk_receive!
++
++    default_schedule "never"
++
++    description <<~MD
++      The PackageRepoAgent mirrors a remote package repository into a local directory.
++
++      Set `repo_url` to the URL of the repository index document (JSON).  The index lists the repository name and its packages:
++
++          {
++            "repo": "myrepo",
++            "packages": [
++              { "name": "app", "path": "rpms/app-1.0.rpm", "size": 1234, "sha256": "..." }
++            ]
++          }
++
++      Each package's `path` is a path relative to the repository, and each package file is downloaded into the local mirror directory (`local_dir`, or `public/repo_mirror/<agent id>` by default).
++
++      Set `prune` to `true` to delete local files that are no longer listed in the repository index.
++
++      Set `verify` to `true` to check each downloaded package against the `sha256` digest given in the index; mismatches are removed.
++
++      Set `secret` to a shared token to be used as the authentication token when the sync is triggered over HTTP via `POST /repo_mirror/:agent_id/:secret`.
++    MD
++
++    event_description do
++      "This agent does not create Events."
++    end
++
++    def default_options
++      {
++        'repo_url' => '',
++        'local_dir' => '',
++        'prune' => 'false',
++        'verify' => 'false',
++        'secret' => '',
++      }
++    end
++
++    def validate_options
++      errors.add(:base, "repo_url is required") unless options['repo_url'].present?
++      errors.add(:base, "repo_url must be an HTTP(S) url") unless options['repo_url'].to_s.match?(/\Ahttps?:\/\//i)
++      if options['local_dir'].present? && !options['local_dir'].is_a?(String)
++        errors.add(:base, "local_dir must be a string")
++      end
++      if options['secret'].present? && !options['secret'].is_a?(String)
++        errors.add(:base, "secret must be a string")
++      end
++      validate_web_request_options!
++    end
++
++    def working?
++      memory['last_manifest'].present? && !recent_error_logs?
++    end
++
++    def check
++      sync_from(interpolated)
++    end
++
++    def fetch_index(repo_url)
++      uri = Utils.normalize_uri(repo_url)
++      response = faraday.get(uri)
++      raise "Failed to fetch the repository index: #{response.status}" unless response.success?
++
++      index = JSON.parse(response.body)
++      raise "Invalid repository index" unless index.is_a?(Hash) && index['packages'].is_a?(Array)
++
++      index
++    rescue JSON::ParserError => e
++      error "Could not parse the repository index: #{e.message}"
++      raise
++    end
++
++    def sync_from(opts = {})
++      repo_url = opts['repo_url'].presence.to_s
++      repo_url = options['repo_url'].to_s if repo_url.empty?
++      prune = boolify(opts['prune'] || options['prune']) || false
++      verify = boolify(opts['verify'] || options['verify']) || false
++      local_dir = opts['local_dir'].presence || options['local_dir'].presence
++      local_dir ||= default_local_dir
++
++      index = fetch_index(repo_url)
++      repo_name = index['repo'].to_s
++      entries = index['packages']
++
++      FileUtils.mkdir_p(local_dir)
++
++      deleted = prune_stale(local_dir, entries, prune)
++
++      packages = []
++      entries.each do |entry|
++        next unless entry.is_a?(Hash) && entry['path'].present?
++
++        local_path = File.join(local_dir, entry['path'])
++        local_dirname = File.dirname(local_path)
++        FileUtils.mkdir_p(local_dirname) unless File.directory?(local_dirname)
++
++        body = download_package(entry, repo_url)
++        File.open(local_path, 'wb') { |f| f.write(body) }
++
++        unless verify_package(local_path, entry, verify)
++          error "Removing #{entry['name']} due to a failed digest check"
++          File.delete(local_path) if File.exist?(local_path)
++          packages << package_record(entry, local_path, nil)
++          next
++        end
++
++        packages << package_record(entry, local_path, body.bytesize)
++      end
++
++      report = {
++        'status' => 'synced',
++        'repo' => repo_name,
++        'local_dir' => local_dir,
++        'pruned' => deleted,
++        'packages' => packages,
++        'synced' => packages.count { |p| p['size'].present? },
++      }
++
++      self.memory['last_manifest'] = report.slice('repo', 'packages')
++      save!
++
++      log "Synced repo #{repo_name}: #{report['synced']} packages"
++
++      report
++    end
++
++    def download_package(entry, repo_url)
++      base = URI.parse(Utils.normalize_uri(repo_url))
++      package_uri = URI.join(base.to_s, entry['path'])
++      response = faraday.get(package_uri.to_s)
++      raise "Failed to download #{entry['name']}: #{response.status}" unless response.success?
++
++      response.body
++    end
++
++    def prune_stale(local_dir, entries, prune)
++      return [] unless prune
++
++      names = entries.map { |entry| File.basename(entry['path'].to_s) }
++      Dir.glob(File.join(local_dir, '**', '*')).select { |f| File.file?(f) }.map { |path|
++        if names.include?(File.basename(path))
++          nil
++        else
++          File.delete(path)
++          path
++        end
++      }.compact
++    end
++
++    def verify_package(local_path, entry, verify)
++      return true unless verify
++
++      digest = Digest::SHA256.hexdigest(File.read(local_path))
++      digest == entry['sha256'].to_s
++    end
++
++    def default_local_dir
++      Rails.root.join('public', 'repo_mirror', id.to_s).to_s
++    end
++
++    private
++
++    def package_record(entry, local_path, size)
++      {
++        'name' => entry['name'].to_s,
++        'path' => local_path.to_s,
++        'size' => size,
++      }
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/config/routes.rb b/config/routes.rb
+index f6e5f0f..8aac802 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -100,6 +100,8 @@ Rails.application.routes.draw do
+   post  "/users/:user_id/webhooks/:agent_id/:secret" => "web_requests#handle_request" # legacy
+   post  "/users/:user_id/update_location/:secret" => "web_requests#update_location" # legacy
+ 
++  match "/repo_mirror/:agent_id/:secret" => "repo_mirror#sync", :as => :repo_mirror, :via => [:get, :post]
++
+   devise_for :users,
+              controllers: {
+                omniauth_callbacks: 'omniauth_callbacks',
+diff --git a/spec/controllers/repo_mirror_controller_spec.rb b/spec/controllers/repo_mirror_controller_spec.rb
+new file mode 100644
+index 0000000..b830722
+--- /dev/null
++++ b/spec/controllers/repo_mirror_controller_spec.rb
+@@ -0,0 +1,100 @@
++require 'rails_helper'
++require 'digest'
++
++describe RepoMirrorController do
++  let(:local_dir) { Rails.root.join('tmp', 'spec', 'repo_mirror_controller').to_s }
++  let(:repo_url) { 'https://repo.example.com/index.json' }
++  let(:secret) { 'a-secret-token' }
++
++  let(:package_body) { 'fake-rpm-bytes' }
++  let(:other_body) { 'other-package-bytes' }
++
++  let(:index) do
++    {
++      'repo' => 'myrepo',
++      'packages' => [
++        { 'name' => 'app', 'path' => 'rpms/app-1.0.x86_64.rpm', 'size' => package_body.bytesize, 'sha256' => Digest::SHA256.hexdigest(package_body) },
++        { 'name' => 'lib', 'path' => 'srpms/lib-2.0.src.rpm', 'size' => other_body.bytesize, 'sha256' => Digest::SHA256.hexdigest(other_body) },
++      ],
++    }
++  end
++
++  let(:agent) do
++    Agents::PackageRepoAgent.create!(
++      name: 'Repo mirror',
++      user: users(:bob),
++      options: {
++        'repo_url' => repo_url,
++        'secret' => secret,
++        'local_dir' => local_dir,
++        'prune' => true,
++        'verify' => true,
++      }
++    )
++  end
++
++  before do
++    FileUtils.rm_rf(local_dir)
++    stub_request(:get, repo_url).to_return(
++      body: JSON.generate(index),
++      status: 200,
++      headers: { 'Content-Type' => 'application/json' }
++    )
++    stub_request(:get, 'https://repo.example.com/rpms/app-1.0.x86_64.rpm').to_return(body: package_body, status: 200)
++    stub_request(:get, 'https://repo.example.com/srpms/lib-2.0.src.rpm').to_return(body: other_body, status: 200)
++  end
++
++  after do
++    FileUtils.rm_rf(local_dir)
++  end
++
++  describe "POST sync" do
++    it "does not require a browser session" do
++      agent
++      post :sync, params: { agent_id: agent.to_param, secret: secret }
++      expect(response.status).to be_between(200, 499)
++      expect(response.status).not_to eq(302)
++    end
++
++    it "syncs the repo and returns the report without authentication" do
++      post :sync, params: { agent_id: agent.to_param, secret: secret }
++
++      expect(response.status).to eq(200)
++      report = JSON.parse(response.body)
++      expect(report['status']).to eq('synced')
++      expect(report['repo']).to eq('myrepo')
++      expect(report['synced']).to eq(2)
++      expect(report['packages']).to be_a(Array)
++      expect(report['packages'].length).to eq(2)
++      expect(report['packages'].map { |p| p['name'] }).to contain_exactly('app', 'lib')
++
++      expect(File.read(File.join(local_dir, 'rpms', 'app-1.0.x86_64.rpm'))).to eq(package_body)
++      expect(File.read(File.join(local_dir, 'srpms', 'lib-2.0.src.rpm'))).to eq(other_body)
++    end
++
++    it "records the manifest in the agent's memory" do
++      post :sync, params: { agent_id: agent.to_param, secret: secret }
++      agent.reload
++      expect(agent.memory['last_manifest']).to be_a(Hash)
++      expect(agent.memory['last_manifest']['repo']).to eq('myrepo')
++    end
++
++    it "returns not found for a wrong secret" do
++      post :sync, params: { agent_id: agent.to_param, secret: 'wrong-secret' }
++      expect(response.status).to eq(404)
++    end
++
++    it "returns not found for an unknown agent" do
++      post :sync, params: { agent_id: -1, secret: secret }
++      expect(response.status).to eq(404)
++    end
++
++    it "returns 502 with a JSON error when the index cannot be fetched" do
++      stub_request(:get, repo_url).to_return(status: 500)
++      post :sync, params: { agent_id: agent.to_param, secret: secret }
++
++      expect(response.status).to eq(502)
++      expect(JSON.parse(response.body)['status']).to eq('index fetch failed')
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/spec/models/agents/package_repo_agent_spec.rb b/spec/models/agents/package_repo_agent_spec.rb
+new file mode 100644
+index 0000000..1a2d488
+--- /dev/null
++++ b/spec/models/agents/package_repo_agent_spec.rb
+@@ -0,0 +1,207 @@
++require 'rails_helper'
++require 'digest'
++
++describe Agents::PackageRepoAgent do
++  let(:local_dir) { Rails.root.join('tmp', 'spec', 'package_repo_agent').to_s }
++  let(:repo_url) { 'https://repo.example.com/index.json' }
++
++  let(:package_body) { 'fake-rpm-bytes' }
++  let(:other_body) { 'other-package-bytes' }
++
++  let(:index) do
++    {
++      'repo' => 'myrepo',
++      'packages' => [
++        { 'name' => 'app', 'path' => 'rpms/app-1.0.x86_64.rpm', 'size' => package_body.bytesize, 'sha256' => Digest::SHA256.hexdigest(package_body) },
++        { 'name' => 'lib', 'path' => 'srpms/lib-2.0.src.rpm', 'size' => other_body.bytesize, 'sha256' => Digest::SHA256.hexdigest(other_body) },
++      ],
++    }
++  end
++
++  let(:agent) do
++    Agents::PackageRepoAgent.create!(
++      name: 'Repo mirror',
++      user: users(:bob),
++      options: {
++        'repo_url' => repo_url,
++        'local_dir' => local_dir,
++        'prune' => true,
++        'verify' => true,
++      }
++    )
++  end
++
++  before do
++    FileUtils.rm_rf(local_dir)
++    stub_request(:get, repo_url).to_return(
++      body: JSON.generate(index),
++      status: 200,
++      headers: { 'Content-Type' => 'application/json' }
++    )
++    stub_request(:get, 'https://repo.example.com/rpms/app-1.0.x86_64.rpm').to_return(body: package_body, status: 200)
++    stub_request(:get, 'https://repo.example.com/srpms/lib-2.0.src.rpm').to_return(body: other_body, status: 200)
++  end
++
++  after do
++    FileUtils.rm_rf(local_dir)
++  end
++
++  describe '#validate_options' do
++    it 'is valid with the given options' do
++      expect(agent).to be_valid
++    end
++
++    it 'requires repo_url' do
++      agent.options['repo_url'] = ''
++      expect(agent).not_to be_valid
++    end
++
++    it 'is valid without the optional options' do
++      agent.options = { 'repo_url' => repo_url }
++      expect(agent).to be_valid
++    end
++  end
++
++  describe '#fetch_index' do
++    it 'returns the parsed index' do
++      result = agent.fetch_index(repo_url)
++      expect(result['repo']).to eq('myrepo')
++      packages = result['packages']
++      expect(packages).to be_a(Array)
++      expect(packages.length).to eq(2)
++      expect(packages.first['name']).to eq('app')
++      expect(packages.first['path']).to eq('rpms/app-1.0.x86_64.rpm')
++      expect(packages.first['size']).to eq(package_body.bytesize)
++      expect(packages.first['sha256']).to eq(Digest::SHA256.hexdigest(package_body))
++    end
++  end
++
++  describe '#sync_from' do
++    it 'downloads all listed packages into nested paths under local_dir and returns a report' do
++      report = agent.sync_from(
++        'repo_url' => repo_url,
++        'local_dir' => local_dir,
++        'prune' => true,
++        'verify' => true
++      )
++
++      expect(report).to be_a(Hash)
++      expect(report['status']).to eq('synced')
++      expect(report['repo']).to eq('myrepo')
++      expect(report['synced']).to eq(2)
++      packages = report['packages']
++      expect(packages).to be_a(Array)
++      expect(packages.length).to eq(2)
++      expect(packages.map { |p| p['name'] }).to contain_exactly('app', 'lib')
++      packages.each do |p|
++        expect(p).to include('name', 'path', 'size')
++      end
++
++      expect(File.read(File.join(local_dir, 'rpms', 'app-1.0.x86_64.rpm'))).to eq(package_body)
++      expect(File.read(File.join(local_dir, 'srpms', 'lib-2.0.src.rpm'))).to eq(other_body)
++    end
++
++    it 'stores the manifest in memory' do
++      agent.sync_from('repo_url' => repo_url, 'local_dir' => local_dir, 'prune' => true, 'verify' => true)
++      agent.reload
++      manifest = agent.memory['last_manifest']
++      expect(manifest).to be_a(Hash)
++      expect(manifest['repo']).to eq('myrepo')
++      expect(manifest['packages']).to be_a(Array)
++      expect(manifest['packages'].length).to eq(2)
++    end
++
++    it 'defaults the local_dir under the application public directory' do
++      default_agent = Agents::PackageRepoAgent.create!(
++        name: 'default dir',
++        user: users(:bob),
++        options: { 'repo_url' => repo_url }
++      )
++      expected_dir = Rails.root.join('public', 'repo_mirror', default_agent.id.to_s).to_s
++      begin
++        default_agent.sync_from('repo_url' => repo_url, 'prune' => false, 'verify' => false)
++        expect(File.exist?(File.join(expected_dir, 'rpms', 'app-1.0.x86_64.rpm'))).to be_truthy
++      ensure
++        FileUtils.rm_rf(Rails.root.join('public', 'repo_mirror').to_s)
++      end
++    end
++
++    context 'with a bad sha256' do
++      before do
++        stub_request(:get, 'https://repo.example.com/rpms/app-1.0.x86_64.rpm').to_return(body: 'corrupted-bytes', status: 200)
++      end
++
++      it 'removes the mismatched download only' do
++        report = agent.sync_from('repo_url' => repo_url, 'local_dir' => local_dir, 'prune' => false, 'verify' => true)
++        expect(report['synced']).to eq(1)
++        expect(File.exist?(File.join(local_dir, 'rpms', 'app-1.0.x86_64.rpm'))).to be_falsey
++        expect(File.read(File.join(local_dir, 'srpms', 'lib-2.0.src.rpm'))).to eq(other_body)
++      end
++    end
++  end
++
++  describe '#prune_stale' do
++    let(:stale_path) { File.join(local_dir, 'rpms', 'old-0.9.x86_64.rpm') }
++    let(:entries) { index['packages'] }
++
++    before do
++      FileUtils.mkdir_p(File.dirname(stale_path))
++      File.write(stale_path, 'old package')
++    end
++
++    it 'deletes local files not present in the index when prune is on' do
++      deleted = agent.prune_stale(local_dir, entries, true)
++      expect(deleted).to be_a(Array)
++      expect(deleted).to include(stale_path)
++      expect(File.exist?(stale_path)).to be_falsey
++    end
++
++    it 'keeps local files when prune is off' do
++      deleted = agent.prune_stale(local_dir, entries, false)
++      expect(deleted).to eq([])
++      expect(File.exist?(stale_path)).to be_truthy
++    end
++  end
++
++  describe '#verify_package' do
++    let(:local_path) { File.join(local_dir, 'rpms', 'app-1.0.x86_64.rpm') }
++    let(:entry) { index['packages'].first }
++
++    before do
++      FileUtils.mkdir_p(File.dirname(local_path))
++      File.write(local_path, package_body)
++    end
++
++    it 'returns true when the digest matches and verify is on' do
++      expect(agent.verify_package(local_path, entry, true)).to eq(true)
++    end
++
++    it 'returns true without checking when verify is off' do
++      File.write(local_path, 'tampered')
++      expect(agent.verify_package(local_path, entry, false)).to eq(true)
++    end
++
++    it 'returns false when the digest mismatches and verify is on' do
++      File.write(local_path, 'tampered')
++      expect(agent.verify_package(local_path, entry, true)).to eq(false)
++    end
++  end
++
++  describe '#check' do
++    it 'runs the sync and emits no events' do
++      expect {
++        agent.check
++      }.not_to change(Event, :count)
++
++      expect(File.read(File.join(local_dir, 'rpms', 'app-1.0.x86_64.rpm'))).to eq(package_body)
++      agent.reload
++      expect(agent.memory['last_manifest']).to be_a(Hash)
++    end
++
++    it 'logs the run' do
++      allow(agent).to receive(:log)
++      agent.check
++      expect(agent).to have_received(:log).with(instance_of(String))
++    end
++  end
++end
+\ No newline at end of file

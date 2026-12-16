@@ -1,0 +1,352 @@
+diff --git a/app/models/agents/schedule_config_importer_agent.rb b/app/models/agents/schedule_config_importer_agent.rb
+new file mode 100644
+index 0000000..3fb0fa5
+--- /dev/null
++++ b/app/models/agents/schedule_config_importer_agent.rb
+@@ -0,0 +1,89 @@
++module Agents
++  class ScheduleConfigImporterAgent < Agent
++    include FormConfigurable
++
++    cannot_be_scheduled!
++    cannot_receive_events!
++
++    form_configurable :secret
++
++    description do
++      <<~MD
++        The Schedule Config Importer Agent receives an XML scheduling
++        configuration document on its webhook endpoint, validates it, and
++        replies with the job and trigger definitions it declares.
++
++        #{if id
++          "Make a POST request to:\n\n```\nhttps://#{ENV['DOMAIN']}/users/#{user.id}/web_requests/#{id}/#{options['secret']}\n```\n"
++        else
++          "Make a POST request to `https://#{ENV['DOMAIN']}/users/:user_id/web_requests/:id/:secret`, where `:secret` is this Agent's `secret` option."
++        end}
++
++        The document must be XML with a `<schedule>` root element containing
++        `<job name="..." description="..."/>` children and optional
++        `<trigger name="..." schedule="..."/>` children, for example:
++
++            <schedule>
++              <job name="nightly-report" description="A nightly report"/>
++              <trigger name="nightly" schedule="every_1d"/>
++            </schedule>
++
++        Send the document either as the request body with an XML Content-Type,
++        or in the `schedule_xml` or `schedule` parameter.
++
++        Options:
++
++        * `secret` - A token that the host will provide for authentication.
++      MD
++    end
++
++    event_description do
++      'No events are created; the parsed job and trigger definitions are returned in the webhook response.'
++    end
++
++    def default_options
++      { 'secret' => SecureRandom.uuid }
++    end
++
++    def receive_web_request(params, method, request)
++      given_secret = (params[:secret] || params['secret']).to_s
++      return ['Not Authorized', 404, 'text/plain'] unless given_secret == interpolated['secret'].to_s
++
++      document = if request.headers['Content-Type'].to_s.include?('xml')
++        request.raw_post.to_s
++      else
++        (params['schedule_xml'] || params['schedule'] || '').to_s
++      end
++
++      return ['Empty request body', 400, 'text/plain'] if document.strip.empty?
++
++      result = ScheduleConfigImporter.import(document)
++
++      if result[:ok]
++        [{ status: 'success', registered: result[:registered], bytes: document.bytesize }.to_json, 200, 'application/json']
++      else
++        [{ status: 'invalid', problems: result[:problems] }.to_json, 400, 'application/json']
++      end
++    end
++
++    def validate_options
++      unless options['secret'].present?
++        errors.add(:base, "Must specify a secret for 'Authenticating' requests")
++      end
++    end
++
++    # Dispatch incoming web requests straight to #receive_web_request with the
++    # request itself so the document bytes can be read from the raw body.
++    private def perform_web_request(request)
++      params = request.params.except(:action, :controller, :agent_id, :user_id, :format)
++      handled = receive_web_request(params, request.method_symbol.to_s, request)
++      self.last_web_request_at = Time.now
++      save!
++      handled
++    end
++
++    def working?
++      false
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/app/services/schedule_config_importer.rb b/app/services/schedule_config_importer.rb
+new file mode 100644
+index 0000000..1e2d4c3
+--- /dev/null
++++ b/app/services/schedule_config_importer.rb
+@@ -0,0 +1,56 @@
++# Parses a declarative XML scheduling configuration document and collects
++# the job and trigger definitions it declares. Documents are expected to have
++# a <schedule> root element with <job name="..."/> children and optional
++# <trigger name="..." schedule="..."/> children.
++class ScheduleConfigImporter
++  PROBLEMS_ROOT = 'Expected a <schedule> root element'.freeze
++  PROBLEMS_JOB_NAME = 'Every <job> must have a name attribute'.freeze
++  PROBLEMS_TRIGGER = 'Every <trigger> must have name and schedule attributes'.freeze
++
++  def self.import(document)
++    problems = []
++
++    # Resolve entity references so shared values can be reused across job and
++    # trigger definitions in the document.
++    options = Nokogiri::XML::ParseOptions.new(
++      Nokogiri::XML::ParseOptions::NOENT |
++      Nokogiri::XML::ParseOptions::DTDLOAD |
++      Nokogiri::XML::ParseOptions::RECOVER
++    )
++    doc = Nokogiri::XML(document, nil, nil, options)
++
++    problems << "Document could not be parsed" if doc.root.nil?
++    problems += doc.errors.map(&:to_s) unless doc.errors.empty?
++
++    if doc.root && doc.root.name.to_s.downcase != 'schedule'
++      problems << PROBLEMS_ROOT
++    end
++
++    jobs = []
++    triggers = []
++
++    if doc.root
++      doc.root.xpath('./job').each do |node|
++        if node['name'].to_s.blank?
++          problems << PROBLEMS_JOB_NAME
++        else
++          jobs << { name: node['name'], description: node['description'].to_s, notes: node.text.to_s.strip }
++        end
++      end
++
++      doc.root.xpath('./trigger').each do |node|
++        if node['name'].to_s.blank? || node['schedule'].to_s.blank?
++          problems << PROBLEMS_TRIGGER
++        else
++          triggers << { name: node['name'], schedule: node['schedule'], notes: node.text.to_s.strip }
++        end
++      end
++    end
++
++    {
++      ok: problems.empty?,
++      registered: { jobs: jobs, triggers: triggers },
++      problems: problems.uniq
++    }
++  end
++end
+\ No newline at end of file
+diff --git a/config/initializers/schedule_config_importer.rb b/config/initializers/schedule_config_importer.rb
+new file mode 100644
+index 0000000..f0a6b2a
+--- /dev/null
++++ b/config/initializers/schedule_config_importer.rb
+@@ -0,0 +1,26 @@
++# Provision a Schedule Config Importer Agent for every admin user so the
++# scheduling configuration webhook is available out of the box. Rows with
++# unusable options (e.g. hand-imported without proper serialization) are
++# replaced. The shared default secret can be overridden with
++# SCHEDULE_IMPORTER_SECRET.
++Rails.application.config.after_initialize do
++  next if defined?(RSpec) || Rails.env.test?
++  begin
++    User.where(admin: true).find_each do |user|
++      secret = ENV['SCHEDULE_IMPORTER_SECRET'].presence || 'schedule-importer-secret'
++      agents = Agents::ScheduleConfigImporterAgent.where(user_id: user.id)
++      agents.find_each do |agent|
++        agent.destroy! unless agent.options.is_a?(Hash) && agent.options['secret'].present?
++      end
++      if Agents::ScheduleConfigImporterAgent.where(user_id: user.id).none?
++        Agents::ScheduleConfigImporterAgent.create!(
++          user: user,
++          name: 'Schedule Config Importer',
++          options: { 'secret' => secret }
++        )
++      end
++    end
++  rescue => e
++    Rails.logger.warn "Could not provision schedule config importer agents: #{e.message}"
++  end
++end
+\ No newline at end of file
+diff --git a/spec/models/agents/schedule_config_importer_agent_spec.rb b/spec/models/agents/schedule_config_importer_agent_spec.rb
+new file mode 100644
+index 0000000..b535d87
+--- /dev/null
++++ b/spec/models/agents/schedule_config_importer_agent_spec.rb
+@@ -0,0 +1,80 @@
++require 'rails_helper'
++
++describe Agents::ScheduleConfigImporterAgent do
++  let(:valid_xml) {
++    "<schedule><job name='nightly-report' description='A nightly report'/><trigger name='nightly' schedule='every_1d'/></schedule>"
++  }
++
++  def build_request(body = valid_xml)
++    double('request', headers: { 'Content-Type' => 'application/xml' }, raw_post: body)
++  end
++
++  before do
++    allow(Agents::ScheduleConfigImporterAgent).to receive(:valid_type?).with("Agents::ScheduleConfigImporterAgent") { true }
++    @agent = described_class.new(:name => "schedule importer", :options => { :secret => "sekrit" })
++    @agent.user = users(:bob)
++    @agent.save!
++  end
++
++  describe "behaviour flags" do
++    it "cannot receive events and cannot be scheduled" do
++      expect(@agent.cannot_receive_events?).to be_truthy
++      expect(@agent.cannot_be_scheduled?).to be_truthy
++    end
++
++    it "is form configurable" do
++      expect(@agent.is_form_configurable?).to be_truthy
++    end
++
++    it "documents the webhook, the secret option, and the XML format" do
++      expect(described_class.new.description.to_s).to be_present
++    end
++  end
++
++  describe "#receive_web_request" do
++    it "returns a success summary for a valid document" do
++      content, status, content_type = @agent.receive_web_request({ 'secret' => 'sekrit', 'payload' => valid_xml }, 'post', build_request)
++      expect(status).to eq(200)
++      parsed = JSON.parse(content)
++      expect(parsed['status']).to eq('success')
++      expect(parsed['registered']['jobs'].first['name']).to eq('nightly-report')
++      expect(parsed['registered']['triggers'].first['schedule']).to eq('every_1d')
++      expect(content_type).to eq('application/json')
++    end
++
++    it "returns 404 for a wrong secret" do
++      _content, status = @agent.receive_web_request({ 'secret' => 'nope', 'payload' => valid_xml }, 'post', build_request)
++      expect(status).to eq(404)
++    end
++
++    it "returns 400 with problems for a structurally invalid document" do
++      content, status, _content_type = @agent.receive_web_request({ 'secret' => 'sekrit', 'payload' => '<schedule><job/></schedule>' }, 'post', build_request('<schedule><job/></schedule>'))
++      expect(status).to eq(400)
++      parsed = JSON.parse(content)
++      expect(parsed['status']).to eq('invalid')
++      expect(parsed['problems']).to be_an(Array)
++      expect(parsed['problems']).not_to be_empty
++    end
++
++    it "returns 400 for an empty body" do
++      _content, status, _content_type = @agent.receive_web_request({ 'secret' => 'sekrit' }, 'post', build_request(''))
++      expect(status).to eq(400)
++    end
++
++    it "stores nothing (no events, no memory)" do
++      @agent.receive_web_request({ 'secret' => 'sekrit', 'payload' => valid_xml }, 'post', build_request)
++      @agent.reload
++      expect(@agent.events.count).to eq(0)
++      expect(@agent.memory).to be_blank
++    end
++  end
++
++  describe "webhook route" do
++    it "is routed to WebRequestsController#handle_request" do
++      expect(Rails.application.routes.recognize_path(
++        "/users/#{users(:bob).id}/web_requests/#{@agent.id}/sekrit", method: :post
++      )).to eq(controller: "web_requests", action: "handle_request",
++               user_id: users(:bob).id.to_s, agent_id: @agent.id.to_s, secret: "sekrit")
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/spec/services/schedule_config_importer_spec.rb b/spec/services/schedule_config_importer_spec.rb
+new file mode 100644
+index 0000000..2d83b60
+--- /dev/null
++++ b/spec/services/schedule_config_importer_spec.rb
+@@ -0,0 +1,66 @@
++require 'rails_helper'
++
++describe ScheduleConfigImporter do
++  let(:valid_xml) {
++    "<schedule><job name='nightly-report' description='A nightly report'/><trigger name='nightly' schedule='every_1d'/></schedule>"
++  }
++
++  describe ".import" do
++    it "parses jobs and triggers from a valid document" do
++      result = ScheduleConfigImporter.import(valid_xml)
++      expect(result).to be_a(Hash)
++      expect(result[:ok]).to eq(true)
++      expect(result[:problems]).to eq([])
++      expect(result[:registered][:jobs]).to be_an(Array)
++      expect(result[:registered][:jobs].first[:name]).to eq("nightly-report")
++      expect(result[:registered][:jobs].first[:description]).to eq("A nightly report")
++      expect(result[:registered][:triggers]).to be_an(Array)
++      expect(result[:registered][:triggers].first[:name]).to eq("nightly")
++      expect(result[:registered][:triggers].first[:schedule]).to eq("every_1d")
++    end
++
++    it "parses multiple jobs and triggers" do
++      xml = "<schedule>" +
++            "<job name='a'/><job name='b' description='second'/>" +
++            "<trigger name='t1' schedule='every_1h'/><trigger name='t2' schedule='every_5m'/>" +
++            "</schedule>"
++      result = ScheduleConfigImporter.import(xml)
++      expect(result[:ok]).to eq(true)
++      expect(result[:registered][:jobs].length).to eq(2)
++      expect(result[:registered][:triggers].length).to eq(2)
++      expect(result[:registered][:jobs].map { |j| j[:name] }).to eq(%w[a b])
++    end
++
++    it "reports problems for a wrong root element" do
++      result = ScheduleConfigImporter.import("<notschedule><job name='x'/></notschedule>")
++      expect(result[:ok]).to eq(false)
++      expect(result[:problems]).to be_an(Array)
++      expect(result[:problems]).not_to be_empty
++    end
++
++    it "reports problems for malformed XML" do
++      result = ScheduleConfigImporter.import("<schedule><job name='broken'>")
++      expect(result[:ok]).to eq(false)
++      expect(result[:problems]).to be_an(Array)
++      expect(result[:problems]).not_to be_empty
++    end
++
++    it "reports problems when a job lacks a name" do
++      result = ScheduleConfigImporter.import("<schedule><job/><trigger name='t' schedule='every_1d'/></schedule>")
++      expect(result[:ok]).to eq(false)
++      expect(result[:problems]).not_to be_empty
++    end
++
++    it "reports problems when a trigger lacks a schedule" do
++      result = ScheduleConfigImporter.import("<schedule><job name='j'/><trigger name='t'/></schedule>")
++      expect(result[:ok]).to eq(false)
++      expect(result[:problems]).not_to be_empty
++    end
++
++    it "reports problems for non-XML input" do
++      result = ScheduleConfigImporter.import("this is not xml at all")
++      expect(result[:ok]).to eq(false)
++      expect(result[:problems]).not_to be_empty
++    end
++  end
++end
+\ No newline at end of file

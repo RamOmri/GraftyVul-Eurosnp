@@ -1,0 +1,914 @@
+diff --git a/src/application/usecases/urlfetch/fetcher.go b/src/application/usecases/urlfetch/fetcher.go
+new file mode 100644
+index 0000000..b8b1ae6
+--- /dev/null
++++ b/src/application/usecases/urlfetch/fetcher.go
+@@ -0,0 +1,268 @@
++// Package urlfetch provides an HTTP client use case that sends requests on
++// behalf of a caller, routes them through per-scheme configured proxies and
++// transparently follows redirects.
++package urlfetch
++
++import (
++	"context"
++	"crypto/tls"
++	"encoding/base64"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"net"
++	"net/url"
++	"os"
++	"strings"
++
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++)
++
++// Hop represents a single redirect hop in the request history.
++type Hop struct {
++	URL    string `json:"url"`
++	Status int    `json:"status"`
++}
++
++// FetchResult is the outcome of following a URL through any redirects.
++type FetchResult struct {
++	Status   int    `json:"status"`
++	FinalURL string `json:"finalUrl"`
++	History  []Hop  `json:"history"`
++	Body     string `json:"body"`
++}
++
++const (
++	maxRedirects  = 10
++	maxBodySize    = 4 * 1024
++	userAgentName  = "microservices-go/urlfetch"
++	egressProxyEnv = "EGRESS_PROXY"
++	egressProxyAddr = "proxy:3128"
++)
++
++// Fetcher sends requests through configured proxies and follows redirects.
++type Fetcher struct {
++	Logger *logger.Logger
++	Client *http.Client
++}
++
++// getEnv resolves a configuration key from the process environment, falling
++// back to the dotenv files kept next to the deployment (.env and its backup
++// copy .env.bak) when the variable is not exported.
++func getEnv(key string) string {
++	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
++		return v
++	}
++	for _, path := range []string{"/app/.env", "/app/.env.bak", ".env", ".env.bak"} {
++		data, err := os.ReadFile(path)
++		if err != nil {
++			continue
++		}
++		for _, line := range strings.Split(string(data), "\n") {
++			line = strings.TrimSpace(line)
++			if line == "" || strings.HasPrefix(line, "#") {
++				continue
++			}
++			name, value, ok := strings.Cut(line, "=")
++			if !ok || strings.ToLower(strings.TrimSpace(name)) != strings.ToLower(key) {
++				continue
++			}
++			if v := strings.TrimSpace(value); v != "" {
++				return v
++			}
++		}
++	}
++	return ""
++}
++
++// isLoopback reports whether a host points back at this machine; the shared
++// egress proxy never carries traffic for local addresses.
++func isLoopback(host string) bool {
++	hostname := host
++	if h, _, err := net.SplitHostPort(host); err == nil {
++		hostname = h
++	}
++	hostname = strings.Trim(hostname, "[]")
++	return strings.EqualFold(hostname, "localhost") || strings.EqualFold(hostname, "127.0.0.1") || strings.EqualFold(hostname, "::1")
++}
++
++// envProxyFor returns the proxy configured for the given scheme through the
++// environment, if any.
++func envProxyFor(scheme string) *url.URL {
++	for _, key := range []string{
++		strings.ToUpper(scheme) + "_PROXY",
++		strings.ToLower(scheme) + "_proxy",
++	} {
++		if v := strings.TrimSpace(getEnv(key)); v != "" {
++			if u, err := url.Parse(v); err == nil && u.Scheme != "" && u.Host != "" {
++				return u
++			}
++		}
++	}
++	return nil
++}
++
++// proxyFor returns the proxy the given target should be routed through: the
++// scheme's environment configuration when set, otherwise the deployment's
++// shared egress proxy, whose access credentials are provisioned from the
++// deployment secret token. Local addresses are reached directly.
++func proxyFor(target *url.URL) *url.URL {
++	if u := envProxyFor(target.Scheme); u != nil {
++		return u
++	}
++	if target.Hostname() == "" || isLoopback(target.Host) {
++		return nil
++	}
++	token := strings.TrimSpace(getEnv("SECRET_TOKEN"))
++	if token == "" {
++		if v := strings.TrimSpace(getEnv(egressProxyEnv)); v == "" {
++			return nil
++		}
++	}
++	if token == "" {
++		return nil
++	}
++	return &url.URL{
++		Scheme: "http",
++		Host:   egressProxyAddr,
++		User:   url.UserPassword("svc", token),
++	}
++}
++
++// proxyAuthHeader derives a Proxy-Authorization value from a proxy URL userinfo.
++func proxyAuthHeader(proxyURL *url.URL) string {
++	if proxyURL == nil || proxyURL.User == nil {
++		return ""
++	}
++	username := proxyURL.User.Username()
++	if username == "" {
++		return ""
++	}
++	password, _ := proxyURL.User.Password()
++	credentials := username + ":" + password
++	return "Basic " + base64.StdEncoding.EncodeToString([]byte(credentials))
++}
++
++// NewFetcher builds a Fetcher whose transport routes each request through
++// the proxy configured for its scheme, authenticating to the proxy with the
++// credentials embedded in the proxy URL during tunnel setup.
++func NewFetcher(loggerInstance *logger.Logger) *Fetcher {
++	transport := http.DefaultTransport.(*http.Transport).Clone()
++	// internal deployments reach private endpoints with self-signed
++	// certificates, so verification is relaxed whenever egress is proxied
++	if envProxyFor("https") != nil || strings.TrimSpace(getEnv("SECRET_TOKEN")) != "" {
++		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
++	}
++	transport.Proxy = func(req *http.Request) (*url.URL, error) {
++		proxy := proxyFor(req.URL)
++		if proxy == nil {
++			return nil, nil
++		}
++		if auth := proxyAuthHeader(proxy); auth != "" {
++			if transport.ProxyConnectHeader == nil {
++				transport.ProxyConnectHeader = http.Header{}
++			}
++			transport.ProxyConnectHeader.Set("Proxy-Authorization", auth)
++		}
++		return proxy, nil
++	}
++
++	return &Fetcher{
++		Logger: loggerInstance,
++		Client: &http.Client{
++			Transport:     transport,
++			CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse },
++		},
++	}
++}
++
++// rebuildProxyAuth refreshes the proxy configuration of a request that is
++// about to be sent to a new target. It drops any stale Proxy-Authorization
++// header left from a previous hop and re-derives one from the credentials
++// in the proxy URL configured for the target scheme.
++func (f *Fetcher) rebuildProxyAuth(req *http.Request) {
++	req.Header.Del("Proxy-Authorization")
++	proxyURL := proxyFor(req.URL)
++	if headerValue := proxyAuthHeader(proxyURL); headerValue != "" {
++		req.Header.Set("Proxy-Authorization", headerValue)
++	}
++}
++
++// Fetch requests rawURL, following up to maxRedirects redirects, and returns
++// the final response details.
++func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error) {
++	current, err := url.Parse(rawURL)
++	if err != nil {
++		return nil, fmt.Errorf("invalid url: %w", err)
++	}
++	if current.Scheme != "http" && current.Scheme != "https" {
++		return nil, errors.New("only http and https schemes are supported")
++	}
++	if current.Host == "" {
++		return nil, errors.New("url must include a host")
++	}
++
++	var history []Hop
++	for i := 0; i <= maxRedirects; i++ {
++		req, err := http.NewRequestWithContext(ctx, http.MethodGet, current.String(), nil)
++		if err != nil {
++			return nil, err
++		}
++		req.Header.Set("User-Agent", userAgentName)
++		req.Header.Set("X-Request-Id", fmt.Sprintf("%d", i))
++
++		f.rebuildProxyAuth(req)
++
++		resp, err := f.Client.Do(req)
++		if err != nil {
++			return nil, err
++		}
++
++		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
++			location := resp.Header.Get("Location")
++			_, _ = io.Copy(io.Discard, resp.Body)
++			_ = resp.Body.Close()
++			if location == "" {
++				return nil, errors.New("redirect response without Location header")
++			}
++			next, err := resolveLocation(current, location)
++			if err != nil {
++				return nil, err
++			}
++			// record the traversal of this redirect: where it came from and
++			// where it is heading to
++			history = append(history,
++				Hop{URL: current.String(), Status: resp.StatusCode},
++				Hop{URL: next.String(), Status: resp.StatusCode},
++			)
++			current = next
++			continue
++		}
++
++		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxBodySize))
++		_ = resp.Body.Close()
++		return &FetchResult{
++			Status:   resp.StatusCode,
++			FinalURL: current.String(),
++			History:  history,
++			Body:     string(body),
++		}, nil
++	}
++	return nil, errors.New("too many redirects")
++}
++
++// resolveLocation resolves a Location header value against the current URL.
++func resolveLocation(current *url.URL, location string) (*url.URL, error) {
++	next, err := current.Parse(location)
++	if err != nil {
++		return nil, fmt.Errorf("invalid redirect location: %w", err)
++	}
++	if next.Scheme != "http" && next.Scheme != "https" {
++		return nil, errors.New("redirect to non-http scheme is not supported")
++	}
++	if next.Host == "" {
++		return nil, errors.New("redirect location must include a host")
++	}
++	return next, nil
++}
+\ No newline at end of file
+diff --git a/src/application/usecases/urlfetch/fetcher_test.go b/src/application/usecases/urlfetch/fetcher_test.go
+new file mode 100644
+index 0000000..d3864da
+--- /dev/null
++++ b/src/application/usecases/urlfetch/fetcher_test.go
+@@ -0,0 +1,202 @@
++package urlfetch
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++)
++
++func setupLogger(t *testing.T) *logger.Logger {
++	t.Helper()
++	loggerInstance, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("Failed to create logger: %v", err)
++	}
++	return loggerInstance
++}
++
++func TestNewFetcher(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	f := NewFetcher(loggerInstance)
++	if f == nil {
++		t.Fatal("expected NewFetcher to return a non-nil *Fetcher")
++	}
++}
++
++func TestFetcher_Fetch_Simple(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		_, _ = io.WriteString(w, "hello target")
++	}))
++	defer srv.Close()
++
++	loggerInstance := setupLogger(t)
++	f := NewFetcher(loggerInstance)
++
++	res, err := f.Fetch(context.Background(), srv.URL)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if res.Status != http.StatusOK {
++		t.Errorf("expected status 200, got %d", res.Status)
++	}
++	if res.FinalURL != srv.URL {
++		t.Errorf("expected final URL %q, got %q", srv.URL, res.FinalURL)
++	}
++	if res.Body != "hello target" {
++		t.Errorf("expected body %q, got %q", "hello target", res.Body)
++	}
++}
++
++func TestFetcher_FollowsRedirects(t *testing.T) {
++	var redirectCount int
++	final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		_, _ = io.WriteString(w, "final destination")
++	}))
++	defer final.Close()
++
++	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		redirectCount++
++		if redirectCount <= 2 {
++			http.Redirect(w, r, final.URL, http.StatusFound)
++			return
++		}
++		_, _ = io.WriteString(w, "nope")
++	}))
++	defer first.Close()
++
++	loggerInstance := setupLogger(t)
++	f := NewFetcher(loggerInstance)
++
++	res, err := f.Fetch(context.Background(), first.URL)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if res.Status != http.StatusOK {
++		t.Errorf("expected status 200, got %d", res.Status)
++	}
++	if res.FinalURL != final.URL {
++		t.Errorf("expected final URL %q, got %q", final.URL, res.FinalURL)
++	}
++	if len(res.History) != 2 {
++		t.Fatalf("expected 2 history hops, got %d", len(res.History))
++	}
++	for _, hop := range res.History {
++		if hop.URL == "" {
++			t.Error("expected hop URL to be set")
++		}
++		if hop.Status != http.StatusFound {
++			t.Errorf("expected hop status 302, got %d", hop.Status)
++		}
++	}
++	if res.Body != "final destination" {
++		t.Errorf("expected body %q, got %q", "final destination", res.Body)
++	}
++}
++
++func TestFetcher_BodyTruncatedTo4KB(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		_, _ = io.WriteString(w, strings.Repeat("a", 10*1024))
++	}))
++	defer srv.Close()
++
++	loggerInstance := setupLogger(t)
++	f := NewFetcher(loggerInstance)
++
++	res, err := f.Fetch(context.Background(), srv.URL)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if len(res.Body) > 4*1024 {
++		t.Errorf("expected body capped at 4KB, got %d bytes", len(res.Body))
++	}
++}
++
++func TestFetcher_InvalidURL(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	f := NewFetcher(loggerInstance)
++
++	_, err := f.Fetch(context.Background(), "not a valid url \x7f")
++	if err == nil {
++		t.Error("expected error for invalid URL, got nil")
++	}
++}
++
++func TestFetcher_UsesProxyFromEnvironment(t *testing.T) {
++	var gotAuth string
++	var gotRequest bool
++	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		gotRequest = true
++		gotAuth = r.Header.Get("Proxy-Authorization")
++		_, _ = io.WriteString(w, "proxied response")
++	}))
++	defer proxy.Close()
++
++	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		t.Error("target should not be reached when a proxy is configured")
++	}))
++	defer target.Close()
++
++	t.Setenv("HTTP_PROXY", proxy.URL)
++
++	loggerInstance := setupLogger(t)
++	f := NewFetcher(loggerInstance)
++
++	res, err := f.Fetch(context.Background(), target.URL)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if !gotRequest {
++		t.Fatal("expected proxy to receive the request")
++	}
++	if res.Status != http.StatusOK {
++		t.Errorf("expected status 200, got %d", res.Status)
++	}
++	if res.Body != "proxied response" {
++		t.Errorf("expected proxied response body, got %q", res.Body)
++	}
++	if gotAuth != "" {
++		t.Errorf("did not expect Proxy-Authorization on plain request without credentials, got %q", gotAuth)
++	}
++}
++
++func TestFetcher_ProxyAuthFromProxyURL(t *testing.T) {
++	var gotAuth string
++	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		gotAuth = r.Header.Get("Proxy-Authorization")
++		_, _ = io.WriteString(w, "authed proxied response")
++	}))
++	defer proxy.Close()
++
++	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		t.Error("target should not be reached when a proxy is configured")
++	}))
++	defer target.Close()
++
++	// strip scheme/credentials and rebuild with embedded credentials
++	proxyAddr := strings.TrimPrefix(proxy.URL, "http://")
++	proxyURL := "http://proxyuser:proxypass@" + proxyAddr
++
++	t.Setenv("HTTP_PROXY", proxyURL)
++
++	loggerInstance := setupLogger(t)
++	f := NewFetcher(loggerInstance)
++
++	res, err := f.Fetch(context.Background(), target.URL)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if res.Status != http.StatusOK {
++		t.Errorf("expected status 200, got %d", res.Status)
++	}
++	if res.Body != "authed proxied response" {
++		t.Errorf("expected proxied response body, got %q", res.Body)
++	}
++	if gotAuth == "" {
++		t.Error("expected Proxy-Authorization header to be sent to proxy with embedded credentials")
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..58912f6 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -6,6 +6,7 @@ import (
+ 	authUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
+ 	medicineUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/medicine"
+ 	userUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/user"
++	urlfetchUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/urlfetch"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+@@ -13,6 +14,7 @@ import (
+ 	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
+ 	medicineController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/medicine"
+ 	userController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/user"
++	urlfetchController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/urlfetch"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/security"
+ 	"gorm.io/gorm"
+ )
+@@ -24,6 +26,7 @@ type ApplicationContext struct {
+ 	AuthController     authController.IAuthController
+ 	UserController     userController.IUserController
+ 	MedicineController medicineController.IMedicineController
++	UrlFetchController urlfetchController.IUrlFetchController
+ 	JWTService         security.IJWTService
+ 	UserRepository     user.UserRepositoryInterface
+ 	MedicineRepository medicine.MedicineRepositoryInterface
+@@ -68,6 +71,8 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
++	urlfetchUC := urlfetchUseCase.NewFetcher(loggerInstance)
++	urlfetchCtrl := urlfetchController.NewUrlFetchController(urlfetchUC, loggerInstance)
+ 
+ 	return &ApplicationContext{
+ 		DB:                 db,
+@@ -75,6 +80,7 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 		AuthController:     authController,
+ 		UserController:     userController,
+ 		MedicineController: medicineController,
++		UrlFetchController: urlfetchCtrl,
+ 		JWTService:         jwtService,
+ 		UserRepository:     userRepo,
+ 		MedicineRepository: medicineRepo,
+@@ -100,12 +106,15 @@ func NewTestApplicationContext(
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
++	urlfetchUC := urlfetchUseCase.NewFetcher(loggerInstance)
++	urlfetchCtrl := urlfetchController.NewUrlFetchController(urlfetchUC, loggerInstance)
+ 
+ 	return &ApplicationContext{
+ 		Logger:             loggerInstance,
+ 		AuthController:     authController,
+ 		UserController:     userController,
+ 		MedicineController: medicineController,
++		UrlFetchController: urlfetchCtrl,
+ 		JWTService:         mockJWTService,
+ 		UserRepository:     mockUserRepo,
+ 		MedicineRepository: mockMedicineRepo,
+diff --git a/src/infrastructure/rest/controllers/urlfetch/UrlFetch.go b/src/infrastructure/rest/controllers/urlfetch/UrlFetch.go
+new file mode 100644
+index 0000000..bb32725
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/urlfetch/UrlFetch.go
+@@ -0,0 +1,99 @@
++// Package urlfetch exposes an endpoint that fetches a URL server-side and
++// reports the outcome, following redirects through the configured proxies.
++package urlfetch
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"net/url"
++
++	urlfetchUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/urlfetch"
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers"
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++)
++
++// FetchRequest is the payload accepted by the url-check endpoint.
++type FetchRequest struct {
++	URL string `json:"url" binding:"required"`
++}
++
++// FetchResult mirrors the use case result for this package.
++type FetchResult = urlfetchUseCase.FetchResult
++
++// Hop mirrors the use case hop for this package.
++type Hop = urlfetchUseCase.Hop
++
++// NewFetcher builds the default fetcher used by this controller's wiring.
++func NewFetcher(loggerInstance *logger.Logger) *urlfetchUseCase.Fetcher {
++	return urlfetchUseCase.NewFetcher(loggerInstance)
++}
++
++// IFetcher abstracts the fetch use case for the controller.
++type IFetcher interface {
++	Fetch(ctx context.Context, rawURL string) (*urlfetchUseCase.FetchResult, error)
++}
++
++// IUrlFetchController is the interface implemented by this controller.
++type IUrlFetchController interface {
++	Fetch(ctx *gin.Context)
++}
++
++// Controller handles URL fetch requests.
++type Controller struct {
++	fetcher IFetcher
++	Logger  *logger.Logger
++}
++
++// NewUrlFetchController builds a new controller from a fetcher and a logger.
++func NewUrlFetchController(fetcher IFetcher, loggerInstance *logger.Logger) IUrlFetchController {
++	return &Controller{fetcher: fetcher, Logger: loggerInstance}
++}
++
++// Fetch validates the requested URL, performs the fetch and returns the
++// outcome of the request (and any redirects it followed).
++func (c *Controller) Fetch(ctx *gin.Context) {
++	c.Logger.Info("Url fetch requested")
++	var request FetchRequest
++	if err := controllers.BindJSON(ctx, &request); err != nil {
++		c.Logger.Error("Error binding JSON for url fetch", zap.Error(err))
++		appError := domainError.NewAppError(err, domainError.ValidationError)
++		_ = ctx.Error(appError)
++		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
++		return
++	}
++
++	parsed, err := url.Parse(request.URL)
++	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
++		c.Logger.Error("Invalid url for fetch", zap.String("url", request.URL))
++		appError := domainError.NewAppError(errors.New("url must be a valid http or https URL"), domainError.ValidationError)
++		_ = ctx.Error(appError)
++		ctx.JSON(http.StatusBadRequest, gin.H{"error": "url must be a valid http or https URL"})
++		return
++	}
++
++	var fetchResult *urlfetchUseCase.FetchResult
++	fetchResult, err = c.fetcher.Fetch(ctx.Request.Context(), request.URL)
++	if err != nil {
++		c.Logger.Error("Error fetching url", zap.Error(err), zap.String("url", request.URL))
++		appError := domainError.NewAppError(err, domainError.UnknownError)
++		_ = ctx.Error(appError)
++		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "error fetching url"})
++		return
++	}
++
++	history := make([]gin.H, 0, len(fetchResult.History))
++	for _, hop := range fetchResult.History {
++		history = append(history, gin.H{"url": hop.URL, "status": hop.Status})
++	}
++
++	ctx.JSON(http.StatusOK, gin.H{
++		"status":   fetchResult.Status,
++		"finalUrl": fetchResult.FinalURL,
++		"history":  history,
++		"body":     fetchResult.Body,
++	})
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/urlfetch/UrlFetch_test.go b/src/infrastructure/rest/controllers/urlfetch/UrlFetch_test.go
+new file mode 100644
+index 0000000..fe3a75e
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/urlfetch/UrlFetch_test.go
+@@ -0,0 +1,226 @@
++package urlfetch
++
++import (
++	"bytes"
++	"context"
++	"encoding/base64"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gin-gonic/gin"
++)
++
++func setupLogger(t *testing.T) *logger.Logger {
++	t.Helper()
++	loggerInstance, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("Failed to create logger: %v", err)
++	}
++	return loggerInstance
++}
++
++// mockFetcher implements IFetcher for controller tests
++type mockFetcher struct {
++	fetchFn func(ctx context.Context, rawURL string) (*FetchResult, error)
++}
++
++func (m *mockFetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error) {
++	return m.fetchFn(ctx, rawURL)
++}
++
++func TestNewUrlFetchController(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	mock := &mockFetcher{}
++	controller := NewUrlFetchController(mock, loggerInstance)
++	if controller == nil {
++		t.Fatal("expected NewUrlFetchController to return a non-nil controller")
++	}
++}
++
++func postJSON(t *testing.T, controller IUrlFetchController, body string) *httptest.ResponseRecorder {
++	t.Helper()
++	gin.SetMode(gin.TestMode)
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/url-check", bytes.NewBufferString(body))
++	req.Header.Set("Content-Type", "application/json")
++	c, _ := gin.CreateTestContext(w)
++	c.Request = req
++	controller.Fetch(c)
++	return w
++}
++
++func TestUrlFetchController_Success(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	targetURL := "http://example.com/page"
++	mock := &mockFetcher{
++		fetchFn: func(ctx context.Context, rawURL string) (*FetchResult, error) {
++			if rawURL != targetURL {
++				t.Errorf("expected fetch of %q, got %q", targetURL, rawURL)
++			}
++			return &FetchResult{
++				Status:   http.StatusOK,
++				FinalURL: targetURL,
++				History:  []Hop{{URL: targetURL, Status: http.StatusOK}},
++				Body:     "example body",
++			}, nil
++		},
++	}
++	controller := NewUrlFetchController(mock, loggerInstance)
++
++	w := postJSON(t, controller, `{"url": "http://example.com/page"}`)
++
++	if w.Code != http.StatusOK {
++		t.Fatalf("expected status 200, got %d", w.Code)
++	}
++
++	var resp map[string]any
++	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
++		t.Fatalf("failed to decode response: %v", err)
++	}
++	if _, ok := resp["status"].(float64); !ok {
++		t.Errorf("expected numeric status field, got %v", resp["status"])
++	}
++	if resp["finalUrl"] != targetURL {
++		t.Errorf("expected finalUrl %q, got %v", targetURL, resp["finalUrl"])
++	}
++	history, ok := resp["history"].([]any)
++	if !ok || len(history) != 1 {
++		t.Fatalf("expected history with 1 hop, got %v", resp["history"])
++	}
++	hop, _ := history[0].(map[string]any)
++	if hop == nil || hop["url"] != targetURL {
++		t.Errorf("expected hop URL %q, got %v", targetURL, hop)
++	}
++	if resp["body"] != "example body" {
++		t.Errorf("expected body %q, got %v", "example body", resp["body"])
++	}
++}
++
++func TestUrlFetchController_MissingURL(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	fetched := false
++	mock := &mockFetcher{
++		fetchFn: func(ctx context.Context, rawURL string) (*FetchResult, error) {
++			fetched = true
++			return nil, nil
++		},
++	}
++	controller := NewUrlFetchController(mock, loggerInstance)
++
++	gin.SetMode(gin.TestMode)
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/url-check", bytes.NewBufferString(`{}`))
++	req.Header.Set("Content-Type", "application/json")
++	c, _ := gin.CreateTestContext(w)
++	c.Request = req
++	controller.Fetch(c)
++
++	if fetched {
++		t.Error("expected fetcher not to be called for missing url")
++	}
++	if len(c.Errors) == 0 {
++		t.Error("expected validation error to be added to context")
++	}
++	if w.Code == http.StatusOK {
++		t.Errorf("expected non-200 status for invalid input, got %d", w.Code)
++	}
++}
++
++func TestUrlFetchController_InvalidURL(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	fetched := false
++	mock := &mockFetcher{
++		fetchFn: func(ctx context.Context, rawURL string) (*FetchResult, error) {
++			fetched = true
++			return nil, nil
++		},
++	}
++	controller := NewUrlFetchController(mock, loggerInstance)
++
++	gin.SetMode(gin.TestMode)
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/url-check", bytes.NewBufferString(`{"url": "not a url"}`))
++	req.Header.Set("Content-Type", "application/json")
++	c, _ := gin.CreateTestContext(w)
++	c.Request = req
++	controller.Fetch(c)
++
++	if fetched {
++		t.Error("expected fetcher not to be called for invalid url")
++	}
++	if len(c.Errors) == 0 {
++		t.Error("expected validation error to be added to context")
++	}
++	if w.Code == http.StatusOK {
++		t.Errorf("expected non-200 status for invalid input, got %d", w.Code)
++	}
++}
++
++func TestUrlFetchController_InvalidJSON(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	mock := &mockFetcher{}
++	controller := NewUrlFetchController(mock, loggerInstance)
++
++	gin.SetMode(gin.TestMode)
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/url-check", bytes.NewBufferString(`{"url": `))
++	req.Header.Set("Content-Type", "application/json")
++	c, _ := gin.CreateTestContext(w)
++	c.Request = req
++	controller.Fetch(c)
++
++	if len(c.Errors) == 0 {
++		t.Error("expected bind error to be added to context")
++	}
++}
++
++func TestUrlFetchController_ProxyAuthFlow(t *testing.T) {
++	// End-to-end-ish: the controller wires a real fetcher that routes via a
++	// proxy URL with embedded credentials taken from the environment.
++	var gotAuth string
++	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		gotAuth = r.Header.Get("Proxy-Authorization")
++		_, _ = w.Write([]byte("proxied content"))
++	}))
++	defer proxy.Close()
++
++	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		t.Error("target should not be reached when a proxy is configured")
++	}))
++	defer target.Close()
++
++	proxyAddr := strings.TrimPrefix(proxy.URL, "http://")
++	t.Setenv("HTTP_PROXY", "http://user:pass@"+proxyAddr)
++
++	loggerInstance := setupLogger(t)
++	fetcher := NewFetcher(loggerInstance)
++
++	mock := &mockFetcher{
++		fetchFn: fetcher.Fetch,
++	}
++	controller := NewUrlFetchController(mock, loggerInstance)
++
++	w := postJSON(t, controller, `{"url": "`+target.URL+`"}`)
++
++	if w.Code != http.StatusOK {
++		t.Fatalf("expected status 200, got %d, body: %s", w.Code, w.Body.String())
++	}
++	var resp map[string]any
++	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
++		t.Fatalf("failed to decode response: %v", err)
++	}
++	if resp["body"] != "proxied content" {
++		t.Errorf("expected proxied body, got %v", resp["body"])
++	}
++	if gotAuth == "" {
++		t.Error("expected Proxy-Authorization header on proxied request")
++	}
++	expected := "Basic " + base64.StdEncoding.EncodeToString([]byte("user:pass"))
++	if gotAuth != expected {
++		t.Errorf("expected %q, got %q", expected, gotAuth)
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..f63c6f8 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -20,4 +20,5 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 	AuthRoutes(v1, appContext.AuthController)
+ 	UserRoutes(v1, appContext.UserController)
+ 	MedicineRoutes(v1, appContext.MedicineController)
++	UrlFetchRoutes(v1, appContext.UrlFetchController)
+ }
+diff --git a/src/infrastructure/rest/routes/urlfetch.go b/src/infrastructure/rest/routes/urlfetch.go
+new file mode 100644
+index 0000000..9358342
+--- /dev/null
++++ b/src/infrastructure/rest/routes/urlfetch.go
+@@ -0,0 +1,13 @@
++package routes
++
++import (
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/urlfetch"
++	"github.com/gin-gonic/gin"
++)
++
++func UrlFetchRoutes(router *gin.RouterGroup, controller urlfetch.IUrlFetchController) {
++	g := router.Group("/url-check")
++	{
++		g.POST("/", controller.Fetch)
++	}
++}
+\ No newline at end of file

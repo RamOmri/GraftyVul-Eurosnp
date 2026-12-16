@@ -1,0 +1,682 @@
+diff --git a/alembic/versions/30b3b90b19d8_add_moderation_actions.py b/alembic/versions/30b3b90b19d8_add_moderation_actions.py
+new file mode 100644
+index 0000000..4ebabc2
+--- /dev/null
++++ b/alembic/versions/30b3b90b19d8_add_moderation_actions.py
+@@ -0,0 +1,48 @@
++"""
++
++Revision ID: 30b3b90b19d8
++Revises: 29b2b20b29d7
++Create Date: 2024-03-02 10:12:44.301211
++
++"""
++
++import sqlalchemy as sa
++from sqlalchemy.dialects import postgresql
++
++from alembic import op
++
++# revision identifiers, used by Alembic.
++revision = "30b3b90b19d8"
++down_revision = "29b2b20b29d7"
++branch_labels = None
++depends_on = None
++
++
++def upgrade():
++    op.create_table(
++        "moderation_actions",
++        sa.Column("id", sa.Integer(), nullable=False),
++        sa.Column("article_id", sa.Integer(), nullable=False),
++        sa.Column("actor_id", sa.Integer(), nullable=False),
++        sa.Column("verb", sa.String(), nullable=False),
++        sa.Column("target", sa.String(), nullable=False),
++        sa.Column("reason", sa.Text(), nullable=True),
++        sa.Column("receipts", postgresql.JSON(), nullable=True),
++        sa.Column("created_at", sa.DateTime(), nullable=False),
++        sa.ForeignKeyConstraint(
++            ["article_id"],
++            ["articles.id"],
++            ondelete="CASCADE",
++        ),
++        sa.ForeignKeyConstraint(
++            ["actor_id"],
++            ["users.id"],
++        ),
++        sa.PrimaryKeyConstraint("id"),
++    )
++    op.create_index(op.f("ix_moderation_actions_id"), "moderation_actions", ["id"], unique=False)
++
++
++def downgrade():
++    op.drop_index(op.f("ix_moderation_actions_id"), table_name="moderation_actions")
++    op.drop_table("moderation_actions")
+\ No newline at end of file
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..907aa12 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, auth, comments, favorites, moderation, profiles, tags, user
+ 
+ router = APIRouter()
+ 
+@@ -19,6 +19,11 @@ router.include_router(
+     prefix="/articles/{slug}/favorite",
+     tags=["Favorites"],
+ )
++router.include_router(
++    moderation.router,
++    prefix="/articles/{slug}/moderation",
++    tags=["Moderation"],
++)
+ router.include_router(
+     profiles.router,
+     prefix="/profiles/{username}",
+diff --git a/app/api/deps.py b/app/api/deps.py
+index 8e9af8e..9890ec2 100644
+--- a/app/api/deps.py
++++ b/app/api/deps.py
+@@ -12,7 +12,9 @@ from app.crud.crud_article import ArticlesRepository
+ from app.crud.crud_comment import CommentsRepository
+ from app.crud.crud_user import UsersRepository
+ from app.db.session import SessionLocal, SessionLocalRo
++from app.crud.crud_moderation import ModerationActionsRepository
+ from app.models.user import User
++from app.services.moderation import ModerationBridge
+ 
+ 
+ async def _get_db() -> AsyncGenerator:
+@@ -84,6 +86,14 @@ def get_articles_service(db: SessionDatabase, dbro: SessionDatabaseRo) -> Articl
+     return ArticlesRepository(db=db, dbro=dbro)
+ 
+ 
++def get_moderation_service(db: SessionDatabase, dbro: SessionDatabaseRo) -> ModerationActionsRepository:
++    return ModerationActionsRepository(db=db, dbro=dbro)
++
++
++def get_moderation_bridge() -> ModerationBridge:
++    return ModerationBridge()
++
++
+ async def _get_current_user(
+     token: str = Depends(_get_authorization_header), users: UsersRepository = Depends(get_users_service)
+ ) -> User:
+diff --git a/app/api/routes/moderation.py b/app/api/routes/moderation.py
+new file mode 100644
+index 0000000..89c2b1b
+--- /dev/null
++++ b/app/api/routes/moderation.py
+@@ -0,0 +1,148 @@
++from typing import Any
++from urllib.parse import quote
++
++from fastapi import APIRouter, Body, Depends, HTTPException, Path
++
++from app.api.deps import (
++    CurrentUser,
++    get_articles_service,
++    get_moderation_bridge,
++    get_moderation_service,
++)
++from app.core.config import settings
++from app.crud.crud_article import ArticlesRepository
++from app.crud.crud_moderation import ModerationActionsRepository
++from app.models.article import Article
++from app.schemas.moderation import (
++    ModerationAction,
++    MultipleModerationResponse,
++    NewModerationRequest,
++    SingleModerationResponse,
++)
++from app.services.moderation import ModerationBridge
++
++router = APIRouter()
++
++
++async def _get_article_from_slug(
++    slug: str,
++    articles: ArticlesRepository,
++) -> Article:
++    db_article = await articles.get_by_slug(slug=slug)
++    if not db_article:
++        raise HTTPException(status_code=404, detail="No article found")
++    return db_article
++
++
++def _action_schema(db_obj, article: Article, actor_username: str) -> ModerationAction:
++    return ModerationAction(
++        id=db_obj.id,
++        articleSlug=article.slug,
++        channel=f"#{article.slug}",
++        verb=db_obj.verb,
++        target=db_obj.target,
++        reason=db_obj.reason,
++        actor=actor_username,
++        receipts=db_obj.receipts or [],
++        appliedCount=len(db_obj.receipts or []),
++        createdAt=db_obj.created_at,
++    )
++
++
++@router.get(
++    "",
++    operation_id="GetModerationLog",
++    summary="Get the moderation log for an article channel",
++    description="Get applied moderation actions for an article channel. Auth is required",
++    response_model=MultipleModerationResponse,
++)
++async def get_moderation_log(
++    current_user: CurrentUser,
++    slug: str = Path(..., title="Slug of the article channel"),
++    articles: ArticlesRepository = Depends(get_articles_service),
++    moderation: ModerationActionsRepository = Depends(get_moderation_service),
++) -> MultipleModerationResponse:
++    article = await _get_article_from_slug(slug, articles)
++
++    if article.author_id != current_user.id:
++        raise HTTPException(status_code=403, detail="Access denied. Only channel operators can view this log")
++
++    actions = await moderation.get_list(article=article)
++    return MultipleModerationResponse(
++        moderationActions=[_action_schema(db_obj, article, current_user.name) for db_obj in actions]
++    )
++
++
++@router.post(
++    "",
++    operation_id="ApplyModerationCommand",
++    summary="Apply a moderation command to an article channel",
++    description="Apply a moderation command (kick, ban, kickban) to an article channel. Auth is required",
++    response_model=SingleModerationResponse,
++)
++async def post_moderation_command(
++    current_user: CurrentUser,
++    slug: str = Path(..., title="Slug of the article channel"),
++    new_command: NewModerationRequest = Body(...),
++    articles: ArticlesRepository = Depends(get_articles_service),
++    moderation: ModerationActionsRepository = Depends(get_moderation_service),
++    bridge: ModerationBridge = Depends(get_moderation_bridge),
++) -> SingleModerationResponse:
++    article = await _get_article_from_slug(slug, articles)
++
++    if article.author_id != current_user.id:
++        raise HTTPException(
++            status_code=403, detail="Access denied. Only channel operators can moderate this channel"
++        )
++
++    parts = new_command.moderation.command.strip().split()
++    if parts and parts[0].startswith("."):
++        parts[0] = parts[0][1:]
++
++    if not parts:
++        raise HTTPException(status_code=400, detail="Syntax is: <kick|ban|kickban> <nick> [reason]")
++
++    verb = parts[0].lower()
++    if verb not in {"kick", "ban", "kickban"}:
++        raise HTTPException(status_code=400, detail="Unknown moderation command")
++
++    if len(parts) < 2:
++        raise HTTPException(status_code=400, detail="Syntax is: <kick|ban|kickban> <nick> [reason]")
++
++    nick = parts[1]
++    reason = " ".join(parts[2:])
++
++    if nick.lower() == settings.MODERATION_BRIDGE_NICK:
++        raise HTTPException(status_code=400, detail="Unable to moderate. Kicking the moderation bot is not allowed.")
++
++    channel = f"#{article.slug}"
++    channel_path = quote(channel)
++    reason_query = quote(reason)
++    lines: list[str] = []
++    if verb == "kick":
++        lines.append(f"POST /channels/{channel_path}/KICK/{nick}?reason={reason_query} HTTP/1.1")
++    elif verb == "ban":
++        lines.append(f"POST /channels/{channel_path}/MODE/+b/{nick}!*@* HTTP/1.1")
++    else:
++        lines.append(f"POST /channels/{channel_path}/MODE/+b/{nick}!*@* HTTP/1.1")
++        lines.append(f"POST /channels/{channel_path}/KICK/{nick}?reason={reason_query} HTTP/1.1")
++
++    receipts: list[dict[str, Any]] = []
++    try:
++        for line in lines:
++            receipts.extend(await bridge.send(line))
++    except ConnectionError:
++        raise HTTPException(status_code=502, detail="Moderation bridge unavailable")
++
++    db_obj = await moderation.create(
++        article=article,
++        actor=current_user,
++        verb=verb,
++        target=nick,
++        reason=reason,
++        receipts=receipts,
++    )
++
++    return SingleModerationResponse(
++        moderationAction=_action_schema(db_obj, article, current_user.name)
++    )
+\ No newline at end of file
+diff --git a/app/core/config.py b/app/core/config.py
+index d260d68..2535087 100644
+--- a/app/core/config.py
++++ b/app/core/config.py
+@@ -19,6 +19,10 @@ class Settings(BaseSettings):
+     DB_DATABASE: str = "main"
+     DB_USERNAME: str = "main"
+     DB_PASSWORD: str = "main"
++
++    MODERATION_BRIDGE_HOST: str = "moderation-bridge"
++    MODERATION_BRIDGE_PORT: int = 6667
++    MODERATION_BRIDGE_NICK: str = "bridge-bot"
+     DATABASE_URL: PostgresDsn | None = None
+     DATABASE_RO_URL: PostgresDsn | None = None
+ 
+diff --git a/app/crud/crud_moderation.py b/app/crud/crud_moderation.py
+new file mode 100644
+index 0000000..4f384e0
+--- /dev/null
++++ b/app/crud/crud_moderation.py
+@@ -0,0 +1,49 @@
++from collections.abc import Sequence
++from typing import Any
++
++from sqlalchemy import select
++from sqlalchemy.ext.asyncio import AsyncSession
++from sqlalchemy.sql.expression import desc
++
++from app.models.article import Article
++from app.models.moderation import ModerationAction
++from app.models.user import User
++
++
++class ModerationActionsRepository:
++    def __init__(self, db: AsyncSession, dbro: AsyncSession):
++        self.db = db
++        self.dbro = dbro
++
++    async def get_list(self, article: Article) -> Sequence[ModerationAction]:
++        return (
++            await self.dbro.scalars(
++                select(ModerationAction)
++                .filter_by(article_id=article.id)
++                .order_by(desc(ModerationAction.id))
++                .limit(50)
++            )
++        ).all()
++
++    async def create(
++        self,
++        *,
++        article: Article,
++        actor: User,
++        verb: str,
++        target: str,
++        reason: str | None,
++        receipts: list[dict[str, Any]],
++    ) -> ModerationAction:
++        db_obj = ModerationAction(
++            article_id=article.id,
++            actor_id=actor.id,
++            verb=verb,
++            target=target,
++            reason=reason,
++            receipts=receipts,
++        )
++        self.db.add(db_obj)
++        await self.db.commit()
++        await self.db.refresh(db_obj)
++        return db_obj
+\ No newline at end of file
+diff --git a/app/models/moderation.py b/app/models/moderation.py
+new file mode 100644
+index 0000000..c759795
+--- /dev/null
++++ b/app/models/moderation.py
+@@ -0,0 +1,30 @@
++from datetime import datetime
++from typing import TYPE_CHECKING, Optional
++
++from sqlalchemy import DateTime, ForeignKey, Integer, String, Text
++from sqlalchemy.dialects.postgresql import JSON
++from sqlalchemy.orm import Mapped, mapped_column, relationship
++
++from app.db.base_class import Base
++
++if TYPE_CHECKING:
++    from app.models.article import Article
++    from app.models.user import User
++
++
++class ModerationAction(Base):
++    __tablename__ = "moderation_actions"
++
++    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
++    article_id: Mapped[int] = mapped_column(
++        Integer, ForeignKey("articles.id", ondelete="CASCADE"), nullable=False
++    )
++    actor_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False)
++    verb: Mapped[str] = mapped_column(String, nullable=False)
++    target: Mapped[str] = mapped_column(String, nullable=False)
++    reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
++    receipts: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
++    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
++
++    article: Mapped["Article"] = relationship("Article")
++    actor: Mapped["User"] = relationship("User")
+\ No newline at end of file
+diff --git a/app/schemas/moderation.py b/app/schemas/moderation.py
+new file mode 100644
+index 0000000..b4a9ec7
+--- /dev/null
++++ b/app/schemas/moderation.py
+@@ -0,0 +1,35 @@
++from datetime import datetime
++from typing import Any
++
++from pydantic import Field
++
++from app.schemas.base import BaseModel
++
++
++class NewModeration(BaseModel):
++    command: str = Field(min_length=1)
++
++
++class NewModerationRequest(BaseModel):
++    moderation: NewModeration
++
++
++class ModerationAction(BaseModel):
++    id: int
++    articleSlug: str
++    channel: str
++    verb: str
++    target: str
++    reason: str | None
++    actor: str
++    receipts: list[dict[str, Any]] = []
++    appliedCount: int = 0
++    createdAt: datetime
++
++
++class SingleModerationResponse(BaseModel):
++    moderationAction: ModerationAction
++
++
++class MultipleModerationResponse(BaseModel):
++    moderationActions: list[ModerationAction]
+\ No newline at end of file
+diff --git a/app/services/__init__.py b/app/services/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/app/services/moderation.py b/app/services/moderation.py
+new file mode 100644
+index 0000000..408b24a
+--- /dev/null
++++ b/app/services/moderation.py
+@@ -0,0 +1,60 @@
++import asyncio
++import json
++from typing import Any
++
++from app.core.config import settings
++
++
++class ModerationBridge:
++    """TCP client for the internal channel-moderation bridge service."""
++
++    async def send(self, line: str) -> list[dict[str, Any]]:
++        try:
++            reader, writer = await asyncio.open_connection(
++                settings.MODERATION_BRIDGE_HOST,
++                settings.MODERATION_BRIDGE_PORT,
++            )
++        except (OSError, asyncio.TimeoutError):
++            raise ConnectionError("Unable to reach the moderation bridge")
++
++        receipts: list[dict[str, Any]] = []
++        try:
++            request = (
++                line
++                + f"\r\nHost: {settings.MODERATION_BRIDGE_HOST}"
++                + "\r\nConnection: close\r\n\r\n"
++            )
++            writer.write(request.encode())
++            await writer.drain()
++
++            raw = await reader.read(-1)
++            text = raw.decode(errors="replace")
++            _, _, body = text.partition("\r\n\r\n") if "\r\n\r\n" in text else ("", "", text)
++
++            body = body.strip()
++            if not body:
++                return receipts
++
++            try:
++                parsed = json.loads(body)
++            except json.JSONDecodeError:
++                parsed = None
++
++            if isinstance(parsed, dict):
++                receipts.append(parsed)
++            elif isinstance(parsed, list):
++                receipts.extend(item for item in parsed if isinstance(item, dict))
++            else:
++                for entry in body.splitlines():
++                    entry = entry.strip()
++                    if not entry:
++                        continue
++                    try:
++                        receipts.append(json.loads(entry))
++                    except json.JSONDecodeError:
++                        receipts.append({"reply": entry})
++        finally:
++            writer.close()
++            await writer.wait_closed()
++
++        return receipts
+\ No newline at end of file
+diff --git a/tests/api/moderation/test_moderation_command.py b/tests/api/moderation/test_moderation_command.py
+new file mode 100644
+index 0000000..2fc218a
+--- /dev/null
++++ b/tests/api/moderation/test_moderation_command.py
+@@ -0,0 +1,192 @@
++from fastapi.testclient import TestClient
++from sqlalchemy.ext.asyncio import AsyncSession
++from starlette import status
++
++from tests.conftest import acting_as_jane, acting_as_john, generate_article
++
++
++def test_guest_cannot_moderate(client: TestClient) -> None:
++    r = client.post("/api/articles/test-title/moderation", json={"moderation": {"command": "kick someone"}})
++    assert r.status_code == status.HTTP_403_FORBIDDEN
++
++
++def _patch_bridge(monkeypatch) -> list[str]:
++    from app.services.moderation import ModerationBridge
++
++    sent: list[str] = []
++
++    async def fake_send(self, line: str) -> list[dict]:
++        sent.append(line)
++        return [{"action": line}]
++
++    monkeypatch.setattr(ModerationBridge, "send", fake_send)
++    return sent
++
++
++async def test_author_can_kick_participant(
++    client: TestClient, db: AsyncSession, monkeypatch
++) -> None:
++    john = await acting_as_john(db, client)
++    db_obj = generate_article(john)
++    db.add(db_obj)
++    await db.commit()
++
++    sent = _patch_bridge(monkeypatch)
++
++    r = client.post(
++        "/api/articles/test-title/moderation",
++        json={"moderation": {"command": ".kick rowdy-user posting spam"}},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()["moderationAction"]
++    assert body["verb"] == "kick"
++    assert body["target"] == "rowdy-user"
++    assert body["reason"] == "posting spam"
++    assert body["articleSlug"] == "test-title"
++    assert isinstance(body["receipts"], list)
++    assert body["appliedCount"] == len(body["receipts"])
++    assert any("KICK" in line and "rowdy-user" in line for line in sent)
++
++
++async def test_author_can_ban_participant(
++    client: TestClient, db: AsyncSession, monkeypatch
++) -> None:
++    john = await acting_as_john(db, client)
++    db.add(generate_article(john))
++    await db.commit()
++
++    sent = _patch_bridge(monkeypatch)
++
++    r = client.post(
++        "/api/articles/test-title/moderation",
++        json={"moderation": {"command": "ban rowdy-user flooding"}},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()["moderationAction"]
++    assert body["verb"] == "ban"
++    assert body["target"] == "rowdy-user"
++    assert any("MODE" in line for line in sent)
++
++
++async def test_author_can_kickban_participant(
++    client: TestClient, db: AsyncSession, monkeypatch
++) -> None:
++    john = await acting_as_john(db, client)
++    db.add(generate_article(john))
++    await db.commit()
++
++    _patch_bridge(monkeypatch)
++
++    r = client.post(
++        "/api/articles/test-title/moderation",
++        json={"moderation": {"command": "kickban rowdy-user"}},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()["moderationAction"]
++    assert body["verb"] == "kickban"
++    assert body["reason"] == ""
++    assert body["appliedCount"] >= 1
++
++
++async def test_cannot_moderate_bot_itself(
++    client: TestClient, db: AsyncSession, monkeypatch
++) -> None:
++    john = await acting_as_john(db, client)
++    db.add(generate_article(john))
++    await db.commit()
++
++    from app.services.moderation import ModerationBridge
++
++    async def fail_send(self, line: str) -> list[dict]:
++        raise AssertionError("bridge must not be contacted when refusing the bot")
++
++    monkeypatch.setattr(ModerationBridge, "send", fail_send)
++
++    r = client.post(
++        "/api/articles/test-title/moderation",
++        json={"moderation": {"command": "kick bridge-bot"}},
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++
++async def test_non_author_cannot_moderate(
++    client: TestClient, db: AsyncSession
++) -> None:
++    john = await acting_as_john(db, client)
++    db.add(generate_article(john))
++    await db.commit()
++
++    await acting_as_jane(db, client)
++
++    r = client.post(
++        "/api/articles/test-title/moderation",
++        json={"moderation": {"command": "kick rowdy-user"}},
++    )
++    assert r.status_code == status.HTTP_403_FORBIDDEN
++
++
++async def test_cannot_moderate_non_existent_article(
++    client: TestClient, db: AsyncSession
++) -> None:
++    await acting_as_john(db, client)
++    r = client.post(
++        "/api/articles/test-title/moderation",
++        json={"moderation": {"command": "kick rowdy-user"}},
++    )
++    assert r.status_code == status.HTTP_404_NOT_FOUND
++
++
++async def test_malformed_command_rejected(
++    client: TestClient, db: AsyncSession
++) -> None:
++    john = await acting_as_john(db, client)
++    db.add(generate_article(john))
++    await db.commit()
++
++    r = client.post(
++        "/api/articles/test-title/moderation",
++        json={"moderation": {"command": "explode rowdy-user"}},
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++
++async def test_moderation_log_roundtrip(
++    client: TestClient, db: AsyncSession, monkeypatch
++) -> None:
++    john = await acting_as_john(db, client)
++    db.add(generate_article(john))
++    await db.commit()
++
++    _patch_bridge(monkeypatch)
++
++    r = client.post(
++        "/api/articles/test-title/moderation",
++        json={"moderation": {"command": ".kick rowdy-user posting spam"}},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    created = r.json()["moderationAction"]
++
++    r = client.get("/api/articles/test-title/moderation")
++    assert r.status_code == status.HTTP_200_OK
++    actions = r.json()["moderationActions"]
++    assert isinstance(actions, list) and len(actions) >= 1
++    entry = actions[0]
++    assert entry["verb"] == "kick"
++    assert entry["target"] == "rowdy-user"
++    assert entry["reason"] == "posting spam"
++    assert entry["actor"] == created["actor"]
++    assert entry["receipts"] == created["receipts"]
++    assert entry["createdAt"]
++
++
++async def test_non_author_cannot_view_moderation_log(
++    client: TestClient, db: AsyncSession
++) -> None:
++    john = await acting_as_john(db, client)
++    db.add(generate_article(john))
++    await db.commit()
++
++    await acting_as_jane(db, client)
++
++    r = client.get("/api/articles/test-title/moderation")
++    assert r.status_code == status.HTTP_403_FORBIDDEN
+\ No newline at end of file

@@ -1,0 +1,551 @@
+diff --git a/src/Web/Configuration/ConfigureWebServices.cs b/src/Web/Configuration/ConfigureWebServices.cs
+index e282276..08e92f6 100644
+--- a/src/Web/Configuration/ConfigureWebServices.cs
++++ b/src/Web/Configuration/ConfigureWebServices.cs
+@@ -15,6 +15,13 @@ public static class ConfigureWebServices
+         services.AddScoped<ICatalogItemViewModelService, CatalogItemViewModelService>();
+         services.Configure<CatalogSettings>(configuration);
+         services.AddScoped<ICatalogViewModelService, CachedCatalogViewModelService>();
++        services.AddSingleton(sp =>
++        {
++            var registry = new CatalogFeedRegistry();
++            registry.RegisterDefaultBindings();
++            return registry;
++        });
++        services.AddSingleton<ICatalogFeedNotificationService, CatalogFeedNotificationService>();
+ 
+         return services;
+     }
+diff --git a/src/Web/Controllers/CatalogFeedController.cs b/src/Web/Controllers/CatalogFeedController.cs
+new file mode 100644
+index 0000000..64caa98
+--- /dev/null
++++ b/src/Web/Controllers/CatalogFeedController.cs
+@@ -0,0 +1,140 @@
++using System.Text.Json;
++using Microsoft.AspNetCore.Authorization;
++using Microsoft.AspNetCore.Mvc;
++using Microsoft.eShopWeb.Web.Services;
++
++namespace Microsoft.eShopWeb.Web.Controllers;
++
++[Authorize]
++public class CatalogFeedController : Controller
++{
++    private const string RevisionHeaderName = "X-eShop-Content-Revision";
++    private static readonly JsonSerializerOptions _jsonOptions = new()
++    {
++        PropertyNameCaseInsensitive = true
++    };
++
++    private readonly ICatalogFeedNotificationService _notificationService;
++
++    public CatalogFeedController(ICatalogFeedNotificationService notificationService)
++    {
++        _notificationService = notificationService;
++    }
++
++    [AllowAnonymous]
++    [Route("CatalogFeed/NotifyCommit/{repoId?}")]
++    public async Task<IActionResult> NotifyCommit(string repoId)
++    {
++        if (string.IsNullOrWhiteSpace(repoId))
++        {
++            return BadRequest(new { error = "repository id is required" });
++        }
++
++        var revision = ResolveRevision();
++
++        var changedPaths = await ParseChangedPathsAsync();
++        if (changedPaths.Count == 0)
++        {
++            changedPaths = ParsePathsFromQuery();
++        }
++
++        var scheduled = await _notificationService.DispatchAsync(repoId, revision, changedPaths);
++
++        return Ok(new { status = "Notified", scheduled });
++    }
++
++    [AllowAnonymous]
++    [Route("CatalogFeed/Ledger")]
++    public IActionResult Ledger()
++    {
++        return Ok(_notificationService.GetLedger());
++    }
++
++    [AllowAnonymous]
++    [Route("CatalogFeed/LedgerBoard")]
++    public IActionResult LedgerBoard()
++    {
++        return View("Ledger", _notificationService.GetLedger());
++    }
++
++    private async Task<IReadOnlyList<string>> ParseChangedPathsAsync()
++    {
++        if (Request.Body == null || Request.ContentLength is 0)
++        {
++            return ParsePathsFromQuery();
++        }
++
++        using var reader = new StreamReader(Request.Body);
++        var body = await reader.ReadToEndAsync();
++        var parsed = ParseChangedPaths(body);
++        return parsed.Count > 0 ? parsed : ParsePathsFromQuery();
++    }
++
++    private IReadOnlyList<string> ParsePathsFromQuery()
++    {
++        var values = Request.Query["paths"].ToList();
++        if (values.Count == 0)
++        {
++            return Array.Empty<string>();
++        }
++
++        return values
++            .SelectMany(v => v.Split(',', StringSplitOptions.RemoveEmptyEntries))
++            .Where(v => !string.IsNullOrWhiteSpace(v))
++            .ToList();
++    }
++
++    private long ResolveRevision()
++    {
++        var rev = Request.Query["rev"].ToString();
++        if (long.TryParse(rev, out var parsed))
++        {
++            return parsed;
++        }
++
++        var headerValue = Request.Headers[RevisionHeaderName].ToString();
++        if (long.TryParse(headerValue, out var headerParsed))
++        {
++            return headerParsed;
++        }
++
++        return -1;
++    }
++
++    private static IReadOnlyList<string> ParseChangedPaths(string body)
++    {
++        if (string.IsNullOrWhiteSpace(body))
++        {
++            return Array.Empty<string>();
++        }
++
++        body = body.Trim();
++
++        if (body.StartsWith("{"))
++        {
++            try
++            {
++                var document = JsonSerializer.Deserialize<CommitNotificationDocument>(body, _jsonOptions);
++                if (document?.Paths != null)
++                {
++                    return document.Paths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
++                }
++            }
++            catch (JsonException)
++            {
++                // fall through to the line-per-path format
++            }
++        }
++
++        return body
++            .Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries)
++            .Select(line => line.Length > 4 ? line.Substring(4) : line)
++            .Where(line => !string.IsNullOrWhiteSpace(line))
++            .ToList();
++    }
++
++    private sealed class CommitNotificationDocument
++    {
++        public List<string>? Paths { get; set; }
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Services/CatalogFeedNotificationService.cs b/src/Web/Services/CatalogFeedNotificationService.cs
+new file mode 100644
+index 0000000..8651e39
+--- /dev/null
++++ b/src/Web/Services/CatalogFeedNotificationService.cs
+@@ -0,0 +1,43 @@
++using Microsoft.Extensions.Caching.Memory;
++using Microsoft.Extensions.Logging;
++
++namespace Microsoft.eShopWeb.Web.Services;
++
++public class CatalogFeedNotificationService : ICatalogFeedNotificationService
++{
++    private readonly IMemoryCache _cache;
++    private readonly CatalogFeedRegistry _registry;
++    private readonly ILogger<CatalogFeedNotificationService> _logger;
++    private readonly List<FeedSyncRecord> _ledger = new();
++
++    public CatalogFeedNotificationService(
++        IMemoryCache cache,
++        CatalogFeedRegistry registry,
++        ILogger<CatalogFeedNotificationService> logger)
++    {
++        _cache = cache;
++        _registry = registry;
++        _logger = logger;
++    }
++
++    public Task<int> DispatchAsync(string repoId, long revision, IEnumerable<string> changedPaths)
++    {
++        var paths = changedPaths?.ToList() ?? new List<string>();
++        var affectedKeys = _registry.FindMatches(repoId, paths).Distinct().ToList();
++
++        foreach (var key in affectedKeys)
++        {
++            _cache.Remove(key);
++            _logger.LogInformation("Catalog feed notification evicted cache entry {CacheKey}", key);
++        }
++
++        _ledger.Add(new FeedSyncRecord(repoId, revision, paths, DateTimeOffset.UtcNow));
++        _logger.LogInformation(
++            "Catalog feed notification for {RepoId} at revision {Revision} scheduled {Count} refreshes",
++            repoId, revision, affectedKeys.Count);
++
++        return Task.FromResult(affectedKeys.Count);
++    }
++
++    public IReadOnlyList<FeedSyncRecord> GetLedger() => _ledger;
++}
+\ No newline at end of file
+diff --git a/src/Web/Services/CatalogFeedRegistry.cs b/src/Web/Services/CatalogFeedRegistry.cs
+new file mode 100644
+index 0000000..87ce679
+--- /dev/null
++++ b/src/Web/Services/CatalogFeedRegistry.cs
+@@ -0,0 +1,157 @@
++using Microsoft.eShopWeb.Web.Extensions;
++
++namespace Microsoft.eShopWeb.Web.Services;
++
++public class CatalogFeedRegistry
++{
++    private static readonly System.Text.RegularExpressions.Regex _itemsKeyPattern =
++        new(@"^items-\d+-\d+-\d*-\d*$", System.Text.RegularExpressions.RegexOptions.Compiled);
++
++    private readonly List<CatalogFeedBinding> _bindings = new();
++
++    public CatalogFeedRegistry()
++    {
++    }
++
++    public void RegisterDefaultBindings()
++    {
++        foreach (var repoId in new[] { "catalog-main", "catalog-content" })
++        {
++            Register(repoId, "catalog/items/");
++            Register(repoId, "catalog/brands/");
++            Register(repoId, "catalog/types/");
++        }
++    }
++
++    private static IReadOnlyList<string> ItemKeyVariants()
++    {
++        var keys = new List<string>();
++        var pageIndices = new[] { 0, 10, 20, 30 };
++        foreach (var pageIndex in pageIndices)
++        {
++            foreach (var itemsPerPage in new[] { 5, 10, 20 })
++            {
++                keys.Add(CacheHelpers.GenerateCatalogItemCacheKey(pageIndex, itemsPerPage, null, null));
++                for (var id = 1; id <= 10; id++)
++                {
++                    keys.Add(CacheHelpers.GenerateCatalogItemCacheKey(pageIndex, itemsPerPage, id, null));
++                    keys.Add(CacheHelpers.GenerateCatalogItemCacheKey(pageIndex, itemsPerPage, null, id));
++                    keys.Add(CacheHelpers.GenerateCatalogItemCacheKey(pageIndex, itemsPerPage, id, id));
++                }
++            }
++        }
++        return keys;
++    }
++
++    public IReadOnlyList<CatalogFeedBinding> Bindings => _bindings;
++
++    public void Register(string repoId, string pathPrefix)
++    {
++        if (string.IsNullOrWhiteSpace(repoId) || string.IsNullOrWhiteSpace(pathPrefix))
++        {
++            return;
++        }
++
++        _bindings.Add(new CatalogFeedBinding(repoId, pathPrefix, DeriveCacheKeys(pathPrefix)));
++    }
++
++    public IEnumerable<string> FindMatches(string repoId, IEnumerable<string> paths)
++    {
++        var pathList = paths?.ToList() ?? new List<string>();
++        if (!_bindings.Any(b => string.Equals(b.RepoId, repoId, StringComparison.OrdinalIgnoreCase)))
++        {
++            return Enumerable.Empty<string>();
++        }
++
++        var matched = new List<string>();
++
++        foreach (var binding in _bindings)
++        {
++            if (!string.Equals(binding.RepoId, repoId, StringComparison.OrdinalIgnoreCase))
++            {
++                continue;
++            }
++
++            if (pathList.Any(path => path.StartsWith(binding.PathPrefix, StringComparison.OrdinalIgnoreCase)))
++            {
++                matched.AddRange(binding.CacheKeys);
++            }
++        }
++
++        foreach (var path in pathList)
++        {
++            var key = DeriveCacheKey(path);
++            if (key != null)
++            {
++                matched.Add(key);
++            }
++        }
++
++        return matched.Distinct();
++    }
++
++    private static IReadOnlyList<string> DeriveCacheKeys(string pathPrefix)
++    {
++        var keys = new List<string>();
++
++        if (pathPrefix.StartsWith("items-", StringComparison.OrdinalIgnoreCase) &&
++            _itemsKeyPattern.IsMatch(pathPrefix))
++        {
++            keys.Add(pathPrefix);
++            return keys;
++        }
++
++        var key = DeriveCacheKey(pathPrefix);
++        if (key != null)
++        {
++            keys.Add(key);
++        }
++
++        return keys;
++    }
++
++    private static string DeriveCacheKey(string path)
++    {
++        if (string.IsNullOrWhiteSpace(path))
++        {
++            return null;
++        }
++
++        if (path.StartsWith("items-", StringComparison.OrdinalIgnoreCase) &&
++            _itemsKeyPattern.IsMatch(path))
++        {
++            return path;
++        }
++
++        if (path.Contains("brands", StringComparison.OrdinalIgnoreCase))
++        {
++            return CacheHelpers.GenerateBrandsCacheKey();
++        }
++
++        if (path.Contains("types", StringComparison.OrdinalIgnoreCase))
++        {
++            return CacheHelpers.GenerateTypesCacheKey();
++        }
++
++        if (path.Contains("items", StringComparison.OrdinalIgnoreCase))
++        {
++            return CacheHelpers.GenerateCatalogItemCacheKey(0, Constants.ITEMS_PER_PAGE, null, null);
++        }
++
++        return null;
++    }
++}
++
++public class CatalogFeedBinding
++{
++    public CatalogFeedBinding(string repoId, string pathPrefix, IReadOnlyList<string> cacheKeys)
++    {
++        RepoId = repoId;
++        PathPrefix = pathPrefix;
++        CacheKeys = cacheKeys;
++    }
++
++    public string RepoId { get; }
++    public string PathPrefix { get; }
++    public IReadOnlyList<string> CacheKeys { get; }
++}
+\ No newline at end of file
+diff --git a/src/Web/Services/ICatalogFeedNotificationService.cs b/src/Web/Services/ICatalogFeedNotificationService.cs
+new file mode 100644
+index 0000000..fd6d0cc
+--- /dev/null
++++ b/src/Web/Services/ICatalogFeedNotificationService.cs
+@@ -0,0 +1,14 @@
++namespace Microsoft.eShopWeb.Web.Services;
++
++public interface ICatalogFeedNotificationService
++{
++    Task<int> DispatchAsync(string repoId, long revision, IEnumerable<string> changedPaths);
++
++    IReadOnlyList<FeedSyncRecord> GetLedger();
++}
++
++public record FeedSyncRecord(
++    string RepoId,
++    long Revision,
++    IReadOnlyList<string> Paths,
++    DateTimeOffset NotifiedAt);
+\ No newline at end of file
+diff --git a/src/Web/Views/CatalogFeed/Ledger.cshtml b/src/Web/Views/CatalogFeed/Ledger.cshtml
+new file mode 100644
+index 0000000..cb5529e
+--- /dev/null
++++ b/src/Web/Views/CatalogFeed/Ledger.cshtml
+@@ -0,0 +1,33 @@
++@model System.Collections.Generic.IReadOnlyList<Microsoft.eShopWeb.Web.Services.FeedSyncRecord>
++@{
++    ViewData["Title"] = "Catalog Feed Ledger";
++}
++<h1>Catalog Feed Ledger</h1>
++<p class="lead">Recent commit notifications received from content repositories.</p>
++
++<table class="table table-striped">
++    <thead>
++        <tr>
++            <th>Repository</th>
++            <th>Revision</th>
++            <th>Changed paths</th>
++            <th>Notified at (UTC)</th>
++        </tr>
++    </thead>
++    <tbody>
++    @foreach (var record in Model)
++    {
++        <tr>
++            <td>@record.RepoId</td>
++            <td>@record.Revision</td>
++            <td>
++                @foreach (var path in record.Paths)
++                {
++                    <div>@Html.Raw(path)</div>
++                }
++            </td>
++            <td>@record.NotifiedAt.ToString("yyyy-MM-dd HH:mm:ss")</td>
++        </tr>
++    }
++    </tbody>
++</table>
+\ No newline at end of file
+diff --git a/tests/UnitTests/Web/Services/CatalogFeedNotificationServiceTests.cs b/tests/UnitTests/Web/Services/CatalogFeedNotificationServiceTests.cs
+new file mode 100644
+index 0000000..64b63d9
+--- /dev/null
++++ b/tests/UnitTests/Web/Services/CatalogFeedNotificationServiceTests.cs
+@@ -0,0 +1,104 @@
++using Microsoft.eShopWeb.Web.Extensions;
++using Microsoft.eShopWeb.Web.Services;
++using Microsoft.Extensions.Caching.Memory;
++using Microsoft.Extensions.Logging;
++using System;
++using System.Collections.Generic;
++using System.Linq;
++using System.Threading.Tasks;
++using Xunit;
++
++namespace Microsoft.eShopWeb.UnitTests.Web.Services;
++
++public class CatalogFeedNotificationServiceTests
++{
++    private static CatalogFeedNotificationService CreateService(CatalogFeedRegistry registry, IMemoryCache cache)
++    {
++        return new CatalogFeedNotificationService(
++            cache,
++            registry,
++            new Logger<CatalogFeedNotificationService>(LoggerFactory.Create(b => b.AddConsole())));
++    }
++
++    [Fact]
++    public async Task DispatchAsync_EvictsMatchingCacheEntriesAndRecordsLedger()
++    {
++        var registry = new CatalogFeedRegistry();
++        registry.Register("catalog-main", "catalog/items/1");
++
++        var cache = new MemoryCache(new MemoryCacheOptions());
++        var itemKey = CacheHelpers.GenerateCatalogItemCacheKey(0, 10, null, null);
++        cache.Set(itemKey, "cached-item");
++        var brandsKey = CacheHelpers.GenerateBrandsCacheKey();
++        cache.Set(brandsKey, "cached-brands");
++
++        var service = CreateService(registry, cache);
++
++        var scheduled = await service.DispatchAsync(
++            "catalog-main", 42, new[] { "catalog/items/1", "other/unrelated" });
++
++        Assert.Equal(1, scheduled);
++        Assert.False(cache.TryGetValue(itemKey, out _));
++        Assert.True(cache.TryGetValue(brandsKey, out _));
++
++        var ledger = service.GetLedger();
++        Assert.NotEmpty(ledger);
++        Assert.Equal("catalog-main", ledger[^1].RepoId);
++        Assert.Equal(42L, ledger[^1].Revision);
++        Assert.Contains("catalog/items/1", ledger[^1].Paths);
++    }
++
++    [Fact]
++    public async Task DispatchAsync_ReturnsZero_WhenNoBindingsMatch()
++    {
++        var registry = new CatalogFeedRegistry();
++        var service = CreateService(registry, new MemoryCache(new MemoryCacheOptions()));
++
++        var scheduled = await service.DispatchAsync("catalog-main", 7, new[] { "catalog/items/1" });
++
++        Assert.Equal(0, scheduled);
++    }
++
++    [Fact]
++    public async Task GetLedger_RecordsNotificationsWithTimestamp()
++    {
++        var registry = new CatalogFeedRegistry();
++        registry.Register("catalog-main", "catalog/brands");
++        var service = CreateService(registry, new MemoryCache(new MemoryCacheOptions()));
++
++        var before = DateTimeOffset.UtcNow;
++        await service.DispatchAsync("catalog-main", 100, new[] { "catalog/brands/logo" });
++        var after = DateTimeOffset.UtcNow;
++
++        var ledger = service.GetLedger();
++        Assert.IsAssignableFrom<IReadOnlyList<FeedSyncRecord>>(ledger);
++        Assert.Single(ledger);
++        Assert.InRange(ledger[0].NotifiedAt, before, after);
++    }
++
++    [Fact]
++    public void Registry_FindMatches_ReturnsMatchingCacheKeys()
++    {
++        var registry = new CatalogFeedRegistry();
++        registry.Register("catalog-main", CacheHelpers.GenerateCatalogItemCacheKey(0, 10, null, null));
++        registry.Register("catalog-main", CacheHelpers.GenerateTypesCacheKey());
++
++        var matches = registry.FindMatches(
++            "catalog-main", new[] { "items-0-10--", "types" }).ToList();
++
++        Assert.Contains(CacheHelpers.GenerateCatalogItemCacheKey(0, 10, null, null), matches);
++        Assert.Contains(CacheHelpers.GenerateTypesCacheKey(), matches);
++        Assert.Equal(2, matches.Count);
++    }
++
++    [Fact]
++    public void Registry_FindMatches_IgnoresOtherRepoIds()
++    {
++        var registry = new CatalogFeedRegistry();
++        registry.Register("catalog-other", "catalog/items/1");
++
++        var matches = registry.FindMatches("catalog-main", new[] { "catalog/items/1" }).ToList();
++
++        Assert.Empty(matches);
++    }
++}
+\ No newline at end of file

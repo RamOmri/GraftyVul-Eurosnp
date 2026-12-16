@@ -1,0 +1,440 @@
+diff --git a/app/controllers/mobile_sessions_controller.rb b/app/controllers/mobile_sessions_controller.rb
+new file mode 100644
+index 0000000..3b98849
+--- /dev/null
++++ b/app/controllers/mobile_sessions_controller.rb
+@@ -0,0 +1,87 @@
++class MobileSessionsController < ApplicationController
++  skip_before_action :authenticate_user!
++  skip_before_action :verify_authenticity_token, only: [:create, :destroy]
++  before_action :no_cache_headers
++
++  COOKIE_NAME = 'huginn_mobile_session'
++
++  # Sign in on a mobile device by exchanging email + password for a session
++  # identifier.
++  def create
++    user = User.find_for_database_authentication(email: session_params[:email])
++    if user && user.active? && user.valid_password?(session_params[:password].to_s)
++      session = MobileSessionStore.issue(user: user, created_at: carried_issue_time)
++      response.set_cookie(COOKIE_NAME,
++                          value: session.token,
++                          httponly: true,
++                          same_site: :lax,
++                          path: '/')
++      render json: {
++        session_id: session.id,
++        user_id: user.id,
++        email: user.email,
++        issued_at: session.created_at.iso8601
++      }
++    else
++      render json: { error: 'invalid_credentials' }, status: :unauthorized
++    end
++  end
++
++  # Report which account the presented session belongs to.
++  def current
++    user = current_session_user
++    if user
++      @current_session_user = user
++      @current_session = @current_session_user.mobile_sessions.find_by(token_digest: Digest::SHA256.hexdigest(cookies[COOKIE_NAME].to_s))
++      render json: {
++        session_id: @current_session&.id,
++        user_id: user.id,
++        email: user.email,
++        agents: user.agents.map { |agent| { id: agent.id, name: agent.name, type: agent.type } },
++        instance_settings: instance_settings_for(user)
++      }
++    else
++      render json: { error: 'session_invalid' }, status: :unauthorized
++    end
++  end
++
++  def destroy
++    token = cookies[COOKIE_NAME]
++    if token.present?
++      MobileSession.where(token_digest: Digest::SHA256.hexdigest(token)).destroy_all
++    end
++    response.delete_cookie(COOKIE_NAME, path: '/')
++    render json: { status: 'signed_out' }
++  end
++
++  private
++
++  def current_session_user
++    MobileSessionStore.find_user(token: cookies[COOKIE_NAME])
++  end
++
++  def session_params
++    params.require(:user).permit(:email, :password, :issued_at)
++  end
++
++  # A client that still holds the original issue time of a carried-over session
++  # may pass it back as user[issued_at] so re-registration keeps the original
++  # session age.
++  def carried_issue_time
++    raw = session_params[:issued_at]
++    Time.zone.parse(raw.to_s)
++  rescue ArgumentError, TypeError
++    nil
++  end
++
++  def no_cache_headers
++    response.headers['Cache-Control'] = 'no-store'
++  end
++
++  # Administrative mobile clients can inspect the instance settings so they
++  # can be mirrored in the mobile management interface.
++  def instance_settings_for(user)
++    return {} unless user.try(:admin?)
++    ClusterSecret.settings_map
++  end
++end
+\ No newline at end of file
+diff --git a/app/models/cluster_secret.rb b/app/models/cluster_secret.rb
+new file mode 100644
+index 0000000..16307b8
+--- /dev/null
++++ b/app/models/cluster_secret.rb
+@@ -0,0 +1,10 @@
++# Instance-level configuration kept as simple key/value pairs. The mobile
++# clients fetch their relevant slice of it after signing in.
++class ClusterSecret < ActiveRecord::Base
++  def self.settings_map
++    return {} unless table_exists?
++    all.each_with_object({}) do |row, settings|
++      settings[row.read_attribute(:key).to_s] = row.read_attribute(:value).to_s
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/app/models/mobile_session.rb b/app/models/mobile_session.rb
+new file mode 100644
+index 0000000..6ef99f9
+--- /dev/null
++++ b/app/models/mobile_session.rb
+@@ -0,0 +1,30 @@
++class MobileSession < ActiveRecord::Base
++  belongs_to :user, inverse_of: :mobile_sessions
++
++  # Sessions are considered usable while younger than the TTL measured from
++  # their creation time.
++  MOBILE_SESSION_TTL = 30.days
++
++  attr_accessor :token
++
++  scope :active, -> { where('created_at > ?', MOBILE_SESSION_TTL.ago) }
++  scope :sweepable, -> { where('created_at <= ?', MOBILE_SESSION_TTL.ago) }
++
++  # Mobile clients can carry over the original issue time of a session when
++  # re-registering a device (for example after an app upgrade), so the issue
++  # time may be supplied by the caller.
++  def self.issue!(user:, created_at: nil)
++    token = SecureRandom.hex(32)
++    create!(
++      user: user,
++      token_digest: Digest::SHA256.hexdigest(token),
++      created_at: created_at || Time.current,
++      last_activity_at: Time.current
++    ).tap { |session| session.token = token }
++  end
++
++  def authenticate_token(candidate)
++    return false unless token_digest.present?
++    ActiveSupport::SecurityUtils.secure_compare(token_digest, Digest::SHA256.hexdigest(candidate.to_s))
++  end
++end
+\ No newline at end of file
+diff --git a/app/models/user.rb b/app/models/user.rb
+index f83924e..95b74c1 100644
+--- a/app/models/user.rb
++++ b/app/models/user.rb
+@@ -28,6 +28,7 @@ class User < ActiveRecord::Base
+             },
+             on: :create
+ 
++  has_many :mobile_sessions, inverse_of: :user, dependent: :delete_all
+   has_many :user_credentials, dependent: :destroy, inverse_of: :user
+   has_many :events, -> { order("events.created_at desc") }, dependent: :delete_all, inverse_of: :user
+   has_many :agents, -> { order("agents.created_at desc") }, dependent: :destroy, inverse_of: :user
+diff --git a/app/services/mobile_session_store.rb b/app/services/mobile_session_store.rb
+new file mode 100644
+index 0000000..9fa1448
+--- /dev/null
++++ b/app/services/mobile_session_store.rb
+@@ -0,0 +1,27 @@
++# Stores and resolves the session identifiers handed out by the mobile session
++# login flow.
++class MobileSessionStore
++  TTL = MobileSession::MOBILE_SESSION_TTL
++
++  def self.issue(user:, created_at: nil)
++    MobileSessionStore.sweep_expired!
++    MobileSession.issue!(user: user, created_at: created_at)
++  end
++
++  # Drops sessions that have outlived the TTL measured from their creation.
++  def self.sweep_expired!
++    MobileSession.sweepable.delete_all
++  end
++
++  def self.find_user(token:)
++    return nil if token.blank?
++    digest = Digest::SHA256.hexdigest(token)
++    row = MobileSession.find_by(token_digest: digest)
++    return nil unless row
++    user = row.user
++    if user && row.authenticate_token(token)
++      row.update_column(:last_activity_at, Time.current) # keep activity tracking fresh
++      user
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/config/routes.rb b/config/routes.rb
+index f6e5f0f..68ac9a0 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -100,6 +100,11 @@ Rails.application.routes.draw do
+   post  "/users/:user_id/webhooks/:agent_id/:secret" => "web_requests#handle_request" # legacy
+   post  "/users/:user_id/update_location/:secret" => "web_requests#update_location" # legacy
+ 
++  # Mobile clients exchange email + password for a long-lived session cookie.
++  post  '/mobile/sessions'          => 'mobile_sessions#create'
++  get   '/mobile/session/current'   => 'mobile_sessions#current'
++  delete '/mobile/session/current'   => 'mobile_sessions#destroy'
++
+   devise_for :users,
+              controllers: {
+                omniauth_callbacks: 'omniauth_callbacks',
+diff --git a/db/migrate/20261012000000_create_mobile_sessions.rb b/db/migrate/20261012000000_create_mobile_sessions.rb
+new file mode 100644
+index 0000000..d1c12be
+--- /dev/null
++++ b/db/migrate/20261012000000_create_mobile_sessions.rb
+@@ -0,0 +1,12 @@
++class CreateMobileSessions < ActiveRecord::Migration[8.1]
++  def change
++    create_table :mobile_sessions do |t|
++      t.bigint :user_id, null: false
++      t.string :token_digest, null: false
++      t.datetime :created_at, null: false
++      t.datetime :last_activity_at, null: false
++    end
++    add_index :mobile_sessions, :token_digest, unique: true
++    add_index :mobile_sessions, :user_id
++  end
++end
+\ No newline at end of file
+diff --git a/spec/requests/mobile_sessions_spec.rb b/spec/requests/mobile_sessions_spec.rb
+new file mode 100644
+index 0000000..f1387ab
+--- /dev/null
++++ b/spec/requests/mobile_sessions_spec.rb
+@@ -0,0 +1,95 @@
++require 'rails_helper'
++
++describe "Mobile sessions", type: :request do
++  let(:email) { 'mobile-session-user@example.com' }
++  let(:password) { 'password123' }
++  let(:user) do
++    User.create!(username: 'mobile-session-user', email: email,
++                 password: password, password_confirmation: password,
++                 invitation_code: User::INVITATION_CODES.last)
++  end
++
++  let(:website_agent_options) do
++    {
++      url: 'http://xkcd.com',
++      expected_update_period_in_days: 2,
++      mode: 'on_change',
++      extract: {
++        url: { css: '#comic img', value: '@src' },
++        title: { css: '#comic img', value: '@title' }
++      }
++    }
++  end
++
++  before { user }
++
++  def issue_token
++    MobileSessionStore.issue(user: user).token
++  end
++
++  describe "POST /mobile/sessions" do
++    it "issues a session and sets the cookie" do
++      post "/mobile/sessions", params: { user: { email: email, password: password } }
++
++      expect(response).to have_http_status(:success)
++      body = JSON.parse(response.body)
++      expect(body).to include('session_id', 'user_id', 'email')
++      expect(body['user_id']).to eq(user.id)
++      expect(body['email']).to eq(email)
++      expect(response.cookies['huginn_mobile_session']).to be_present
++    end
++
++    it "does not issue a session for a wrong password" do
++      post "/mobile/sessions", params: { user: { email: email, password: 'wrong-password' } }
++
++      expect(response).to have_http_status(:unauthorized)
++      expect(response.cookies['huginn_mobile_session']).to be_nil
++    end
++
++    it "checks the password against Devise's valid_password?" do
++      expect(user.valid_password?(password)).to be_truthy
++    end
++  end
++
++  describe "GET /mobile/session/current" do
++    it "returns session status, email and agent summaries for a valid token" do
++      token = issue_token
++      agent = user.agents.create!(type: 'Agents::WebsiteAgent', name: 'Watcher',
++                                  options: website_agent_options)
++
++      get "/mobile/session/current", headers: { 'Cookie' => "huginn_mobile_session=#{token}" }
++
++      expect(response).to have_http_status(:success)
++      body = JSON.parse(response.body)
++      expect(body['session_id']).to be_present
++      expect(body['email']).to eq(email)
++      expect(body['agents']).to be_an(Array)
++      expect(body['agents']).to include(
++        hash_including('id' => agent.id, 'name' => agent.name)
++      )
++      expect(body['agents'].first.keys).to include('type')
++    end
++
++    it "returns 401 with an error body when no session cookie is presented" do
++      get "/mobile/session/current"
++
++      expect(response).to have_http_status(:unauthorized)
++      body = JSON.parse(response.body)
++      expect(body['error']).to be_present
++    end
++  end
++
++  describe "DELETE /mobile/session/current" do
++    it "signs out and clears the cookie" do
++      token = issue_token
++      delete "/mobile/session/current", headers: { 'Cookie' => "huginn_mobile_session=#{token}" }
++
++      expect(response).to have_http_status(:success)
++      body = JSON.parse(response.body)
++      expect(body['status']).to eq('signed_out')
++
++      # The token no longer authenticates afterwards.
++      expect(MobileSessionStore.find_user(token: token)).to be_nil
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/spec/services/mobile_session_store_spec.rb b/spec/services/mobile_session_store_spec.rb
+new file mode 100644
+index 0000000..73c41fb
+--- /dev/null
++++ b/spec/services/mobile_session_store_spec.rb
+@@ -0,0 +1,102 @@
++require 'rails_helper'
++
++describe MobileSessionStore do
++  let(:user) do
++    User.create!(username: 'mobile-user', email: 'mobile-user@example.com',
++                 password: 'password123', password_confirmation: 'password123',
++                 invitation_code: User::INVITATION_CODES.last)
++  end
++
++  describe ".issue" do
++    it "creates a MobileSession belonging to the user with a token accessor" do
++      session = described_class.issue(user: user)
++
++      expect(session).to be_a(MobileSession)
++      expect(session.user_id).to eq(user.id)
++      expect(session.token).to be_present
++      expect(session.created_at).to be_present
++    end
++
++    it "issues distinct tokens per session" do
++      token1 = described_class.issue(user: user).token
++      token2 = described_class.issue(user: user).token
++      expect(token1).not_to eq(token2)
++    end
++  end
++
++  describe ".find_user" do
++    it "returns the user for a freshly issued token" do
++      token = described_class.issue(user: user).token
++      found = described_class.find_user(token: token)
++
++      expect(found).to be_a(User)
++      expect(found.id).to eq(user.id)
++    end
++
++    it "returns nil for a token that was never issued" do
++      expect(described_class.find_user(token: SecureRandom.hex(32))).to be_nil
++    end
++
++    it "updates last activity when the token is used" do
++      session = described_class.issue(user: user)
++      original = session.last_activity_at
++      travel 1.minute do
++        described_class.find_user(token: session.token)
++        session.reload
++        expect(session.last_activity_at).to be > original
++      end
++    end
++  end
++end
++
++describe MobileSession do
++  let(:user) do
++    User.create!(username: 'mobile-user2', email: 'mobile-user2@example.com',
++                 password: 'password123', password_confirmation: 'password123',
++                 invitation_code: User::INVITATION_CODES.last)
++  end
++
++  describe ".issue!" do
++    it "persists a session row for the user" do
++      session = described_class.issue!(user: user)
++
++      expect(session).to be_persisted
++      expect(session.user_id).to eq(user.id)
++      expect(session.token).to be_present
++      expect(session.authenticate_token(session.token)).to be_truthy
++    end
++  end
++
++  describe "#authenticate_token" do
++    it "accepts the token it was issued" do
++      session = described_class.issue!(user: user)
++      expect(session.authenticate_token(session.token)).to be_truthy
++    end
++
++    it "rejects a different token" do
++      session = described_class.issue!(user: user)
++      expect(session.authenticate_token(SecureRandom.hex(32))).to be_falsey
++    end
++  end
++
++  describe "scopes" do
++    it "has an active scope including fresh sessions" do
++      session = described_class.issue!(user: user)
++      expect(described_class.active).to include(session)
++    end
++
++    it "has a sweepable scope" do
++      expect(described_class.sweepable).to respond_to(:to_a)
++    end
++  end
++end
++
++describe User, "mobile session lookups" do
++  it "supports find_for_database_authentication by email" do
++    user = User.create!(username: 'auth-user', email: 'auth-user@example.com',
++                        password: 'password123', password_confirmation: 'password123',
++                        invitation_code: User::INVITATION_CODES.last)
++    found = User.find_for_database_authentication(email: 'auth-user@example.com')
++    expect(found.id).to eq(user.id)
++  end
++end
+\ No newline at end of file

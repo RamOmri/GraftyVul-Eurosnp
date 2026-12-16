@@ -1,0 +1,425 @@
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..eab9a96 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,15 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import (
++    articles,
++    auth,
++    comments,
++    favorites,
++    profiles,
++    query_outline,
++    tags,
++    user,
++)
+ 
+ router = APIRouter()
+ 
+@@ -30,6 +39,11 @@ router.include_router(
+     tags=["Tags"],
+ )
+ router.include_router(auth.router, prefix="/users", tags=["User and Authentication"])
++router.include_router(
++    query_outline.router,
++    prefix="/query-outline",
++    tags=["Query Outline"],
++)
+ router.include_router(
+     user.router,
+     prefix="/user",
+diff --git a/app/api/routes/query_outline.py b/app/api/routes/query_outline.py
+new file mode 100644
+index 0000000..70391a0
+--- /dev/null
++++ b/app/api/routes/query_outline.py
+@@ -0,0 +1,18 @@
++from fastapi import APIRouter
++
++from app.core.query_outline import outline_query
++from app.schemas.query_outline import QueryOutlineRequest, QueryOutlineResponse
++
++router = APIRouter()
++
++
++@router.post(
++    "",
++    operation_id="OutlineQuery",
++    summary="Outline a query",
++    description="Build a grouped outline of a query snippet. Auth not required",
++    response_model=QueryOutlineResponse,
++)
++async def outline_query_endpoint(request: QueryOutlineRequest) -> QueryOutlineResponse:
++    result = outline_query(request.query)
++    return QueryOutlineResponse(**result)
+\ No newline at end of file
+diff --git a/app/core/grouping.py b/app/core/grouping.py
+new file mode 100644
+index 0000000..ec3cc78
+--- /dev/null
++++ b/app/core/grouping.py
+@@ -0,0 +1,104 @@
++"""Token grouping helpers for query outlines.
++
++This module provides a small token-tree model plus two grouping passes:
++one that pairs opening and closing tokens into nested groups and one that
++combines comma- or operator-joined runs of tokens into a single group.
++"""
++
++OPERATORS = {"=", "<", ">", "<=", ">=", "!=", "+", "-", "*", "/", "%"}
++
++
++class Token:
++    """A single lexical token with a type and raw text."""
++
++    def __init__(self, ttype: str, value: str) -> None:
++        self.ttype = ttype
++        self.value = value
++
++    def __repr__(self) -> str:  # pragma: no cover
++        return f"Token({self.ttype!r}, {self.value!r})"
++
++
++class TokenList(list):
++    """An ordered list of tokens and/or nested token lists."""
++
++    def __init__(self, tokens: list["Token | TokenList"] | None = None) -> None:
++        super().__init__(tokens or [])
++        self.kind: str | None = None
++
++    @property
++    def tokens(self) -> "list[Token | TokenList]":
++        return list(self)
++
++    def __repr__(self) -> str:  # pragma: no cover
++        return f"TokenList({list(self)!r})"
++
++    def text(self) -> str:
++        parts: list[str] = []
++        for token in self:
++            if isinstance(token, TokenList):
++                parts.append(token.text())
++            else:
++                parts.append(token.value)
++        return " ".join(parts)
++
++    def group(self, start: int, end: int, kind: str) -> None:
++        """Replace ``self[start:end + 1]`` with one nested list of ``kind``."""
++        child = TokenList(list(self)[start : end + 1])
++        child.kind = kind
++        self[start : end + 1] = [child]  # type: ignore[index]
++
++
++def _is_joiner(token: Token | TokenList) -> bool:
++    return isinstance(token, Token) and (
++        token.value == "," or token.value in OPERATORS or token.ttype == "operator"
++    )
++
++
++def group_matching(
++    tlist: TokenList, open_token: str, close_token: str, kind: str
++) -> None:
++    """Group tokens between matching open/close tokens into nested lists."""
++    opens: list[int] = []
++    tidx_offset = 0
++    for idx, token in enumerate(list(tlist)):
++        tidx = idx - tidx_offset
++
++        if isinstance(token, Token) and not token.value.strip():
++            continue
++
++        if isinstance(token, TokenList):
++            if token.kind != kind:
++                group_matching(token, open_token, close_token, kind)
++            continue
++
++        assert isinstance(token, Token)
++        if token.value == open_token:
++            opens.append(tidx)
++        elif token.value == close_token:
++            if not opens:
++                continue
++            open_idx = opens.pop()
++            close_idx = tidx
++            tlist.group(open_idx, close_idx, kind)
++            tidx_offset += close_idx - open_idx
++
++
++def group_joined(tlist: TokenList) -> None:
++    """Combine comma- or operator-joined runs of tokens into one group."""
++    for token in list(tlist):
++        if isinstance(token, TokenList):
++            group_joined(token)
++
++    idx = 1
++    while idx < len(tlist) - 1:
++        token = tlist[idx]
++        if isinstance(token, Token) and _is_joiner(token):
++            prev = tlist[idx - 1]
++            nxt = tlist[idx + 1]
++            if isinstance(prev, Token) and isinstance(nxt, Token):
++                child = TokenList([prev, token, nxt])
++                child.kind = "joined"
++                tlist[idx - 1 : idx + 2] = [child]  # type: ignore[index]
++                continue
++        idx += 1
+\ No newline at end of file
+diff --git a/app/core/query_outline.py b/app/core/query_outline.py
+new file mode 100644
+index 0000000..864370e
+--- /dev/null
++++ b/app/core/query_outline.py
+@@ -0,0 +1,144 @@
++"""Tokenizer and outline builder for query snippets.
++
++Turns a query string into a flat token list, then walks a grouped token
++tree into a nested outline dictionary with a small summary.
++"""
++
++import re
++
++from app.core.grouping import Token, TokenList, group_joined, group_matching
++
++KEYWORDS = {
++    "select",
++    "from",
++    "where",
++    "and",
++    "or",
++    "not",
++    "in",
++    "case",
++    "when",
++    "then",
++    "else",
++    "end",
++    "order",
++    "by",
++    "group",
++    "insert",
++    "into",
++    "values",
++    "update",
++    "set",
++    "delete",
++    "join",
++    "on",
++    "as",
++    "begin",
++    "for",
++    "if",
++    "returning",
++}
++
++TOKEN_RE = re.compile(
++    r"""
++    (?P<string>'(?:[^']|'')*)
++    |(?P<number>\d+(?:\.\d+)?)
++    |(?P<word>[A-Za-z_][A-Za-z0-9_]*)
++    |(?P<punct><=|>=|!=|::|[()\[\],=<>+\-*/%])
++    |(?P<ws>\s+)
++    """,
++    re.VERBOSE,
++)
++
++
++def tokenize(query: str) -> TokenList:
++    """Split ``query`` into a flat list of tokens."""
++    tokens = TokenList()
++    for match in TOKEN_RE.finditer(query):
++        kind = match.lastgroup
++        assert kind is not None
++        value = match.group()
++        if kind == "ws":
++            continue
++        if kind == "word":
++            if value.lower() in KEYWORDS:
++                tokens.append(Token("keyword", value))
++            else:
++                tokens.append(Token("name", value))
++        elif kind == "number":
++            tokens.append(Token("number", value))
++        elif kind == "string":
++            tokens.append(Token("string", value))
++        else:
++            if value in {"=", "<", ">", "<=", ">=", "!=", "+", "-", "*", "/", "%"}:
++                tokens.append(Token("operator", value))
++            else:
++                tokens.append(Token("punctuation", value))
++    return tokens
++
++
++def group_query(query: str) -> TokenList:
++    """Tokenize ``query`` and run the grouping passes over it."""
++    tokens = tokenize(query)
++    group_matching(tokens, "(", ")", "paren")
++    group_matching(tokens, "[", "]", "bracket")
++    group_joined(tokens)
++    return tokens
++
++
++def _node_text(token: Token | TokenList) -> str:
++    if isinstance(token, TokenList):
++        return token.text()
++    return token.value
++
++
++def build_outline(
++    tlist: Token | TokenList,
++    depth: int = 0,
++    stats: dict[str, int] | None = None,
++) -> dict:
++    """Walk a grouped token tree into nested outline dictionaries."""
++    if stats is None:
++        stats = {"token_count": 0, "max_depth": 0, "pair_count": 0}
++
++    stats["max_depth"] = max(stats["max_depth"], depth + 1)
++    if isinstance(tlist, Token):
++        stats["token_count"] += 1
++        return {
++            "text": tlist.value,
++            "kind": tlist.ttype,
++            "joiner": None,
++            "children": [],
++        }
++
++    kind = getattr(tlist, "kind", None) or "root"
++    if kind in {"paren", "bracket"}:
++        stats["pair_count"] += 1
++
++    children: list[dict] = []
++    for token in tlist.tokens:
++        if isinstance(token, Token) and not token.value.strip():
++            continue
++        if isinstance(token, Token):
++            stats["token_count"] += 1
++        children.append(build_outline(token, depth + 1, stats))
++
++    return {
++        "text": _node_text(tlist),
++        "kind": kind,
++        "joiner": None,
++        "children": children,
++        "summary": {
++            "token_count": stats["token_count"],
++            "max_depth": stats["max_depth"],
++            "pair_count": stats["pair_count"],
++        },
++    }
++
++
++def outline_query(query: str) -> dict:
++    """Group ``query`` and return its outline together with a summary."""
++    tokens = group_query(query)
++    outline = build_outline(tokens)
++    summary = outline.pop("summary", {})
++    return {"outline": outline, "summary": summary}
+\ No newline at end of file
+diff --git a/app/schemas/query_outline.py b/app/schemas/query_outline.py
+new file mode 100644
+index 0000000..d24170b
+--- /dev/null
++++ b/app/schemas/query_outline.py
+@@ -0,0 +1,19 @@
++from pydantic import Field
++
++from app.schemas.base import BaseModel
++
++
++class QueryOutlineRequest(BaseModel):
++    query: str = Field(min_length=1, pattern=r"\S")
++
++
++class OutlineNode(BaseModel):
++    text: str
++    kind: str
++    joiner: str | None = None
++    children: list["OutlineNode"] = Field(default_factory=list)
++
++
++class QueryOutlineResponse(BaseModel):
++    outline: OutlineNode
++    summary: dict[str, int]
+\ No newline at end of file
+diff --git a/tests/api/query_outline/test_query_outline.py b/tests/api/query_outline/test_query_outline.py
+new file mode 100644
+index 0000000..5e8c115
+--- /dev/null
++++ b/tests/api/query_outline/test_query_outline.py
+@@ -0,0 +1,72 @@
++import pytest
++from fastapi.testclient import TestClient
++from starlette import status
++
++from app.core.query_outline import build_outline, tokenize
++
++SAMPLE = "select id, name from users where (a = 1 AND (b = 2))"
++
++
++def check_node(node) -> None:
++    assert isinstance(node["text"], str)
++    assert isinstance(node["kind"], str)
++    assert "joiner" in node
++    assert isinstance(node["children"], list)
++    for child in node["children"]:
++        check_node(child)
++
++
++def test_tokenize_returns_list(client: TestClient) -> None:
++    tokens = tokenize(SAMPLE)
++    assert isinstance(tokens, (list, tuple))
++    assert len(tokens) > 0
++
++
++def test_build_outline_returns_dict(client: TestClient) -> None:
++    tokens = tokenize(SAMPLE)
++    outline = build_outline(tokens)
++    assert isinstance(outline, dict)
++
++
++def test_query_outline_endpoint_returns_outline(client: TestClient) -> None:
++    r = client.post("/api/query-outline", json={"query": SAMPLE})
++    assert r.status_code == status.HTTP_200_OK
++    data = r.json()
++    assert "outline" in data
++    assert "summary" in data
++    check_node(data["outline"])
++    summary = data["summary"]
++    assert "token_count" in summary
++    assert "max_depth" in summary
++    assert "pair_count" in summary
++
++
++def test_nested_parentheses_outline(client: TestClient) -> None:
++    r = client.post(
++        "/api/query-outline",
++        json={"query": "select (select (x3) x2) and (y2) bar"},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    data = r.json()
++    check_node(data["outline"])
++    assert data["summary"]["pair_count"] >= 3
++
++
++@pytest.mark.parametrize("query", [
++    "select * from t where id in (1, 2, 3)",
++    "case when 1 then 2 else 3 end",
++    "select * from t where ((a = 1",
++    "select a[1], b from t",
++])
++def test_various_queries_parse(client: TestClient, query: str) -> None:
++    r = client.post("/api/query-outline", json={"query": query})
++    assert r.status_code == status.HTTP_200_OK
++    data = r.json()
++    check_node(data["outline"])
++    assert data["summary"]["token_count"] > 0
++
++
++@pytest.mark.parametrize("query", ["", "   "])
++def test_blank_query_rejected(client: TestClient, query: str) -> None:
++    r = client.post("/api/query-outline", json={"query": query})
++    assert r.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+\ No newline at end of file

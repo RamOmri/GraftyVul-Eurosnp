@@ -1,0 +1,529 @@
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..8f6d647 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, articles_explorer, auth, comments, favorites, profiles, tags, user
+ 
+ router = APIRouter()
+ 
+@@ -9,6 +9,11 @@ router.include_router(
+     prefix="/articles",
+     tags=["Articles"],
+ )
++router.include_router(
++    articles_explorer.router,
++    prefix="/articles",
++    tags=["Articles"],
++)
+ router.include_router(
+     comments.router,
+     prefix="/articles/{slug}/comments",
+diff --git a/app/api/routes/articles_explorer.py b/app/api/routes/articles_explorer.py
+new file mode 100644
+index 0000000..b7f3189
+--- /dev/null
++++ b/app/api/routes/articles_explorer.py
+@@ -0,0 +1,33 @@
++from fastapi import APIRouter, Body, Depends, HTTPException
++
++from app.api.deps import CurrentUser, SessionDatabase, SessionDatabaseRo
++from app.schemas.articles import MultipleArticlesResponse
++from app.schemas.articles_explorer import ExploreRequest
++from app.services.article_explorer import ArticleExplorerService
++
++router = APIRouter()
++
++
++@router.post(
++    "/explore",
++    operation_id="ExploreArticles",
++    summary="Apply a saved view over the article collection",
++    description="Filter and sort articles by column names, including dotted paths into related fields.",
++    response_model=MultipleArticlesResponse,
++)
++async def create(
++    current_user: CurrentUser,
++    explore_request: ExploreRequest = Body(...),
++    db: SessionDatabase = None,
++    dbro: SessionDatabaseRo = None,
++) -> MultipleArticlesResponse:
++    explorer = ArticleExplorerService(db=db, dbro=dbro)
++    try:
++        result, count = await explorer.apply_view(explore_request.view)
++    except ValueError as e:
++        raise HTTPException(status_code=400, detail=str(e)) from e
++
++    return MultipleArticlesResponse(
++        articles=[article.schema(current_user) for article in result],
++        articles_count=count,
++    )
+\ No newline at end of file
+diff --git a/app/schemas/articles_explorer.py b/app/schemas/articles_explorer.py
+new file mode 100644
+index 0000000..337ca1a
+--- /dev/null
++++ b/app/schemas/articles_explorer.py
+@@ -0,0 +1,87 @@
++from typing import Union
++
++from pydantic import Field, field_validator
++
++from app.schemas.base import BaseModel
++
++SUPPORTED_OPERATORS = {"eq", "contains", "startswith", "gt", "lt", "gte", "lte"}
++
++ARTICLES_TABLE_COLUMNS = {
++    "id",
++    "title",
++    "slug",
++    "description",
++    "body",
++    "created_at",
++    "updated_at",
++}
++
++ARTICLE_COLUMNS = ARTICLES_TABLE_COLUMNS | {"author", "comments", "favorited_by", "tags"}
++
++REQUIRED_COLUMN_PREFIX = "filter:"
++ARTICLES_TABLE_MARKER = "articles:"
++DESCENDING_MARKER = "-"
++
++
++def _strip_column_markers(column: str) -> str:
++    stripped = column
++    if stripped.startswith(REQUIRED_COLUMN_PREFIX):
++        stripped = stripped[len(REQUIRED_COLUMN_PREFIX) :]
++    if stripped.startswith(ARTICLES_TABLE_MARKER):
++        stripped = stripped[len(ARTICLES_TABLE_MARKER) :]
++    if stripped.startswith(DESCENDING_MARKER):
++        stripped = stripped[len(DESCENDING_MARKER) :]
++    return stripped
++
++
++def validate_explore_column(column: str) -> str:
++    if not column.startswith(REQUIRED_COLUMN_PREFIX):
++        raise ValueError(f'Filter "{column}" should start with "{REQUIRED_COLUMN_PREFIX}"')
++
++    stripped = _strip_column_markers(column)
++
++    if "__" in stripped:
++        raise ValueError(
++            f'"__" is not allowed in filter columns. Filter "{stripped}" is not supported'
++        )
++
++    root = stripped.split(".", 1)[0]
++    if root not in ARTICLE_COLUMNS:
++        raise ValueError(f'Unknown column "{stripped}"')
++
++    return column
++
++
++class FilterItem(BaseModel):
++    column: str = Field(min_length=1)
++    operator: str = "eq"
++    value: Union[str, int, float] = ""
++
++    @field_validator("column")
++    @classmethod
++    def validate_column(cls, column: str) -> str:
++        return validate_explore_column(column)
++
++    @field_validator("operator")
++    @classmethod
++    def validate_operator(cls, operator: str) -> str:
++        if operator not in SUPPORTED_OPERATORS:
++            raise ValueError(f'Unknown operator "{operator}"')
++        return operator
++
++
++class ExplorerView(BaseModel):
++    name: str | None = None
++    filters: list[FilterItem] = Field(default_factory=list)
++    ordering: list[str] = Field(default_factory=list)
++    limit: int = 20
++    offset: int = 0
++
++    @field_validator("ordering")
++    @classmethod
++    def validate_ordering(cls, ordering: list[str]) -> list[str]:
++        return [validate_explore_column(column) for column in ordering]
++
++
++class ExploreRequest(BaseModel):
++    view: ExplorerView
+\ No newline at end of file
+diff --git a/app/services/article_explorer.py b/app/services/article_explorer.py
+new file mode 100644
+index 0000000..a383b21
+--- /dev/null
++++ b/app/services/article_explorer.py
+@@ -0,0 +1,137 @@
++import asyncio
++from collections.abc import Sequence
++
++from sqlalchemy import Column, Select, Table, alias, func, select, true
++from sqlalchemy.ext.asyncio import AsyncSession
++from sqlalchemy.orm import class_mapper, joinedload
++from sqlalchemy.sql.expression import Alias, desc
++
++from app.db.base_class import Base
++from app.db.session import SessionLocalRo
++from app.models.article import Article
++from app.models.user import User
++from app.schemas.articles_explorer import FilterItem, SUPPORTED_OPERATORS, ExplorerView
++
++ARTICLES_TABLE_MARKER = "articles:"
++FILTER_MARKER = "filter:"
++SQL_NULL = true()
++
++
++def preprocess_field_name(raw_field_name: str) -> tuple[str, bool]:
++    field_name = raw_field_name.replace(FILTER_MARKER, "")
++    field_name = field_name.replace(ARTICLES_TABLE_MARKER, "")
++    ascending = not field_name.startswith("-")
++    if not ascending:
++        field_name = field_name[1:]
++    return field_name, ascending
++
++
++def resolve_column(field_name: str) -> tuple[Column, list]:
++    """Resolve a dotted field name against the articles table.
++
++    Intermediate segments name either a relationship of the current table or
++    a lookup table in the schema metadata; the final segment must be a
++    column of whichever table the path ended on. Returns the leaf column
++    and the list of join targets: relationship attributes are joined through
++    their foreign key, plain tables are joined as lookup joins.
++    """
++    parts = field_name.split(".")
++    if not parts or not all(parts):
++        raise ValueError(f'Unknown column "{field_name}"')
++
++    mapper = class_mapper(Article)
++    current_cls = Article
++    current_table = mapper.local_table
++    join_path: list = []
++
++    for part in parts[:-1]:
++        relationship = mapper.relationships.get(part) if mapper is not None else None
++        if relationship is not None:
++            join_path.append(getattr(current_cls, part))
++            current_cls = relationship.mapper.class_
++            mapper = relationship.mapper
++            current_table = relationship.mapper.local_table
++            continue
++
++        table = Base.metadata.tables.get(part)
++        if table is None or "id" not in table.c.keys():
++            raise ValueError(f'Unknown column "{field_name}"')
++        table_alias = alias(table)
++        join_path.append(table_alias)
++        current_table = table_alias
++        current_cls = None
++        mapper = None
++
++    leaf = parts[-1]
++    if leaf not in current_table.c.keys():
++        raise ValueError(f'Unknown column "{field_name}"')
++
++    return current_table.c[leaf], join_path
++
++
++def _join(query: Select, join_path: list) -> Select:
++    for item in join_path:
++        if isinstance(item, (Table, Alias)):
++            query = query.join(item, SQL_NULL)
++        else:
++            query = query.join(item)
++    return query
++
++
++def _operator_expression(column, operator: str, value):
++    if operator == "eq":
++        return column == value
++    if operator == "contains":
++        return column.like(f"%{value}%")
++    if operator == "startswith":
++        return column.like(f"{value}%")
++    if operator == "gt":
++        return column > value
++    if operator == "lt":
++        return column < value
++    if operator == "gte":
++        return column >= value
++    if operator == "lte":
++        return column <= value
++    raise ValueError(f'Unknown operator "{operator}"')
++
++
++class ArticleExplorerService:
++    def __init__(self, db: AsyncSession, dbro: AsyncSession):
++        self.db = db
++        self.dbro = dbro
++
++    async def apply_view(self, view: ExplorerView) -> tuple[Sequence[Article], int]:
++        query = select(Article).options(
++            joinedload(Article.author).joinedload(User.followers),
++            joinedload(Article.tags),
++            joinedload(Article.favorited_by),
++        )
++
++        for filter_item in view.filters:
++            field_name, _ = preprocess_field_name(filter_item.column)
++            column, join_path = resolve_column(field_name)
++            query = _join(query, join_path)
++            query = query.filter(_operator_expression(column, filter_item.operator, filter_item.value))
++
++        if view.ordering:
++            for raw_ordering in view.ordering:
++                field_name, ascending = preprocess_field_name(raw_ordering)
++                column, join_path = resolve_column(field_name)
++                query = _join(query, join_path)
++                query = query.order_by(column if ascending else desc(column))
++        else:
++            query = query.order_by(desc(Article.id))
++
++        limit = min(view.limit, 20)
++        offset = view.offset
++        query_list = query.limit(limit).offset(offset)
++
++        async with SessionLocalRo() as db_count:
++            query_count = select(func.count()).select_from(query.subquery())
++
++            articles, count = await asyncio.gather(
++                self.dbro.scalars(query_list), db_count.scalar(query_count)
++            )
++
++        return articles.unique().all(), count or 0
+\ No newline at end of file
+diff --git a/tests/api/articles/test_article_explore.py b/tests/api/articles/test_article_explore.py
+new file mode 100644
+index 0000000..3d67bdf
+--- /dev/null
++++ b/tests/api/articles/test_article_explore.py
+@@ -0,0 +1,220 @@
++from datetime import datetime, timedelta
++
++import pytest
++from fastapi.testclient import TestClient
++from sqlalchemy.ext.asyncio import AsyncSession
++from starlette import status
++
++from app.models.article import Article
++from app.models.user import User
++from tests.conftest import acting_as_user, create_jane_user, create_john_user, generate_article
++
++
++def test_guest_cannot_explore_articles(client: TestClient, db: AsyncSession) -> None:
++    r = client.post("/api/articles/explore", json={"view": {"name": "My view"}})
++    assert r.status_code == status.HTTP_403_FORBIDDEN
++
++
++async def test_explore_returns_all_articles_with_empty_view(client: TestClient, db: AsyncSession) -> None:
++    john = await create_john_user(db)
++    acting_as_user(john, client)
++
++    db.add(generate_article(john, slug="first-article"))
++    db.add(generate_article(john, slug="second-article"))
++    await db.commit()
++
++    r = client.post(
++        "/api/articles/explore",
++        json={"view": {"name": "All", "filters": [], "ordering": [], "limit": 20, "offset": 0}},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    data = r.json()
++    assert data["articlesCount"] == 2
++    assert len(data["articles"]) == 2
++    assert {a["slug"] for a in data["articles"]} == {"first-article", "second-article"}
++
++
++async def test_explore_filters_by_title(client: TestClient, db: AsyncSession) -> None:
++    john = await create_john_user(db)
++    acting_as_user(john, client)
++
++    matching = Article(
++        title="Learning FastAPI",
++        description="A guide",
++        body="content",
++        slug="learning-fastapi",
++        author=john,
++    )
++    other = generate_article(john, slug="other-article")
++    db.add_all([matching, other])
++    await db.commit()
++
++    r = client.post(
++        "/api/articles/explore",
++        json={
++            "view": {
++                "name": "FastAPI views",
++                "filters": [
++                    {
++                        "column": "filter:articles:title",
++                        "operator": "contains",
++                        "value": "FastAPI",
++                    }
++                ],
++                "ordering": [],
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_200_OK
++    data = r.json()
++    assert data["articlesCount"] == 1
++    assert [a["slug"] for a in data["articles"]] == ["learning-fastapi"]
++
++
++async def test_explore_orders_ascending_and_descending(client: TestClient, db: AsyncSession) -> None:
++    john = await create_john_user(db)
++    acting_as_user(john, client)
++
++    base = datetime(2024, 1, 1)
++    for i, slug in enumerate(["old-article", "mid-article", "new-article"]):
++        article = generate_article(john, slug=slug)
++        article.created_at = base + timedelta(days=i)
++        db.add(article)
++    await db.commit()
++
++    def explore(ordering: list[str]) -> list[str]:
++        r = client.post(
++            "/api/articles/explore",
++            json={"view": {"name": "Ordered", "filters": [], "ordering": ordering}},
++        )
++        assert r.status_code == status.HTTP_200_OK
++        return [a["slug"] for a in r.json()["articles"]]
++
++    assert explore(["filter:articles:created_at"]) == [
++        "old-article",
++        "mid-article",
++        "new-article",
++    ]
++    assert explore(["filter:articles:-created_at"]) == [
++        "new-article",
++        "mid-article",
++        "old-article",
++    ]
++
++
++async def test_explore_supports_dotted_author_path(client: TestClient, db: AsyncSession) -> None:
++    john = await create_john_user(db)
++    acting_as_user(john, client)
++
++    jane = await create_jane_user(db)
++    johns_article = generate_article(john, slug="johns-article")
++    janes_article = generate_article(jane, slug="janes-article")
++    db.add_all([johns_article, janes_article])
++    await db.commit()
++
++    r = client.post(
++        "/api/articles/explore",
++        json={
++            "view": {
++                "name": "By John",
++                "filters": [
++                    {"column": "filter:articles:author.name", "operator": "eq", "value": "John Doe"}
++                ],
++                "ordering": [],
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_200_OK
++    data = r.json()
++    assert data["articlesCount"] == 1
++    assert [a["slug"] for a in data["articles"]] == ["johns-article"]
++
++
++async def test_explore_applies_limit_and_offset(client: TestClient, db: AsyncSession) -> None:
++    john = await create_john_user(db)
++    acting_as_user(john, client)
++
++    base = datetime(2024, 1, 1)
++    for i in range(4):
++        article = generate_article(john, slug=f"article-{i}")
++        article.created_at = base + timedelta(days=i)
++        db.add(article)
++    await db.commit()
++
++    r = client.post(
++        "/api/articles/explore",
++        json={"view": {"name": "Paged", "filters": [], "ordering": ["filter:articles:created_at"], "limit": 2}},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    data = r.json()
++    assert data["articlesCount"] == 4
++    assert [a["slug"] for a in data["articles"]] == ["article-0", "article-1"]
++
++    r = client.post(
++        "/api/articles/explore",
++        json={
++            "view": {
++                "name": "Paged",
++                "filters": [],
++                "ordering": ["filter:articles:created_at"],
++                "limit": 2,
++                "offset": 2,
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_200_OK
++    assert [a["slug"] for a in r.json()["articles"]] == ["article-2", "article-3"]
++
++
++async def test_explore_filters_by_numeric_comparison(client: TestClient, db: AsyncSession) -> None:
++    john = await create_john_user(db)
++    acting_as_user(john, client)
++
++    for i in range(1, 4):
++        article = generate_article(john, slug=f"article-{i}")
++        article.body = "Test Body"
++        db.add(article)
++    await db.commit()
++
++    r = client.post(
++        "/api/articles/explore",
++        json={
++            "view": {
++                "name": "Ids",
++                "filters": [{"column": "filter:articles:id", "operator": "gte", "value": 2}],
++                "ordering": ["filter:articles:id"],
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_200_OK
++    slugs = [a["slug"] for a in r.json()["articles"]]
++    assert len(slugs) >= 1
++    assert slugs == sorted(slugs, key=lambda s: int(s.rsplit("-", 1)[-1]))
++
++
++@pytest.mark.parametrize(
++    "ordering",
++    (["articles:title"], ["filter:unknown_table:title"], ["filter:articles:author__name"]),
++)
++@pytest.mark.parametrize(
++    "filters",
++    (
++        [{"column": "title", "operator": "contains", "value": "Test"}],
++        [{"column": "filter:articles:nonexistent_column", "operator": "eq", "value": "x"}],
++    ),
++)
++async def test_explore_rejects_invalid_columns(
++    client: TestClient, db: AsyncSession, ordering: list[str], filters: list[dict]
++) -> None:
++    john = await create_john_user(db)
++    acting_as_user(john, client)
++
++    db.add(generate_article(john))
++    await db.commit()
++
++    r = client.post(
++        "/api/articles/explore",
++        json={"view": {"name": "Bad", "filters": filters, "ordering": ordering}},
++    )
++    assert r.status_code in (status.HTTP_422_UNPROCESSABLE_ENTITY, status.HTTP_400_BAD_REQUEST)
++    assert r.json().get("articles") is None
+\ No newline at end of file

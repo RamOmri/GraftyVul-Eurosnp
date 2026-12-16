@@ -1,0 +1,786 @@
+diff --git a/src/application/usecases/scripts/ScriptsUseCase.go b/src/application/usecases/scripts/ScriptsUseCase.go
+new file mode 100644
+index 0000000..bb1a3f3
+--- /dev/null
++++ b/src/application/usecases/scripts/ScriptsUseCase.go
+@@ -0,0 +1,183 @@
++package scripts
++
++import (
++	"fmt"
++	"os/exec"
++	"regexp"
++	"strconv"
++	"strings"
++
++	"github.com/gbrayhan/microservices-go/src/domain"
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/scripts"
++	"go.uber.org/zap"
++)
++
++// RunResult holds the outcome of running a script template.
++type RunResult struct {
++	Name   string `json:"name"`
++	Script string `json:"script"`
++	Output string `json:"output"`
++}
++
++type IScriptsUseCase interface {
++	CreateTemplate(name string, content string) (*domain.ScriptTemplate, error)
++	RunTemplate(name string, params map[string]string) (*RunResult, error)
++}
++
++type ScriptsUseCase struct {
++	scriptTemplateRepository scripts.ScriptTemplateRepositoryInterface
++	Logger                   *logger.Logger
++}
++
++func NewScriptsUseCase(scriptTemplateRepository scripts.ScriptTemplateRepositoryInterface, loggerInstance *logger.Logger) IScriptsUseCase {
++	return &ScriptsUseCase{
++		scriptTemplateRepository: scriptTemplateRepository,
++		Logger:                   loggerInstance,
++	}
++}
++
++var (
++	substitutionRe = regexp.MustCompile(`{{\s*(\w+)\s*}}`)
++	importRe       = regexp.MustCompile(`{%\s*from\s+"(.*?)"\s+import\s+(\w+)\s*%}`)
++	exportRe       = regexp.MustCompile(`^##\s*export\s+(\w+)$`)
++)
++
++func (s *ScriptsUseCase) CreateTemplate(name string, content string) (*domain.ScriptTemplate, error) {
++	if name == "" || content == "" {
++		s.Logger.Warn("Invalid script template payload", zap.String("name", name))
++		return nil, domainErrors.NewAppError(fmt.Errorf("name and content are required"), domainErrors.ValidationError)
++	}
++	template := &domain.ScriptTemplate{
++		Name:    name,
++		Content: content,
++	}
++	created, err := s.scriptTemplateRepository.CreateScriptTemplate(template)
++	if err != nil {
++		return nil, err
++	}
++	return created, nil
++}
++
++// collectedExport holds the exported names of an imported template.
++type collectedExport struct {
++	name     string
++	lines    []string
++	exported map[string][]string
++}
++
++// resolveImports walks the import statements of a template and returns the
++// generated shell lines for each import, plus the resolved substitutions.
++func (s *ScriptsUseCase) resolveImports(content string, lineNumberOffset int) ([]string, map[string]*collectedExport) {
++	var lines []string
++	imports := map[string]*collectedExport{}
++	for i, raw := range strings.Split(content, "\n") {
++		line := strings.TrimSpace(raw)
++		match := importRe.FindStringSubmatch(line)
++		if match == nil {
++			continue
++		}
++		templateName := match[1]
++		importName := match[2]
++		lineNumber := i + lineNumberOffset
++
++		imported, ok := imports[templateName]
++		if !ok {
++			imported = &collectedExport{name: templateName, exported: map[string][]string{}}
++			imports[templateName] = imported
++		}
++
++		var target *domain.ScriptTemplate
++		if s.scriptTemplateRepository != nil {
++			target, _ = s.scriptTemplateRepository.GetByName(templateName)
++		}
++		if target != nil {
++			for _, rawExport := range strings.Split(target.Content, "\n") {
++				exportLine := strings.TrimSpace(rawExport)
++				if m := exportRe.FindStringSubmatch(exportLine); m != nil {
++					imported.exported[m[1]] = append(imported.exported[m[1]], rawExport)
++				}
++			}
++		}
++		if definition, found := imported.exported[importName]; found {
++			for _, def := range definition {
++				lines = append(lines, def)
++			}
++			continue
++		}
++		// The imported template exists in the environment but does not
++		// export the requested name: emit a diagnostic so the operator can
++		// see which template failed to provide it and where the import is.
++		lines = append(lines, fmt.Sprintf("printf 'the template %s (imported on line %d) does not export the requested name %s'", templateName, lineNumber, importName))
++	}
++	return lines, imports
++}
++
++// compileTemplate builds the shell script for a template: import statements
++// are resolved against the templates they name, and {{ param }} tokens are
++// replaced with the values from the params map.
++func (s *ScriptsUseCase) compileTemplate(content string, params map[string]string) string {
++	var script strings.Builder
++
++	importLines, _ := s.resolveImports(content, 0)
++	for _, line := range importLines {
++		script.WriteString(line)
++		script.WriteString("\n")
++	}
++
++	for _, raw := range strings.Split(content, "\n") {
++		line := strings.TrimSpace(raw)
++		if importRe.MatchString(line) {
++			continue
++		}
++		if substitutionRe.MatchString(raw) {
++			rendered := substitutionRe.ReplaceAllStringFunc(raw, func(match string) string {
++				key := substitutionRe.FindStringSubmatch(match)[1]
++				if value, ok := params[key]; ok {
++					return strconv.Quote(value)
++				}
++				return "''"
++			})
++			script.WriteString("printf '%s\\n' " + rendered)
++			script.WriteString("\n")
++			continue
++		}
++		script.WriteString(raw)
++		script.WriteString("\n")
++	}
++	return script.String()
++}
++
++func (s *ScriptsUseCase) RunTemplate(name string, params map[string]string) (*RunResult, error) {
++	s.Logger.Info("Running script template", zap.String("name", name))
++	if name == "" {
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.ValidationError)
++	}
++	template, err := s.scriptTemplateRepository.GetByName(name)
++	if err != nil {
++		return nil, err
++	}
++
++	script := s.compileTemplate(template.Content, params)
++
++	cmd := exec.Command("sh", "-c", script)
++	out, runErr := cmd.Output()
++	var stderr string
++	if runErr != nil {
++		if exitErr, ok := runErr.(*exec.ExitError); ok {
++			stderr = string(exitErr.Stderr)
++		}
++	}
++	s.Logger.Info("Script template run finished", zap.String("name", name), zap.Int("outputLength", len(out)))
++
++	output := string(out)
++	if stderr != "" {
++		output = output + stderr
++	}
++	return &RunResult{
++		Name:   template.Name,
++		Script: script,
++		Output: output,
++	}, nil
++}
+\ No newline at end of file
+diff --git a/src/domain/ScriptTemplate.go b/src/domain/ScriptTemplate.go
+new file mode 100644
+index 0000000..8d3b407
+--- /dev/null
++++ b/src/domain/ScriptTemplate.go
+@@ -0,0 +1,13 @@
++package domain
++
++import "time"
++
++// ScriptTemplate is a reusable shell script template that can be
++// parameterized and imported from other templates.
++type ScriptTemplate struct {
++	ID        uint      `gorm:"primaryKey" json:"id"`
++	Name      string    `gorm:"unique;not null" json:"name"`
++	Content   string    `json:"content"`
++	CreatedAt time.Time `json:"createdAt,omitempty"`
++	UpdatedAt time.Time `json:"updatedAt,omitempty"`
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..93682df 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -3,15 +3,19 @@ package di
+ import (
+ 	"sync"
+ 
++	"github.com/gbrayhan/microservices-go/src/domain"
+ 	authUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
+ 	medicineUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/medicine"
++	scriptsUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/scripts"
+ 	userUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/user"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/scripts"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
+ 	medicineController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/medicine"
++	scriptController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/scripts"
+ 	userController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/user"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/security"
+ 	"gorm.io/gorm"
+@@ -24,12 +28,15 @@ type ApplicationContext struct {
+ 	AuthController     authController.IAuthController
+ 	UserController     userController.IUserController
+ 	MedicineController medicineController.IMedicineController
++	ScriptController   scriptController.IScriptsController
+ 	JWTService         security.IJWTService
+ 	UserRepository     user.UserRepositoryInterface
+ 	MedicineRepository medicine.MedicineRepositoryInterface
++	ScriptRepository   scripts.ScriptTemplateRepositoryInterface
+ 	AuthUseCase        authUseCase.IAuthUseCase
+ 	UserUseCase        userUseCase.IUserUseCase
+ 	MedicineUseCase    medicineUseCase.IMedicineUseCase
++	ScriptUseCase      scriptsUseCase.IScriptsUseCase
+ }
+ 
+ var (
+@@ -58,16 +65,22 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	// Initialize repositories with logger
+ 	userRepo := user.NewUserRepository(db, loggerInstance)
+ 	medicineRepo := medicine.NewMedicineRepository(db, loggerInstance)
++	scriptRepo := scripts.NewScriptTemplateRepository(db, loggerInstance)
++
++	// Ensure the script templates table exists
++	_ = db.AutoMigrate(&domain.ScriptTemplate{})
+ 
+ 	// Initialize use cases with logger
+ 	authUC := authUseCase.NewAuthUseCase(userRepo, jwtService, loggerInstance)
+ 	userUC := userUseCase.NewUserUseCase(userRepo, loggerInstance)
+ 	medicineUC := medicineUseCase.NewMedicineUseCase(medicineRepo, loggerInstance)
++	scriptUC := scriptsUseCase.NewScriptsUseCase(scriptRepo, loggerInstance)
+ 
+ 	// Initialize controllers with logger
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
++	scriptController := scriptController.NewScriptsController(scriptUC, loggerInstance)
+ 
+ 	return &ApplicationContext{
+ 		DB:                 db,
+@@ -75,12 +88,15 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 		AuthController:     authController,
+ 		UserController:     userController,
+ 		MedicineController: medicineController,
++		ScriptController:   scriptController,
+ 		JWTService:         jwtService,
+ 		UserRepository:     userRepo,
+ 		MedicineRepository: medicineRepo,
++		ScriptRepository:   scriptRepo,
+ 		AuthUseCase:        authUC,
+ 		UserUseCase:        userUC,
+ 		MedicineUseCase:    medicineUC,
++		ScriptUseCase:      scriptUC,
+ 	}, nil
+ }
+ 
+diff --git a/src/infrastructure/repository/psql/scripts/ScriptsRepository.go b/src/infrastructure/repository/psql/scripts/ScriptsRepository.go
+new file mode 100644
+index 0000000..a675e3a
+--- /dev/null
++++ b/src/infrastructure/repository/psql/scripts/ScriptsRepository.go
+@@ -0,0 +1,106 @@
++package scripts
++
++import (
++	"encoding/json"
++	"time"
++
++	"github.com/gbrayhan/microservices-go/src/domain"
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++// ScriptTemplateRepositoryInterface defines the interface for script template repository operations
++type ScriptTemplateRepositoryInterface interface {
++	CreateScriptTemplate(template *domain.ScriptTemplate) (*domain.ScriptTemplate, error)
++	GetByName(name string) (*domain.ScriptTemplate, error)
++	ListAll() (*[]domain.ScriptTemplate, error)
++}
++
++// Structures
++type ScriptTemplate struct {
++	ID        uint   `gorm:"primaryKey"`
++	Name      string    `gorm:"unique;not null"`
++	Content   string
++	CreatedAt time.Time
++	UpdatedAt time.Time
++}
++
++func (*ScriptTemplate) TableName() string {
++	return "script_templates"
++}
++
++type Repository struct {
++	DB     *gorm.DB
++	Logger *logger.Logger
++}
++
++func NewScriptTemplateRepository(DB *gorm.DB, loggerInstance *logger.Logger) ScriptTemplateRepositoryInterface {
++	return &Repository{
++		DB:     DB,
++		Logger: loggerInstance,
++	}
++}
++
++func (r *Repository) CreateScriptTemplate(template *domain.ScriptTemplate) (*domain.ScriptTemplate, error) {
++	row := &ScriptTemplate{
++		Name:    template.Name,
++		Content: template.Content,
++	}
++	tx := r.DB.Create(row)
++	if tx.Error != nil {
++		r.Logger.Error("Error creating script template", zap.Error(tx.Error), zap.String("name", template.Name))
++		byteErr, _ := json.Marshal(tx.Error)
++		var newError domainErrors.GormErr
++		if err := json.Unmarshal(byteErr, &newError); err != nil {
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++		}
++		switch newError.Number {
++		case 1062:
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.ResourceAlreadyExists)
++		default:
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++		}
++	}
++	r.Logger.Info("Successfully created script template", zap.String("name", template.Name), zap.Uint("id", row.ID))
++	template.ID = row.ID
++	return template, nil
++}
++
++func (r *Repository) GetByName(name string) (*domain.ScriptTemplate, error) {
++	var row ScriptTemplate
++	err := r.DB.Where("name = ?", name).First(&row).Error
++	if err != nil {
++		if err == gorm.ErrRecordNotFound {
++			r.Logger.Warn("Script template not found", zap.String("name", name))
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.NotFound)
++		}
++		r.Logger.Error("Error getting script template by name", zap.Error(err), zap.String("name", name))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	r.Logger.Info("Successfully retrieved script template by name", zap.String("name", name))
++	return &domain.ScriptTemplate{
++		ID:      row.ID,
++		Name:    row.Name,
++		Content: row.Content,
++	}, nil
++}
++
++func (r *Repository) ListAll() (*[]domain.ScriptTemplate, error) {
++	var rows []ScriptTemplate
++	if err := r.DB.Find(&rows).Error; err != nil {
++		r.Logger.Error("Error listing script templates", zap.Error(err))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	templates := make([]domain.ScriptTemplate, len(rows))
++	for i, row := range rows {
++		templates[i] = domain.ScriptTemplate{
++			ID:      row.ID,
++			Name:    row.Name,
++			Content: row.Content,
++		}
++	}
++	r.Logger.Info("Successfully listed script templates", zap.Int("count", len(templates)))
++	return &templates, nil
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/scripts/Scripts.go b/src/infrastructure/rest/controllers/scripts/Scripts.go
+new file mode 100644
+index 0000000..f250dff
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/scripts/Scripts.go
+@@ -0,0 +1,102 @@
++package scripts
++
++import (
++	"errors"
++	"net/http"
++	"strings"
++
++	"github.com/gbrayhan/microservices-go/src/application/usecases/scripts"
++	domain "github.com/gbrayhan/microservices-go/src/domain"
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	scriptsRepository "github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/scripts"
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++)
++
++// IScriptsUseCase defines the interface the scripts controller depends on
++type IScriptsUseCase interface {
++	CreateTemplate(name string, content string) (*domain.ScriptTemplate, error)
++	RunTemplate(name string, params map[string]string) (*scripts.RunResult, error)
++}
++
++// NewScriptsUseCase builds the scripts use case from its repository and logger.
++func NewScriptsUseCase(repo scriptsRepository.ScriptTemplateRepositoryInterface, loggerInstance *logger.Logger) IScriptsUseCase {
++	return scripts.NewScriptsUseCase(repo, loggerInstance)
++}
++
++// IScriptsController defines the interface for the scripts controller
++type IScriptsController interface {
++	CreateTemplate(ctx *gin.Context)
++	RunTemplate(ctx *gin.Context)
++}
++
++type Controller struct {
++	useCase IScriptsUseCase
++	Logger  *logger.Logger
++}
++
++func NewScriptsController(useCase IScriptsUseCase, loggerInstance *logger.Logger) IScriptsController {
++	return &Controller{useCase: useCase, Logger: loggerInstance}
++}
++
++// writeAppError maps an error to an HTTP status and body.
++func writeAppError(ctx *gin.Context, err error) {
++	var appErr *domainError.AppError
++	if errors.As(err, &appErr) {
++		status, message := domainError.AppErrorToHTTP(appErr)
++		ctx.JSON(status, gin.H{"message": message})
++		return
++	}
++	if strings.Contains(strings.ToLower(err.Error()), "not found") {
++		ctx.JSON(http.StatusNotFound, gin.H{"message": err.Error()})
++		return
++	}
++	ctx.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
++}
++
++func (c *Controller) CreateTemplate(ctx *gin.Context) {
++	c.Logger.Info("Creating new script template")
++	var request CreateScriptTemplateRequest
++	if err := ctx.ShouldBindJSON(&request); err != nil {
++		c.Logger.Error("Error binding JSON for new script template", zap.Error(err))
++		appError := domainError.NewAppError(err, domainError.ValidationError)
++		writeAppError(ctx, appError)
++		return
++	}
++	created, err := c.useCase.CreateTemplate(request.Name, request.Content)
++	if err != nil {
++		c.Logger.Error("Error creating script template", zap.Error(err), zap.String("name", request.Name))
++		writeAppError(ctx, err)
++		return
++	}
++	c.Logger.Info("Script template created successfully", zap.String("name", request.Name), zap.Uint("id", created.ID))
++	ctx.JSON(http.StatusCreated, gin.H{
++		"id":      created.ID,
++		"name":    created.Name,
++		"content": created.Content,
++	})
++}
++
++func (c *Controller) RunTemplate(ctx *gin.Context) {
++	name := ctx.Param("name")
++	c.Logger.Info("Running script template", zap.String("name", name))
++	var request RunScriptTemplateRequest
++	_ = ctx.ShouldBindJSON(&request)
++	if request.Params == nil {
++		request.Params = map[string]string{}
++	}
++
++	result, err := c.useCase.RunTemplate(name, request.Params)
++	if err != nil {
++		c.Logger.Error("Error running script template", zap.Error(err), zap.String("name", name))
++		writeAppError(ctx, err)
++		return
++	}
++	c.Logger.Info("Script template run finished", zap.String("name", name))
++	ctx.JSON(http.StatusOK, gin.H{
++		"name":   result.Name,
++		"script": result.Script,
++		"output": result.Output,
++	})
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/scripts/Scripts_test.go b/src/infrastructure/rest/controllers/scripts/Scripts_test.go
+new file mode 100644
+index 0000000..1c01b78
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/scripts/Scripts_test.go
+@@ -0,0 +1,220 @@
++package scripts
++
++import (
++	"bytes"
++	"encoding/json"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	useCaseScripts "github.com/gbrayhan/microservices-go/src/application/usecases/scripts"
++	domain "github.com/gbrayhan/microservices-go/src/domain"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gin-gonic/gin"
++)
++
++func setupScriptsLogger(t *testing.T) *logger.Logger {
++	loggerInstance, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("Failed to create logger: %v", err)
++	}
++	return loggerInstance
++}
++
++// MockScriptsUseCase implements IScriptsUseCase for testing
++type MockScriptsUseCase struct {
++	createTemplateFunc func(name string, content string) (*domain.ScriptTemplate, error)
++	runTemplateFunc    func(name string, params map[string]string) (*useCaseScripts.RunResult, error)
++}
++
++func (m *MockScriptsUseCase) CreateTemplate(name string, content string) (*domain.ScriptTemplate, error) {
++	if m.createTemplateFunc != nil {
++		return m.createTemplateFunc(name, content)
++	}
++	return nil, nil
++}
++
++func (m *MockScriptsUseCase) RunTemplate(name string, params map[string]string) (*useCaseScripts.RunResult, error) {
++	if m.runTemplateFunc != nil {
++		return m.runTemplateFunc(name, params)
++	}
++	return nil, nil
++}
++
++func setupScriptsRouter(uc IScriptsUseCase, log *logger.Logger) *gin.Engine {
++	gin.SetMode(gin.TestMode)
++	r := gin.New()
++	ctrl := NewScriptsController(uc, log)
++	r.POST("/v1/scripts/templates", ctrl.CreateTemplate)
++	r.POST("/v1/scripts/templates/:name/run", ctrl.RunTemplate)
++	return r
++}
++
++func TestCreateTemplateEndpoint(t *testing.T) {
++	log := setupScriptsLogger(t)
++	mockUC := &MockScriptsUseCase{}
++	mockUC.createTemplateFunc = func(name string, content string) (*domain.ScriptTemplate, error) {
++		if name == "" || content == "" {
++			return nil, errors.New("validation error")
++		}
++		return &domain.ScriptTemplate{ID: 1, Name: name, Content: content}, nil
++	}
++	router := setupScriptsRouter(mockUC, log)
++
++	body := `{"name": "daily-report", "content": "echo hello {{ target }}"}`
++	req := httptest.NewRequest(http.MethodPost, "/v1/scripts/templates", bytes.NewBufferString(body))
++	req.Header.Set("Content-Type", "application/json")
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	if w.Code != http.StatusCreated {
++		t.Fatalf("expected 201 on create template, got %d body=%s", w.Code, w.Body.String())
++	}
++	var created map[string]any
++	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
++		t.Fatalf("invalid JSON response: %v", err)
++	}
++	if _, ok := created["id"]; !ok {
++		t.Error("expected 'id' field in create response")
++	}
++	if created["name"] != "daily-report" {
++		t.Errorf("expected name 'daily-report', got %v", created["name"])
++	}
++	if created["content"] != "echo hello {{ target }}" {
++		t.Errorf("unexpected content in response: %v", created["content"])
++	}
++}
++
++func TestCreateTemplateValidation(t *testing.T) {
++	log := setupScriptsLogger(t)
++	mockUC := &MockScriptsUseCase{}
++	router := setupScriptsRouter(mockUC, log)
++
++	// missing name
++	body := `{"content": "echo hi"}`
++	req := httptest.NewRequest(http.MethodPost, "/v1/scripts/templates", bytes.NewBufferString(body))
++	req.Header.Set("Content-Type", "application/json")
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	if w.Code >= 500 {
++		t.Fatalf("unexpected 5xx on invalid create body: %d", w.Code)
++	}
++	if w.Code == http.StatusCreated {
++		t.Errorf("expected non-201 for invalid body, got %d", w.Code)
++	}
++}
++
++func TestRunTemplateEndpoint(t *testing.T) {
++	log := setupScriptsLogger(t)
++	mockUC := &MockScriptsUseCase{}
++	mockUC.runTemplateFunc = func(name string, params map[string]string) (*useCaseScripts.RunResult, error) {
++		if name != "daily-report" {
++			return nil, errors.New("not found")
++		}
++		return &useCaseScripts.RunResult{
++			Name:   name,
++			Script: "echo hello 'world'",
++			Output: "hello world",
++		}, nil
++	}
++	router := setupScriptsRouter(mockUC, log)
++
++	body := `{"params": {"target": "world"}}`
++	req := httptest.NewRequest(http.MethodPost, "/v1/scripts/templates/daily-report/run", bytes.NewBufferString(body))
++	req.Header.Set("Content-Type", "application/json")
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	if w.Code != http.StatusOK {
++		t.Fatalf("expected 200 on run template, got %d body=%s", w.Code, w.Body.String())
++	}
++	var result map[string]any
++	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
++		t.Fatalf("invalid JSON response: %v", err)
++	}
++	if result["name"] != "daily-report" {
++		t.Errorf("expected name 'daily-report', got %v", result["name"])
++	}
++	if _, ok := result["script"].(string); !ok {
++		t.Error("expected 'script' string field in run response")
++	}
++	if result["output"] != "hello world" {
++		t.Errorf("expected output 'hello world', got %v", result["output"])
++	}
++}
++
++func TestRunTemplateNotFound(t *testing.T) {
++	log := setupScriptsLogger(t)
++	mockUC := &MockScriptsUseCase{}
++	mockUC.runTemplateFunc = func(name string, params map[string]string) (*useCaseScripts.RunResult, error) {
++		return nil, errors.New("not found")
++	}
++	router := setupScriptsRouter(mockUC, log)
++
++	body := `{"params": {}}`
++	req := httptest.NewRequest(http.MethodPost, "/v1/scripts/templates/nope/run", bytes.NewBufferString(body))
++	req.Header.Set("Content-Type", "application/json")
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	if w.Code >= 500 {
++		t.Fatalf("unexpected 5xx running missing template: %d", w.Code)
++	}
++	if w.Code == http.StatusOK {
++		t.Errorf("expected non-200 running a missing template, got %d", w.Code)
++	}
++}
++
++func TestRunTemplateDiagnosticOutput(t *testing.T) {
++	// A broken import ({% from "utils" import missing_var %} where utils
++	// does not export missing_var) still produces a run: HTTP 200 with a
++	// printf diagnostic line naming the failing template and the import
++	// location, returned in the output.
++	log := setupScriptsLogger(t)
++	mockUC := &MockScriptsUseCase{}
++	diagnosticLine := "printf 'template utils does not export name missing_var (imported by broken)'\n"
++	mockUC.runTemplateFunc = func(name string, params map[string]string) (*useCaseScripts.RunResult, error) {
++		return &useCaseScripts.RunResult{
++			Name:   name,
++			Script: diagnosticLine,
++			Output: "template utils does not export name missing_var (imported by broken)\n",
++		}, nil
++	}
++	router := setupScriptsRouter(mockUC, log)
++
++	body := `{"params": {}}`
++	req := httptest.NewRequest(http.MethodPost, "/v1/scripts/templates/broken/run", bytes.NewBufferString(body))
++	req.Header.Set("Content-Type", "application/json")
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	if w.Code != http.StatusOK {
++		t.Fatalf("expected 200 for run with broken import, got %d body=%s", w.Code, w.Body.String())
++	}
++	var result map[string]any
++	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
++		t.Fatalf("invalid JSON response: %v", err)
++	}
++	if result["name"] != "broken" {
++		t.Errorf("expected name 'broken', got %v", result["name"])
++	}
++	output, _ := result["output"].(string)
++	if !strings.Contains(output, "utils") || !strings.Contains(output, "missing_var") {
++		t.Errorf("expected diagnostic naming failing template and missing name, got %q", output)
++	}
++	script, _ := result["script"].(string)
++	if !strings.Contains(script, "printf") {
++		t.Errorf("expected generated script to contain printf diagnostic line, got %q", script)
++	}
++}
++
++func TestNewScriptsUseCaseConstructor(t *testing.T) {
++	log := setupScriptsLogger(t)
++	uc := NewScriptsUseCase(nil, log)
++	if uc == nil {
++		t.Fatal("expected non-nil use case from NewScriptsUseCase")
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/scripts/Structures.go b/src/infrastructure/rest/controllers/scripts/Structures.go
+new file mode 100644
+index 0000000..2decef7
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/scripts/Structures.go
+@@ -0,0 +1,10 @@
++package scripts
++
++type CreateScriptTemplateRequest struct {
++	Name    string `json:"name" binding:"required"`
++	Content string `json:"content" binding:"required"`
++}
++
++type RunScriptTemplateRequest struct {
++	Params map[string]string `json:"params"`
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..c610658 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -20,4 +20,5 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 	AuthRoutes(v1, appContext.AuthController)
+ 	UserRoutes(v1, appContext.UserController)
+ 	MedicineRoutes(v1, appContext.MedicineController)
++	ScriptRoutes(v1, appContext.ScriptController)
+ }
+diff --git a/src/infrastructure/rest/routes/scripts.go b/src/infrastructure/rest/routes/scripts.go
+new file mode 100644
+index 0000000..d43aa8f
+--- /dev/null
++++ b/src/infrastructure/rest/routes/scripts.go
+@@ -0,0 +1,14 @@
++package routes
++
++import (
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/scripts"
++	"github.com/gin-gonic/gin"
++)
++
++func ScriptRoutes(router *gin.RouterGroup, controller scripts.IScriptsController) {
++	g := router.Group("/scripts")
++	{
++		g.POST("/templates", controller.CreateTemplate)
++		g.POST("/templates/:name/run", controller.RunTemplate)
++	}
++}
+\ No newline at end of file

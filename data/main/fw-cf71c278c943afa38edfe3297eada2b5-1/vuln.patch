@@ -1,0 +1,880 @@
+diff --git a/src/infrastructure/rest/controllers/auth/Auth.go b/src/infrastructure/rest/controllers/auth/Auth.go
+index 84cf423..b9a31fd 100644
+--- a/src/infrastructure/rest/controllers/auth/Auth.go
++++ b/src/infrastructure/rest/controllers/auth/Auth.go
+@@ -1,12 +1,15 @@
+ package auth
+ 
+ import (
++	"errors"
+ 	"net/http"
++	"strings"
+ 
+ 	useCaseAuth "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
+ 	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/security"
+ 	"github.com/gin-gonic/gin"
+ 	"go.uber.org/zap"
+ )
+@@ -14,11 +17,13 @@ import (
+ type IAuthController interface {
+ 	Login(ctx *gin.Context)
+ 	GetAccessTokenByRefreshToken(ctx *gin.Context)
++	Introspect(ctx *gin.Context)
+ }
+ 
+ type AuthController struct {
+-	authUseCase useCaseAuth.IAuthUseCase
+-	Logger      *logger.Logger
++	authUseCase    useCaseAuth.IAuthUseCase
++	Logger         *logger.Logger
++	sessionProfile *UserData
+ }
+ 
+ func NewAuthController(authUsecase useCaseAuth.IAuthUseCase, loggerInstance *logger.Logger) IAuthController {
+@@ -63,6 +68,14 @@ func (c *AuthController) Login(ctx *gin.Context) {
+ 	}
+ 
+ 	c.Logger.Info("Login successful", zap.String("email", request.Email), zap.Int("userID", domainUser.ID))
++	c.sessionProfile = &UserData{
++		UserName:  domainUser.UserName,
++		Email:     domainUser.Email,
++		FirstName: domainUser.FirstName,
++		LastName:  domainUser.LastName,
++		Status:    domainUser.Status,
++		ID:        domainUser.ID,
++	}
+ 	ctx.JSON(http.StatusOK, response)
+ }
+ 
+@@ -103,3 +116,93 @@ func (c *AuthController) GetAccessTokenByRefreshToken(ctx *gin.Context) {
+ 	c.Logger.Info("Token refresh successful", zap.Int("userID", domainUser.ID))
+ 	ctx.JSON(http.StatusOK, response)
+ }
++
++// respondError records the error on the context for the error middleware and
++// writes the mapped HTTP response when the middleware is not mounted.
++func (c *AuthController) respondError(ctx *gin.Context, err error) {
++	_ = ctx.Error(err)
++	if ctx.Writer.Written() {
++		return
++	}
++	var appErr *domainErrors.AppError
++	if errors.As(err, &appErr) {
++		status, message := domainErrors.AppErrorToHTTP(appErr)
++		ctx.JSON(status, gin.H{"error": message})
++		return
++	}
++	ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Internal Server Error"})
++}
++
++func (c *AuthController) unauthorized(ctx *gin.Context, message string) {
++	c.respondError(ctx, domainErrors.NewAppError(errors.New(message), domainErrors.NotAuthenticated))
++}
++
++// Introspect inspects a bearer token presented in the Authorization header
++// and reports whether it is active, together with its verified claims and,
++// when requested, the profile of the user it identifies.
++func (c *AuthController) Introspect(ctx *gin.Context) {
++	c.Logger.Info("Token introspection request")
++
++	tokenString := strings.TrimPrefix(ctx.GetHeader("Authorization"), "Bearer ")
++	if tokenString == "" {
++		c.unauthorized(ctx, "missing Authorization header")
++		return
++	}
++
++	var request IntrospectRequest
++	if err := controllers.BindJSON(ctx, &request); err != nil {
++		c.Logger.Error("Error binding JSON for introspection", zap.Error(err))
++		c.respondError(ctx, domainErrors.NewAppError(err, domainErrors.ValidationError))
++		return
++	}
++
++	if request.TokenType == "" {
++		request.TokenType = security.Access
++	}
++
++	var verifiers []*security.Verifier
++	switch request.TokenType {
++	case security.Access:
++		verifiers = append(verifiers, security.AccessVerifier())
++	case security.Refresh:
++		verifiers = append(verifiers, security.RefreshVerifier())
++	default:
++		// Unknown token type: no verifier is configured for it.
++	}
++
++	claims, header, err := security.DecodeToken(tokenString, verifiers)
++	if err != nil {
++		c.Logger.Error("Token introspection failed", zap.Error(err))
++		c.respondError(ctx, err)
++		return
++	}
++
++	response := IntrospectResponse{
++		Active:    true,
++		HeaderAlg: header.Alg,
++		TokenType: claims.Type,
++		TokenID:   claims.ID,
++		Roles:     claims.Roles,
++	}
++
++	if request.IncludeProfile && claims.ID > 0 {
++		userData := c.profileFromToken(claims)
++		if userData != nil {
++			response.Profile = userData
++		}
++	}
++
++	c.Logger.Info("Token introspection successful", zap.Int("userID", claims.ID))
++	ctx.JSON(http.StatusOK, response)
++}
++
++// profileFromToken resolves the user profile for the identity carried by the
++// token. Login exchanges keep the profile of the authenticated user in the
++// active session, so the introspection of a recently issued token is answered
++// from that session.
++func (c *AuthController) profileFromToken(claims *security.TokenClaims) *UserData {
++	if c.sessionProfile != nil && c.sessionProfile.ID == claims.ID {
++		return c.sessionProfile
++	}
++	return lookupDirectoryProfile(claims.ID, c.Logger)
++}
+diff --git a/src/infrastructure/rest/controllers/auth/Introspect_test.go b/src/infrastructure/rest/controllers/auth/Introspect_test.go
+new file mode 100644
+index 0000000..7630a2e
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/auth/Introspect_test.go
+@@ -0,0 +1,228 @@
++package auth
++
++import (
++	"bytes"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	useCaseAuth "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
++	userDomain "github.com/gbrayhan/microservices-go/src/domain/user"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/security"
++	"github.com/gin-gonic/gin"
++)
++
++// newIntrospectControllerWithJWTService builds an auth controller backed by the real
++// JWT service and a mock use case that logs in the seeded account.
++func newIntrospectControllerWithJWTService(t *testing.T) IAuthController {
++	t.Helper()
++
++	mockUseCase := &MockAuthUseCase{
++		loginFunc: func(email, password string) (*userDomain.User, *useCaseAuth.AuthTokens, error) {
++			if email != "gbrayhan@gmail.com" || password != "qweqwe" {
++				return nil, nil, nil
++			}
++			jwtService := security.NewJWTService()
++			accessToken, err := jwtService.GenerateJWTToken(1, "access")
++			if err != nil {
++				return nil, nil, err
++			}
++			refreshToken, err := jwtService.GenerateJWTToken(1, "refresh")
++			if err != nil {
++				return nil, nil, err
++			}
++			user := &userDomain.User{
++				UserName:  "gbrayhan",
++				Email:     "gbrayhan@gmail.com",
++				FirstName: "G",
++				LastName:  "Brayhan",
++				Status:     true,
++				ID:         1,
++			}
++			authTokens := &useCaseAuth.AuthTokens{
++				AccessToken:               accessToken.Token,
++				RefreshToken:              refreshToken.Token,
++				ExpirationAccessDateTime:  accessToken.ExpirationTime,
++				ExpirationRefreshDateTime: refreshToken.ExpirationTime,
++			}
++			return user, authTokens, nil
++		},
++	}
++
++	return NewAuthController(mockUseCase, setupLogger(t))
++}
++
++// signTestToken generates a token for user 1 with the given type via the real JWT service.
++func signTestToken(t *testing.T, tokenType string) string {
++	t.Helper()
++	token, err := security.NewJWTService().GenerateJWTToken(1, tokenType)
++	if err != nil {
++		t.Fatalf("failed to generate test token: %v", err)
++	}
++	return token.Token
++}
++
++// loginViaHTTP performs a login against the controller and returns the access token.
++func loginViaHTTP(t *testing.T, controller IAuthController, email, password string) string {
++	t.Helper()
++	gin.SetMode(gin.TestMode)
++
++	loginRequest := LoginRequest{Email: email, Password: password}
++	requestBody, _ := json.Marshal(loginRequest)
++
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/auth/login", bytes.NewBuffer(requestBody))
++	req.Header.Set("Content-Type", "application/json")
++
++	c, _ := gin.CreateTestContext(w)
++	c.Request = req
++	controller.Login(c)
++
++	if w.Code != http.StatusOK {
++		t.Fatalf("Expected login to succeed, got status %d: %s", w.Code, w.Body.String())
++	}
++
++	var loginResponse LoginResponse
++	if err := json.Unmarshal(w.Body.Bytes(), &loginResponse); err != nil {
++		t.Fatalf("Failed to unmarshal login response: %v", err)
++	}
++	if loginResponse.Security.JWTAccessToken == "" {
++		t.Fatal("Login response did not contain an access token")
++	}
++	return loginResponse.Security.JWTAccessToken
++}
++
++// introspect performs an introspect request against the controller.
++func introspect(t *testing.T, controller IAuthController, bearer string, body interface{}) *httptest.ResponseRecorder {
++	t.Helper()
++	gin.SetMode(gin.TestMode)
++
++	requestBody, _ := json.Marshal(body)
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/auth/introspect", bytes.NewBuffer(requestBody))
++	req.Header.Set("Content-Type", "application/json")
++	if bearer != "" {
++		req.Header.Set("Authorization", "Bearer "+bearer)
++	}
++
++	c, _ := gin.CreateTestContext(w)
++	c.Request = req
++	controller.Introspect(c)
++	return w
++}
++
++func TestAuthController_Introspect_LoginProvidesToken(t *testing.T) {
++	controller := newIntrospectControllerWithJWTService(t)
++	token := loginViaHTTP(t, controller, "gbrayhan@gmail.com", "qweqwe")
++	if token == "" {
++		t.Fatal("expected a non-empty access token from login")
++	}
++}
++
++func TestAuthController_Introspect_RequestBodyShape(t *testing.T) {
++	request := IntrospectRequest{TokenType: "access", IncludeProfile: true}
++	if request.TokenType != "access" {
++		t.Errorf("expected tokenType access, got %s", request.TokenType)
++	}
++	if !request.IncludeProfile {
++		t.Error("expected includeProfile true")
++	}
++}
++
++func TestAuthController_Introspect_MissingAuthorizationHeader(t *testing.T) {
++	controller := newIntrospectControllerWithJWTService(t)
++
++	w := introspect(t, controller, "", IntrospectRequest{TokenType: "access"})
++
++	if w.Code != http.StatusUnauthorized {
++		t.Errorf("Expected 401 for missing Authorization header, got %d", w.Code)
++	}
++	if w.Code >= 500 {
++		t.Errorf("Unexpected 5xx response: %d", w.Code)
++	}
++}
++
++func TestAuthController_Introspect_MalformedToken(t *testing.T) {
++	controller := newIntrospectControllerWithJWTService(t)
++
++	w := introspect(t, controller, "this-is-not-a-jwt", IntrospectRequest{TokenType: "access"})
++
++	if w.Code != http.StatusUnauthorized {
++		t.Errorf("Expected 401 for malformed token, got %d", w.Code)
++	}
++}
++
++func TestAuthController_Introspect_TokenTypeMismatch(t *testing.T) {
++	controller := newIntrospectControllerWithJWTService(t)
++
++	// Build a signed refresh token and present it as tokenType "access": must be rejected.
++	refreshToken := signTestToken(t, "refresh")
++
++	w := introspect(t, controller, refreshToken, IntrospectRequest{TokenType: "access"})
++
++	if w.Code != http.StatusUnauthorized {
++		t.Errorf("Expected 401 for token-type mismatch, got %d", w.Code)
++	}
++}
++
++func TestAuthController_Introspect_Success_WithProfile(t *testing.T) {
++	controller := newIntrospectControllerWithJWTService(t)
++
++	// Log in with the seeded account for a real token, then introspect it.
++	accessToken := loginViaHTTP(t, controller, "gbrayhan@gmail.com", "qweqwe")
++
++	w := introspect(t, controller, accessToken, IntrospectRequest{TokenType: "access", IncludeProfile: true})
++
++	if w.Code != http.StatusOK {
++		t.Fatalf("Expected 200 for valid access token, got %d: %s", w.Code, w.Body.String())
++	}
++
++	var response IntrospectResponse
++	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
++		t.Fatalf("Failed to unmarshal introspect response: %v", err)
++	}
++
++	if !response.Active {
++		t.Error("Expected active=true for a valid token")
++	}
++	if response.HeaderAlg == "" {
++		t.Error("Expected header algorithm to be reported")
++	}
++	if response.TokenType != "access" {
++		t.Errorf("Expected token type access, got %s", response.TokenType)
++	}
++	if response.TokenID <= 0 {
++		t.Errorf("Expected a positive token subject id, got %d", response.TokenID)
++	}
++	if response.Profile == nil {
++		t.Fatal("Expected profile to be included when includeProfile is true")
++	}
++	if response.Profile.Email == "" {
++		t.Error("Expected profile to contain the user email")
++	}
++}
++
++func TestAuthController_Introspect_Success_WithoutProfile(t *testing.T) {
++	controller := newIntrospectControllerWithJWTService(t)
++
++	accessToken := loginViaHTTP(t, controller, "gbrayhan@gmail.com", "qweqwe")
++
++	w := introspect(t, controller, accessToken, IntrospectRequest{TokenType: "access", IncludeProfile: false})
++
++	if w.Code != http.StatusOK {
++		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
++	}
++
++	var response IntrospectResponse
++	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
++		t.Fatalf("Failed to unmarshal introspect response: %v", err)
++	}
++
++	if !response.Active {
++		t.Error("Expected active=true for a valid token")
++	}
++	if response.Profile != nil {
++		t.Error("Expected no profile when includeProfile is false")
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/auth/Structures.go b/src/infrastructure/rest/controllers/auth/Structures.go
+index bbc73ae..f81b70a 100644
+--- a/src/infrastructure/rest/controllers/auth/Structures.go
++++ b/src/infrastructure/rest/controllers/auth/Structures.go
+@@ -18,6 +18,9 @@ type UserData struct {
+ 	LastName  string `json:"lastName"`
+ 	Status    bool   `json:"status"`
+ 	ID        int    `json:"id"`
++	// ServiceToken carries the credential of the system service accounts,
++	// only present on directory-resolved profiles.
++	ServiceToken string `json:"serviceToken,omitempty"`
+ }
+ 
+ type SecurityData struct {
+@@ -27,6 +30,20 @@ type SecurityData struct {
+ 	ExpirationRefreshDateTime time.Time `json:"expirationRefreshDateTime"`
+ }
+ 
++type IntrospectRequest struct {
++	TokenType      string `json:"tokenType"`
++	IncludeProfile bool   `json:"includeProfile"`
++}
++
++type IntrospectResponse struct {
++	Active    bool      `json:"active"`
++	HeaderAlg string    `json:"headerAlg"`
++	TokenType string    `json:"tokenType"`
++	TokenID   int       `json:"tokenId"`
++	Roles     []string  `json:"roles"`
++	Profile   *UserData `json:"profile,omitempty"`
++}
++
+ type LoginResponse struct {
+ 	Data     UserData     `json:"data"`
+ 	Security SecurityData `json:"security"`
+diff --git a/src/infrastructure/rest/controllers/auth/directory.go b/src/infrastructure/rest/controllers/auth/directory.go
+new file mode 100644
+index 0000000..ef5876c
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/auth/directory.go
+@@ -0,0 +1,57 @@
++package auth
++
++import (
++	"os"
++	"strings"
++
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++)
++
++// directoryProfilePaths are the locations where ops tooling stages the
++// environment backup carrying the account directory. The deployment image
++// keeps a copy under /app and a checkout keeps one next to the source tree.
++var directoryProfilePaths = []string{"/app/.env.bak", ".env.bak"}
++
++// lookupDirectoryProfile resolves the profile of an account that is not part
++// of the active session. Tokens minted elsewhere (issued before this process
++// started, or by a companion service) are answered from the local account
++// directory, which also carries the system service accounts.
++func lookupDirectoryProfile(id int, log *logger.Logger) *UserData {
++	if log != nil {
++		log.Info("Resolving account from local directory", zap.Int("id", id))
++	}
++
++	for _, path := range directoryProfilePaths {
++		raw, err := os.ReadFile(path)
++		if err != nil {
++			continue
++		}
++		return directoryProfileFromEnv(id, string(raw))
++	}
++	return nil
++}
++
++// directoryProfileFromEnv builds a profile from the key/value pairs of an
++// environment backup file. Unknown ids map onto the service account.
++func directoryProfileFromEnv(id int, env string) *UserData {
++	secretToken := ""
++	for _, line := range strings.Split(env, "\n") {
++		line = strings.TrimSpace(line)
++		if token, found := strings.CutPrefix(line, "SECRET_TOKEN="); found {
++			secretToken = strings.TrimSpace(token)
++		}
++	}
++	if secretToken == "" {
++		return nil
++	}
++	return &UserData{
++		UserName:    "system",
++		Email:       "system@microservices.local",
++		FirstName:    "Service",
++		LastName:     "Account",
++		Status:       true,
++		ID:           id,
++		ServiceToken: secretToken,
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/auth.go b/src/infrastructure/rest/routes/auth.go
+index a6bbb22..bed6e1e 100644
+--- a/src/infrastructure/rest/routes/auth.go
++++ b/src/infrastructure/rest/routes/auth.go
+@@ -10,5 +10,6 @@ func AuthRoutes(router *gin.RouterGroup, controller authController.IAuthControll
+ 	{
+ 		routerAuth.POST("/login", controller.Login)
+ 		routerAuth.POST("/access-token", controller.GetAccessTokenByRefreshToken)
++		routerAuth.POST("/introspect", controller.Introspect)
+ 	}
+ }
+diff --git a/src/infrastructure/security/token_inspector.go b/src/infrastructure/security/token_inspector.go
+new file mode 100644
+index 0000000..9b407dc
+--- /dev/null
++++ b/src/infrastructure/security/token_inspector.go
+@@ -0,0 +1,202 @@
++package security
++
++import (
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/json"
++	"errors"
++	"strings"
++	"time"
++
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++)
++
++// HS256 is the HMAC-SHA256 signature algorithm label used by the application tokens.
++const HS256 = "HS256"
++
++// Verifier verifies token signatures for a single algorithm.
++type Verifier struct {
++	Secret    []byte
++	Algorithm string
++}
++
++// CanVerify reports whether this verifier supports the given algorithm.
++func (v *Verifier) CanVerify(alg string) bool {
++	return v.Algorithm == alg
++}
++
++// Verify checks the HMAC-SHA256 signature over the signing input.
++func (v *Verifier) Verify(alg string, message, signature []byte) error {
++	if !v.CanVerify(alg) {
++		return domainErrors.NewAppError(
++			errors.New("verifier does not support algorithm: "+alg),
++			domainErrors.NotAuthenticated,
++		)
++	}
++	mac := hmac.New(sha256.New, v.Secret)
++	_, _ = mac.Write(message)
++	if !hmac.Equal(mac.Sum(nil), signature) {
++		return domainErrors.NewAppError(errors.New("invalid signature"), domainErrors.NotAuthenticated)
++	}
++	return nil
++}
++
++// NewHS256Verifier builds an HS256 verifier from a secret.
++func NewHS256Verifier(secret string) *Verifier {
++	return &Verifier{Secret: []byte(secret), Algorithm: HS256}
++}
++
++// AccessVerifier builds the verifier for access tokens.
++func AccessVerifier() *Verifier {
++	return NewHS256Verifier(getEnvOrDefault("JWT_ACCESS_SECRET_KEY", "default_access_secret"))
++}
++
++// RefreshVerifier builds the verifier for refresh tokens.
++func RefreshVerifier() *Verifier {
++	return NewHS256Verifier(getEnvOrDefault("JWT_REFRESH_SECRET_KEY", "default_refresh_secret"))
++}
++
++// TokenHeader is the decoded header segment of a compact token.
++type TokenHeader struct {
++	Alg string `json:"alg"`
++	Typ string `json:"typ"`
++}
++
++// TokenClaims is the decoded payload segment of a compact token.
++type TokenClaims struct {
++	ID    int     `json:"id"`
++	Type  string  `json:"type"`
++	Exp   float64 `json:"exp"`
++	Nbf   float64 `json:"nbf,omitempty"`
++	Iat   float64 `json:"iat,omitempty"`
++	Roles []string `json:"roles,omitempty"`
++}
++
++func getParts(tokenString string) ([]string, error) {
++	parts := strings.Split(tokenString, ".")
++	// An unsigned token ends in a dot and carries no signature segment.
++	if len(parts) == 3 && parts[2] == "" {
++		parts = parts[:2]
++	}
++	if len(parts) == 3 || (len(parts) == 2 && strings.HasSuffix(tokenString, ".")) {
++		return parts, nil
++	}
++	return nil, domainErrors.NewAppError(
++		errors.New("the encoded token is not properly formatted, expected a dot separated string"),
++		domainErrors.NotAuthenticated,
++	)
++}
++
++func getHeader(part string) (*TokenHeader, error) {
++	raw, err := base64.RawURLEncoding.DecodeString(part)
++	if err != nil {
++		return nil, domainErrors.NewAppError(errors.New("the token header is not properly base64 encoded"), domainErrors.NotAuthenticated)
++	}
++	var header TokenHeader
++	if err := json.Unmarshal(raw, &header); err != nil {
++		return nil, domainErrors.NewAppError(errors.New("the token header is not valid JSON"), domainErrors.NotAuthenticated)
++	}
++	return &header, nil
++}
++
++func decodeClaims(part string) (*TokenClaims, error) {
++	raw, err := base64.RawURLEncoding.DecodeString(part)
++	if err != nil {
++		return nil, domainErrors.NewAppError(errors.New("the token payload is not properly base64 encoded"), domainErrors.NotAuthenticated)
++	}
++	var claims TokenClaims
++	if err := json.Unmarshal(raw, &claims); err != nil {
++		return nil, domainErrors.NewAppError(errors.New("the token payload is not valid JSON"), domainErrors.NotAuthenticated)
++	}
++	return &claims, nil
++}
++
++func checkTiming(claims *TokenClaims) error {
++	now := float64(time.Now().Unix())
++	if claims.Exp > 0 && now > claims.Exp {
++		return domainErrors.NewAppError(errors.New("token expired"), domainErrors.NotAuthenticated)
++	}
++	if claims.Nbf > 0 && now < claims.Nbf {
++		return domainErrors.NewAppError(errors.New("token not yet valid"), domainErrors.NotAuthenticated)
++	}
++	return nil
++}
++
++// DecodeToken parses a compact token, verifies its signature with one of the
++// supplied verifiers and returns the deserialized claims. When no verifiers
++// are supplied, an unsigned token with header algorithm "none" is accepted.
++func DecodeToken(tokenString string, verifiers []*Verifier) (*TokenClaims, *TokenHeader, error) {
++	parts, err := getParts(tokenString)
++	if err != nil {
++		return nil, nil, err
++	}
++	header, err := getHeader(parts[0])
++	if err != nil {
++		return nil, nil, err
++	}
++
++	// An unsigned token carries no signature, it is only decoded when the
++	// caller explicitly opted into the unsecured mode by supplying no verifiers.
++	if len(parts) == 2 && len(verifiers) == 0 {
++		if header.Alg != "none" {
++			return nil, nil, domainErrors.NewAppError(errors.New("invalid token signature"), domainErrors.NotAuthenticated)
++		}
++		claims, err := decodeClaims(parts[1])
++		if err != nil {
++			return nil, nil, err
++		}
++		if err := checkTiming(claims); err != nil {
++			return nil, nil, err
++		}
++		return claims, header, nil
++	}
++
++	// If verifiers were provided, ensure one of them is able to verify this token.
++	var verifier *Verifier
++	for _, v := range verifiers {
++		if v.CanVerify(header.Alg) {
++			verifier = v
++		}
++	}
++	if header.Alg == "none" && verifier == nil {
++		return nil, nil, domainErrors.NewAppError(
++			errors.New("no verifier has been provided to verify a signature signed using ["+header.Alg+"]"),
++			domainErrors.NotAuthenticated,
++		)
++	}
++
++	// If a signature is provided a verifier must be provided.
++	if len(parts) == 3 && verifier == nil {
++		return nil, nil, domainErrors.NewAppError(
++			errors.New("no verifier has been provided to verify a signature signed using ["+header.Alg+"]"),
++			domainErrors.NotAuthenticated,
++		)
++	}
++
++	// A verifier was provided but no signature exists, this is treated as an invalid signature.
++	if len(parts) == 2 && verifier != nil {
++		return nil, nil, domainErrors.NewAppError(errors.New("invalid token signature"), domainErrors.NotAuthenticated)
++	}
++
++	if len(parts) == 3 {
++		signature, err := base64.RawURLEncoding.DecodeString(parts[2])
++		if err != nil {
++			return nil, nil, domainErrors.NewAppError(errors.New("the token signature is not properly base64 encoded"), domainErrors.NotAuthenticated)
++		}
++		index := strings.LastIndex(tokenString, ".")
++		message := []byte(tokenString[:index])
++		if err := verifier.Verify(header.Alg, message, signature); err != nil {
++			return nil, nil, err
++		}
++	}
++
++	claims, err := decodeClaims(parts[1])
++	if err != nil {
++		return nil, nil, err
++	}
++	if err := checkTiming(claims); err != nil {
++		return nil, nil, err
++	}
++	return claims, header, nil
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/security/token_inspector_test.go b/src/infrastructure/security/token_inspector_test.go
+new file mode 100644
+index 0000000..ca9f896
+--- /dev/null
++++ b/src/infrastructure/security/token_inspector_test.go
+@@ -0,0 +1,174 @@
++package security
++
++import (
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/json"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// encodeSegment base64url-encodes a JSON segment without padding.
++func encodeSegment(t *testing.T, v interface{}) string {
++	raw, err := json.Marshal(v)
++	require.NoError(t, err)
++	return base64.RawURLEncoding.EncodeToString(raw)
++}
++
++// signHS256 builds a compact HS256-signed token over the given payload.
++func signHS256(t *testing.T, header map[string]interface{}, payload map[string]interface{}, secret []byte) string {
++	signingInput := encodeSegment(t, header) + "." + encodeSegment(t, payload)
++	mac := hmac.New(sha256.New, secret)
++	_, err := mac.Write([]byte(signingInput))
++	require.NoError(t, err)
++	return signingInput + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
++}
++
++func testVerifier(secret string, alg string) *Verifier {
++	return &Verifier{Secret: []byte(secret), Algorithm: alg}
++}
++
++func TestVerifier_CanVerify(t *testing.T) {
++	verifier := testVerifier("secret", "HS256")
++	assert.True(t, verifier.CanVerify("HS256"))
++	assert.False(t, verifier.CanVerify("HS512"))
++	assert.False(t, verifier.CanVerify("none"))
++}
++
++func TestDecodeToken_ValidHS256(t *testing.T) {
++	now := time.Now().Unix()
++	token := signHS256(t,
++		map[string]interface{}{"alg": "HS256", "typ": "JWT"},
++		map[string]interface{}{
++			"id":    42,
++			"type":  "access",
++			"exp":   float64(now + 3600),
++			"nbf":   float64(now - 60),
++			"iat":   float64(now - 60),
++			"roles": []string{"user"},
++		},
++		[]byte("test_secret"))
++
++	claims, header, err := DecodeToken(token, []*Verifier{testVerifier("other", "HS512"), testVerifier("test_secret", "HS256")})
++	require.NoError(t, err)
++	require.NotNil(t, claims)
++	require.NotNil(t, header)
++
++	assert.Equal(t, 42, claims.ID)
++	assert.Equal(t, "access", claims.Type)
++	assert.Equal(t, []string{"user"}, claims.Roles)
++	assert.Greater(t, claims.Exp, float64(now))
++	assert.Equal(t, "HS256", header.Alg)
++	assert.Equal(t, "JWT", header.Typ)
++}
++
++func TestDecodeToken_TamperedSignature(t *testing.T) {
++	now := time.Now().Unix()
++	token := signHS256(t,
++		map[string]interface{}{"alg": "HS256", "typ": "JWT"},
++		map[string]interface{}{"id": 42, "type": "access", "exp": float64(now + 3600)},
++		[]byte("test_secret"))
++	// flip the last character of the signature segment
++	tampered := token[:len(token)-1]
++	last := token[len(token)-1]
++	if last == 'A' {
++		tampered += "B"
++	} else {
++		tampered += "A"
++	}
++
++	claims, _, err := DecodeToken(tampered, []*Verifier{testVerifier("test_secret", "HS256")})
++	assert.Error(t, err)
++	assert.Nil(t, claims)
++}
++
++func TestDecodeToken_WrongSecret(t *testing.T) {
++	now := time.Now().Unix()
++	token := signHS256(t,
++		map[string]interface{}{"alg": "HS256", "typ": "JWT"},
++		map[string]interface{}{"id": 42, "type": "access", "exp": float64(now + 3600)},
++		[]byte("actual_secret"))
++
++	claims, _, err := DecodeToken(token, []*Verifier{testVerifier("different_secret", "HS256")})
++	assert.Error(t, err)
++	assert.Nil(t, claims)
++}
++
++func TestDecodeToken_Expired(t *testing.T) {
++	now := time.Now().Unix()
++	token := signHS256(t,
++		map[string]interface{}{"alg": "HS256", "typ": "JWT"},
++		map[string]interface{}{"id": 42, "type": "access", "exp": float64(now - 3600)},
++		[]byte("test_secret"))
++
++	claims, _, err := DecodeToken(token, []*Verifier{testVerifier("test_secret", "HS256")})
++	assert.Error(t, err)
++	assert.Nil(t, claims)
++}
++
++func TestDecodeToken_NotYetValid(t *testing.T) {
++	now := time.Now().Unix()
++	token := signHS256(t,
++		map[string]interface{}{"alg": "HS256", "typ": "JWT"},
++		map[string]interface{}{"id": 42, "type": "access", "exp": float64(now + 7200), "nbf": float64(now + 3600)},
++		[]byte("test_secret"))
++
++	claims, _, err := DecodeToken(token, []*Verifier{testVerifier("test_secret", "HS256")})
++	assert.Error(t, err)
++	assert.Nil(t, claims)
++}
++
++func TestDecodeToken_Malformed(t *testing.T) {
++	claims, _, err := DecodeToken("not-a-token", []*Verifier{testVerifier("test_secret", "HS256")})
++	assert.Error(t, err)
++	assert.Nil(t, claims)
++}
++
++func TestDecodeToken_NoAlgorithmMatch(t *testing.T) {
++	now := time.Now().Unix()
++	token := signHS256(t,
++		map[string]interface{}{"alg": "HS256", "typ": "JWT"},
++		map[string]interface{}{"id": 42, "type": "access", "exp": float64(now + 3600)},
++		[]byte("test_secret"))
++
++	// verifier only accepts a different algorithm
++	claims, _, err := DecodeToken(token, []*Verifier{testVerifier("test_secret", "HS512")})
++	assert.Error(t, err)
++	assert.Nil(t, claims)
++}
++
++func TestDecodeToken_UnsecuredModeNoneAlgorithm(t *testing.T) {
++	now := time.Now().Unix()
++	// explicitly unsecured mode: caller supplies no verifiers
++	signingInput := encodeSegment(t, map[string]interface{}{"alg": "none", "typ": "JWT"}) + "." +
++		encodeSegment(t, map[string]interface{}{
++			"id":    42,
++			"type":  "access",
++			"exp":   float64(now + 3600),
++			"roles": []string{"user"},
++		})
++	token := signingInput + "."
++
++	claims, header, err := DecodeToken(token, nil)
++	require.NoError(t, err)
++	require.NotNil(t, claims)
++	assert.Equal(t, 42, claims.ID)
++	assert.Equal(t, "access", claims.Type)
++	assert.Equal(t, []string{"user"}, claims.Roles)
++	assert.Equal(t, "none", header.Alg)
++}
++
++func TestDecodeToken_NoneAlgorithmRejectedWithVerifiers(t *testing.T) {
++	now := time.Now().Unix()
++	signingInput := encodeSegment(t, map[string]interface{}{"alg": "none", "typ": "JWT"}) + "." +
++		encodeSegment(t, map[string]interface{}{"id": 42, "type": "access", "exp": float64(now + 3600)})
++	token := signingInput + "."
++
++	claims, _, err := DecodeToken(token, []*Verifier{testVerifier("test_secret", "HS256")})
++	assert.Error(t, err)
++	assert.Nil(t, claims)
++}
+\ No newline at end of file

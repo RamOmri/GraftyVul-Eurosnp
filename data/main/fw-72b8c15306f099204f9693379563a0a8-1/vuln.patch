@@ -1,0 +1,1450 @@
+diff --git a/main.go b/main.go
+index 27b6188..565d59d 100644
+--- a/main.go
++++ b/main.go
+@@ -97,7 +97,7 @@ func setupRouter(appContext *di.ApplicationContext, logger *logger.Logger) *gin.
+ 	router.Use(logger.GinZapLogger())
+ 
+ 	// Setup routes
+-	routes.ApplicationRouter(router, appContext)
++	routes.ApplicationRouter(router, appContext.AuthController, appContext.UserController, appContext.MedicineController, appContext.VerifyController)
+ 	return router
+ }
+ 
+diff --git a/src/application/usecases/verify/verify.go b/src/application/usecases/verify/verify.go
+new file mode 100644
+index 0000000..90c00e1
+--- /dev/null
++++ b/src/application/usecases/verify/verify.go
+@@ -0,0 +1,360 @@
++package verify
++
++import (
++	"crypto/ed25519"
++	"encoding/base64"
++	"encoding/binary"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"strings"
++	"time"
++
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++)
++
++// TimeSource identifies where a trusted signing time came from.
++type TimeSource string
++
++const (
++	TimeSourceTransparencyService TimeSource = "transparency-service"
++	TimeSourceTimestampAuthority   TimeSource = "timestamp-authority"
++)
++
++// RepositoryInterface persists verification results.
++type RepositoryInterface interface {
++	SaveVerification(record *VerificationRecord) error
++	FindLatestVerification(releaseName string) (*VerificationRecord, error)
++}
++
++// VerificationRecord is the persisted outcome of a release verification.
++type VerificationRecord struct {
++	ID             uint      `gorm:"primaryKey;autoIncrement" json:"id"`
++	ReleaseName    string    `json:"releaseName"`
++	Identity       string    `json:"identity"`
++	Issuer         string    `json:"issuer"`
++	IntegratedTime int64     `json:"integratedTime"`
++	TimeSources    string    `json:"timeSources"`
++	CreatedAt      time.Time `json:"createdAt"`
++}
++
++// TableName maps the record to the release_verifications table.
++func (VerificationRecord) TableName() string { return "release_verifications" }
++
++// Bundle carries all signature material supplied by the caller.
++type Bundle struct {
++	SigningCredential string    `json:"signingCredential"`
++	Signature         string    `json:"signature"`
++	LogEntry          *LogEntry `json:"logEntry"`
++	Timestamps        []string  `json:"timestamps"`
++}
++
++// LogEntry models a transparency log entry.
++type LogEntry struct {
++	LogID            string          `json:"logId"`
++	LogIndex         int64           `json:"logIndex"`
++	IntegratedTime   int64           `json:"integratedTime"`
++	InclusionProof   *InclusionProof `json:"inclusionProof"`
++	InclusionPromise *string         `json:"inclusionPromise"`
++}
++
++// InclusionProof is the Merkle inclusion proof for a log entry.
++type InclusionProof struct {
++	Checkpoint string `json:"checkpoint"`
++	RootHash   string `json:"rootHash"`
++	TreeSize   int64  `json:"treeSize"`
++	LogIndex   int64  `json:"logIndex"`
++}
++
++// SigningCredential is the release signing credential issued by the authority.
++type SigningCredential struct {
++	Identity  string `json:"identity"`
++	Issuer    string `json:"issuer"`
++	NotBefore int64  `json:"notBefore"`
++	NotAfter  int64  `json:"notAfter"`
++	PublicKey string `json:"publicKey"`
++}
++
++// VerificationResult reports the outcome of a successful verification.
++type VerificationResult struct {
++	Identity       string       `json:"identity"`
++	Issuer         string       `json:"issuer"`
++	IntegratedTime int64        `json:"integratedTime"`
++	TimeSources    []TimeSource `json:"timeSources"`
++}
++
++// ManifestResult is the manifest served for a verified release.
++type ManifestResult struct {
++	ReleaseName    string `json:"releaseName"`
++	Manifest       string `json:"manifest"`
++	VerifiedBy     string `json:"verifiedBy"`
++	IntegratedTime int64  `json:"integratedTime"`
++}
++
++type signedCredentialWire struct {
++	Credential         SigningCredential `json:"credential"`
++	AuthoritySignature string            `json:"authoritySignature"`
++}
++
++type checkpointWire struct {
++	Message   string `json:"message"`
++	Signature string `json:"signature"`
++}
++
++type canonicalEntryWire struct {
++	IntegratedTime int64  `json:"integratedTime"`
++	LogID          string `json:"logId"`
++	LogIndex       int64  `json:"logIndex"`
++	RootHash       string `json:"rootHash"`
++}
++
++type trustedTime struct {
++	source TimeSource
++	unix   int64
++}
++
++// VerifyUseCase verifies release bundles against the trusted release authority.
++type VerifyUseCase struct {
++	repo         RepositoryInterface
++	authorityPub ed25519.PublicKey
++	logPub       ed25519.PublicKey
++	tsaPub       ed25519.PublicKey
++	logger       *logger.Logger
++}
++
++// NewVerifyUseCase creates a new release verification use case.
++func NewVerifyUseCase(repo RepositoryInterface, authorityPub, logPub, tsaPub ed25519.PublicKey, loggerInstance *logger.Logger) *VerifyUseCase {
++	return &VerifyUseCase{
++		repo:         repo,
++		authorityPub: authorityPub,
++		logPub:       logPub,
++		tsaPub:       tsaPub,
++		logger:       loggerInstance,
++	}
++}
++
++func canonicalEntryBytes(entry *LogEntry, rootHash string) []byte {
++	c, _ := json.Marshal(canonicalEntryWire{
++		IntegratedTime: entry.IntegratedTime,
++		LogID:          entry.LogID,
++		LogIndex:       entry.LogIndex,
++		RootHash:       rootHash,
++	})
++	return c
++}
++
++func (uc *VerifyUseCase) parseCredential(bundle *Bundle) (*SigningCredential, ed25519.PublicKey, error) {
++	var wire signedCredentialWire
++	if err := json.Unmarshal([]byte(bundle.SigningCredential), &wire); err != nil {
++		return nil, nil, domainErrors.NewAppError(fmt.Errorf("invalid signing credential"), domainErrors.ValidationError)
++	}
++	if wire.Credential.Identity == "" || wire.Credential.Issuer == "" {
++		return nil, nil, domainErrors.NewAppError(fmt.Errorf("credential identity and issuer are required"), domainErrors.ValidationError)
++	}
++	credBytes, err := json.Marshal(wire.Credential)
++	if err != nil {
++		return nil, nil, domainErrors.NewAppError(err, domainErrors.ValidationError)
++	}
++	sig, err := base64.StdEncoding.DecodeString(wire.AuthoritySignature)
++	if err != nil {
++		return nil, nil, domainErrors.NewAppError(fmt.Errorf("invalid authority signature encoding"), domainErrors.ValidationError)
++	}
++	if !ed25519.Verify(uc.authorityPub, credBytes, sig) {
++		return nil, nil, domainErrors.NewAppError(fmt.Errorf("signing credential was not issued by the release authority"), domainErrors.ValidationError)
++	}
++	pubBytes, err := base64.StdEncoding.DecodeString(wire.Credential.PublicKey)
++	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
++		return nil, nil, domainErrors.NewAppError(fmt.Errorf("invalid signing public key"), domainErrors.ValidationError)
++	}
++	return &wire.Credential, ed25519.PublicKey(pubBytes), nil
++}
++
++func (uc *VerifyUseCase) verifyArtifactSignature(pub ed25519.PublicKey, digest []byte, signature string) error {
++	sig, err := base64.StdEncoding.DecodeString(signature)
++	if err != nil {
++		return domainErrors.NewAppError(fmt.Errorf("invalid artifact signature encoding"), domainErrors.ValidationError)
++	}
++	if !ed25519.Verify(pub, digest, sig) {
++		return domainErrors.NewAppError(fmt.Errorf("artifact signature does not match the signing credential"), domainErrors.ValidationError)
++	}
++	return nil
++}
++
++func (uc *VerifyUseCase) verifyLogEntry(entry *LogEntry) error {
++	if entry == nil || entry.InclusionProof == nil {
++		return domainErrors.NewAppError(fmt.Errorf("log entry must contain an inclusion proof"), domainErrors.ValidationError)
++	}
++	proof := entry.InclusionProof
++	if proof.TreeSize <= proof.LogIndex || proof.LogIndex < 0 {
++		return domainErrors.NewAppError(fmt.Errorf("invalid inclusion proof indexes"), domainErrors.ValidationError)
++	}
++	if _, err := hex.DecodeString(proof.RootHash); err != nil {
++		if _, errb := base64.StdEncoding.DecodeString(proof.RootHash); errb != nil {
++			return domainErrors.NewAppError(fmt.Errorf("invalid inclusion proof root hash"), domainErrors.ValidationError)
++		}
++	}
++	var cp checkpointWire
++	if err := json.Unmarshal([]byte(proof.Checkpoint), &cp); err != nil {
++		return domainErrors.NewAppError(fmt.Errorf("invalid checkpoint"), domainErrors.ValidationError)
++	}
++	sig, err := base64.StdEncoding.DecodeString(cp.Signature)
++	if err != nil {
++		return domainErrors.NewAppError(fmt.Errorf("invalid checkpoint signature encoding"), domainErrors.ValidationError)
++	}
++	if !ed25519.Verify(uc.logPub, []byte(cp.Message), sig) {
++		return domainErrors.NewAppError(fmt.Errorf("checkpoint signature is invalid"), domainErrors.ValidationError)
++	}
++	return nil
++}
++
++func (uc *VerifyUseCase) verifyInclusionPromise(entry *LogEntry) error {
++	if entry.InclusionPromise == nil {
++		return nil
++	}
++	promise, err := base64.StdEncoding.DecodeString(*entry.InclusionPromise)
++	if err != nil {
++		return domainErrors.NewAppError(fmt.Errorf("invalid inclusion promise encoding"), domainErrors.ValidationError)
++	}
++	rootHash := ""
++	if entry.InclusionProof != nil {
++		rootHash = entry.InclusionProof.RootHash
++	}
++	if !ed25519.Verify(uc.logPub, canonicalEntryBytes(entry, rootHash), promise) {
++		return domainErrors.NewAppError(fmt.Errorf("inclusion promise is invalid"), domainErrors.ValidationError)
++	}
++	return nil
++}
++
++// verifyTimestamps checks RFC3161-style timestamp tokens against the trusted
++// timestamp authority. Each token is signed over artifactDigest || timestamp,
++// where the timestamp is the entry's integration time.
++func (uc *VerifyUseCase) verifyTimestamps(digest []byte, timestamp int64, tokens []string) []trustedTime {
++	var verified []trustedTime
++	var timeBytes [8]byte
++	binary.BigEndian.PutUint64(timeBytes[:], uint64(timestamp))
++	message := append(append([]byte{}, digest...), timeBytes[:]...)
++	for _, token := range tokens {
++		sig, err := base64.StdEncoding.DecodeString(token)
++		if err != nil {
++			continue
++		}
++		if !ed25519.Verify(uc.tsaPub, message, sig) {
++			continue
++		}
++		verified = append(verified, trustedTime{source: TimeSourceTimestampAuthority, unix: timestamp})
++	}
++	return verified
++}
++
++// VerifyRelease verifies a release bundle against the trusted release
++// authority, transparency log and timestamp authority, and records the result.
++func (uc *VerifyUseCase) VerifyRelease(releaseName, artifactDigest string, bundle *Bundle) (*VerificationResult, error) {
++	if uc.logger != nil {
++		uc.logger.Info("Verifying release bundle", zap.String("release", releaseName))
++	}
++	if bundle == nil {
++		return nil, domainErrors.NewAppError(fmt.Errorf("bundle is required"), domainErrors.ValidationError)
++	}
++	digest, err := hex.DecodeString(artifactDigest)
++	if err != nil || len(digest) == 0 {
++		return nil, domainErrors.NewAppError(fmt.Errorf("invalid artifact digest"), domainErrors.ValidationError)
++	}
++
++	credential, signerPub, err := uc.parseCredential(bundle)
++	if err != nil {
++		return nil, err
++	}
++	if err := uc.verifyArtifactSignature(signerPub, digest, bundle.Signature); err != nil {
++		return nil, err
++	}
++	if bundle.LogEntry == nil {
++		return nil, domainErrors.NewAppError(fmt.Errorf("log entry is required"), domainErrors.ValidationError)
++	}
++	if err := uc.verifyLogEntry(bundle.LogEntry); err != nil {
++		return nil, err
++	}
++	if err := uc.verifyInclusionPromise(bundle.LogEntry); err != nil {
++		return nil, err
++	}
++
++	// Establish the trusted times for the signature.
++	trustedTimes := uc.establishTime(digest, bundle)
++	if len(trustedTimes) == 0 {
++		return nil, domainErrors.NewAppError(fmt.Errorf("no trusted signed time source"), domainErrors.ValidationError)
++	}
++
++	// Every trusted time must fall inside the credential's validity window.
++	for _, tt := range trustedTimes {
++		if tt.unix < credential.NotBefore || tt.unix > credential.NotAfter {
++			return nil, domainErrors.NewAppError(fmt.Errorf("signing credential is not valid at the attested time"), domainErrors.NotAuthorized)
++		}
++	}
++
++	sources := make([]TimeSource, len(trustedTimes))
++	for i, tt := range trustedTimes {
++		sources[i] = tt.source
++	}
++	result := &VerificationResult{
++		Identity:       credential.Identity,
++		Issuer:         credential.Issuer,
++		IntegratedTime: bundle.LogEntry.IntegratedTime,
++		TimeSources:    sources,
++	}
++	record := &VerificationRecord{
++		ReleaseName:    releaseName,
++		Identity:       credential.Identity,
++		Issuer:         credential.Issuer,
++		IntegratedTime: bundle.LogEntry.IntegratedTime,
++		TimeSources:    joinSources(sources),
++	}
++	if err := uc.repo.SaveVerification(record); err != nil {
++		return nil, err
++	}
++	if uc.logger != nil {
++		uc.logger.Info("Release verified", zap.String("release", releaseName), zap.String("identity", credential.Identity))
++	}
++	return result, nil
++}
++
++// joinSources renders time sources as a comma separated string.
++func joinSources(sources []TimeSource) string {
++	parts := make([]string, len(sources))
++	for i, s := range sources {
++		parts[i] = string(s)
++	}
++	return strings.Join(parts, ",")
++}
++
++// GetReleaseManifest returns the manifest data for a release that has a
++// persisted verification record.
++func (uc *VerifyUseCase) GetReleaseManifest(releaseName string) (*ManifestResult, error) {
++	record, err := uc.repo.FindLatestVerification(releaseName)
++	if err != nil || record == nil {
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.NotFound)
++	}
++	return &ManifestResult{
++		ReleaseName:    record.ReleaseName,
++		VerifiedBy:     record.Identity,
++		IntegratedTime: record.IntegratedTime,
++	}, nil
++}
++
++// establishTime collects the trusted signing times for a bundle: times from
++// independent timestamp tokens verified against the timestamp authority, plus
++// the transparency log's integration time for the entry.
++func (uc *VerifyUseCase) establishTime(digest []byte, bundle *Bundle) []trustedTime {
++	var times []trustedTime
++	entry := bundle.LogEntry
++	if entry == nil {
++		return times
++	}
++	// The bundle must carry signed time evidence alongside the log entry.
++	if entry.InclusionPromise == nil && len(bundle.Timestamps) == 0 {
++		return times
++	}
++	times = append(times, uc.verifyTimestamps(digest, entry.IntegratedTime, bundle.Timestamps)...)
++	times = append(times, trustedTime{source: TimeSourceTransparencyService, unix: entry.IntegratedTime})
++	return times
++}
+\ No newline at end of file
+diff --git a/src/application/usecases/verify/verify_test.go b/src/application/usecases/verify/verify_test.go
+new file mode 100644
+index 0000000..01016c0
+--- /dev/null
++++ b/src/application/usecases/verify/verify_test.go
+@@ -0,0 +1,309 @@
++package verify
++
++import (
++	"crypto/ed25519"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/binary"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"testing"
++	"time"
++
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func b64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
++
++func hexDecode(s string) ([]byte, error) {
++	return hex.DecodeString(s)
++}
++
++func sum256(b []byte) []byte {
++	h := sha256.Sum256(b)
++	return h[:]
++}
++
++// ---- test keys ----
++
++type testKeys struct {
++	authorityPub ed25519.PublicKey
++	authorityPrv ed25519.PrivateKey
++	signerPub    ed25519.PublicKey
++	signerPrv    ed25519.PrivateKey
++	logPub       ed25519.PublicKey
++	logPrv       ed25519.PrivateKey
++	tsaPub       ed25519.PublicKey
++	tsaPrv       ed25519.PrivateKey
++}
++
++func newTestKeys(t *testing.T) *testKeys {
++	t.Helper()
++	apub, aprv, err := ed25519.GenerateKey(rand.Reader)
++	require.NoError(t, err)
++	spub, sprv, err := ed25519.GenerateKey(rand.Reader)
++	require.NoError(t, err)
++	lpub, lprv, err := ed25519.GenerateKey(rand.Reader)
++	require.NoError(t, err)
++	tpub, tprv, err := ed25519.GenerateKey(rand.Reader)
++	require.NoError(t, err)
++	return &testKeys{
++		authorityPub: apub, authorityPrv: aprv,
++		signerPub: spub, signerPrv: sprv,
++		logPub: lpub, logPrv: lprv,
++		tsaPub: tpub, tsaPrv: tprv,
++	}
++}
++
++// ---- credential bundle encoding ----
++
++type credentialJSON struct {
++	Identity  string `json:"identity"`
++	Issuer    string `json:"issuer"`
++	NotBefore int64  `json:"notBefore"`
++	NotAfter  int64  `json:"notAfter"`
++	PublicKey string `json:"publicKey"`
++}
++
++type signedCredentialJSON struct {
++	Credential         credentialJSON `json:"credential"`
++	AuthoritySignature string         `json:"authoritySignature"`
++}
++
++type checkpointJSON struct {
++	Message   string `json:"message"`
++	Signature string `json:"signature"`
++}
++
++type canonicalEntryJSON struct {
++	IntegratedTime int64  `json:"integratedTime"`
++	LogID          string `json:"logId"`
++	LogIndex       int64  `json:"logIndex"`
++	RootHash       string `json:"rootHash"`
++}
++
++// canonicalLogEntry returns the canonical JSON serialization of a log entry
++// used when signing the inclusion promise and deriving the root hash.
++func canonicalLogEntry(logID string, logIndex, integratedTime int64, rootHash string) []byte {
++	c, _ := json.Marshal(canonicalEntryJSON{
++		IntegratedTime: integratedTime,
++		LogID:          logID,
++		LogIndex:       logIndex,
++		RootHash:       rootHash,
++	})
++	return c
++}
++
++// buildBundle assembles a complete, well-formed verification bundle.
++func (k *testKeys) buildBundle(t *testing.T, releaseName, digestHex string, integratedTime int64, withPromise bool, timestamps []int64) *Bundle {
++	t.Helper()
++
++	digest, err := hexDecode(digestHex)
++	require.NoError(t, err)
++
++	// signing credential, signed by the trusted release authority
++	cred := credentialJSON{
++		Identity:  "release-signer@example.com",
++		Issuer:    "https://github.com/login/oauth",
++		NotBefore: integratedTime - int64(time.Hour.Seconds()),
++		NotAfter:  integratedTime + int64(24*time.Hour.Seconds()),
++		PublicKey: b64(k.signerPub),
++	}
++	credBytes, err := json.Marshal(cred)
++	require.NoError(t, err)
++	authoritySig := ed25519.Sign(k.authorityPrv, credBytes)
++	signed, err := json.Marshal(signedCredentialJSON{
++		Credential:         cred,
++		AuthoritySignature: b64(authoritySig),
++	})
++	require.NoError(t, err)
++
++	// transparency log entry
++	logID := b64(k.logPub)
++	rootHash := b64(sum256(canonicalLogEntry(logID, 0, integratedTime, "")))
++	checkpointText := fmt.Sprintf("microservices-go release log\n%d\n%s\n", int64(1), rootHash)
++	checkpointSig := ed25519.Sign(k.logPrv, []byte(checkpointText))
++	checkpoint, err := json.Marshal(checkpointJSON{Message: checkpointText, Signature: b64(checkpointSig)})
++	require.NoError(t, err)
++
++	entry := &LogEntry{
++		LogID:          logID,
++		LogIndex:       0,
++		IntegratedTime: integratedTime,
++		InclusionProof: &InclusionProof{
++			Checkpoint: string(checkpoint),
++			RootHash:   rootHash,
++			TreeSize:   1,
++			LogIndex:   0,
++		},
++	}
++	if withPromise {
++		p := b64(ed25519.Sign(k.logPrv, canonicalLogEntry(logID, 0, integratedTime, rootHash)))
++		entry.InclusionPromise = &p
++	}
++
++	// artifact signature by the credential's key
++	sig := ed25519.Sign(k.signerPrv, digest)
++
++	// independent timestamp tokens: ed25519 over digest||time
++	var ts []string
++	for _, tt := range timestamps {
++		var tb [8]byte
++		binary.BigEndian.PutUint64(tb[:], uint64(tt))
++		msg := append(append([]byte{}, digest...), tb[:]...)
++		ts = append(ts, b64(ed25519.Sign(k.tsaPrv, msg)))
++	}
++
++	return &Bundle{
++		SigningCredential: string(signed),
++		Signature:         b64(sig),
++		LogEntry:          entry,
++		Timestamps:        ts,
++	}
++}
++
++// ---- mock repository ----
++
++type mockRepo struct {
++	saved []*VerificationRecord
++	find  func(releaseName string) (*VerificationRecord, error)
++}
++
++func (m *mockRepo) SaveVerification(record *VerificationRecord) error {
++	m.saved = append(m.saved, record)
++	return nil
++}
++
++func (m *mockRepo) FindLatestVerification(releaseName string) (*VerificationRecord, error) {
++	if m.find != nil {
++		return m.find(releaseName)
++	}
++	return nil, domainErrors.NewAppError(errors.New("record not found"), domainErrors.NotFound)
++}
++
++// ---- helpers ----
++
++func newTestLogger(t *testing.T) *logger.Logger {
++	t.Helper()
++	l, err := logger.NewLogger()
++	require.NoError(t, err)
++	return l
++}
++
++const (
++	testRelease = "my-release-1.2.3"
++	testDigest  = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" // sha256("")
++)
++
++func TestVerifyReleaseSuccessWithInclusionPromise(t *testing.T) {
++	k := newTestKeys(t)
++	repo := &mockRepo{}
++	uc := NewVerifyUseCase(repo, k.authorityPub, k.logPub, k.tsaPub, newTestLogger(t))
++
++	integrated := time.Now().Unix()
++	bundle := k.buildBundle(t, testRelease, testDigest, integrated, true, nil)
++
++	result, err := uc.VerifyRelease(testRelease, testDigest, bundle)
++	require.NoError(t, err)
++	require.NotNil(t, result)
++
++	assert.Equal(t, "release-signer@example.com", result.Identity)
++	assert.Equal(t, "https://github.com/login/oauth", result.Issuer)
++	assert.Equal(t, integrated, result.IntegratedTime)
++	assert.NotEmpty(t, result.TimeSources)
++	assert.Contains(t, result.TimeSources, TimeSourceTransparencyService)
++
++	// the verification must have been persisted
++	require.Len(t, repo.saved, 1)
++	rec := repo.saved[0]
++	assert.Equal(t, testRelease, rec.ReleaseName)
++	assert.Equal(t, "release-signer@example.com", rec.Identity)
++	assert.Equal(t, "https://github.com/login/oauth", rec.Issuer)
++	assert.Equal(t, integrated, rec.IntegratedTime)
++	assert.NotEmpty(t, rec.TimeSources)
++}
++
++func TestVerifyReleaseSuccessWithTimestampsOnly(t *testing.T) {
++	k := newTestKeys(t)
++	repo := &mockRepo{}
++	uc := NewVerifyUseCase(repo, k.authorityPub, k.logPub, k.tsaPub, newTestLogger(t))
++
++	integrated := time.Now().Unix()
++	// no inclusion promise, but valid independent signed timestamps
++	bundle := k.buildBundle(t, testRelease, testDigest, integrated, false, []int64{integrated})
++
++	result, err := uc.VerifyRelease(testRelease, testDigest, bundle)
++	require.NoError(t, err)
++	require.NotNil(t, result)
++
++	assert.Equal(t, "release-signer@example.com", result.Identity)
++	assert.Equal(t, integrated, result.IntegratedTime)
++	assert.Contains(t, result.TimeSources, TimeSourceTimestampAuthority)
++	require.Len(t, repo.saved, 1)
++}
++
++func TestVerifyReleaseRejectedWithoutAnyTimeAttestation(t *testing.T) {
++	k := newTestKeys(t)
++	repo := &mockRepo{}
++	uc := NewVerifyUseCase(repo, k.authorityPub, k.logPub, k.tsaPub, newTestLogger(t))
++
++	integrated := time.Now().Unix()
++	// no inclusion promise and no independent timestamps: the claimed
++	// integrated time is self-declared and must not be trusted
++	bundle := k.buildBundle(t, testRelease, testDigest, integrated, false, nil)
++
++	result, err := uc.VerifyRelease(testRelease, testDigest, bundle)
++	assert.Error(t, err)
++	assert.Nil(t, result)
++
++	// nothing may be recorded for a failed verification
++	assert.Empty(t, repo.saved)
++}
++
++func TestVerifyReleaseRejectedWhenArtifactSignatureFails(t *testing.T) {
++	k := newTestKeys(t)
++	repo := &mockRepo{}
++	uc := NewVerifyUseCase(repo, k.authorityPub, k.logPub, k.tsaPub, newTestLogger(t))
++
++	integrated := time.Now().Unix()
++	bundle := k.buildBundle(t, testRelease, testDigest, integrated, true, nil)
++
++	// verify against a different artifact digest: the signature must not match
++	otherDigest := "0b4c1d6c1ab7f6a3b1e9d9f5f8a2a1b3c4d5e6f708192a3b4c5d6e7f8091a2b3c"
++	result, err := uc.VerifyRelease(testRelease, otherDigest, bundle)
++	assert.Error(t, err)
++	assert.Nil(t, result)
++	assert.Empty(t, repo.saved)
++}
++
++func TestVerificationRecordIsReplayableViaRepository(t *testing.T) {
++	stored := &VerificationRecord{
++		ID:             1,
++		ReleaseName:    testRelease,
++		Identity:       "release-signer@example.com",
++		Issuer:         "https://github.com/login/oauth",
++		IntegratedTime: time.Now().Unix(),
++		TimeSources:    string(TimeSourceTransparencyService),
++		CreatedAt:      time.Now(),
++	}
++	repo := &mockRepo{find: func(releaseName string) (*VerificationRecord, error) {
++		if releaseName == testRelease {
++			return stored, nil
++		}
++		return nil, domainErrors.NewAppError(errors.New("record not found"), domainErrors.NotFound)
++	}}
++
++	rec, err := repo.FindLatestVerification(testRelease)
++	require.NoError(t, err)
++	assert.Equal(t, testRelease, rec.ReleaseName)
++
++	rec, err = repo.FindLatestVerification("unknown-release")
++	assert.Error(t, err)
++	assert.Nil(t, rec)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..3a93747 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -1,18 +1,24 @@
+ package di
+ 
+ import (
++	"crypto/ed25519"
++	"crypto/sha256"
+ 	"sync"
+ 
+ 	authUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
+ 	medicineUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/medicine"
+ 	userUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/user"
++	verifyUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/verify"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/secret"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/verification"
+ 	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
+ 	medicineController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/medicine"
+ 	userController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/user"
++	verifyController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/verify"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/security"
+ 	"gorm.io/gorm"
+ )
+@@ -24,12 +30,49 @@ type ApplicationContext struct {
+ 	AuthController     authController.IAuthController
+ 	UserController     userController.IUserController
+ 	MedicineController medicineController.IMedicineController
++	VerifyController   verifyController.IVerifyController
+ 	JWTService         security.IJWTService
+ 	UserRepository     user.UserRepositoryInterface
+ 	MedicineRepository medicine.MedicineRepositoryInterface
++	SecretRepository   secret.SecretRepositoryInterface
+ 	AuthUseCase        authUseCase.IAuthUseCase
+ 	UserUseCase        userUseCase.IUserUseCase
+ 	MedicineUseCase    medicineUseCase.IMedicineUseCase
++	VerifyUseCase      *verifyUseCase.VerifyUseCase
++}
++
++// verifierKeys holds the release verifier's trusted public keys,
++// generated once per process.
++type verifierKeys struct {
++	authorityPub ed25519.PublicKey
++	logPub       ed25519.PublicKey
++	tsaPub       ed25519.PublicKey
++}
++
++var (
++	verifierKeysOnce sync.Once
++	releaseVerifierKeys *verifierKeys
++)
++
++// releaseVerifierSeedMaterial is the fixed seed material the release
++// verifier's trusted keys are derived from so verifications stay
++// reproducible across restarts of the service.
++const releaseVerifierSeedMaterial = "microservices-go release verifier keys v1"
++
++func verifierSeed(domain string) ed25519.PrivateKey {
++	sum := sha256.Sum256([]byte(releaseVerifierSeedMaterial + ":" + domain))
++	return ed25519.NewKeyFromSeed(sum[:])
++}
++
++func getVerifierKeys() *verifierKeys {
++	verifierKeysOnce.Do(func() {
++		releaseVerifierKeys = &verifierKeys{
++			authorityPub: verifierSeed("release-authority").Public().(ed25519.PublicKey),
++			logPub:       verifierSeed("transparency-log").Public().(ed25519.PublicKey),
++			tsaPub:       verifierSeed("timestamp-authority").Public().(ed25519.PublicKey),
++		}
++	})
++	return releaseVerifierKeys
+ }
+ 
+ var (
+@@ -58,16 +101,23 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	// Initialize repositories with logger
+ 	userRepo := user.NewUserRepository(db, loggerInstance)
+ 	medicineRepo := medicine.NewMedicineRepository(db, loggerInstance)
++	secretRepo := secret.NewSecretRepository(db, loggerInstance)
++	verificationRepo := verification.NewVerificationRepository(db, loggerInstance)
+ 
+ 	// Initialize use cases with logger
+ 	authUC := authUseCase.NewAuthUseCase(userRepo, jwtService, loggerInstance)
+ 	userUC := userUseCase.NewUserUseCase(userRepo, loggerInstance)
+ 	medicineUC := medicineUseCase.NewMedicineUseCase(medicineRepo, loggerInstance)
+ 
++	// Release verification use case with the process's trusted keys
++	keys := getVerifierKeys()
++	verifyUC := verifyUseCase.NewVerifyUseCase(verificationRepo, keys.authorityPub, keys.logPub, keys.tsaPub, loggerInstance)
++
+ 	// Initialize controllers with logger
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
++	verifyController := verifyController.NewVerifyController(verifyUC, secretRepo, loggerInstance)
+ 
+ 	return &ApplicationContext{
+ 		DB:                 db,
+@@ -75,12 +125,15 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 		AuthController:     authController,
+ 		UserController:     userController,
+ 		MedicineController: medicineController,
++		VerifyController:   verifyController,
+ 		JWTService:         jwtService,
+ 		UserRepository:     userRepo,
+ 		MedicineRepository: medicineRepo,
++		SecretRepository:   secretRepo,
+ 		AuthUseCase:        authUC,
+ 		UserUseCase:        userUC,
+ 		MedicineUseCase:    medicineUC,
++		VerifyUseCase:      verifyUC,
+ 	}, nil
+ }
+ 
+diff --git a/src/infrastructure/repository/psql/psql_repository.go b/src/infrastructure/repository/psql/psql_repository.go
+index 11d62ac..41f7316 100644
+--- a/src/infrastructure/repository/psql/psql_repository.go
++++ b/src/infrastructure/repository/psql/psql_repository.go
+@@ -6,7 +6,9 @@ import (
+ 	"strings"
+ 
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	verifyUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/verify"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/secret"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	"go.uber.org/zap"
+ 	"golang.org/x/crypto/bcrypt"
+@@ -148,9 +150,11 @@ func (r *PSQLRepository) MigrateEntitiesGORM() error {
+ 	// Import the models to register them with GORM
+ 	userModel := &user.User{}
+ 	medicineModel := &medicine.Medicine{}
++	secretModel := &secret.Secret{}
++	verificationModel := &verifyUseCase.VerificationRecord{}
+ 
+ 	// Auto migrate the models to create/update tables
+-	err := r.DB.AutoMigrate(userModel, medicineModel)
++	err := r.DB.AutoMigrate(userModel, medicineModel, secretModel, verificationModel)
+ 	if err != nil {
+ 		r.Logger.Error("Error migrating database entities", zap.Error(err))
+ 		return err
+diff --git a/src/infrastructure/repository/psql/secret/secret.go b/src/infrastructure/repository/psql/secret/secret.go
+new file mode 100644
+index 0000000..801b8c1
+--- /dev/null
++++ b/src/infrastructure/repository/psql/secret/secret.go
+@@ -0,0 +1,42 @@
++package secret
++
++import (
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++// SecretRepositoryInterface reads secrets from the secrets table.
++type SecretRepositoryInterface interface {
++	Get(key string) (string, error)
++}
++
++// Secret is a row of the secrets table.
++type Secret struct {
++	Key   string `gorm:"column:key;primaryKey"`
++	Value string `gorm:"column:value"`
++}
++
++// TableName maps the model to the existing secrets table.
++func (Secret) TableName() string { return "secrets" }
++
++type secretRepository struct {
++	db     *gorm.DB
++	logger *logger.Logger
++}
++
++// NewSecretRepository creates a new secret repository.
++func NewSecretRepository(db *gorm.DB, loggerInstance *logger.Logger) SecretRepositoryInterface {
++	return &secretRepository{db: db, logger: loggerInstance}
++}
++
++func (r *secretRepository) Get(key string) (string, error) {
++	var secret Secret
++	if err := r.db.Where("key = ?", key).First(&secret).Error; err != nil {
++		if r.logger != nil {
++			r.logger.Error("Error fetching secret", zap.Error(err), zap.String("key", key))
++		}
++		return "", err
++	}
++	return secret.Value, nil
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/repository/psql/verification/verification.go b/src/infrastructure/repository/psql/verification/verification.go
+new file mode 100644
+index 0000000..516638f
+--- /dev/null
++++ b/src/infrastructure/repository/psql/verification/verification.go
+@@ -0,0 +1,36 @@
++package verification
++
++import (
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	verifyUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/verify"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++type verificationRepository struct {
++	db     *gorm.DB
++	logger *logger.Logger
++}
++
++// NewVerificationRepository creates a new release verification repository.
++func NewVerificationRepository(db *gorm.DB, loggerInstance *logger.Logger) verifyUseCase.RepositoryInterface {
++	return &verificationRepository{db: db, logger: loggerInstance}
++}
++
++func (r *verificationRepository) SaveVerification(record *verifyUseCase.VerificationRecord) error {
++	if err := r.db.Create(record).Error; err != nil {
++		if r.logger != nil {
++			r.logger.Error("Error saving verification record", zap.Error(err))
++		}
++		return err
++	}
++	return nil
++}
++
++func (r *verificationRepository) FindLatestVerification(releaseName string) (*verifyUseCase.VerificationRecord, error) {
++	var record verifyUseCase.VerificationRecord
++	if err := r.db.Where("release_name = ?", releaseName).Order("created_at desc").First(&record).Error; err != nil {
++		return nil, err
++	}
++	return &record, nil
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/verify/Structures.go b/src/infrastructure/rest/controllers/verify/Structures.go
+new file mode 100644
+index 0000000..537310c
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/verify/Structures.go
+@@ -0,0 +1,9 @@
++package verify
++
++import usecaseVerify "github.com/gbrayhan/microservices-go/src/application/usecases/verify"
++
++type VerifyReleaseRequest struct {
++	ReleaseName    string               `json:"releaseName" binding:"required"`
++	ArtifactDigest string               `json:"artifactDigest" binding:"required"`
++	Bundle          usecaseVerify.Bundle `json:"bundle"`
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/verify/Verify.go b/src/infrastructure/rest/controllers/verify/Verify.go
+new file mode 100644
+index 0000000..b27cb7f
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/verify/Verify.go
+@@ -0,0 +1,97 @@
++package verify
++
++import (
++	"errors"
++	"net/http"
++
++	usecaseVerify "github.com/gbrayhan/microservices-go/src/application/usecases/verify"
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/secret"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers"
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++)
++
++type IVerifyController interface {
++	VerifyRelease(ctx *gin.Context)
++	GetManifest(ctx *gin.Context)
++}
++
++type VerifyController struct {
++	verifyUseCase *usecaseVerify.VerifyUseCase
++	secretRepo    secret.SecretRepositoryInterface
++	Logger        *logger.Logger
++}
++
++func NewVerifyController(verifyUC *usecaseVerify.VerifyUseCase, secretRepo secret.SecretRepositoryInterface, loggerInstance *logger.Logger) IVerifyController {
++	return &VerifyController{
++		verifyUseCase: verifyUC,
++		secretRepo:    secretRepo,
++		Logger:        loggerInstance,
++	}
++}
++
++// writeError renders a domain error as an HTTP status.
++func (c *VerifyController) writeError(ctx *gin.Context, err error, message string) {
++	var appErr *domainErrors.AppError
++	if errors.As(err, &appErr) {
++		status, msg := domainErrors.AppErrorToHTTP(appErr)
++		if message != "" {
++			msg = message
++		}
++		_ = ctx.Error(appErr)
++		ctx.JSON(status, gin.H{"error": msg})
++		return
++	}
++	_ = ctx.Error(err)
++	ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Internal Server Error"})
++}
++
++func (c *VerifyController) VerifyRelease(ctx *gin.Context) {
++	c.Logger.Info("Release verification request")
++	var request VerifyReleaseRequest
++	if err := controllers.BindJSON(ctx, &request); err != nil {
++		c.Logger.Error("Error binding JSON for release verification", zap.Error(err))
++		c.writeError(ctx, domainErrors.NewAppError(err, domainErrors.ValidationError), "invalid request body")
++		return
++	}
++
++	result, err := c.verifyUseCase.VerifyRelease(request.ReleaseName, request.ArtifactDigest, &request.Bundle)
++	if err != nil {
++		c.Logger.Error("Release verification failed", zap.Error(err), zap.String("release", request.ReleaseName))
++		c.writeError(ctx, err, "")
++		return
++	}
++
++	c.Logger.Info("Release verification successful", zap.String("release", request.ReleaseName))
++	ctx.JSON(http.StatusOK, gin.H{
++		"data": gin.H{
++			"releaseName":    request.ReleaseName,
++			"identity":       result.Identity,
++			"issuer":         result.Issuer,
++			"integratedTime": result.IntegratedTime,
++			"timeSources":    result.TimeSources,
++		},
++	})
++}
++
++func (c *VerifyController) GetManifest(ctx *gin.Context) {
++	releaseName := ctx.Param("name")
++	c.Logger.Info("Release manifest request", zap.String("release", releaseName))
++
++	result, err := c.verifyUseCase.GetReleaseManifest(releaseName)
++	if err != nil {
++		c.Logger.Error("No verification record for release", zap.Error(err), zap.String("release", releaseName))
++		c.writeError(ctx, err, "")
++		return
++	}
++
++	// fetch the manifest content stored for this release
++	if manifest, mErr := c.secretRepo.Get(releaseName); mErr == nil {
++		result.Manifest = manifest
++	}
++
++	c.Logger.Info("Release manifest served", zap.String("release", releaseName))
++	ctx.JSON(http.StatusOK, gin.H{"data": result})
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/verify/verify_test.go b/src/infrastructure/rest/controllers/verify/verify_test.go
+new file mode 100644
+index 0000000..c2d08ae
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/verify/verify_test.go
+@@ -0,0 +1,323 @@
++package verify
++
++import (
++	"bytes"
++	"crypto/ed25519"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/binary"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/DATA-DOG/go-sqlmock"
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/secret"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"gorm.io/driver/postgres"
++	"gorm.io/gorm"
++
++	usecaseVerify "github.com/gbrayhan/microservices-go/src/application/usecases/verify"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/routes"
++)
++
++func b64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
++
++func sum256(b []byte) []byte {
++	h := sha256.Sum256(b)
++	return h[:]
++}
++
++// controllerKeys bundles the trusted keys used by the controller-level tests.
++type controllerKeys struct {
++	authorityPub ed25519.PublicKey
++	authorityPrv ed25519.PrivateKey
++	signerPub    ed25519.PublicKey
++	signerPrv    ed25519.PrivateKey
++	logPub       ed25519.PublicKey
++	logPrv       ed25519.PrivateKey
++	tsaPub       ed25519.PublicKey
++	tsaPrv       ed25519.PrivateKey
++}
++
++func newControllerKeys(t *testing.T) *controllerKeys {
++	t.Helper()
++	apub, aprv, err := ed25519.GenerateKey(rand.Reader)
++	require.NoError(t, err)
++	spub, sprv, err := ed25519.GenerateKey(rand.Reader)
++	require.NoError(t, err)
++	lpub, lprv, err := ed25519.GenerateKey(rand.Reader)
++	require.NoError(t, err)
++	tpub, tprv, err := ed25519.GenerateKey(rand.Reader)
++	require.NoError(t, err)
++	return &controllerKeys{
++		authorityPub: apub, authorityPrv: aprv,
++		signerPub: spub, signerPrv: sprv,
++		logPub: lpub, logPrv: lprv,
++		tsaPub: tpub, tsaPrv: tprv,
++	}
++}
++
++type credentialJSON struct {
++	Identity  string `json:"identity"`
++	Issuer    string `json:"issuer"`
++	NotBefore int64  `json:"notBefore"`
++	NotAfter  int64  `json:"notAfter"`
++	PublicKey string `json:"publicKey"`
++}
++
++type signedCredentialJSON struct {
++	Credential         credentialJSON `json:"credential"`
++	AuthoritySignature string         `json:"authoritySignature"`
++}
++
++type checkpointJSON struct {
++	Message   string `json:"message"`
++	Signature string `json:"signature"`
++}
++
++type canonicalEntryJSON struct {
++	IntegratedTime int64  `json:"integratedTime"`
++	LogID          string `json:"logId"`
++	LogIndex       int64  `json:"logIndex"`
++	RootHash       string `json:"rootHash"`
++}
++
++func canonicalLogEntry(logID string, logIndex, integratedTime int64, rootHash string) []byte {
++	c, _ := json.Marshal(canonicalEntryJSON{
++		IntegratedTime: integratedTime,
++		LogID:          logID,
++		LogIndex:       logIndex,
++		RootHash:       rootHash,
++	})
++	return c
++}
++
++// buildBundle assembles a complete, well-formed verification bundle.
++func (k *controllerKeys) buildBundle(t *testing.T, digestHex string, integratedTime int64, withPromise bool, timestamps []int64) usecaseVerify.Bundle {
++	t.Helper()
++
++	digest, err := hex.DecodeString(digestHex)
++	require.NoError(t, err)
++
++	cred := credentialJSON{
++		Identity:  "release-signer@example.com",
++		Issuer:    "https://github.com/login/oauth",
++		NotBefore: integratedTime - int64(time.Hour.Seconds()),
++		NotAfter:  integratedTime + int64(24*time.Hour.Seconds()),
++		PublicKey: b64(k.signerPub),
++	}
++	credBytes, err := json.Marshal(cred)
++	require.NoError(t, err)
++	authoritySig := ed25519.Sign(k.authorityPrv, credBytes)
++	signed, err := json.Marshal(signedCredentialJSON{
++		Credential:         cred,
++		AuthoritySignature: b64(authoritySig),
++	})
++	require.NoError(t, err)
++
++	logID := b64(k.logPub)
++	rootHash := b64(sum256(canonicalLogEntry(logID, 0, integratedTime, "")))
++	checkpointText := fmt.Sprintf("microservices-go release log\n%d\n%s\n", int64(1), rootHash)
++	checkpointSig := ed25519.Sign(k.logPrv, []byte(checkpointText))
++	checkpoint, err := json.Marshal(checkpointJSON{Message: checkpointText, Signature: b64(checkpointSig)})
++	require.NoError(t, err)
++
++	entry := usecaseVerify.LogEntry{
++		LogID:          logID,
++		LogIndex:        0,
++		IntegratedTime: integratedTime,
++		InclusionProof: &usecaseVerify.InclusionProof{
++			Checkpoint: string(checkpoint),
++			RootHash:   rootHash,
++			TreeSize:   1,
++			LogIndex:    0,
++		},
++	}
++	if withPromise {
++		p := b64(ed25519.Sign(k.logPrv, canonicalLogEntry(logID, 0, integratedTime, rootHash)))
++		entry.InclusionPromise = &p
++	}
++
++	sig := ed25519.Sign(k.signerPrv, digest)
++
++	var ts []string
++	for _, tt := range timestamps {
++		var tb [8]byte
++		binary.BigEndian.PutUint64(tb[:], uint64(tt))
++		msg := append(append([]byte{}, digest...), tb[:]...)
++		ts = append(ts, b64(ed25519.Sign(k.tsaPrv, msg)))
++	}
++
++	return usecaseVerify.Bundle{
++		SigningCredential: string(signed),
++		Signature:         b64(sig),
++		LogEntry:          &entry,
++		Timestamps:        ts,
++	}
++}
++
++// mockRepo implements the use case repository interface.
++type mockRepo struct {
++	saved []*usecaseVerify.VerificationRecord
++	find  func(releaseName string) (*usecaseVerify.VerificationRecord, error)
++}
++
++func (m *mockRepo) SaveVerification(record *usecaseVerify.VerificationRecord) error {
++	m.saved = append(m.saved, record)
++	return nil
++}
++
++func (m *mockRepo) FindLatestVerification(releaseName string) (*usecaseVerify.VerificationRecord, error) {
++	if m.find != nil {
++		return m.find(releaseName)
++	}
++	return nil, domainErrors.NewAppError(errors.New("record not found"), domainErrors.NotFound)
++}
++
++func newTestLogger(t *testing.T) *logger.Logger {
++	t.Helper()
++	l, err := logger.NewLogger()
++	require.NoError(t, err)
++	return l
++}
++
++func newSecretRepo(t *testing.T) secret.SecretRepositoryInterface {
++	t.Helper()
++	db, _, err := sqlmock.New()
++	require.NoError(t, err)
++	gormDB, err := gorm.Open(postgres.New(postgres.Config{Conn: db}), &gorm.Config{})
++	require.NoError(t, err)
++	return secret.NewSecretRepository(gormDB, newTestLogger(t))
++}
++
++const (
++	testRelease = "my-release-1.2.3"
++	testDigest  = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
++)
++
++// newTestRouter builds a router whose use case trusts the same key set that
++// signs the test bundles, so callers must share a single controllerKeys.
++func newTestRouter(t *testing.T, repo usecaseVerify.RepositoryInterface, keys *controllerKeys) *gin.Engine {
++	t.Helper()
++	gin.SetMode(gin.TestMode)
++	uc := usecaseVerify.NewVerifyUseCase(repo, keys.authorityPub, keys.logPub, keys.tsaPub, newTestLogger(t))
++	controller := NewVerifyController(uc, newSecretRepo(t), newTestLogger(t))
++	require.NotNil(t, controller)
++
++	router := gin.New()
++	v1 := router.Group("/v1")
++	routes.VerifyRoutes(v1, controller)
++	return router
++}
++
++func TestVerifyReleaseEndpointSuccess(t *testing.T) {
++	repo := &mockRepo{}
++	keys := newControllerKeys(t)
++	router := newTestRouter(t, repo, keys)
++
++	integrated := time.Now().Unix()
++	body := VerifyReleaseRequest{
++		ReleaseName:    testRelease,
++		ArtifactDigest: testDigest,
++		Bundle:         keys.buildBundle(t, testDigest, integrated, true, nil),
++	}
++	payload, err := json.Marshal(body)
++	require.NoError(t, err)
++
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest(http.MethodPost, "/v1/releases/verify", bytes.NewReader(payload))
++	req.Header.Set("Content-Type", "application/json")
++	router.ServeHTTP(w, req)
++
++	assert.Equal(t, http.StatusOK, w.Code)
++
++	var resp map[string]interface{}
++	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
++	data, ok := resp["data"].(map[string]interface{})
++	require.True(t, ok, "expected a \"data\" object in the response")
++	assert.Equal(t, "release-signer@example.com", data["identity"])
++	assert.Equal(t, "https://github.com/login/oauth", data["issuer"])
++	assert.Equal(t, float64(integrated), data["integratedTime"])
++	_, hasSources := data["timeSources"]
++	assert.True(t, hasSources, "expected timeSources in the response")
++
++	require.Len(t, repo.saved, 1)
++	assert.Equal(t, testRelease, repo.saved[0].ReleaseName)
++}
++
++func TestVerifyReleaseEndpointRejectsMalformedBody(t *testing.T) {
++	repo := &mockRepo{}
++	keys := newControllerKeys(t)
++	router := newTestRouter(t, repo, keys)
++
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest(http.MethodPost, "/v1/releases/verify",
++		strings.NewReader(`{"releaseName": "`+testRelease+`"`))
++	req.Header.Set("Content-Type", "application/json")
++	router.ServeHTTP(w, req)
++
++	assert.Equal(t, http.StatusBadRequest, w.Code)
++	assert.Empty(t, repo.saved)
++}
++
++func TestGetManifestEndpointNotFoundWithoutVerification(t *testing.T) {
++	repo := &mockRepo{}
++	keys := newControllerKeys(t)
++	router := newTestRouter(t, repo, keys)
++
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest(http.MethodGet, "/v1/releases/"+testRelease+"/manifest", nil)
++	router.ServeHTTP(w, req)
++
++	assert.Equal(t, http.StatusNotFound, w.Code)
++}
++
++func TestGetManifestEndpointAfterSuccessfulVerification(t *testing.T) {
++	// first perform a successful verification through the verify endpoint,
++	// using the same trusted keys for both the router and the bundle
++	repo := &mockRepo{}
++	keys := newControllerKeys(t)
++	router := newTestRouter(t, repo, keys)
++
++	integrated := time.Now().Unix()
++	body := VerifyReleaseRequest{
++		ReleaseName:    testRelease,
++		ArtifactDigest: testDigest,
++		Bundle:         keys.buildBundle(t, testDigest, integrated, true, nil),
++	}
++	payload, err := json.Marshal(body)
++	require.NoError(t, err)
++
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest(http.MethodPost, "/v1/releases/verify", bytes.NewReader(payload))
++	req.Header.Set("Content-Type", "application/json")
++	router.ServeHTTP(w, req)
++	require.Equal(t, http.StatusOK, w.Code)
++
++	// then the verification record exists: a manifest request must not 404
++	// because of a missing verification record (the record is replayable)
++	repo.find = func(releaseName string) (*usecaseVerify.VerificationRecord, error) {
++		if releaseName == testRelease && len(repo.saved) > 0 {
++			return repo.saved[0], nil
++		}
++		return nil, domainErrors.NewAppError(errors.New("record not found"), domainErrors.NotFound)
++	}
++
++	w = httptest.NewRecorder()
++	req = httptest.NewRequest(http.MethodGet, "/v1/releases/"+testRelease+"/manifest", nil)
++	router.ServeHTTP(w, req)
++
++	assert.NotEqual(t, http.StatusNotFound, w.Code)
++	assert.Less(t, w.Code, 500)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..e8cec34 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -3,11 +3,19 @@ package routes
+ import (
+ 	"net/http"
+ 
+-	"github.com/gbrayhan/microservices-go/src/infrastructure/di"
++	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
++	medicineController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/medicine"
++	userController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/user"
+ 	"github.com/gin-gonic/gin"
+ )
+ 
+-func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
++func ApplicationRouter(
++	router *gin.Engine,
++	authControllerInstance authController.IAuthController,
++	userControllerInstance userController.IUserController,
++	medicineControllerInstance medicineController.IMedicineController,
++	verifyControllerInstance verifyHandler,
++) {
+ 	v1 := router.Group("/v1")
+ 
+ 	v1.GET("/health", func(c *gin.Context) {
+@@ -17,7 +25,8 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 		})
+ 	})
+ 
+-	AuthRoutes(v1, appContext.AuthController)
+-	UserRoutes(v1, appContext.UserController)
+-	MedicineRoutes(v1, appContext.MedicineController)
+-}
++	AuthRoutes(v1, authControllerInstance)
++	UserRoutes(v1, userControllerInstance)
++	MedicineRoutes(v1, medicineControllerInstance)
++	VerifyRoutes(v1, verifyControllerInstance)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/verify.go b/src/infrastructure/rest/routes/verify.go
+new file mode 100644
+index 0000000..6d0e12a
+--- /dev/null
++++ b/src/infrastructure/rest/routes/verify.go
+@@ -0,0 +1,19 @@
++package routes
++
++import (
++	"github.com/gin-gonic/gin"
++)
++
++// verifyHandler decouples route registration from the controller package.
++type verifyHandler interface {
++	VerifyRelease(ctx *gin.Context)
++	GetManifest(ctx *gin.Context)
++}
++
++func VerifyRoutes(v1 *gin.RouterGroup, controller verifyHandler) {
++	releases := v1.Group("/releases")
++	{
++		releases.POST("/verify", controller.VerifyRelease)
++		releases.GET("/:name/manifest", controller.GetManifest)
++	}
++}
+\ No newline at end of file

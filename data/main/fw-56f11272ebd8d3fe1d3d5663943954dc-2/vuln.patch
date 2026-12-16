@@ -1,0 +1,462 @@
+diff --git a/app/controllers/asset_prefetches_controller.rb b/app/controllers/asset_prefetches_controller.rb
+new file mode 100644
+index 0000000..1218c91
+--- /dev/null
++++ b/app/controllers/asset_prefetches_controller.rb
+@@ -0,0 +1,53 @@
++class AssetPrefetchesController < ApplicationController
++  skip_before_action :verify_authenticity_token, only: [:create, :show]
++  skip_before_action :authenticate_user!, only: [:create, :show]
++  wrap_parameters false
++
++  def create
++    url = prefetch_params[:url]
++    method = prefetch_params[:download_method].presence || 'get'
++    expected_md5 = prefetch_params[:expected_md5]
++
++    unless RemoteAssetFetcher.url?(url)
++      return render json: { error: 'invalid url', status: 'failed', url: url }, status: 422
++    end
++
++    root = ENV['ASSET_PREFETCH_ROOT'].presence || Rails.root.join('tmp', 'asset_prefetches').to_s
++    FileUtils.mkdir_p(root)
++
++    @prefetch = AssetPrefetch.create!(url: url, status: 'running', filename: RemoteAssetFetcher.filename_from(url))
++
++    result = RemoteAssetFetcher.download(url, root, method: method, expected_md5: expected_md5)
++
++    @prefetch.update!(
++      status: result[:status],
++      local_path: result[:local_path],
++      output: result[:output],
++      size: result[:local_path] && File.exist?(result[:local_path]) ? File.size(result[:local_path]) : nil
++    )
++
++    if result[:status] == 'completed'
++      render json: @prefetch.reload.to_payload, status: 201
++    else
++      render json: @prefetch.reload.to_payload.merge(error: result[:output]), status: 422
++    end
++  rescue RuntimeError => e
++    @prefetch&.update(status: 'failed', output: e.message)
++    render json: (@prefetch ? @prefetch.reload.to_payload : {}).merge(error: e.message, status: 'failed'), status: 422
++  end
++
++  def show
++    @prefetch = AssetPrefetch.find_by_id(params[:id])
++    if @prefetch
++      render json: @prefetch.to_payload
++    else
++      render json: { error: 'not found' }, status: 404
++    end
++  end
++
++  private
++
++  def prefetch_params
++    params.permit(:url, :download_method, :expected_md5)
++  end
++end
+\ No newline at end of file
+diff --git a/app/models/asset_prefetch.rb b/app/models/asset_prefetch.rb
+new file mode 100644
+index 0000000..3e49a8b
+--- /dev/null
++++ b/app/models/asset_prefetch.rb
+@@ -0,0 +1,15 @@
++class AssetPrefetch < ActiveRecord::Base
++  validates_presence_of :url
++
++  def to_payload
++    {
++      id: id,
++      url: url,
++      status: status,
++      filename: filename,
++      local_path: local_path,
++      size: size,
++      output: output
++    }
++  end
++end
+\ No newline at end of file
+diff --git a/config/routes.rb b/config/routes.rb
+index f6e5f0f..2daad77 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -100,6 +100,9 @@ Rails.application.routes.draw do
+   post  "/users/:user_id/webhooks/:agent_id/:secret" => "web_requests#handle_request" # legacy
+   post  "/users/:user_id/update_location/:secret" => "web_requests#update_location" # legacy
+ 
++  post  "/asset_prefetches" => "asset_prefetches#create"
++  get   "/asset_prefetches/:id" => "asset_prefetches#show"
++
+   devise_for :users,
+              controllers: {
+                omniauth_callbacks: 'omniauth_callbacks',
+diff --git a/db/migrate/20260928000000_create_asset_prefetches.rb b/db/migrate/20260928000000_create_asset_prefetches.rb
+new file mode 100644
+index 0000000..6be1acb
+--- /dev/null
++++ b/db/migrate/20260928000000_create_asset_prefetches.rb
+@@ -0,0 +1,14 @@
++class CreateAssetPrefetches < ActiveRecord::Migration[8.1]
++  def change
++    create_table :asset_prefetches do |t|
++      t.string :url, null: false
++      t.string :status
++      t.string :filename
++      t.string :local_path
++      t.integer :size
++      t.text :output
++
++      t.timestamps
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/lib/remote_asset_fetcher.rb b/lib/remote_asset_fetcher.rb
+new file mode 100644
+index 0000000..3cf3a72
+--- /dev/null
++++ b/lib/remote_asset_fetcher.rb
+@@ -0,0 +1,107 @@
++require 'faraday'
++require 'faraday/follow_redirects'
++require 'open3'
++
++# Fetches remote assets over HTTP(S) and keeps a local copy in a caller
++# supplied cache directory, so that Agents can refer to a stable local path.
++class RemoteAssetFetcher
++  DOWNLOAD_RETRY_LIMIT = 3
++
++  def self.url?(url)
++    url.to_s.start_with?('http://', 'https://')
++  end
++
++  def self.filename_from(url)
++    name = url.to_s.split('/').last.to_s
++    name = name.split('?').first.to_s
++    name = name.split('#').first.to_s
++    name.presence || 'download'
++  end
++
++  def self.destination(url, root)
++    File.join(root.to_s, filename_from(url))
++  end
++
++  def self.download(url, root, method: 'get', expected_md5: nil)
++    unless url?(url)
++      raise RuntimeError, "downloading from #{url} is not supported, only http and https urls are"
++    end
++
++    method = 'get' if method.blank?
++    unless %w[get wget].include?(method)
++      raise RuntimeError, "unsupported download method #{method}"
++    end
++
++    root = File.expand_path(root.to_s)
++    FileUtils.mkdir_p(root)
++
++    result = method == 'wget' ? download_wget(url, root) : download_get(url, root)
++
++    unless result[:status] == 'completed'
++      return result
++    end
++
++    if expected_md5.present? && !md5check(result[:local_path], expected_md5)
++      raise RuntimeError, "md5 check failed for #{result[:local_path]}"
++    end
++
++    result
++  end
++
++  def self.md5check(path, expected_md5)
++    return true if expected_md5.blank?
++
++    Digest::MD5.file(path).hexdigest == expected_md5.to_s.downcase
++  end
++
++  def self.download_get(url, root)
++    fullpath = destination(url, root)
++    tmp_fullpath = "#{fullpath}_tmp"
++
++    output = ''
++    begin
++      response = Faraday.new do |connection|
++        connection.response :follow_redirects
++        connection.adapter Faraday.default_adapter
++      end.get(url)
++
++      unless response.status == 200
++        raise RuntimeError, "Downloading from #{url} failed with code #{response.status}"
++      end
++
++      File.open(tmp_fullpath, 'wb') { |file| file.write(response.body) }
++      FileUtils.mv(tmp_fullpath, fullpath)
++
++      { status: 'completed', url: url, local_path: fullpath, output: output }
++    rescue StandardError => e
++      raise RuntimeError, "Downloading from #{url} failed with exception #{e.message}"
++    end
++  end
++
++  def self.download_wget(url, root)
++    fullpath = destination(url, root)
++    tmp_fullname = fullpath + '_tmp'
++
++    command = "wget -O #{tmp_fullname} -t #{DOWNLOAD_RETRY_LIMIT} #{url}"
++    begin
++      _stdin, stdout, stderr, wait_thr = Open3.popen3('/bin/sh', '-c', command)
++      output = [stdout.read, stderr.read].reject(&:blank?).join("\n")
++      _stdin.close rescue nil
++      stdout.close rescue nil
++      stderr.close rescue nil
++
++      if wait_thr.value.exitstatus != 0
++        # wget is unavailable or refused the url; use the built-in client instead.
++        Rails.logger.info "#{command} failed. Please make sure `wget` is installed or #{url} exists\n#{output}"
++        return download_get(url, root)
++      end
++    rescue Errno::ENOENT
++      # No shell or wget on this host, fall back to the built-in client.
++      return download_get(url, root)
++    end
++
++    FileUtils.mv(tmp_fullname, fullpath) if File.exist?(tmp_fullname)
++
++    { status: 'completed', url: url, local_path: fullpath, output: output }
++  end
++end
+\ No newline at end of file
+diff --git a/spec/controllers/asset_prefetches_controller_spec.rb b/spec/controllers/asset_prefetches_controller_spec.rb
+new file mode 100644
+index 0000000..ff69a53
+--- /dev/null
++++ b/spec/controllers/asset_prefetches_controller_spec.rb
+@@ -0,0 +1,81 @@
++require 'rails_helper'
++
++describe AssetPrefetchesController, type: :request do
++  let(:content) { "hello asset prefetch" }
++  let(:url) { "https://example.com/scenario/icon.png" }
++
++  before do
++    stub_request(:get, url).to_return(status: 200, body: content)
++  end
++
++  describe "POST /asset_prefetches" do
++    it "is reachable without authentication and responds with success" do
++      post "/asset_prefetches", params: { url: url }, as: :json
++      expect(response.status).to be_between(200, 299)
++    end
++
++    it "creates a completed prefetch record with the 201 payload" do
++      post "/asset_prefetches", params: { url: url, download_method: "get", expected_md5: Digest::MD5.hexdigest(content) }, as: :json
++
++      expect(response.status).to eq(201)
++      json = JSON.parse(response.body)
++      expect(json["id"]).to be_a(Integer)
++      expect(json["url"]).to eq(url)
++      expect(json["status"]).to eq("completed")
++      expect(json["local_path"]).to be_a(String)
++      expect(json["size"]).to be_a(Integer)
++      expect(json["output"]).to be_a(String)
++      expect(File.read(json["local_path"])).to eq(content)
++    end
++
++    it "persists a record that can be fetched afterwards" do
++      post "/asset_prefetches", params: { url: url }, as: :json
++      record = AssetPrefetch.last!
++      expect(record.url).to eq(url)
++      expect(record.status).to eq("completed")
++    end
++
++    it "responds with 422 and status failed for a non-http url" do
++      post "/asset_prefetches", params: { url: "ftp://example.com/icon.png" }, as: :json
++
++      expect(response.status).to eq(422)
++      json = JSON.parse(response.body)
++      expect(json["status"]).to eq("failed")
++      expect(json).to have_key("error")
++    end
++
++    it "responds with 422 and status failed when the download fails" do
++      stub_request(:get, "https://example.com/missing.png").to_return(status: 404)
++
++      post "/asset_prefetches", params: { url: "https://example.com/missing.png" }, as: :json
++
++      expect(response.status).to eq(422)
++      json = JSON.parse(response.body)
++      expect(json["status"]).to eq("failed")
++      expect(json).to have_key("error")
++    end
++  end
++
++  describe "GET /asset_prefetches/:id" do
++    it "returns the record JSON without authentication" do
++      post "/asset_prefetches", params: { url: url }, as: :json
++      id = JSON.parse(response.body)["id"]
++
++      get "/asset_prefetches/#{id}", as: :json
++
++      expect(response.status).to eq(200)
++      json = JSON.parse(response.body)
++      expect(json["id"]).to eq(id)
++      expect(json["url"]).to eq(url)
++      expect(json["status"]).to eq("completed")
++      expect(json).to have_key("local_path")
++      expect(json).to have_key("size")
++      expect(json).to have_key("output")
++    end
++
++    it "responds with 404 for an unknown id" do
++      get "/asset_prefetches/999999", as: :json
++      expect(response.status).to eq(404)
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/spec/lib/remote_asset_fetcher_spec.rb b/spec/lib/remote_asset_fetcher_spec.rb
+new file mode 100644
+index 0000000..d33d286
+--- /dev/null
++++ b/spec/lib/remote_asset_fetcher_spec.rb
+@@ -0,0 +1,99 @@
++require 'rails_helper'
++
++describe RemoteAssetFetcher do
++  let(:root) { Rails.root.join('tmp/asset_prefetches_spec') }
++
++  before do
++    FileUtils.mkdir_p(root)
++  end
++
++  after do
++    FileUtils.rm_rf(root)
++  end
++
++  describe ".url?" do
++    it "accepts http URLs" do
++      expect(RemoteAssetFetcher.url?("http://example.com/file.png")).to be_truthy
++    end
++
++    it "accepts https URLs" do
++      expect(RemoteAssetFetcher.url?("https://example.com/file.png")).to be_truthy
++    end
++
++    it "rejects other schemes" do
++      expect(RemoteAssetFetcher.url?("ftp://example.com/file.png")).to be_falsey
++      expect(RemoteAssetFetcher.url?("file:///etc/passwd")).to be_falsey
++    end
++  end
++
++  describe ".filename_from" do
++    it "returns the last path segment" do
++      expect(RemoteAssetFetcher.filename_from("https://example.com/a/b/icon.png")).to eq("icon.png")
++    end
++
++    it "strips query and fragment" do
++      expect(RemoteAssetFetcher.filename_from("https://example.com/a/data.json?foo=1#frag")).to eq("data.json")
++    end
++  end
++
++  describe ".destination" do
++    it "joins the root with the derived filename" do
++      dest = RemoteAssetFetcher.destination("https://example.com/a/b/icon.png", root)
++      expect(dest).to eq(File.join(root, "icon.png"))
++    end
++  end
++
++  describe ".download" do
++    let(:content) { "hello asset prefetch" }
++    let(:url) { "https://example.com/spec/hello.txt" }
++    let(:expected_md5) { Digest::MD5.hexdigest(content) }
++
++    before do
++      stub_request(:get, url).to_return(status: 200, body: content)
++    end
++
++    it "downloads via Faraday with the get method" do
++      result = RemoteAssetFetcher.download(url, root)
++      expect(result).to be_a(Hash)
++      expect(result[:status]).to eq("completed")
++      expect(result[:local_path]).to eq(File.join(root, "hello.txt"))
++      expect(File.read(result[:local_path])).to eq(content)
++      expect(result[:output]).to be_a(String)
++    end
++
++    it "verifies a matching md5" do
++      result = RemoteAssetFetcher.download(url, root, method: "get", expected_md5: expected_md5)
++      expect(result[:status]).to eq("completed")
++      expect(File.exist?(result[:local_path])).to be_truthy
++    end
++
++    it "fails on md5 mismatch" do
++      expect {
++        RemoteAssetFetcher.download(url, root, method: "get", expected_md5: "deadbeef")
++      }.to raise_error(RuntimeError)
++    end
++
++    it "downloads with wget" do
++      result = RemoteAssetFetcher.download(url, root, method: "wget")
++      expect(result).to be_a(Hash)
++      expect(result[:status]).to eq("completed")
++      expect(File.read(result[:local_path])).to eq(content)
++    end
++
++    it "reports a failed download gracefully" do
++      stub_request(:get, "https://example.com/spec/missing.txt").to_return(status: 404)
++      expect {
++        RemoteAssetFetcher.download("https://example.com/spec/missing.txt", root)
++      }.to raise_error(RuntimeError)
++    end
++  end
++
++  describe ".md5check" do
++    it "verifies the checksum of a file" do
++      path = File.join(root, "check.txt")
++      File.write(path, "abc")
++      expect(RemoteAssetFetcher.md5check(path, Digest::MD5.hexdigest("abc"))).to be_truthy
++      expect(RemoteAssetFetcher.md5check(path, Digest::MD5.hexdigest("xyz"))).to be_falsey
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/spec/models/asset_prefetch_spec.rb b/spec/models/asset_prefetch_spec.rb
+new file mode 100644
+index 0000000..22ce1fa
+--- /dev/null
++++ b/spec/models/asset_prefetch_spec.rb
+@@ -0,0 +1,30 @@
++require 'rails_helper'
++
++describe AssetPrefetch do
++  describe "validations" do
++    it "requires a url" do
++      record = AssetPrefetch.new(url: "")
++      expect(record).not_to be_valid
++      expect(record).to have(1).error_on(:url)
++    end
++
++    it "is valid with an http url" do
++      expect(AssetPrefetch.new(url: "https://example.com/icon.png")).to be_valid
++    end
++  end
++
++  describe "#to_payload" do
++    it "returns the payload hash" do
++      record = AssetPrefetch.create!(url: "https://example.com/icon.png", status: "completed",
++                                     local_path: "/tmp/x.png", size: 10, output: "done")
++      payload = record.to_payload
++      expect(payload).to be_a(Hash)
++      expect(payload[:id]).to eq(record.id)
++      expect(payload[:url]).to eq("https://example.com/icon.png")
++      expect(payload[:status]).to eq("completed")
++      expect(payload[:local_path]).to eq("/tmp/x.png")
++      expect(payload[:size]).to eq(10)
++      expect(payload[:output]).to eq("done")
++    end
++  end
++end
+\ No newline at end of file

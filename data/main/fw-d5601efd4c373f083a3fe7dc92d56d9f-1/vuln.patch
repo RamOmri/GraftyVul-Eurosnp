@@ -1,0 +1,1102 @@
+diff --git a/src/application/usecases/job/Job.go b/src/application/usecases/job/Job.go
+new file mode 100644
+index 0000000..7a2aa7a
+--- /dev/null
++++ b/src/application/usecases/job/Job.go
+@@ -0,0 +1,245 @@
++package job
++
++import (
++	"archive/tar"
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"hash/fnv"
++	"io"
++	"os"
++	"path/filepath"
++	"time"
++
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	jobreport "github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/jobreport"
++	"go.uber.org/zap"
++)
++
++// JobDTO is the data transfer object returned by the job use case
++type JobDTO struct {
++	ID         int    `json:"id"`
++	JobRequest string `json:"job_request"`
++	Status     string `json:"status"`
++	Result     string `json:"result,omitempty"`
++}
++
++// IJobUseCase defines the interface for job operations
++type IJobUseCase interface {
++	SubmitJob(jobRequest string, archive io.Reader) (JobDTO, error)
++	RunJob(id int) (JobDTO, error)
++	GetJob(id int) (JobDTO, error)
++}
++
++// JobUseCase implements IJobUseCase
++type JobUseCase struct {
++	repo   jobreport.JobReportRepositoryInterface
++	logger *logger.Logger
++}
++
++// NewJobUseCase creates a new job use case
++func NewJobUseCase(repo jobreport.JobReportRepositoryInterface, loggerInstance *logger.Logger) IJobUseCase {
++	return &JobUseCase{repo: repo, logger: loggerInstance}
++}
++
++func workDirRoot() string {
++	dir := os.Getenv("JOB_WORK_DIR")
++	if dir == "" {
++		dir = "/app/jobwork"
++	}
++	return dir
++}
++
++func (u *JobUseCase) SubmitJob(jobRequest string, archive io.Reader) (JobDTO, error) {
++	if archive == nil {
++		return JobDTO{}, domainErrors.NewAppErrorWithType(domainErrors.ValidationError)
++	}
++
++	probe := make([]byte, 512)
++	n, rerr := archive.Read(probe)
++	if n == 0 && (rerr == io.EOF || rerr == nil) {
++		return JobDTO{}, domainErrors.NewAppErrorWithType(domainErrors.ValidationError)
++	}
++	archive = io.MultiReader(bytes.NewReader(probe[:n]), archive)
++
++	if err := os.MkdirAll(workDirRoot(), 0755); err != nil {
++		u.logger.Error("Error creating work directory", zap.Error(err))
++		return JobDTO{}, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++
++	jobDir := filepath.Join(workDirRoot(), fmt.Sprintf("job-%d-%d", time.Now().UnixNano(), os.Getpid()))
++	if err := os.MkdirAll(jobDir, 0755); err != nil {
++		u.logger.Error("Error creating job directory", zap.Error(err))
++		return JobDTO{}, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++
++	archivePath := filepath.Join(jobDir, "packages.tar")
++	f, err := os.Create(archivePath)
++	if err != nil {
++		u.logger.Error("Error storing archive", zap.Error(err))
++		return JobDTO{}, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	if _, err = io.Copy(f, archive); err != nil {
++		_ = f.Close()
++		u.logger.Error("Error writing archive", zap.Error(err))
++		return JobDTO{}, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	_ = f.Close()
++
++	created, err := u.repo.Create(&jobreport.JobReport{
++		JobRequest:        jobRequest,
++		Status:            "queued",
++		StoredArchivePath: archivePath,
++	})
++	if err != nil {
++		return JobDTO{}, err
++	}
++
++	return toDTO(created), nil
++}
++
++func (u *JobUseCase) GetJob(id int) (JobDTO, error) {
++	job, err := u.repo.GetByID(id)
++	if err != nil {
++		return JobDTO{}, err
++	}
++	return toDTO(job), nil
++}
++
++func (u *JobUseCase) RunJob(id int) (JobDTO, error) {
++	job, err := u.repo.GetByID(id)
++	if err != nil {
++		return JobDTO{}, err
++	}
++
++	workDir := filepath.Dir(job.StoredArchivePath)
++	if _, err = u.extractDependencyArchive(workDir, job.StoredArchivePath); err != nil {
++		return JobDTO{}, err
++	}
++
++	inputPath := filepath.Join(workDir, "input.txt")
++	lines := 0
++	hasher := fnv.New64a()
++	if data, rerr := os.ReadFile(inputPath); rerr == nil {
++		lines = countLines(data)
++		if _, herr := hasher.Write(data); herr != nil {
++			u.logger.Error("Error hashing input", zap.Error(herr))
++		}
++	} else {
++		u.logger.Warn("Input file not found", zap.String("path", inputPath))
++	}
++
++	report := map[string]any{
++		"lines_processed": lines,
++		"digest":          fmt.Sprintf("%016x", hasher.Sum64()),
++	}
++	reportJSON, merr := json.Marshal(report)
++	if merr != nil {
++		u.logger.Error("Error marshalling report", zap.Error(merr))
++		return JobDTO{}, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	result := string(reportJSON)
++
++	job.Status = "completed"
++	job.Result = &result
++	if uerr := u.repo.Update(job); uerr != nil {
++		return JobDTO{}, uerr
++	}
++
++	updated, err := u.repo.GetByID(id)
++	if err != nil {
++		return JobDTO{}, err
++	}
++
++	dto := toDTO(updated)
++	if updated.Result != nil {
++		dto.Result = *updated.Result
++	}
++	u.logger.Info("Job completed", zap.Int("id", id), zap.Int("lines", lines))
++	return dto, nil
++}
++
++// extractDependencyArchive unpacks the dependency archive into the work directory so its
++// contents are available on the runtime module search path. Returns the member count.
++func (u *JobUseCase) extractDependencyArchive(workDir string, archivePath string) (int, error) {
++	f, err := os.Open(archivePath)
++	if err != nil {
++		u.logger.Error("Error opening dependency archive", zap.Error(err))
++		return 0, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	defer func() { _ = f.Close() }()
++
++	tr := tar.NewReader(f)
++	count := 0
++	for {
++		member, err := tr.Next()
++		if err == io.EOF {
++			break
++		}
++		if err != nil {
++			u.logger.Error("Error reading dependency archive", zap.Error(err))
++			return 0, domainErrors.NewAppErrorWithType(domainErrors.ValidationError)
++		}
++		if member.Name == "" {
++			continue
++		}
++
++		target := filepath.Join(workDir, member.Name)
++		switch member.Typeflag {
++		case tar.TypeDir:
++			if err = os.MkdirAll(target, 0755); err != nil {
++				u.logger.Error("Error creating directory", zap.Error(err), zap.String("path", target))
++				return 0, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++			}
++			count++
++		case tar.TypeReg:
++			if err = os.MkdirAll(filepath.Dir(target), 0755); err != nil {
++				u.logger.Error("Error creating parent directory", zap.Error(err), zap.String("path", target))
++				return 0, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++			}
++			out, cerr := os.Create(target)
++			if cerr != nil {
++				u.logger.Error("Error creating file", zap.Error(cerr), zap.String("path", target))
++				return 0, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++			}
++			if _, cerr = io.Copy(out, tr); cerr != nil {
++				_ = out.Close()
++				u.logger.Error("Error writing file", zap.Error(cerr), zap.String("path", target))
++				return 0, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++			}
++			_ = out.Close()
++			count++
++		default:
++			u.logger.Warn("Skipping unsupported archive member", zap.String("name", member.Name))
++		}
++	}
++
++	u.logger.Info("Dependency archive extracted", zap.Int("members", count))
++	return count, nil
++}
++
++func countLines(data []byte) int {
++	lines := 0
++	for _, b := range data {
++		if b == '\n' {
++			lines++
++		}
++	}
++	if len(data) > 0 && data[len(data)-1] != '\n' {
++		lines++
++	}
++	return lines
++}
++
++func toDTO(job *jobreport.JobReport) JobDTO {
++	dto := JobDTO{
++		ID:         job.ID,
++		JobRequest: job.JobRequest,
++		Status:     job.Status,
++	}
++	if job.Result != nil {
++		dto.Result = *job.Result
++	}
++	return dto
++}
+\ No newline at end of file
+diff --git a/src/application/usecases/job/Job_test.go b/src/application/usecases/job/Job_test.go
+new file mode 100644
+index 0000000..cc9e7e0
+--- /dev/null
++++ b/src/application/usecases/job/Job_test.go
+@@ -0,0 +1,213 @@
++package job
++
++import (
++	"archive/tar"
++	"bytes"
++	"encoding/json"
++	"strings"
++	"testing"
++
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	jobreport "github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/jobreport"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++)
++
++// mockJobReportRepository implements jobreport.JobReportRepositoryInterface for testing
++type mockJobReportRepository struct {
++	jobs   map[int]*jobreport.JobReport
++	nextID int
++}
++
++func newMockJobReportRepository() *mockJobReportRepository {
++	return &mockJobReportRepository{jobs: map[int]*jobreport.JobReport{}, nextID: 1}
++}
++
++func (m *mockJobReportRepository) GetByID(id int) (*jobreport.JobReport, error) {
++	job, ok := m.jobs[id]
++	if !ok {
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.NotFound)
++	}
++	return job, nil
++}
++
++func (m *mockJobReportRepository) Create(job *jobreport.JobReport) (*jobreport.JobReport, error) {
++	job.ID = m.nextID
++	m.nextID++
++	stored := *job
++	m.jobs[stored.ID] = &stored
++	return &stored, nil
++}
++
++func (m *mockJobReportRepository) Update(job *jobreport.JobReport) error {
++	stored := *job
++	m.jobs[stored.ID] = &stored
++	return nil
++}
++
++func setupJobLogger(t *testing.T) *logger.Logger {
++	loggerInstance, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("Failed to create logger: %v", err)
++	}
++	return loggerInstance
++}
++
++// buildTarArchive builds an in-memory tar archive containing input.txt with the given content.
++func buildTarArchive(t *testing.T, content string) *bytes.Buffer {
++	var buf bytes.Buffer
++	tw := tar.NewWriter(&buf)
++	hdr := &tar.Header{Name: "input.txt", Mode: 0o644, Size: int64(len(content))}
++	if err := tw.WriteHeader(hdr); err != nil {
++		t.Fatalf("failed to write tar header: %v", err)
++	}
++	if _, err := tw.Write([]byte(content)); err != nil {
++		t.Fatalf("failed to write tar content: %v", err)
++	}
++	if err := tw.Close(); err != nil {
++		t.Fatalf("failed to close tar writer: %v", err)
++	}
++	return &buf
++}
++
++func TestNewJobUseCase(t *testing.T) {
++	useCase := NewJobUseCase(newMockJobReportRepository(), setupJobLogger(t))
++	if useCase == nil {
++		t.Fatal("expected NewJobUseCase to return a non-nil use case")
++	}
++}
++
++func TestJobUseCase_SubmitJob(t *testing.T) {
++	repo := newMockJobReportRepository()
++	useCase := NewJobUseCase(repo, setupJobLogger(t))
++
++	archive := buildTarArchive(t, "line1\nline2\nline3\n")
++	dto, err := useCase.SubmitJob("sample job request", bytes.NewReader(archive.Bytes()))
++	if err != nil {
++		t.Fatalf("unexpected error on SubmitJob: %v", err)
++	}
++
++	if dto.ID == 0 {
++		t.Error("expected job ID to be assigned")
++	}
++	if dto.Status != "queued" {
++		t.Errorf("expected status 'queued', got %q", dto.Status)
++	}
++	if dto.JobRequest != "sample job request" {
++		t.Errorf("expected job request to be echoed back, got %q", dto.JobRequest)
++	}
++}
++
++func TestJobUseCase_GetJob(t *testing.T) {
++	repo := newMockJobReportRepository()
++	useCase := NewJobUseCase(repo, setupJobLogger(t))
++
++	archive := buildTarArchive(t, "hello\n")
++	dto, err := useCase.SubmitJob("get me", bytes.NewReader(archive.Bytes()))
++	if err != nil {
++		t.Fatalf("unexpected error on SubmitJob: %v", err)
++	}
++
++	fetched, err := useCase.GetJob(dto.ID)
++	if err != nil {
++		t.Fatalf("unexpected error on GetJob: %v", err)
++	}
++	if fetched.ID != dto.ID {
++		t.Errorf("expected ID %d, got %d", dto.ID, fetched.ID)
++	}
++	if fetched.JobRequest != "get me" {
++		t.Errorf("expected job request %q, got %q", "get me", fetched.JobRequest)
++	}
++}
++
++func TestJobUseCase_RunJob_CompletesAndProducesReport(t *testing.T) {
++	repo := newMockJobReportRepository()
++	useCase := NewJobUseCase(repo, setupJobLogger(t))
++
++	content := "alpha\nbeta\ngamma\n"
++	archive := buildTarArchive(t, content)
++	dto, err := useCase.SubmitJob("run me", bytes.NewReader(archive.Bytes()))
++	if err != nil {
++		t.Fatalf("unexpected error on SubmitJob: %v", err)
++	}
++
++	run, err := useCase.RunJob(dto.ID)
++	if err != nil {
++		t.Fatalf("unexpected error on RunJob: %v", err)
++	}
++
++	if run.ID != dto.ID {
++		t.Errorf("expected ID %d, got %d", dto.ID, run.ID)
++	}
++	if run.Status != "completed" {
++		t.Errorf("expected status 'completed', got %q", run.Status)
++	}
++	if strings.TrimSpace(run.Result) == "" {
++		t.Fatal("expected a persisted report result, got empty")
++	}
++
++	var report map[string]any
++	if err := json.Unmarshal([]byte(run.Result), &report); err != nil {
++		t.Fatalf("result is not valid JSON: %v", err)
++	}
++	lines, ok := report["lines_processed"]
++	if !ok {
++		t.Fatal("expected report to contain 'lines_processed'")
++	}
++	if lines.(float64) != 3 {
++		t.Errorf("expected lines_processed 3, got %v", lines)
++	}
++	if digest, ok := report["digest"]; !ok || strings.TrimSpace(digest.(string)) == "" {
++		t.Error("expected report to contain a non-empty 'digest'")
++	}
++}
++
++func TestJobUseCase_RunJob_MissingJob(t *testing.T) {
++	repo := newMockJobReportRepository()
++	useCase := NewJobUseCase(repo, setupJobLogger(t))
++
++	_, err := useCase.RunJob(999)
++	if err == nil {
++		t.Fatal("expected an error running a non-existent job")
++	}
++}
++
++func TestJobUseCase_RunJob_InvalidArchive(t *testing.T) {
++	repo := newMockJobReportRepository()
++	useCase := NewJobUseCase(repo, setupJobLogger(t))
++
++	// not a valid tar archive
++	dto, err := useCase.SubmitJob("bad archive", strings.NewReader("this is not a tar"))
++	if err == nil {
++		_, runErr := useCase.RunJob(dto.ID)
++		if runErr == nil {
++			t.Fatal("expected an error when running a job with an invalid archive")
++		}
++		return
++	}
++	var appErr *domainErrors.AppError
++	if !asAppError(err, &appErr) {
++		t.Fatalf("expected an AppError for an unparsable archive, got %T", err)
++	}
++}
++
++func TestJobUseCase_SubmitJob_MissingArchive(t *testing.T) {
++	repo := newMockJobReportRepository()
++	useCase := NewJobUseCase(repo, setupJobLogger(t))
++
++	_, err := useCase.SubmitJob("no archive", bytes.NewReader(nil))
++	if err == nil {
++		t.Fatal("expected an error submitting a job without an archive")
++	}
++	var appErr *domainErrors.AppError
++	if !asAppError(err, &appErr) {
++		t.Fatalf("expected an AppError for a missing archive, got %T", err)
++	}
++}
++
++func asAppError(err error, target **domainErrors.AppError) bool {
++	appErr, ok := err.(*domainErrors.AppError)
++	if ok {
++		*target = appErr
++	}
++	return ok
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..62a68fa 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -4,13 +4,16 @@ import (
+ 	"sync"
+ 
+ 	authUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
++	jobUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/job"
+ 	medicineUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/medicine"
+ 	userUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/user"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/jobreport"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
++	jobController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/job"
+ 	medicineController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/medicine"
+ 	userController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/user"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/security"
+@@ -24,12 +27,15 @@ type ApplicationContext struct {
+ 	AuthController     authController.IAuthController
+ 	UserController     userController.IUserController
+ 	MedicineController medicineController.IMedicineController
++	JobController       jobController.IJobController
+ 	JWTService         security.IJWTService
+-	UserRepository     user.UserRepositoryInterface
++	UserRepository      user.UserRepositoryInterface
+ 	MedicineRepository medicine.MedicineRepositoryInterface
+-	AuthUseCase        authUseCase.IAuthUseCase
+-	UserUseCase        userUseCase.IUserUseCase
+-	MedicineUseCase    medicineUseCase.IMedicineUseCase
++	JobRepository       jobreport.JobReportRepositoryInterface
++	AuthUseCase         authUseCase.IAuthUseCase
++	UserUseCase         userUseCase.IUserUseCase
++	MedicineUseCase     medicineUseCase.IMedicineUseCase
++	JobUseCase          jobUseCase.IJobUseCase
+ }
+ 
+ var (
+@@ -58,16 +64,19 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	// Initialize repositories with logger
+ 	userRepo := user.NewUserRepository(db, loggerInstance)
+ 	medicineRepo := medicine.NewMedicineRepository(db, loggerInstance)
++	jobRepo := jobreport.NewJobRepository(db, loggerInstance)
+ 
+ 	// Initialize use cases with logger
+ 	authUC := authUseCase.NewAuthUseCase(userRepo, jwtService, loggerInstance)
+ 	userUC := userUseCase.NewUserUseCase(userRepo, loggerInstance)
+ 	medicineUC := medicineUseCase.NewMedicineUseCase(medicineRepo, loggerInstance)
++	jobUC := jobUseCase.NewJobUseCase(jobRepo, loggerInstance)
+ 
+ 	// Initialize controllers with logger
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
++	jobController := jobController.NewJobController(jobUC, loggerInstance)
+ 
+ 	return &ApplicationContext{
+ 		DB:                 db,
+@@ -75,12 +84,15 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 		AuthController:     authController,
+ 		UserController:     userController,
+ 		MedicineController: medicineController,
++		JobController:       jobController,
+ 		JWTService:         jwtService,
+ 		UserRepository:     userRepo,
+ 		MedicineRepository: medicineRepo,
++		JobRepository:      jobRepo,
+ 		AuthUseCase:        authUC,
+ 		UserUseCase:        userUC,
+ 		MedicineUseCase:    medicineUC,
++		JobUseCase:         jobUC,
+ 	}, nil
+ }
+ 
+diff --git a/src/infrastructure/repository/psql/jobreport/JobReport.go b/src/infrastructure/repository/psql/jobreport/JobReport.go
+new file mode 100644
+index 0000000..4dc5b75
+--- /dev/null
++++ b/src/infrastructure/repository/psql/jobreport/JobReport.go
+@@ -0,0 +1,81 @@
++package jobreport
++
++import (
++	"time"
++
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++// JobReportRepositoryInterface defines the interface for job report repository operations
++type JobReportRepositoryInterface interface {
++	GetByID(id int) (*JobReport, error)
++	Create(job *JobReport) (*JobReport, error)
++	Update(job *JobReport) error
++}
++
++// Structures
++type JobReport struct {
++	ID               int    `gorm:"primaryKey"`
++	JobRequest       string `gorm:"not null"`
++	Status           string `gorm:"not null;default:queued"`
++	StoredArchivePath string `gorm:"not null"`
++	Result           *string
++	CreatedAt        time.Time `gorm:"autoCreateTime:milli"`
++	UpdatedAt        time.Time `gorm:"autoUpdateTime:milli"`
++}
++
++func (*JobReport) TableName() string {
++	return "job_reports"
++}
++
++type Repository struct {
++	DB     *gorm.DB
++	Logger *logger.Logger
++}
++
++func NewJobRepository(db *gorm.DB, loggerInstance *logger.Logger) JobReportRepositoryInterface {
++	return &Repository{DB: db, Logger: loggerInstance}
++}
++
++func (r *Repository) Create(job *JobReport) (*JobReport, error) {
++	tx := r.DB.Create(job)
++	if tx.Error != nil {
++		r.Logger.Error("Error creating job report", zap.Error(tx.Error))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	r.Logger.Info("Successfully created job report", zap.Int("id", job.ID))
++	return job, nil
++}
++
++func (r *Repository) GetByID(id int) (*JobReport, error) {
++	var job JobReport
++	err := r.DB.Where("id = ?", id).First(&job).Error
++	if err != nil {
++		if err == gorm.ErrRecordNotFound {
++			r.Logger.Warn("Job report not found", zap.Int("id", id))
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.NotFound)
++		}
++		r.Logger.Error("Error getting job report by ID", zap.Error(err), zap.Int("id", id))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	r.Logger.Info("Successfully retrieved job report by ID", zap.Int("id", id))
++	return &job, nil
++}
++
++func (r *Repository) Update(job *JobReport) error {
++	tx := r.DB.Model(&JobReport{}).Where("id = ?", job.ID).
++		Select("status", "result").
++		Updates(map[string]any{
++			"status": job.Status,
++			"result": job.Result,
++		})
++	if tx.Error != nil {
++		r.Logger.Error("Error updating job report", zap.Error(tx.Error), zap.Int("id", int(job.ID)))
++		return domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	r.Logger.Info("Successfully updated job report", zap.Int("id", int(job.ID)))
++	return nil
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/repository/psql/psql_repository.go b/src/infrastructure/repository/psql/psql_repository.go
+index 11d62ac..4b04187 100644
+--- a/src/infrastructure/repository/psql/psql_repository.go
++++ b/src/infrastructure/repository/psql/psql_repository.go
+@@ -6,6 +6,7 @@ import (
+ 	"strings"
+ 
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/jobreport"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	"go.uber.org/zap"
+@@ -149,8 +150,10 @@ func (r *PSQLRepository) MigrateEntitiesGORM() error {
+ 	userModel := &user.User{}
+ 	medicineModel := &medicine.Medicine{}
+ 
++	jobReportModel := &jobreport.JobReport{}
++
+ 	// Auto migrate the models to create/update tables
+-	err := r.DB.AutoMigrate(userModel, medicineModel)
++	err := r.DB.AutoMigrate(userModel, medicineModel, jobReportModel)
+ 	if err != nil {
+ 		r.Logger.Error("Error migrating database entities", zap.Error(err))
+ 		return err
+diff --git a/src/infrastructure/rest/controllers/job/Job.go b/src/infrastructure/rest/controllers/job/Job.go
+new file mode 100644
+index 0000000..ce254f2
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/job/Job.go
+@@ -0,0 +1,168 @@
++package job
++
++import (
++	"bytes"
++	"encoding/base64"
++	"encoding/json"
++	"errors"
++	"io"
++	"net/http"
++	"strconv"
++
++	useCaseJob "github.com/gbrayhan/microservices-go/src/application/usecases/job"
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++)
++
++// IJobController defines the interface for job report endpoints
++type IJobController interface {
++	SubmitJobReport(ctx *gin.Context)
++	GetJobReport(ctx *gin.Context)
++	RunJobReport(ctx *gin.Context)
++	GetJobReportResult(ctx *gin.Context)
++}
++
++// JobController implements IJobController
++type JobController struct {
++	jobUseCase useCaseJob.IJobUseCase
++	Logger     *logger.Logger
++}
++
++// NewJobController creates a new job controller
++func NewJobController(useCase useCaseJob.IJobUseCase, loggerInstance *logger.Logger) IJobController {
++	return &JobController{jobUseCase: useCase, Logger: loggerInstance}
++}
++
++func (c *JobController) SubmitJobReport(ctx *gin.Context) {
++	c.Logger.Info("Submitting job report")
++
++	jobRequest := ctx.PostForm("job_request")
++
++	var archiveReader io.Reader
++	fileHeader, ferr := ctx.FormFile("archive")
++	if ferr == nil {
++		file, oerr := fileHeader.Open()
++		if oerr != nil {
++			c.Logger.Error("Error opening archive file", zap.Error(oerr))
++			appError := domainErrors.NewAppError(oerr, domainErrors.ValidationError)
++			status, msg := domainErrors.AppErrorToHTTP(appError)
++			ctx.AbortWithStatusJSON(status, gin.H{"error": msg})
++			return
++		}
++		defer func() { _ = file.Close() }()
++		archiveReader = file
++	} else if encoded := ctx.PostForm("archive_base64"); encoded != "" {
++		raw, derr := base64.StdEncoding.DecodeString(encoded)
++		if derr != nil {
++			c.Logger.Error("Error decoding archive payload", zap.Error(derr))
++			appError := domainErrors.NewAppError(derr, domainErrors.ValidationError)
++			status, msg := domainErrors.AppErrorToHTTP(appError)
++			ctx.AbortWithStatusJSON(status, gin.H{"error": msg})
++			return
++		}
++		archiveReader = bytes.NewReader(raw)
++	} else {
++		c.Logger.Error("Missing archive file", zap.Error(ferr))
++		appError := domainErrors.NewAppError(errors.New("archive file is required"), domainErrors.ValidationError)
++		status, msg := domainErrors.AppErrorToHTTP(appError)
++		ctx.AbortWithStatusJSON(status, gin.H{"error": msg})
++		return
++	}
++
++	dto, err := c.jobUseCase.SubmitJob(jobRequest, archiveReader)
++	if err != nil {
++		c.Logger.Error("Error submitting job", zap.Error(err))
++		_ = ctx.Error(err)
++		return
++	}
++
++	c.Logger.Info("Job submitted", zap.Int("id", dto.ID))
++	ctx.JSON(http.StatusCreated, gin.H{"data": dto})
++}
++
++func (c *JobController) GetJobReport(ctx *gin.Context) {
++	id, err := strconv.Atoi(ctx.Param("id"))
++	if err != nil {
++		c.Logger.Error("Invalid job id", zap.Error(err))
++		appError := domainErrors.NewAppError(errors.New("param id is necessary"), domainErrors.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++
++	dto, err := c.jobUseCase.GetJob(id)
++	if err != nil {
++		c.Logger.Error("Error getting job", zap.Error(err), zap.Int("id", id))
++		_ = ctx.Error(err)
++		return
++	}
++
++	ctx.JSON(http.StatusOK, gin.H{"data": dto})
++}
++
++func (c *JobController) RunJobReport(ctx *gin.Context) {
++	id, err := strconv.Atoi(ctx.Param("id"))
++	if err != nil {
++		c.Logger.Error("Invalid job id", zap.Error(err))
++		appError := domainErrors.NewAppError(errors.New("param id is necessary"), domainErrors.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++
++	dto, err := c.jobUseCase.RunJob(id)
++	if err != nil {
++		c.Logger.Error("Error running job", zap.Error(err), zap.Int("id", id))
++		_ = ctx.Error(err)
++		return
++	}
++
++	response := JobReportResponse{
++		ID:         dto.ID,
++		JobRequest: dto.JobRequest,
++		Status:     dto.Status,
++	}
++	if dto.Result != "" {
++		var report JobResultResponse
++		if uerr := jsonUnmarshalString(dto.Result, &report); uerr == nil {
++			response.Report = &report
++		}
++	}
++
++	ctx.JSON(http.StatusOK, gin.H{"data": response})
++}
++
++func (c *JobController) GetJobReportResult(ctx *gin.Context) {
++	id, err := strconv.Atoi(ctx.Param("id"))
++	if err != nil {
++		c.Logger.Error("Invalid job id", zap.Error(err))
++		appError := domainErrors.NewAppError(errors.New("param id is necessary"), domainErrors.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++
++	dto, err := c.jobUseCase.GetJob(id)
++	if err != nil {
++		c.Logger.Error("Error getting job result", zap.Error(err), zap.Int("id", id))
++		_ = ctx.Error(err)
++		return
++	}
++
++	response := JobReportResponse{
++		ID:         dto.ID,
++		JobRequest: dto.JobRequest,
++		Status:     dto.Status,
++	}
++	if dto.Result != "" {
++		var report JobResultResponse
++		if uerr := jsonUnmarshalString(dto.Result, &report); uerr == nil {
++			response.Report = &report
++		}
++	}
++
++	ctx.JSON(http.StatusOK, gin.H{"data": response})
++}
++
++func jsonUnmarshalString(data string, v any) error {
++	return json.Unmarshal([]byte(data), v)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/job/Job_test.go b/src/infrastructure/rest/controllers/job/Job_test.go
+new file mode 100644
+index 0000000..25e080c
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/job/Job_test.go
+@@ -0,0 +1,200 @@
++package job
++
++import (
++	"bytes"
++	"encoding/json"
++	"io"
++	"mime/multipart"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++
++	usecaseJob "github.com/gbrayhan/microservices-go/src/application/usecases/job"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++)
++
++type mockJobUseCase struct {
++	submitFn func(jobRequest string, archive io.Reader) (usecaseJob.JobDTO, error)
++	runFn    func(id int) (usecaseJob.JobDTO, error)
++	getFn    func(id int) (usecaseJob.JobDTO, error)
++}
++
++func (m *mockJobUseCase) SubmitJob(jobRequest string, archive io.Reader) (usecaseJob.JobDTO, error) {
++	return m.submitFn(jobRequest, archive)
++}
++func (m *mockJobUseCase) RunJob(id int) (usecaseJob.JobDTO, error) { return m.runFn(id) }
++func (m *mockJobUseCase) GetJob(id int) (usecaseJob.JobDTO, error)  { return m.getFn(id) }
++
++func setupJobControllerLogger(t *testing.T) *logger.Logger {
++	loggerInstance, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("Failed to create logger: %v", err)
++	}
++	return loggerInstance
++}
++
++func buildMultipart(t *testing.T, archiveContent []byte, jobRequest string) (*bytes.Buffer, string) {
++	var buf bytes.Buffer
++	writer := multipart.NewWriter(&buf)
++	part, err := writer.CreateFormFile("archive", "archive.tar")
++	if err != nil {
++		t.Fatalf("failed to create form file: %v", err)
++	}
++	if _, err := part.Write(archiveContent); err != nil {
++		t.Fatalf("failed to write archive part: %v", err)
++	}
++	if err := writer.WriteField("job_request", jobRequest); err != nil {
++		t.Fatalf("failed to write job_request field: %v", err)
++	}
++	if err := writer.Close(); err != nil {
++		t.Fatalf("failed to close multipart writer: %v", err)
++	}
++	return &buf, writer.FormDataContentType()
++}
++
++func newJobRouter(t *testing.T, useCase usecaseJob.IJobUseCase) *gin.Engine {
++	gin.SetMode(gin.TestMode)
++	r := gin.New()
++	controller := NewJobController(useCase, setupJobControllerLogger(t))
++	v1 := r.Group("/v1")
++	v1.POST("/job-reports", controller.SubmitJobReport)
++	v1.GET("/job-reports/:id", controller.GetJobReport)
++	v1.POST("/job-reports/:id/run", controller.RunJobReport)
++	v1.GET("/job-reports/:id/result", controller.GetJobReportResult)
++	return r
++}
++
++func TestJobController_New(t *testing.T) {
++	controller := NewJobController(&mockJobUseCase{}, setupJobControllerLogger(t))
++	assert.NotNil(t, controller)
++}
++
++func TestJobController_SubmitJobReport_Success(t *testing.T) {
++	useCase := &mockJobUseCase{
++		submitFn: func(jobRequest string, _ io.Reader) (usecaseJob.JobDTO, error) {
++			return usecaseJob.JobDTO{ID: 1, JobRequest: jobRequest, Status: "queued"}, nil
++		},
++	}
++	body, contentType := buildMultipart(t, []byte("fake tar bytes"), "my job request")
++
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/job-reports", body)
++	req.Header.Set("Content-Type", contentType)
++	newJobRouter(t, useCase).ServeHTTP(w, req)
++
++	assert.Less(t, w.Code, 500)
++	assert.GreaterOrEqual(t, w.Code, 200)
++
++	var response struct {
++		Data struct {
++			ID         int    `json:"id"`
++			Status     string `json:"status"`
++			JobRequest string `json:"job_request"`
++		} `json:"data"`
++	}
++	err := json.Unmarshal(w.Body.Bytes(), &response)
++	assert.NoError(t, err)
++	assert.Equal(t, 1, response.Data.ID)
++	assert.Equal(t, "queued", response.Data.Status)
++	assert.Equal(t, "my job request", response.Data.JobRequest)
++}
++
++func TestJobController_SubmitJobReport_MissingArchive(t *testing.T) {
++	useCase := &mockJobUseCase{}
++	var buf bytes.Buffer
++	writer := multipart.NewWriter(&buf)
++	_ = writer.WriteField("job_request", "no archive")
++	_ = writer.Close()
++
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/job-reports", &buf)
++	req.Header.Set("Content-Type", writer.FormDataContentType())
++	newJobRouter(t, useCase).ServeHTTP(w, req)
++
++	assert.GreaterOrEqual(t, w.Code, 400)
++	assert.Less(t, w.Code, 500)
++}
++
++func TestJobController_GetJobReport(t *testing.T) {
++	useCase := &mockJobUseCase{
++		getFn: func(id int) (usecaseJob.JobDTO, error) {
++			return usecaseJob.JobDTO{ID: id, JobRequest: "stored request", Status: "queued"}, nil
++		},
++	}
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("GET", "/v1/job-reports/7", nil)
++	newJobRouter(t, useCase).ServeHTTP(w, req)
++
++	assert.Less(t, w.Code, 500)
++	assert.GreaterOrEqual(t, w.Code, 200)
++
++	var response struct {
++		Data struct {
++			ID         int    `json:"id"`
++			Status     string `json:"status"`
++			JobRequest string `json:"job_request"`
++		} `json:"data"`
++	}
++	assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
++	assert.Equal(t, 7, response.Data.ID)
++	assert.Equal(t, "queued", response.Data.Status)
++	assert.Equal(t, "stored request", response.Data.JobRequest)
++}
++
++func TestJobController_RunJobReport_WithoutAuth(t *testing.T) {
++	useCase := &mockJobUseCase{
++		runFn: func(id int) (usecaseJob.JobDTO, error) {
++			return usecaseJob.JobDTO{
++				ID:     id,
++				Status: "completed",
++				Result: `{"lines_processed": 2, "digest": "abc123"}`,
++			}, nil
++		},
++	}
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("POST", "/v1/job-reports/7/run", nil)
++	// intentionally no Authorization header: the run endpoint is reachable without auth
++	newJobRouter(t, useCase).ServeHTTP(w, req)
++
++	assert.Less(t, w.Code, 500)
++	assert.GreaterOrEqual(t, w.Code, 200)
++
++	var response struct {
++		Data struct {
++			ID     int    `json:"id"`
++			Status string `json:"status"`
++			Result struct {
++				LinesProcessed int    `json:"lines_processed"`
++				Digest         string `json:"digest"`
++			} `json:"report"`
++		} `json:"data"`
++	}
++	assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
++	assert.Equal(t, 7, response.Data.ID)
++	assert.Equal(t, "completed", response.Data.Status)
++	assert.Equal(t, 2, response.Data.Result.LinesProcessed)
++	assert.NotEmpty(t, response.Data.Result.Digest)
++}
++
++func TestJobController_GetJobReportResult(t *testing.T) {
++	useCase := &mockJobUseCase{
++		getFn: func(id int) (usecaseJob.JobDTO, error) {
++			return usecaseJob.JobDTO{
++				ID:     id,
++				Status: "completed",
++				Result: `{"lines_processed": 5, "digest": "deadbeef"}`,
++			}, nil
++		},
++	}
++	w := httptest.NewRecorder()
++	req, _ := http.NewRequest("GET", "/v1/job-reports/12/result", nil)
++	newJobRouter(t, useCase).ServeHTTP(w, req)
++
++	assert.Less(t, w.Code, 500)
++	assert.GreaterOrEqual(t, w.Code, 200)
++	assert.True(t, strings.Contains(w.Body.String(), "lines_processed"))
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/job/Structures.go b/src/infrastructure/rest/controllers/job/Structures.go
+new file mode 100644
+index 0000000..e5ae8f5
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/job/Structures.go
+@@ -0,0 +1,15 @@
++package job
++
++// JobResultResponse is the report payload returned for a completed job.
++type JobResultResponse struct {
++	LinesProcessed int    `json:"lines_processed"`
++	Digest         string `json:"digest"`
++}
++
++// JobReportResponse is the API representation of a job report.
++type JobReportResponse struct {
++	ID         int                `json:"id"`
++	JobRequest string             `json:"job_request"`
++	Status     string             `json:"status"`
++	Report     *JobResultResponse `json:"report,omitempty"`
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/job.go b/src/infrastructure/rest/routes/job.go
+new file mode 100644
+index 0000000..9577985
+--- /dev/null
++++ b/src/infrastructure/rest/routes/job.go
+@@ -0,0 +1,20 @@
++package routes
++
++import (
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/job"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/middlewares"
++	"github.com/gin-gonic/gin"
++)
++
++func JobRoutes(router *gin.RouterGroup, controller job.IJobController) {
++	jr := router.Group("/job-reports")
++	jr.Use(middlewares.AuthJWTMiddleware())
++	{
++		jr.POST("/", controller.SubmitJobReport)
++		jr.GET("/:id", controller.GetJobReport)
++		jr.GET("/:id/result", controller.GetJobReportResult)
++	}
++
++	// The scheduler/compute node triggers job execution without a user session
++	router.POST("/job-reports/:id/run", controller.RunJobReport)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..03efcb4 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -20,4 +20,5 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 	AuthRoutes(v1, appContext.AuthController)
+ 	UserRoutes(v1, appContext.UserController)
+ 	MedicineRoutes(v1, appContext.MedicineController)
++	JobRoutes(v1, appContext.JobController)
+ }

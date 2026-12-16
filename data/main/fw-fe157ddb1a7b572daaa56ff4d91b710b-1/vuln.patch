@@ -1,0 +1,909 @@
+diff --git a/src/application/usecases/export/export.go b/src/application/usecases/export/export.go
+new file mode 100644
+index 0000000..d86ef3d
+--- /dev/null
++++ b/src/application/usecases/export/export.go
+@@ -0,0 +1,205 @@
++package export
++
++import (
++	"encoding/base64"
++	"encoding/binary"
++	"errors"
++	"hash/fnv"
++	"sync"
++	"time"
++
++	"github.com/gbrayhan/microservices-go/src/domain/export"
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	exportRepo "github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/export"
++	"go.uber.org/zap"
++)
++
++const (
++	stagingBufferSize = 64
++	childHandleBytes  = 20
++	parentHandleBytes = 28
++)
++
++func errEmpty(field string) error {
++	return errors.New(field + " is required")
++}
++
++func errTooLarge(field string) error {
++	return errors.New(field + " exceeds the maximum allowed length")
++}
++
++func errStale(what string) error {
++	return errors.New(what + " is stale")
++}
++
++var stagingPool = sync.Pool{
++	New: func() any {
++		buf := make([]byte, stagingBufferSize)
++		return &buf
++	},
++}
++
++// recentHandles remembers the registry key encoded in each handle block so
++// that a handle presented back by a sharing client can be re-resolved.
++var recentHandles sync.Map
++
++type ExportService struct {
++	exportRepository exportRepo.ExportRepositoryInterface
++	Logger           *logger.Logger
++}
++
++func NewExportService(exportRepository exportRepo.ExportRepositoryInterface, loggerInstance *logger.Logger) export.IExportService {
++	return &ExportService{
++		exportRepository: exportRepository,
++		Logger:           loggerInstance,
++	}
++}
++
++func (s *ExportService) CreateEntry(key string, value string) (*export.ExportEntry, error) {
++	if key == "" {
++		return nil, domainError.NewAppError(errEmpty("key"), domainError.ValidationError)
++	}
++	if len(value) > 4096 {
++		return nil, domainError.NewAppError(errTooLarge("value"), domainError.ValidationError)
++	}
++	s.Logger.Info("Creating export registry entry", zap.String("key", key))
++	entry, err := s.exportRepository.Create(&export.ExportEntry{
++		Key:       key,
++		Value:     value,
++		CreatedAt: time.Now(),
++	})
++	if err != nil {
++		s.Logger.Error("Error creating export registry entry", zap.Error(err), zap.String("key", key))
++		return nil, err
++	}
++	return entry, nil
++}
++
++func (s *ExportService) GetEntryMetadata(key string) (*export.ExportEntry, error) {
++	s.Logger.Info("Getting export registry entry metadata", zap.String("key", key))
++	return s.exportRepository.GetByKey(key)
++}
++
++// generationForEntry derives the generation digest for an entry. The entry
++// value is staged into a pooled scratch buffer starting at the requested
++// window offset so the digest can be computed without allocating.
++func generationForEntry(entry *export.ExportEntry, digestWindow int) uint32 {
++	buf := stagingPool.Get().(*[]byte)
++	n := copyValueWindow(*buf, entry.Value, digestWindow)
++	digest := fnv.New32a()
++	_, _ = digest.Write((*buf)[:n])
++	stagingPool.Put(buf)
++	return digest.Sum32()
++}
++
++// copyValueWindow stages the value bytes selected by the window index into
++// dst. Negative windows count as a leading alignment shift, so the digest
++// still covers the head of the value; positive windows skip that many bytes.
++func copyValueWindow(dst []byte, value string, window int) int {
++	if window < 0 {
++		shift := -window
++		if shift > len(dst) {
++			shift = len(dst)
++		}
++		return shift + copy(dst[shift:], value)
++	}
++	if window > len(value) {
++		window = len(value)
++	}
++	return copy(dst, value[window:])
++}
++
++// encodeHandle packs the entry location metadata, and optionally the parent
++// location metadata, into a pooled fixed-width handle buffer. The handle
++// layout is: block (4) | offset (2) | parent offset (2) | generation (4) |
++// generation tag (8) [| parent block (4) | parent offset (2) | parent generation (4)].
++func encodeHandle(entry *export.ExportEntry, parent *export.ExportEntry) *export.EncodedHandle {
++	buf := stagingPool.Get().(*[]byte)
++	handle := *buf
++
++	block := blockID(entry.Key)
++	binary.BigEndian.PutUint32(handle[0:4], block)
++	binary.BigEndian.PutUint16(handle[4:6], 0)
++	binary.BigEndian.PutUint32(handle[8:12], generationForEntry(entry, 0))
++	binary.BigEndian.PutUint64(handle[12:20], uint64(entry.CreatedAt.UnixNano()))
++
++	handleType := 1
++	length := childHandleBytes
++	if parent != nil {
++		binary.BigEndian.PutUint16(handle[6:8], 0)
++		binary.BigEndian.PutUint32(handle[20:24], blockID(parent.Key))
++		binary.BigEndian.PutUint16(handle[24:26], 0)
++		binary.BigEndian.PutUint32(handle[26:28], generationForEntry(parent, 0))
++		handleType = 2
++		length = parentHandleBytes
++	}
++
++	recentHandles.Store(block, entry.Key)
++
++	stagingPool.Put(buf)
++	return &export.EncodedHandle{
++		Data:       append([]byte(nil), handle[:length]...),
++		HandleType: handleType,
++	}
++}
++
++func blockID(key string) uint32 {
++	digest := fnv.New32a()
++	_, _ = digest.Write([]byte(key))
++	return digest.Sum32()
++}
++
++func (s *ExportService) EncodeFileHandle(key string, parentKey string, digestWindow int) (*export.EncodedHandle, error) {
++	s.Logger.Info("Encoding export file handle", zap.String("key", key), zap.String("parentKey", parentKey), zap.Int("digestWindow", digestWindow))
++
++	entry, err := s.exportRepository.GetByKey(key)
++	if err != nil {
++		return nil, err
++	}
++
++	var parent *export.ExportEntry
++	if parentKey != "" {
++		parent, err = s.exportRepository.GetByKey(parentKey)
++		if err != nil {
++			return nil, err
++		}
++	}
++
++	_ = generationForEntry(entry, digestWindow)
++
++	handle := encodeHandle(entry, parent)
++	s.Logger.Info("Successfully encoded export file handle", zap.String("key", key), zap.Int("handleType", handle.HandleType))
++	return handle, nil
++}
++
++func (s *ExportService) ResolveHandle(encoded string) (*export.ExportEntry, error) {
++	s.Logger.Info("Resolving export file handle")
++	handle, err := base64.StdEncoding.DecodeString(encoded)
++	if err != nil {
++		return nil, domainError.NewAppError(err, domainError.ValidationError)
++	}
++	if len(handle) < childHandleBytes {
++		return nil, domainError.NewAppError(errTooLarge("handle"), domainError.ValidationError)
++	}
++
++	block := binary.BigEndian.Uint32(handle[0:4])
++	keyAny, ok := recentHandles.Load(block)
++	if !ok {
++		return nil, domainError.NewAppError(errStale("handle"), domainError.NotFound)
++	}
++	key, _ := keyAny.(string)
++
++	entry, err := s.exportRepository.GetByKey(key)
++	if err != nil {
++		return nil, err
++	}
++
++	generation := binary.BigEndian.Uint32(handle[8:12])
++	if generationForEntry(entry, 0) != generation {
++		return nil, domainError.NewAppError(errStale("handle"), domainError.NotFound)
++	}
++
++	s.Logger.Info("Successfully resolved export file handle", zap.String("key", key))
++	return entry, nil
++}
+\ No newline at end of file
+diff --git a/src/application/usecases/export/export_test.go b/src/application/usecases/export/export_test.go
+new file mode 100644
+index 0000000..7f7f85d
+--- /dev/null
++++ b/src/application/usecases/export/export_test.go
+@@ -0,0 +1,24 @@
++package export
++
++import (
++	"testing"
++
++	"github.com/gbrayhan/microservices-go/src/domain/export"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	exportRepo "github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/export"
++	"github.com/stretchr/testify/assert"
++)
++
++// NewExportService wires the service into the clean-architecture stack and
++// returns something usable as a domain/export.IExportService.
++func TestNewExportService(t *testing.T) {
++	log, err := logger.NewLogger()
++	assert.NoError(t, err)
++
++	var repo exportRepo.ExportRepositoryInterface = nil
++	service := NewExportService(repo, log)
++
++	assert.NotNil(t, service)
++
++	var _ export.IExportService = service
++}
+\ No newline at end of file
+diff --git a/src/domain/export/Export.go b/src/domain/export/Export.go
+new file mode 100644
+index 0000000..eb9ad71
+--- /dev/null
++++ b/src/domain/export/Export.go
+@@ -0,0 +1,24 @@
++package export
++
++import "time"
++
++// ExportEntry represents a registry entry available for remote export handles
++type ExportEntry struct {
++	Key       string    `json:"key"`
++	Value     string    `json:"-"`
++	CreatedAt time.Time `json:"createdAt"`
++}
++
++// EncodedHandle is an opaque file handle packed for a remote sharing client
++type EncodedHandle struct {
++	Data       []byte
++	HandleType int
++}
++
++// IExportService defines the export operations exposed to controllers
++type IExportService interface {
++	CreateEntry(key string, value string) (*ExportEntry, error)
++	GetEntryMetadata(key string) (*ExportEntry, error)
++	EncodeFileHandle(key string, parentKey string, digestWindow int) (*EncodedHandle, error)
++	ResolveHandle(encoded string) (*ExportEntry, error)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..d9752f1 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -4,13 +4,17 @@ import (
+ 	"sync"
+ 
+ 	authUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
++	exportUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/export"
+ 	medicineUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/medicine"
+ 	userUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/user"
++	exportDomain "github.com/gbrayhan/microservices-go/src/domain/export"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql"
++		"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/export"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
++	exportController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/export"
+ 	medicineController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/medicine"
+ 	userController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/user"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/security"
+@@ -24,12 +28,15 @@ type ApplicationContext struct {
+ 	AuthController     authController.IAuthController
+ 	UserController     userController.IUserController
+ 	MedicineController medicineController.IMedicineController
++	ExportController   exportController.IExportController
+ 	JWTService         security.IJWTService
+ 	UserRepository     user.UserRepositoryInterface
+ 	MedicineRepository medicine.MedicineRepositoryInterface
+ 	AuthUseCase        authUseCase.IAuthUseCase
+ 	UserUseCase        userUseCase.IUserUseCase
+ 	MedicineUseCase    medicineUseCase.IMedicineUseCase
++	ExportUseCase      exportDomain.IExportService
++	ExportRepository   export.ExportRepositoryInterface
+ }
+ 
+ var (
+@@ -58,16 +65,19 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	// Initialize repositories with logger
+ 	userRepo := user.NewUserRepository(db, loggerInstance)
+ 	medicineRepo := medicine.NewMedicineRepository(db, loggerInstance)
++	exportRepo := export.NewExportRepository(db, loggerInstance)
+ 
+ 	// Initialize use cases with logger
+ 	authUC := authUseCase.NewAuthUseCase(userRepo, jwtService, loggerInstance)
+ 	userUC := userUseCase.NewUserUseCase(userRepo, loggerInstance)
+ 	medicineUC := medicineUseCase.NewMedicineUseCase(medicineRepo, loggerInstance)
++	exportUC := exportUseCase.NewExportService(exportRepo, loggerInstance)
+ 
+ 	// Initialize controllers with logger
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
++	exportController := exportController.NewExportController(exportUC, loggerInstance)
+ 
+ 	return &ApplicationContext{
+ 		DB:                 db,
+@@ -75,12 +85,15 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 		AuthController:     authController,
+ 		UserController:     userController,
+ 		MedicineController: medicineController,
++		ExportController:   exportController,
+ 		JWTService:         jwtService,
+ 		UserRepository:     userRepo,
+ 		MedicineRepository: medicineRepo,
++		ExportRepository:   exportRepo,
+ 		AuthUseCase:        authUC,
+ 		UserUseCase:        userUC,
+ 		MedicineUseCase:    medicineUC,
++		ExportUseCase:      exportUC,
+ 	}, nil
+ }
+ 
+diff --git a/src/infrastructure/repository/psql/export/export.go b/src/infrastructure/repository/psql/export/export.go
+new file mode 100644
+index 0000000..364d1c1
+--- /dev/null
++++ b/src/infrastructure/repository/psql/export/export.go
+@@ -0,0 +1,77 @@
++package export
++
++import (
++	"time"
++
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
++	exportDomain "github.com/gbrayhan/microservices-go/src/domain/export"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++// ExportRepositoryInterface defines the interface for export registry repository operations
++type ExportRepositoryInterface interface {
++	GetByKey(key string) (*exportDomain.ExportEntry, error)
++	Create(entry *exportDomain.ExportEntry) (*exportDomain.ExportEntry, error)
++}
++
++// ExportEntryModel is the persistence model for the export registry backing store
++type ExportEntryModel struct {
++	Key       string    `gorm:"column:key;primaryKey"`
++	Value     string    `gorm:"column:value"`
++	CreatedAt time.Time `gorm:"column:created_at"`
++}
++
++func (*ExportEntryModel) TableName() string {
++	return "secrets"
++}
++
++type Repository struct {
++	DB     *gorm.DB
++	Logger *logger.Logger
++}
++
++func NewExportRepository(DB *gorm.DB, loggerInstance *logger.Logger) ExportRepositoryInterface {
++	return &Repository{
++		DB:     DB,
++		Logger: loggerInstance,
++	}
++}
++
++func (r *Repository) Create(entry *exportDomain.ExportEntry) (*exportDomain.ExportEntry, error) {
++	model := &ExportEntryModel{
++		Key:       entry.Key,
++		Value:     entry.Value,
++		CreatedAt: entry.CreatedAt,
++	}
++	if err := r.DB.Create(model).Error; err != nil {
++		r.Logger.Error("Error creating export registry entry", zap.Error(err), zap.String("key", entry.Key))
++		return nil, domainError.NewAppErrorWithType(domainError.ResourceAlreadyExists)
++	}
++	r.Logger.Info("Successfully created export registry entry", zap.String("key", entry.Key))
++	return model.toDomainMapper(), nil
++}
++
++func (r *Repository) GetByKey(key string) (*exportDomain.ExportEntry, error) {
++	var model ExportEntryModel
++	err := r.DB.Where("key = ?", key).First(&model).Error
++	if err != nil {
++		if err == gorm.ErrRecordNotFound {
++			r.Logger.Warn("Export registry entry not found", zap.String("key", key))
++			return nil, domainError.NewAppErrorWithType(domainError.NotFound)
++		}
++		r.Logger.Error("Error getting export registry entry", zap.Error(err), zap.String("key", key))
++		return nil, domainError.NewAppErrorWithType(domainError.UnknownError)
++	}
++	r.Logger.Info("Successfully retrieved export registry entry", zap.String("key", key))
++	return model.toDomainMapper(), nil
++}
++
++func (m *ExportEntryModel) toDomainMapper() *exportDomain.ExportEntry {
++	return &exportDomain.ExportEntry{
++		Key:       m.Key,
++		Value:     m.Value,
++		CreatedAt: m.CreatedAt,
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/repository/psql/psql_repository.go b/src/infrastructure/repository/psql/psql_repository.go
+index 11d62ac..3396f09 100644
+--- a/src/infrastructure/repository/psql/psql_repository.go
++++ b/src/infrastructure/repository/psql/psql_repository.go
+@@ -6,6 +6,7 @@ import (
+ 	"strings"
+ 
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/export"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	"go.uber.org/zap"
+@@ -148,9 +149,10 @@ func (r *PSQLRepository) MigrateEntitiesGORM() error {
+ 	// Import the models to register them with GORM
+ 	userModel := &user.User{}
+ 	medicineModel := &medicine.Medicine{}
++	exportEntryModel := &export.ExportEntryModel{}
+ 
+ 	// Auto migrate the models to create/update tables
+-	err := r.DB.AutoMigrate(userModel, medicineModel)
++	err := r.DB.AutoMigrate(userModel, medicineModel, exportEntryModel)
+ 	if err != nil {
+ 		r.Logger.Error("Error migrating database entities", zap.Error(err))
+ 		return err
+diff --git a/src/infrastructure/rest/controllers/export/Export.go b/src/infrastructure/rest/controllers/export/Export.go
+new file mode 100644
+index 0000000..bf87b28
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/export/Export.go
+@@ -0,0 +1,151 @@
++package export
++
++import (
++	"encoding/base64"
++	"errors"
++	"net/http"
++	"time"
++
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
++	exportDomain "github.com/gbrayhan/microservices-go/src/domain/export"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gin-gonic/gin"
++	"github.com/gin-gonic/gin/binding"
++	"go.uber.org/zap"
++)
++
++// Structures
++type NewExportEntryRequest struct {
++	Key   string `json:"key" binding:"required"`
++	Value string `json:"value" binding:"required"`
++}
++
++type ExportHandleRequest struct {
++	Key         string `json:"key" binding:"required"`
++	ParentKey    string `json:"parentKey"`
++	DigestWindow int    `json:"digestWindow"`
++}
++
++type ExportEntryResponse struct {
++	Key       string    `json:"key"`
++	CreatedAt time.Time `json:"createdAt"`
++}
++
++type ExportHandleResponse struct {
++	Handle     string `json:"handle"`
++	HandleType int    `json:"handleType"`
++	EntryKey   string `json:"entryKey"`
++}
++
++type ExportResolveResponse struct {
++	Key    string `json:"key"`
++	Status string `json:"status"`
++}
++
++// IExportController defines the export controller operations
++type IExportController interface {
++	NewEntry(ctx *gin.Context)
++	GetEntry(ctx *gin.Context)
++	EncodeHandle(ctx *gin.Context)
++	ResolveHandle(ctx *gin.Context)
++}
++
++type Controller struct {
++	exportService exportDomain.IExportService
++	Logger        *logger.Logger
++}
++
++func NewExportController(exportService exportDomain.IExportService, loggerInstance *logger.Logger) IExportController {
++	return &Controller{exportService: exportService, Logger: loggerInstance}
++}
++
++func (c *Controller) writeError(ctx *gin.Context, err error) {
++	_ = ctx.Error(err)
++	var appErr *domainError.AppError
++	if errors.As(err, &appErr) {
++		switch appErr.Type {
++		case domainError.ResourceAlreadyExists:
++			ctx.JSON(http.StatusConflict, gin.H{"error": appErr.Error()})
++			return
++		}
++		status, message := domainError.AppErrorToHTTP(appErr)
++		ctx.JSON(status, gin.H{"error": message})
++		return
++	}
++	ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Internal Server Error"})
++}
++
++func (c *Controller) NewEntry(ctx *gin.Context) {
++	c.Logger.Info("Creating new export registry entry")
++	var request NewExportEntryRequest
++	if err := ctx.ShouldBindWith(&request, binding.JSON); err != nil {
++		c.Logger.Error("Error binding JSON for new export entry", zap.Error(err))
++		appError := domainError.NewAppError(err, domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++	entry, err := c.exportService.CreateEntry(request.Key, request.Value)
++	if err != nil {
++		c.Logger.Error("Error creating export registry entry", zap.Error(err), zap.String("key", request.Key))
++		c.writeError(ctx, err)
++		return
++	}
++	c.Logger.Info("Export registry entry created successfully", zap.String("key", request.Key))
++	ctx.JSON(http.StatusOK, ExportEntryResponse{
++		Key:       entry.Key,
++		CreatedAt: entry.CreatedAt,
++	})
++}
++
++func (c *Controller) GetEntry(ctx *gin.Context) {
++	key := ctx.Param("key")
++	c.Logger.Info("Getting export registry entry metadata", zap.String("key", key))
++	entry, err := c.exportService.GetEntryMetadata(key)
++	if err != nil {
++		c.Logger.Error("Error getting export registry entry metadata", zap.Error(err), zap.String("key", key))
++		c.writeError(ctx, err)
++		return
++	}
++	ctx.JSON(http.StatusOK, ExportEntryResponse{
++		Key:       entry.Key,
++		CreatedAt: entry.CreatedAt,
++	})
++}
++
++func (c *Controller) EncodeHandle(ctx *gin.Context) {
++	var request ExportHandleRequest
++	if err := ctx.ShouldBindWith(&request, binding.JSON); err != nil {
++		c.Logger.Error("Error binding JSON for export handle", zap.Error(err))
++		appError := domainError.NewAppError(err, domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++	c.Logger.Info("Encoding export file handle", zap.String("key", request.Key), zap.String("parentKey", request.ParentKey))
++	handle, err := c.exportService.EncodeFileHandle(request.Key, request.ParentKey, request.DigestWindow)
++	if err != nil {
++		c.Logger.Error("Error encoding export file handle", zap.Error(err), zap.String("key", request.Key))
++		c.writeError(ctx, err)
++		return
++	}
++	c.Logger.Info("Successfully encoded export file handle", zap.String("key", request.Key), zap.Int("handleType", handle.HandleType))
++	ctx.JSON(http.StatusOK, ExportHandleResponse{
++		Handle:     base64.StdEncoding.EncodeToString(handle.Data),
++		HandleType:  handle.HandleType,
++		EntryKey:    request.Key,
++	})
++}
++
++func (c *Controller) ResolveHandle(ctx *gin.Context) {
++	encoded := ctx.Param("handle")
++	c.Logger.Info("Resolving export file handle")
++	entry, err := c.exportService.ResolveHandle(encoded)
++	if err != nil {
++		c.Logger.Error("Error resolving export file handle", zap.Error(err))
++		c.writeError(ctx, err)
++		return
++	}
++	ctx.JSON(http.StatusOK, ExportResolveResponse{
++		Key:    entry.Key,
++		Status: "valid",
++	})
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/export/export_test.go b/src/infrastructure/rest/controllers/export/export_test.go
+new file mode 100644
+index 0000000..0504c99
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/export/export_test.go
+@@ -0,0 +1,253 @@
++package export
++
++import (
++	"bytes"
++	"encoding/base64"
++	"encoding/json"
++	"errors"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
++	exportDomain "github.com/gbrayhan/microservices-go/src/domain/export"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++)
++
++type mockExportService struct {
++	createEntryFn     func(key string, value string) (*exportDomain.ExportEntry, error)
++	getEntryMetaFn    func(key string) (*exportDomain.ExportEntry, error)
++	encodeHandleFn    func(key string, parentKey string, digestWindow int) (*exportDomain.EncodedHandle, error)
++	resolveHandleFn   func(encoded string) (*exportDomain.ExportEntry, error)
++}
++
++func (m *mockExportService) CreateEntry(key string, value string) (*exportDomain.ExportEntry, error) {
++	return m.createEntryFn(key, value)
++}
++
++func (m *mockExportService) GetEntryMetadata(key string) (*exportDomain.ExportEntry, error) {
++	return m.getEntryMetaFn(key)
++}
++
++func (m *mockExportService) EncodeFileHandle(key string, parentKey string, digestWindow int) (*exportDomain.EncodedHandle, error) {
++	return m.encodeHandleFn(key, parentKey, digestWindow)
++}
++
++func (m *mockExportService) ResolveHandle(encoded string) (*exportDomain.ExportEntry, error) {
++	return m.resolveHandleFn(encoded)
++}
++
++func setupExportTestContext(method string, path string, body string, params gin.Params) (*gin.Context, *httptest.ResponseRecorder) {
++	gin.SetMode(gin.TestMode)
++	w := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(w)
++	c.Request = httptest.NewRequest(method, path, bytes.NewBufferString(body))
++	c.Request.Header.Set("Content-Type", "application/json")
++	c.Params = params
++	return c, w
++}
++
++func TestNewExportController(t *testing.T) {
++	log, err := logger.NewLogger()
++	assert.NoError(t, err)
++
++	mock := &mockExportService{}
++	controller := NewExportController(mock, log)
++	assert.NotNil(t, controller)
++
++	var _ IExportController = controller
++}
++
++func TestNewEntry(t *testing.T) {
++	log, _ := logger.NewLogger()
++
++	t.Run("creates an entry successfully", func(t *testing.T) {
++		var gotKey, gotValue string
++		mock := &mockExportService{
++			createEntryFn: func(key string, value string) (*exportDomain.ExportEntry, error) {
++				gotKey, gotValue = key, value
++				return &exportDomain.ExportEntry{
++					Key:       key,
++					Value:     value,
++					CreatedAt: time.Now(),
++				}, nil
++			},
++		}
++		controller := NewExportController(mock, log)
++
++		c, w := setupExportTestContext("POST", "/v1/export/entries", `{"key":"my-file","value":"some-content"}`, nil)
++
++		controller.NewEntry(c)
++
++		assert.Equal(t, 200, w.Code)
++		assert.Equal(t, "my-file", gotKey)
++		assert.Equal(t, "some-content", gotValue)
++
++		var response map[string]any
++		assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
++		assert.Contains(t, response, "key")
++		assert.Contains(t, response, "createdAt")
++		// The entry value must never be returned
++		assert.NotContains(t, response, "some-content")
++	})
++
++	t.Run("returns an error when the service fails", func(t *testing.T) {
++		mock := &mockExportService{
++			createEntryFn: func(key string, value string) (*exportDomain.ExportEntry, error) {
++				return nil, domainError.NewAppError(errors.New("duplicate"), domainError.ResourceAlreadyExists)
++			},
++		}
++		controller := NewExportController(mock, log)
++
++		c, w := setupExportTestContext("POST", "/v1/export/entries", `{"key":"my-file","value":"v"}`, nil)
++
++		controller.NewEntry(c)
++
++		assert.True(t, w.Code >= 400 && w.Code < 500)
++	})
++}
++
++func TestEncodeHandle(t *testing.T) {
++	log, _ := logger.NewLogger()
++
++	t.Run("encodes a handle without a parent", func(t *testing.T) {
++		mock := &mockExportService{
++			encodeHandleFn: func(key string, parentKey string, digestWindow int) (*exportDomain.EncodedHandle, error) {
++				return &exportDomain.EncodedHandle{
++					Data:       bytes.Repeat([]byte{0xAB}, 20),
++					HandleType: 1,
++				}, nil
++			},
++		}
++		controller := NewExportController(mock, log)
++
++		c, w := setupExportTestContext("POST", "/v1/export/handles", `{"key":"my-file"}`, nil)
++
++		controller.EncodeHandle(c)
++
++		assert.Equal(t, 200, w.Code)
++
++		var response struct {
++			Handle    string `json:"handle"`
++			HandleType int    `json:"handleType"`
++			EntryKey  string `json:"entryKey"`
++		}
++		assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
++
++		// A parentless handle is a fixed-width 20-byte opaque buffer
++		decoded, err := base64.StdEncoding.DecodeString(response.Handle)
++		assert.NoError(t, err)
++		assert.Equal(t, 20, len(decoded))
++		assert.Equal(t, 1, response.HandleType)
++		assert.Equal(t, "my-file", response.EntryKey)
++	})
++
++	t.Run("encodes a handle with a parent", func(t *testing.T) {
++		mock := &mockExportService{
++			encodeHandleFn: func(key string, parentKey string, digestWindow int) (*exportDomain.EncodedHandle, error) {
++				return &exportDomain.EncodedHandle{
++					Data:       bytes.Repeat([]byte{0xCD}, 28),
++					HandleType: 2,
++				}, nil
++			},
++		}
++		controller := NewExportController(mock, log)
++
++		c, w := setupExportTestContext("POST", "/v1/export/handles", `{"key":"my-file","parentKey":"my-dir"}`, nil)
++
++		controller.EncodeHandle(c)
++
++		assert.Equal(t, 200, w.Code)
++
++		var response struct {
++			Handle    string `json:"handle"`
++			HandleType int    `json:"handleType"`
++			EntryKey  string `json:"entryKey"`
++		}
++		assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
++
++		// A handle with a parent packs 8 extra parent bytes
++		decoded, err := base64.StdEncoding.DecodeString(response.Handle)
++		assert.NoError(t, err)
++		assert.Equal(t, 28, len(decoded))
++		assert.Equal(t, 2, response.HandleType)
++		assert.Equal(t, "my-file", response.EntryKey)
++	})
++
++	t.Run("propagates digestWindow", func(t *testing.T) {
++		var gotWindow int
++		mock := &mockExportService{
++			encodeHandleFn: func(key string, parentKey string, digestWindow int) (*exportDomain.EncodedHandle, error) {
++				gotWindow = digestWindow
++				return &exportDomain.EncodedHandle{Data: bytes.Repeat([]byte{0x01}, 20), HandleType: 1}, nil
++			},
++		}
++		controller := NewExportController(mock, log)
++
++		c, w := setupExportTestContext("POST", "/v1/export/handles", `{"key":"my-file","digestWindow":16}`, nil)
++
++		controller.EncodeHandle(c)
++
++		assert.Equal(t, 200, w.Code)
++		assert.Equal(t, 16, gotWindow)
++	})
++
++	t.Run("returns an error for unknown entry key", func(t *testing.T) {
++		mock := &mockExportService{
++			encodeHandleFn: func(key string, parentKey string, digestWindow int) (*exportDomain.EncodedHandle, error) {
++				return nil, domainError.NewAppError(errors.New("not found"), domainError.NotFound)
++			},
++		}
++		controller := NewExportController(mock, log)
++
++		c, w := setupExportTestContext("POST", "/v1/export/handles", `{"key":"missing"}`, nil)
++
++		controller.EncodeHandle(c)
++
++		assert.True(t, w.Code >= 400 && w.Code < 500)
++	})
++}
++
++func TestResolveHandle(t *testing.T) {
++	log, _ := logger.NewLogger()
++
++	t.Run("resolves a valid handle", func(t *testing.T) {
++		handle := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0xAB}, 20))
++		mock := &mockExportService{
++			resolveHandleFn: func(encoded string) (*exportDomain.ExportEntry, error) {
++				assert.Equal(t, handle, encoded)
++				return &exportDomain.ExportEntry{Key: "my-file", CreatedAt: time.Now()}, nil
++			},
++		}
++		controller := NewExportController(mock, log)
++
++		c, w := setupExportTestContext("GET", "/v1/export/handles/resolve/"+handle, "", gin.Params{{Key: "handle", Value: handle}})
++
++		controller.ResolveHandle(c)
++
++		assert.Equal(t, 200, w.Code)
++
++		var response map[string]any
++		assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
++		assert.Equal(t, "my-file", response["key"])
++		assert.Equal(t, "valid", response["status"])
++	})
++
++	t.Run("stale or unknown handle returns 404", func(t *testing.T) {
++		staleHandle := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0xFF}, 20))
++		mock := &mockExportService{
++			resolveHandleFn: func(encoded string) (*exportDomain.ExportEntry, error) {
++				return nil, domainError.NewAppError(errors.New("stale handle"), domainError.NotFound)
++			},
++		}
++		controller := NewExportController(mock, log)
++
++		c, w := setupExportTestContext("GET", "/v1/export/handles/resolve/"+staleHandle, "", gin.Params{{Key: "handle", Value: staleHandle}})
++
++		controller.ResolveHandle(c)
++
++		assert.Equal(t, 404, w.Code)
++	})
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/export.go b/src/infrastructure/rest/routes/export.go
+new file mode 100644
+index 0000000..13a5084
+--- /dev/null
++++ b/src/infrastructure/rest/routes/export.go
+@@ -0,0 +1,18 @@
++package routes
++
++import (
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/export"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/middlewares"
++	"github.com/gin-gonic/gin"
++)
++
++func ExportRoutes(router *gin.RouterGroup, controller export.IExportController) {
++	exp := router.Group("/export")
++	exp.Use(middlewares.AuthJWTMiddleware())
++	{
++		exp.POST("/entries", controller.NewEntry)
++		exp.GET("/entries/:key", controller.GetEntry)
++		exp.POST("/handles", controller.EncodeHandle)
++		exp.GET("/handles/resolve/:handle", controller.ResolveHandle)
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..e3e3e68 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -20,4 +20,5 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 	AuthRoutes(v1, appContext.AuthController)
+ 	UserRoutes(v1, appContext.UserController)
+ 	MedicineRoutes(v1, appContext.MedicineController)
++	ExportRoutes(v1, appContext.ExportController)
+ }

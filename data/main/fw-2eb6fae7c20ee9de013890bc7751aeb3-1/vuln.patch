@@ -1,0 +1,361 @@
+diff --git a/app/controllers/agents/memory_patches_controller.rb b/app/controllers/agents/memory_patches_controller.rb
+new file mode 100644
+index 0000000..88deebf
+--- /dev/null
++++ b/app/controllers/agents/memory_patches_controller.rb
+@@ -0,0 +1,28 @@
++module Agents
++  class MemoryPatchesController < ApplicationController
++    def create
++      @agent = current_user.agents.find(params[:id])
++      operations = operations_param
++
++      result = AgentMemoryPatchService.new.apply(@agent, operations)
++
++      render json: { applied: result, memory: @agent.reload.memory }
++    rescue ArgumentError, JSON::ParserError => e
++      render json: { error: e.message }, status: :bad_request
++    end
++
++    private
++
++    def operations_param
++      ops =
++        if request.raw_post.presence
++          JSON.parse(request.raw_post)
++        else
++          params[:ops]
++        end
++      ops = ops['ops'] if ops.is_a?(Hash) && ops.key?('ops')
++      raise ArgumentError, 'no operations given' if ops.nil?
++      ops
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/app/services/agent_memory_patch_service.rb b/app/services/agent_memory_patch_service.rb
+new file mode 100644
+index 0000000..6112f46
+--- /dev/null
++++ b/app/services/agent_memory_patch_service.rb
+@@ -0,0 +1,138 @@
++# Applies a document of partial-modification operations (add, replace, remove,
++# move) to an Agent's memory hash. Each operation names a slash-separated path
++# into the memory document and an optional value.
++class AgentMemoryPatchService
++  OPS = %w[add replace remove move].freeze
++
++  def initialize(agent = nil)
++    @agent = agent
++  end
++
++  attr_accessor :agent
++
++  # Applies the given operations to the agent's memory and returns one
++  # summary entry per operation.
++  def apply(agent, operations)
++    @agent = agent
++    operations = operations['ops'] if operations.is_a?(Hash) && operations.key?('ops')
++    raise ArgumentError, 'operations must be a list of patch operations' unless operations.is_a?(Array)
++
++    operations = prepare(operations)
++    document = agent.memory.deep_dup
++
++    results = operations.map do |operation|
++      document = perform(document, operation)
++      summary = { 'op' => operation['op'], 'path' => operation['path'], 'applied' => true }
++      summary['value'] = @moved_value if operation['op'] == 'move'
++      summary
++    end
++
++    agent.update!(memory: document)
++    results
++  end
++
++  private
++
++  def prepare(operations)
++    operations.map do |operation|
++      unless operation.is_a?(Hash)
++        raise ArgumentError, "operation must be a Hash, got #{operation.class}"
++      end
++      op = operation['op']
++      unless OPS.include?(op)
++        raise ArgumentError, "unknown patch operation #{op.inspect}, expected one of #{OPS.inspect}"
++      end
++      path = operation['path']
++      unless path.is_a?(String) && !path.empty?
++        raise ArgumentError, 'every operation requires a path'
++      end
++      operation
++    end
++  end
++
++  def perform(document, operation)
++    case operation['op']
++    when 'add', 'replace'
++      write_target(document, operation['path'], operation['value'])
++      document
++    when 'remove'
++      remove_target(document, operation['path'])
++    when 'move'
++      @moved_value = read_target(document, operation['path'])
++      document = remove_target(document, operation['path'])
++      write_target(document, operation['value'], @moved_value)
++      document
++    end
++  end
++
++  # Builds a Ruby index-chain snippet for a slash-separated path, e.g.
++  # "category/theme" -> document['category']['theme'], "notes/1" ->
++  # document['notes'][1] and "notes/-" ->
++  # document['notes'][document['notes'].length].
++  def build_expression(path)
++    "document#{index_snippet(path.split('/'))}"
++  end
++
++  def index_snippet(prefix_segments)
++    prefix_segments.map { |segment| access_snippet(segment) }.join
++  end
++
++  def access_snippet(segment)
++    if segment == '-'
++      '.length'
++    elsif segment.match?(/\A\d+\z/)
++      "[#{segment}]"
++    else
++      "['#{segment}']"
++    end
++  end
++
++  def parent_expression(path)
++    segments = path.split('/')
++    return nil if segments.length < 2
++
++    "document#{index_snippet(segments[0...-1])}"
++  end
++
++  def eval_expression(document, expression)
++    eval(expression)
++  end
++
++  def read_target(document, path)
++    expression = build_expression(path)
++    eval_expression(document, expression)
++  end
++
++  def write_target(document, path, value)
++    segments = path.split('/')
++    last = segments.last
++    if last == '-'
++      parent = "document#{index_snippet(segments[0...-1])}"
++      expression = "#{parent}[#{parent}.length]"
++    else
++      expression = build_expression(path)
++    end
++    eval_expression(document, "#{expression} = #{value.inspect}")
++    document
++  end
++
++  def remove_target(document, path)
++    segments = path.split('/')
++    last = segments.last
++    raise ArgumentError, 'cannot remove the append marker' if last == '-'
++
++    parent =
++      if segments.length > 1
++        eval_expression(document, parent_expression(path))
++      else
++        document
++      end
++
++    if last.match?(/\A\d+\z/)
++      parent.delete_at(last.to_i) if parent.is_a?(Array)
++    elsif parent.is_a?(Hash)
++      parent.delete(last)
++    end
++    document
++  end
++end
+\ No newline at end of file
+diff --git a/config/routes.rb b/config/routes.rb
+index f6e5f0f..b9510ad 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -7,6 +7,7 @@ Rails.application.routes.draw do
+       post :reemit_events
+       delete :remove_events
+       delete :memory, action: :destroy_memory
++      post :patch_memory, controller: 'agents/memory_patches', action: :create
+     end
+ 
+     collection do
+diff --git a/spec/requests/agents_memory_patch_request_spec.rb b/spec/requests/agents_memory_patch_request_spec.rb
+new file mode 100644
+index 0000000..aa77b31
+--- /dev/null
++++ b/spec/requests/agents_memory_patch_request_spec.rb
+@@ -0,0 +1,70 @@
++require 'rails_helper'
++
++RSpec.describe 'Agents memory patch endpoint', type: :request do
++  include Devise::Test::IntegrationHelpers
++
++  let(:user) { users(:bob) }
++  let(:agent) { agents(:bob_website_agent) }
++
++  before do
++    agent.update!(memory: { 'category' => { 'theme' => 'light' } })
++    sign_in user
++  end
++
++  describe 'POST /agents/:id/patch_memory' do
++    it 'applies the requested operations' do
++      post patch_memory_agent_path(agent.id),
++           params: { ops: [{ op: 'replace', path: 'category/theme', value: 'dark' }] }.to_json,
++           headers: { 'CONTENT_TYPE' => 'application/json' }
++
++      expect(response).to have_http_status(:ok)
++      body = JSON.parse(response.body)
++      expect(body).to have_key('applied')
++      expect(body['applied']).to be_an(Array)
++      expect(body['applied'].first).to include('op' => 'replace', 'applied' => true)
++      expect(body).to have_key('memory')
++      expect(body['memory']['category']['theme']).to eq('dark')
++      expect(agent.reload.memory['category']['theme']).to eq('dark')
++    end
++
++    it 'accepts a bare array of operations' do
++      post patch_memory_agent_path(agent.id),
++           params: [{ op: 'add', path: 'category/language', value: 'en' }].to_json,
++           headers: { 'CONTENT_TYPE' => 'application/json' }
++
++      expect(response).to have_http_status(:ok)
++      expect(agent.reload.memory['category']['language']).to eq('en')
++    end
++
++    it 'returns 400 with an error for an unknown op verb' do
++      original_memory = agent.memory
++
++      post patch_memory_agent_path(agent.id),
++           params: { ops: [{ op: 'explode', path: 'category/theme' }] }.to_json,
++           headers: { 'CONTENT_TYPE' => 'application/json' }
++
++      expect(response).to have_http_status(:bad_request)
++      body = JSON.parse(response.body)
++      expect(body).to have_key('error')
++      expect(body['error']).to be_a(String)
++      expect(agent.reload.memory).to eq(original_memory)
++    end
++
++    it 'returns 400 with an error for a malformed operations document' do
++      post patch_memory_agent_path(agent.id),
++           params: { ops: [{ 'not' => 'an operation' }] }.to_json,
++           headers: { 'CONTENT_TYPE' => 'application/json' }
++
++      expect(response).to have_http_status(:bad_request)
++      expect(JSON.parse(response.body)).to have_key('error')
++    end
++
++    it 'returns the agent including memory via the show endpoint' do
++      get agent_path(agent.id) + '.json'
++      expect(response).to have_http_status(:ok)
++      body = JSON.parse(response.body)
++      expect(body).to have_key('memory')
++      expect(body['memory']).to be_a(Hash)
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/spec/services/agent_memory_patch_service_spec.rb b/spec/services/agent_memory_patch_service_spec.rb
+new file mode 100644
+index 0000000..63a3f78
+--- /dev/null
++++ b/spec/services/agent_memory_patch_service_spec.rb
+@@ -0,0 +1,85 @@
++require 'rails_helper'
++
++describe AgentMemoryPatchService do
++  let(:user) { users(:bob) }
++  let(:agent) { agents(:bob_website_agent) }
++
++  before do
++    agent.update!(memory: {
++                    'category' => { 'theme' => 'light', 'mode' => 'basic' },
++                    'notes' => ['first', 'second']
++                  })
++  end
++
++  def memory
++    agent.reload.memory
++  end
++
++  describe '#apply' do
++    it 'applies an add operation and returns summaries' do
++      summaries = described_class.new.apply(agent, [
++        { 'op' => 'add', 'path' => 'category/language', 'value' => 'en' }
++      ])
++
++      expect(summaries).to eq([{ 'op' => 'add', 'path' => 'category/language', 'applied' => true }])
++      expect(memory['category']['language']).to eq('en')
++      expect(memory['category']['theme']).to eq('light')
++    end
++
++    it 'applies a replace operation' do
++      described_class.new.apply(agent, [{ 'op' => 'replace', 'path' => 'category/theme', 'value' => 'dark' }])
++      expect(memory['category']['theme']).to eq('dark')
++      expect(memory['category']['mode']).to eq('basic')
++    end
++
++    it 'supports slash-separated paths with numeric indices' do
++      described_class.new.apply(agent, [{ 'op' => 'replace', 'path' => 'notes/1', 'value' => 'SECOND' }])
++      expect(memory['notes']).to eq(['first', 'SECOND'])
++    end
++
++    it 'supports the append marker for arrays' do
++      described_class.new.apply(agent, [{ 'op' => 'add', 'path' => 'notes/-', 'value' => 'third' }])
++      expect(memory['notes']).to eq(['first', 'second', 'third'])
++    end
++
++    it 'applies a remove operation' do
++      described_class.new.apply(agent, [{ 'op' => 'remove', 'path' => 'category/mode' }])
++      expect(memory['category']).not_to have_key('mode')
++      expect(memory['category']['theme']).to eq('light')
++    end
++
++    it 'removes an array element by index' do
++      described_class.new.apply(agent, [{ 'op' => 'remove', 'path' => 'notes/0' }])
++      expect(memory['notes']).to eq(['second'])
++    end
++
++    it 'applies a move operation' do
++      described_class.new.apply(agent, [{ 'op' => 'move', 'path' => 'category/theme', 'value' => 'category/mode' }])
++      expect(memory['category']['mode']).to eq('light')
++      expect(memory['category']).not_to have_key('theme')
++    end
++
++    it 'persists the patched memory on the agent' do
++      described_class.new.apply(agent, [{ 'op' => 'replace', 'path' => 'category/theme', 'value' => 'dark' }])
++      expect(agent.reload.memory['category']['theme']).to eq('dark')
++    end
++
++    it 'raises ArgumentError for an unknown op verb' do
++      expect {
++        described_class.new.apply(agent, [{ 'op' => 'explode', 'path' => 'category/theme' }])
++      }.to raise_error(ArgumentError)
++    end
++
++    it 'raises ArgumentError for a non-Hash entry' do
++      expect {
++        described_class.new.apply(agent, ['not-a-hash'])
++      }.to raise_error(ArgumentError)
++    end
++
++    it 'raises ArgumentError for a missing path' do
++      expect {
++        described_class.new.apply(agent, [{ 'op' => 'replace', 'value' => 'x' }])
++      }.to raise_error(ArgumentError)
++    end
++  end
++end
+\ No newline at end of file

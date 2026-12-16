@@ -1,0 +1,356 @@
+diff --git a/app/controllers/outbound_http_controller.rb b/app/controllers/outbound_http_controller.rb
+new file mode 100644
+index 0000000..afb4f4f
+--- /dev/null
++++ b/app/controllers/outbound_http_controller.rb
+@@ -0,0 +1,28 @@
++# Issues outbound HTTP requests on behalf of a caller and returns the parsed
++# upstream response. Used for simple integrations that need direct control over
++# the request line and headers.
++class OutboundHttpController < ApplicationController
++  skip_before_action :verify_authenticity_token, only: :create
++  skip_before_action :authenticate_user!, only: :create
++  wrap_parameters false
++
++  def create
++    request_params = params.require(:outbound_request)
++    permitted = request_params.permit(:method, :url, :body, :version, headers: {})
++
++    client = OutboundHttp::Client.new(
++      method: permitted[:method],
++      url: permitted[:url],
++      headers: permitted[:headers] || {},
++      body: permitted[:body],
++      version: permitted[:version]
++    )
++
++    result = client.perform
++    render json: { status: result[:status], reason: result[:reason], headers: result[:headers], body: result[:body] }
++  rescue OutboundHttp::InvalidRequest => e
++    render json: { error: e.message }, status: :bad_request
++  rescue OutboundHttp::ConnectionFailed, Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Errno::ETIMEDOUT => e
++    render json: { error: e.message }, status: :bad_gateway
++  end
++end
+\ No newline at end of file
+diff --git a/app/lib/outbound_http.rb b/app/lib/outbound_http.rb
+new file mode 100644
+index 0000000..e75c884
+--- /dev/null
++++ b/app/lib/outbound_http.rb
+@@ -0,0 +1,159 @@
++require "socket"
++require "openssl"
++require "uri"
++require "network_timeout"
++
++# Minimal HTTP client used for outbound requests made on behalf of a user.
++# Writes the request directly to a TCP connection and parses the response.
++module OutboundHttp
++  class Error < StandardError; end
++  class ConnectionFailed < Error; end
++  class InvalidRequest < Error; end
++
++  class Client
++    DEFAULT_PORT = 80
++    HTTPS_PORT = 443
++
++    attr_reader :method, :url, :headers, :body, :version
++
++    def initialize(options = {})
++      @method  = (options[:method] || "GET").to_s.upcase
++      @url     = options[:url].to_s
++      @headers = options[:headers] || {}
++      @body     = options[:body]
++      @version = options[:version]
++      @headers = {} unless @headers.respond_to?(:each)
++    end
++
++    def perform
++      uri = URI.parse(@url)
++      raise InvalidRequest, "only http and https URLs are supported" unless ["http", "https"].include?(uri.scheme)
++
++      host = uri.host
++      port = uri.port || (uri.scheme == "https" ? HTTPS_PORT : DEFAULT_PORT)
++      use_ssl = uri.scheme == "https"
++      target = uri.request_uri || "/"
++
++      NetworkTimeout.within { perform_over_socket(host, port, use_ssl, target) }
++    rescue URI::InvalidURIError, InvalidRequest => e
++      raise InvalidRequest, e.message
++    end
++
++    def perform_over_socket(host, port, use_ssl, target)
++      socket = NetworkTimeout.within { open_socket(host, port, use_ssl) }
++      begin
++        send_request(socket, target)
++        read_response(socket)
++      ensure
++        socket.close unless socket.closed?
++      end
++    end
++
++    def open_socket(host, port, use_ssl)
++      socket = TCPSocket.new(host, port)
++      socket.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
++      if use_ssl
++        ssl = OpenSSL::SSL::SSLSocket.new(socket)
++        ssl.sync_close = true
++        ssl.connect
++        ssl
++      else
++        socket
++      end
++    rescue SystemCallError, OpenSSL::SSL::SSLError => e
++      raise ConnectionFailed, "could not connect to #{host}:#{port} (#{e.class})"
++    end
++
++    def version_parts
++      value = @version
++      return %w[1 1] if value.nil?
++
++      if value.is_a?(String)
++        parts = value.split(".")
++        parts = parts.length == 1 ? [parts[0], parts[0]] : parts
++        return parts
++      end
++
++      if value.is_a?(Hash)
++        return [value["major"], value["minor"]] if value.key?("major")
++        return [value["0"], value["1"]] if value.key?("0")
++      end
++
++      [value[0], value[1]]
++    rescue NoMethodError, TypeError => e
++      raise InvalidRequest, "version must be a dotted pair, a major/minor pair, or an object with major and minor fields"
++    end
++
++    def request_line(target)
++      major, minor = version_parts
++      "#{@method} #{target} HTTP/#{major}.#{minor}"
++    end
++
++    def send_request(socket, target)
++      out = +"#{request_line(target)}\r\n"
++      @headers.each do |name, value|
++        out << "#{name}: #{value}\r\n"
++      end
++      out << "Host: #{host_header}\r\n"
++      out << "Connection: close\r\n"
++      if @body
++        out << "Content-Length: #{@body.bytesize}\r\n"
++      end
++      out << "\r\n"
++      out << @body if @body
++      socket.write(out)
++    end
++
++    def host_header
++      uri = URI.parse(@url)
++      uri.host
++    end
++
++    def read_response(socket)
++      status_line = socket.gets("\r\n")
++      raise ConnectionFailed, "empty response from upstream" if status_line.nil? || status_line.strip.empty?
++
++      status_line = status_line.strip
++      match = status_line.match(%r{\AHTTP/[\d.]+\s+(\d{3})(?:\s+(.*))?\z})
++      status = match ? match[1].to_i : 200
++      reason = match && match[2] ? match[2] : ""
++
++      response_headers = {}
++      while (line = socket.gets("\r\n"))
++        line = line.strip
++        break if line.empty?
++        name, _, value = line.partition(":")
++        next if value.nil?
++        response_headers[name.strip] = value.strip
++      end
++
++      response_body = read_body(socket, response_headers)
++
++      { status: status, reason: reason, headers: response_headers, body: response_body }
++    end
++
++    def read_body(socket, response_headers)
++      length_header = response_headers.keys.find { |k| k.downcase == "content-length" }
++      chunked = response_headers.keys.any? { |k| k.downcase == "transfer-encoding" && response_headers[k] =~ /chunked/i }
++      if chunked
++        read_chunked(socket)
++      elsif length_header
++        length = response_headers[length_header].to_i
++        length.positive? ? socket.read(length) : ""
++      else
++        socket.read || ""
++      end
++    end
++
++    def read_chunked(socket)
++      body = +""
++      while (size_line = socket.gets("\r\n"))
++        size = size_line.strip.to_i(16)
++        break if size.zero?
++        body << (socket.read(size) || "")
++        socket.read(2)
++      end
++      body
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/config/routes.rb b/config/routes.rb
+index f6e5f0f..7a1bf36 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -100,6 +100,8 @@ Rails.application.routes.draw do
+   post  "/users/:user_id/webhooks/:agent_id/:secret" => "web_requests#handle_request" # legacy
+   post  "/users/:user_id/update_location/:secret" => "web_requests#update_location" # legacy
+ 
++  post  "/outbound_http" => "outbound_http#create"
++
+   devise_for :users,
+              controllers: {
+                omniauth_callbacks: 'omniauth_callbacks',
+diff --git a/spec/requests/outbound_http_spec.rb b/spec/requests/outbound_http_spec.rb
+new file mode 100644
+index 0000000..0e2709e
+--- /dev/null
++++ b/spec/requests/outbound_http_spec.rb
+@@ -0,0 +1,135 @@
++require "rails_helper"
++
++describe "OutboundHttp" do
++  let(:host) { "127.0.0.1" }
++
++  # Starts a one-shot TCP server that captures the raw request and replies.
++  def start_upstream(response_body = "upstream hello")
++    server = TCPServer.new(host, 0)
++    port = server.addr[1]
++    thread = Thread.new do
++      client = server.accept
++      request = +""
++      request << client.readpartial(4096) until request.include?("\r\n\r\n")
++      headers = request.split("\r\n")
++      content_length = headers.find { |h| h =~ /^Content-Length:/i }
++      if content_length
++        remaining = content_length.split(":")[1].to_i - (request.length - request.index("\r\n\r\n") - 4)
++        request << client.read(remaining) if remaining > 0
++      end
++      body = response_body
++      client.write("HTTP/1.1 200 OK\r\nContent-Length: #{body.bytesize}\r\nX-Upstream: yes\r\n\r\n#{body}")
++      client.close
++      request
++    end
++    [server, port, thread]
++  end
++
++  def perform_request(method: "GET", url:, headers: {}, body: nil, version: "1.1")
++    OutboundHttp::Client.new(method: method, url: url, headers: headers, body: body, version: version).perform
++  end
++
++  describe OutboundHttp::Client do
++    it "performs a GET request and returns the parsed upstream response" do
++      server, port, thread = start_upstream("hello world")
++      begin
++        result = perform_request(url: "http://#{host}:#{port}/path?q=1")
++        raw_request = thread.value
++
++        expect(result).to be_a(Hash)
++        expect(result[:status]).to eq(200)
++        expect(result[:reason]).to be_a(String)
++        expect(result[:headers]).to be_a(Hash)
++        expect(result[:body]).to eq("hello world")
++
++        expect(raw_request).to start_with("GET /path?q=1 HTTP/1.1\r\n")
++      ensure
++        server.close unless server.closed?
++      end
++    end
++
++    it "writes caller headers, a Content-Length and the body for a POST request" do
++      server, port, thread = start_upstream
++      begin
++        result = perform_request(
++          method: "POST",
++          url: "http://#{host}:#{port}/submit",
++          headers: { "X-Custom" => "custom-value" },
++          body: "the-payload"
++        )
++        raw_request = thread.value
++
++        expect(result[:status]).to eq(200)
++        expect(raw_request).to start_with("POST /submit HTTP/1.1\r\n")
++        expect(raw_request).to include("x-custom: custom-value").or include("X-Custom: custom-value")
++        expect(raw_request).to match(/content-length:\s*11/i)
++        expect(raw_request).to end_with("the-payload")
++      ensure
++        server.close unless server.closed?
++      end
++    end
++
++    it "accepts structured version values (array and object form)" do
++      [ [1, 0], { "major" => 1, "minor" => 0 } ].each do |version|
++        server, port, thread = start_upstream
++        begin
++          result = perform_request(url: "http://#{host}:#{port}/", version: version)
++          raw_request = thread.value
++          expect(result[:status]).to eq(200)
++          expect(raw_request).to start_with("GET / HTTP/1.0\r\n")
++        ensure
++          server.close unless server.closed?
++        end
++      end
++    end
++  end
++
++  describe "POST /outbound_http" do
++    it "performs the outbound request without a login and returns the upstream response as JSON" do
++      server, port, thread = start_upstream("upstream body")
++      begin
++        post "/outbound_http", params: {
++          outbound_request: {
++            method: "GET",
++            url: "http://#{host}:#{port}/resource?x=2",
++            headers: { "X-Test" => "1" },
++            version: "1.1"
++          }
++        }, as: :json
++        thread.value
++
++        expect(response).to be_successful
++        json = JSON.parse(response.body)
++        expect(json["status"]).to eq(200)
++        expect(json["reason"]).to be_a(String)
++        expect(json["headers"]).to be_a(Hash)
++        expect(json["body"]).to eq("upstream body")
++      ensure
++        server.close unless server.closed?
++      end
++    end
++
++    it "returns an error response with an error message for a bad URL" do
++      post "/outbound_http", params: {
++        outbound_request: { method: "GET", url: "://bad url", headers: {} }
++      }, as: :json
++
++      expect(response.status).to eq(400).or eq(502)
++      json = JSON.parse(response.body)
++      expect(json["error"]).to be_a(String)
++    end
++
++    it "returns an error response when the upstream connection is refused" do
++      server = TCPServer.new(host, 0)
++      port = server.addr[1]
++      server.close
++
++      post "/outbound_http", params: {
++        outbound_request: { method: "GET", url: "http://#{host}:#{port}/", headers: {} }
++      }, as: :json
++
++      expect(response.status).to eq(400).or eq(502)
++      expect(JSON.parse(response.body)["error"]).to be_a(String)
++    end
++  end
++end
+\ No newline at end of file

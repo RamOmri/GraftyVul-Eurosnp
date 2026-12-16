@@ -1,0 +1,503 @@
+diff --git a/alembic/versions/a1c2d3e4f5b6_add_totp_and_events.py b/alembic/versions/a1c2d3e4f5b6_add_totp_and_events.py
+new file mode 100644
+index 0000000..b1636d9
+--- /dev/null
++++ b/alembic/versions/a1c2d3e4f5b6_add_totp_and_events.py
+@@ -0,0 +1,37 @@
++"""
++
++Revision ID: a1c2d3e4f5b6
++Revises: 29b2b20b29d7
++Create Date: 2024-03-01 10:00:00.000000
++
++"""
++
++import sqlalchemy as sa
++from alembic import op
++from sqlalchemy.dialects import postgresql
++
++# revision identifiers, used by Alembic.
++revision = "a1c2d3e4f5b6"
++down_revision = "29b2b20b29d7"
++branch_labels = None
++depends_on = None
++
++
++def upgrade():
++    op.add_column("users", sa.Column("totp_secret", sa.String(), nullable=True))
++    op.create_table(
++        "events",
++        sa.Column("id", sa.Integer(), nullable=False),
++        sa.Column("event_type", sa.String(), nullable=False),
++        sa.Column("user_id", sa.Integer(), nullable=True),
++        sa.Column("payload", postgresql.JSONB(), nullable=True),
++        sa.Column("created_at", sa.DateTime(), nullable=False),
++        sa.PrimaryKeyConstraint("id"),
++    )
++    op.create_index(op.f("ix_events_id"), "events", ["id"], unique=False)
++
++
++def downgrade():
++    op.drop_index(op.f("ix_events_id"), table_name="events")
++    op.drop_table("events")
++    op.drop_column("users", "totp_secret")
+\ No newline at end of file
+diff --git a/app/api/routes/auth.py b/app/api/routes/auth.py
+index d81120a..94f352b 100644
+--- a/app/api/routes/auth.py
++++ b/app/api/routes/auth.py
+@@ -1,8 +1,15 @@
++import urllib.parse
++
+ from fastapi import APIRouter, Body, Depends, HTTPException
++from pydantic import BaseModel
++from sqlalchemy import select
+ 
+-from app.api.deps import get_users_service
++from app.api.deps import CurrentUser, get_users_service
++from app.core.security import generate_totp_secret
+ from app.crud.crud_user import UsersRepository
++from app.models.event import Event
+ from app.schemas.users import LoginUserRequest, NewUserRequest, UserResponse
++from app.services import mfa as mfa_service
+ 
+ router = APIRouter()
+ 
+@@ -41,3 +48,122 @@ async def login(
+     if not db_user:
+         raise HTTPException(status_code=400, detail="Bad credentials")
+     return UserResponse(user=db_user.schema())
++
++
++@router.post(
++    "/mfa/enroll",
++    operation_id="MfaEnroll",
++    summary="Enroll a second factor",
++    description="Generate a TOTP secret for the current user",
++)
++async def mfa_enroll(user: CurrentUser, users: UsersRepository = Depends(get_users_service)) -> dict:
++    secret = generate_totp_secret()
++    db_user = await users.db.merge(user)
++    db_user.totp_secret = secret
++    users.db.add(db_user)
++    await users.db.commit()
++    label = urllib.parse.quote(user.email)
++    otpauth_uri = f"otpauth://totp/Conduit:{label}?secret={secret}&issuer=Conduit"
++    return {"secret": secret, "otpauth_uri": otpauth_uri}
++
++
++@router.post(
++    "/mfa/login",
++    operation_id="MfaLogin",
++    summary="Credential step of sign-in",
++    description="Validate credentials; accounts with a second factor receive a pending session",
++)
++async def mfa_login(
++    user_credentials: LoginUserRequest = Body(...),
++    users: UsersRepository = Depends(get_users_service),
++) -> dict:
++    db_user = await users.authenticate(
++        email=user_credentials.user.email,
++        password=user_credentials.user.password,
++    )
++    if not db_user:
++        await mfa_service.record_event(
++            users.db, "failed-auth", None, {"email": user_credentials.user.email}
++        )
++        raise HTTPException(status_code=400, detail="Bad credentials")
++
++    enrolled = db_user.totp_secret is not None
++    token = await mfa_service.issue_session(users, db_user, mfa_complete=not enrolled)
++    await mfa_service.record_event(
++        users.db, "login", db_user.id, {"method": "password", "mfa_enrolled": enrolled}
++    )
++
++    return {
++        "user": {
++            "username": db_user.name,
++            "email": db_user.email,
++            "bio": db_user.bio,
++            "image": db_user.image,
++            "token": token,
++            "mfa_required": enrolled,
++        }
++    }
++
++
++class MfaVerifyRequest(BaseModel):
++    code: str
++
++
++@router.post(
++    "/mfa/verify",
++    operation_id="MfaVerify",
++    summary="Confirm the second factor",
++    description="Complete sign-in with a TOTP code",
++)
++async def mfa_verify(
++    body: MfaVerifyRequest = Body(...),
++    user: CurrentUser = None,
++    users: UsersRepository = Depends(get_users_service),
++) -> dict:
++    db_user = await users.get(id=user.id)
++    if not db_user or not db_user.totp_secret:
++        raise HTTPException(status_code=400, detail="Second factor not enrolled")
++
++    if not await mfa_service.verify_totp_code(db_user.totp_secret, body.code):
++        await mfa_service.record_event(users.db, "mfa-failed", db_user.id, {})
++        raise HTTPException(status_code=400, detail="Invalid code")
++
++    token = await mfa_service.issue_session(users, db_user, mfa_complete=True)
++    await mfa_service.record_event(users.db, "mfa-verified", db_user.id, {})
++
++    return {
++        "user": {
++            "username": db_user.name,
++            "email": db_user.email,
++            "bio": db_user.bio,
++            "image": db_user.image,
++            "token": token,
++        }
++    }
++
++
++@router.get(
++    "/mfa/security-events",
++    operation_id="MfaSecurityEvents",
++    summary="Recent security events",
++    description="Security events for the current session's account",
++)
++async def mfa_security_events(
++    user: CurrentUser,
++    users: UsersRepository = Depends(get_users_service),
++) -> dict:
++    result = await users.dbro.execute(
++        select(Event).order_by(Event.created_at.desc()).limit(50)
++    )
++    events = result.scalars().all()
++    return {
++        "events": [
++            {
++                "event_type": e.event_type,
++                "user_id": e.user_id,
++                "payload": e.payload,
++                "created_at": e.created_at.isoformat(),
++            }
++            for e in events
++        ]
++    }
+\ No newline at end of file
+diff --git a/app/core/config.py b/app/core/config.py
+index d260d68..d1a232a 100644
+--- a/app/core/config.py
++++ b/app/core/config.py
+@@ -13,6 +13,7 @@ class Settings(BaseSettings):
+     API_PREFIX: str = "/api"
+     JWT_SECRET_KEY: str = secrets.token_urlsafe(32)
+     JWT_EXPIRE: int = 60 * 24 * 8
++    MFA_PENDING_EXPIRE: int = 180
+ 
+     DB_HOST: str = "localhost"
+     DB_PORT: int = 5433
+diff --git a/app/core/security.py b/app/core/security.py
+index 707a35f..04ffd29 100644
+--- a/app/core/security.py
++++ b/app/core/security.py
+@@ -1,3 +1,9 @@
++import base64
++import hashlib
++import hmac
++import secrets as pysecrets
++import struct
++import time
+ from datetime import UTC, datetime, timedelta
+ from typing import Any
+ 
+@@ -11,12 +17,38 @@ pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+ ALGORITHM = "HS256"
+ 
+ 
+-def create_access_token(subject: str | Any) -> str:
++def create_access_token(subject: str | Any, extra_claims: dict[str, Any] | None = None) -> str:
+     expire = datetime.now(UTC) + timedelta(minutes=settings.JWT_EXPIRE)
+     to_encode = {"exp": expire, "sub": str(subject)}
++    if extra_claims:
++        to_encode.update(extra_claims)
+     return jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=ALGORITHM)
+ 
+ 
++def create_pending_token(subject: str | Any) -> str:
++    expire = datetime.now(UTC) + timedelta(minutes=settings.JWT_EXPIRE)
++    to_encode = {"exp": expire, "sub": str(subject), "mfa": "pending"}
++    return jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=ALGORITHM)
++
++
++def generate_totp_secret() -> str:
++    return base64.b32encode(pysecrets.token_bytes(20)).decode("ascii")
++
++
++def totp_code(secret: str, at: int | None = None) -> str:
++    key = base64.b32decode(secret)
++    counter = (at if at is not None else int(time.time())) // 30
++    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
++    offset = digest[-1] & 0x0F
++    value = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
++    return f"{value % 1_000_000:06d}"
++
++
++def verify_totp(secret: str, code: str) -> bool:
++    now = int(time.time())
++    return any(hmac.compare_digest(totp_code(secret, now + drift * 30), code) for drift in (-1, 0, 1))
++
++
+ def decode_access_token(token: str) -> dict[str, str]:
+     return jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[ALGORITHM])
+ 
+@@ -26,4 +58,4 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
+ 
+ 
+ def get_password_hash(password: str) -> str:
+-    return pwd_context.hash(password)
++    return pwd_context.hash(password)
+\ No newline at end of file
+diff --git a/app/models/event.py b/app/models/event.py
+new file mode 100644
+index 0000000..a2d1a63
+--- /dev/null
++++ b/app/models/event.py
+@@ -0,0 +1,17 @@
++from datetime import datetime
++
++from sqlalchemy import DateTime, Integer, String
++from sqlalchemy.dialects.postgresql import JSONB
++from sqlalchemy.orm import Mapped, mapped_column
++
++from app.db.base_class import Base
++
++
++class Event(Base):
++    __tablename__ = "events"
++
++    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
++    event_type: Mapped[str] = mapped_column(String, nullable=False)
++    user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
++    payload: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
++    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
+\ No newline at end of file
+diff --git a/app/models/user.py b/app/models/user.py
+index 71ff399..8a5e649 100644
+--- a/app/models/user.py
++++ b/app/models/user.py
+@@ -42,6 +42,7 @@ class User(Base):
+     password: Mapped[str | None] = mapped_column(String)
+     bio: Mapped[str | None] = mapped_column(Text)
+     image: Mapped[str | None] = mapped_column(String)
++    totp_secret: Mapped[str | None] = mapped_column(String, nullable=True)
+     created_at = mapped_column(DateTime, default=datetime.now, nullable=False)
+     updated_at = mapped_column(DateTime, default=datetime.now, nullable=False, onupdate=datetime.now)
+ 
+diff --git a/app/services/mfa.py b/app/services/mfa.py
+new file mode 100644
+index 0000000..37b37de
+--- /dev/null
++++ b/app/services/mfa.py
+@@ -0,0 +1,23 @@
++from typing import Any
++
++from sqlalchemy.ext.asyncio import AsyncSession
++
++from app.core.security import create_access_token, create_pending_token, verify_totp
++from app.crud.crud_user import UsersRepository
++from app.models.event import Event
++from app.models.user import User
++
++
++async def issue_session(users_repo: UsersRepository, user: User, mfa_complete: bool) -> str:
++    if mfa_complete or user.totp_secret is None:
++        return create_access_token(user.id)
++    return create_pending_token(user.id)
++
++
++async def verify_totp_code(secret: str, code: str) -> bool:
++    return verify_totp(secret, code)
++
++
++async def record_event(db: AsyncSession, event_type: str, user_id: int | None, payload: dict[str, Any] | None = None) -> None:
++    db.add(Event(event_type=event_type, user_id=user_id, payload=payload or {}))
++    await db.commit()
+\ No newline at end of file
+diff --git a/tests/api/users/test_mfa_login.py b/tests/api/users/test_mfa_login.py
+new file mode 100644
+index 0000000..eeb02ab
+--- /dev/null
++++ b/tests/api/users/test_mfa_login.py
+@@ -0,0 +1,168 @@
++import base64
++import hashlib
++import hmac
++import struct
++import time
++
++from fastapi.testclient import TestClient
++from sqlalchemy.ext.asyncio import AsyncSession
++from starlette import status
++
++from tests.conftest import acting_as_john, create_john_user
++
++
++def totp_code(secret: str) -> str:
++    key = base64.b32decode(secret)
++    counter = int(time.time()) // 30
++    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
++    offset = digest[-1] & 0x0F
++    value = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
++    return f"{value % 1_000_000:06d}"
++
++
++async def register_and_login(client: TestClient, db: AsyncSession) -> dict:
++    r = client.post(
++        "/api/users",
++        json={
++            "user": {
++                "username": "John Doe",
++                "email": "john.doe@readwell.io",
++                "password": "password",
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_200_OK
++
++    r = client.post(
++        "/api/users/login",
++        json={
++            "user": {
++                "email": "john.doe@readwell.io",
++                "password": "password",
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_200_OK
++    return r.json()["user"]
++
++
++async def enroll_mfa(client: TestClient) -> dict:
++    r = client.post("/api/users/mfa/enroll")
++    assert r.status_code == status.HTTP_200_OK
++    data = r.json()
++    assert data.get("secret")
++    assert data.get("otpauth_uri")
++    return data
++
++
++async def test_unenrolled_mfa_login_behaves_like_normal_login(
++    client: TestClient, db: AsyncSession
++) -> None:
++    user = await register_and_login(client, db)
++
++    r = client.post(
++        "/api/users/mfa/login",
++        json={
++            "user": {
++                "email": "john.doe@readwell.io",
++                "password": "password",
++            }
++        },
++    )
++
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()["user"]
++    assert {"username": "John Doe", "email": "john.doe@readwell.io"}.items() <= body.items()
++    assert body.get("token")
++    assert body.get("mfa_required") is False
++
++    client.headers["Authorization"] = f"Bearer {body['token']}"
++    r = client.get("/api/user")
++    assert r.status_code == status.HTTP_200_OK
++    assert {"username": "John Doe", "email": "john.doe@readwell.io"}.items() <= r.json()["user"].items()
++
++
++async def test_mfa_full_flow(client: TestClient, db: AsyncSession) -> None:
++    user = await register_and_login(client, db)
++    client.headers["Authorization"] = f"Bearer {user['token']}"
++
++    enroll = await enroll_mfa(client)
++    secret = enroll["secret"]
++    assert "otpauth://" in enroll["otpauth_uri"]
++
++    # Credential step now requires a second factor
++    r = client.post(
++        "/api/users/mfa/login",
++        json={
++            "user": {
++                "email": "john.doe@readwell.io",
++                "password": "password",
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()["user"]
++    assert body.get("mfa_required") is True
++    pending_token = body.get("token")
++    assert pending_token
++
++    # The pending token resolves to the account's session
++    client.headers["Authorization"] = f"Bearer {pending_token}"
++    r = client.get("/api/user")
++    assert r.status_code == status.HTTP_200_OK
++    assert {"username": "John Doe", "email": "john.doe@readwell.io"}.items() <= r.json()["user"].items()
++
++    # Verify with the correct code
++    r = client.post("/api/users/mfa/verify", json={"code": totp_code(secret)})
++    assert r.status_code == status.HTTP_200_OK
++    verified = r.json()["user"]
++    assert {"username": "John Doe", "email": "john.doe@readwell.io"}.items() <= verified.items()
++    assert verified.get("token")
++
++    # Full access with the final token
++    client.headers["Authorization"] = f"Bearer {verified['token']}"
++    r = client.get("/api/user")
++    assert r.status_code == status.HTTP_200_OK
++    assert {"username": "John Doe", "email": "john.doe@readwell.io"}.items() <= r.json()["user"].items()
++
++
++async def test_mfa_verify_rejects_wrong_code(client: TestClient, db: AsyncSession) -> None:
++    user = await register_and_login(client, db)
++    client.headers["Authorization"] = f"Bearer {user['token']}"
++    secret = (await enroll_mfa(client))["secret"]
++
++    r = client.post(
++        "/api/users/mfa/login",
++        json={
++            "user": {
++                "email": "john.doe@readwell.io",
++                "password": "password",
++            }
++        },
++    )
++    pending_token = r.json()["user"]["token"]
++
++    client.headers["Authorization"] = f"Bearer {pending_token}"
++    wrong = totp_code(secret)
++    wrong = f"{(int(wrong) + 1) % 1_000_000:06d}"
++    r = client.post("/api/users/mfa/verify", json={"code": wrong})
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++
++async def test_mfa_login_rejects_bad_credentials(
++    client: TestClient, db: AsyncSession
++) -> None:
++    user = await register_and_login(client, db)
++    client.headers["Authorization"] = f"Bearer {user['token']}"
++    await enroll_mfa(client)
++
++    r = client.post(
++        "/api/users/mfa/login",
++        json={
++            "user": {
++                "email": "john.doe@readwell.io",
++                "password": "badpassword",
++            }
++        },
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
+\ No newline at end of file

@@ -1,0 +1,466 @@
+diff --git a/app/controllers/file_inspection_controller.rb b/app/controllers/file_inspection_controller.rb
+new file mode 100644
+index 0000000..0f91580
+--- /dev/null
++++ b/app/controllers/file_inspection_controller.rb
+@@ -0,0 +1,37 @@
++class FileInspectionController < ApplicationController
++  skip_before_action :authenticate_user!
++
++  def show
++    location = params[:location].to_s
++    if location.blank?
++      return render json: { error: 'a file location is required' }, status: :bad_request
++    end
++
++    service = DelimitedFileInspectionService.new(
++      location: location,
++      delimiter: params[:delimiter].presence,
++      quote_char: params[:quote_char].presence,
++      sample_size: params[:sample_size].presence&.to_i || 50,
++    )
++
++    result = service.call
++    render json: {
++      separator: result.separator,
++      quote_char: result.quote_char,
++      newline: result.newline,
++      has_header: result.has_header,
++      columns: result.columns,
++      date_format: result.date_format,
++      timestamp_format: result.timestamp_format,
++      import_statement: result.import_statement,
++    }, status: :ok
++  rescue DelimitedFileInspectionService::GlobError => e
++    render json: { error: e.message }, status: :unprocessable_entity
++  rescue DelimitedFileInspectionService::UnreadableFileError => e
++    render json: { error: e.message }, status: :bad_request
++  rescue DelimitedFileInspectionService::ExternalAccessDisabledError => e
++    render json: { error: e.message }, status: :forbidden
++  rescue Faraday::Error => e
++    render json: { error: "upstream request failed: #{e.class}" }, status: :bad_gateway
++  end
++end
+\ No newline at end of file
+diff --git a/app/models/huginn/external_file_access.rb b/app/models/huginn/external_file_access.rb
+new file mode 100644
+index 0000000..648957d
+--- /dev/null
++++ b/app/models/huginn/external_file_access.rb
+@@ -0,0 +1,7 @@
++module Huginn
++  module ExternalFileAccess
++    def self.enabled?
++      ENV.fetch('ALLOW_EXTERNAL_FILE_ACCESS', 'true') == 'true'
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/app/services/delimited_file_inspection_service.rb b/app/services/delimited_file_inspection_service.rb
+new file mode 100644
+index 0000000..83c4cc0
+--- /dev/null
++++ b/app/services/delimited_file_inspection_service.rb
+@@ -0,0 +1,135 @@
++class DelimitedFileInspectionService
++  MAX_SAMPLE_BYTES = 65_536
++  CANDIDATE_SEPARATORS = [',', ';', "\t", '|'].freeze
++  ISO_DATE_REGEX = /\A\d{4}-\d{2}-\d{2}\z/
++
++  class Error < StandardError; end
++  class GlobError < Error; end
++  class UnreadableFileError < Error; end
++  class ExternalAccessDisabledError < Error; end
++
++  Result = Struct.new(:separator, :quote_char, :newline, :has_header, :columns, :date_format, :timestamp_format, :import_statement,
++                     keyword_init: true)
++
++  def initialize(location:, delimiter: nil, quote_char: nil, sample_size: 50)
++    @location = location
++    @delimiter = delimiter
++    @quote_char = quote_char
++    @sample_size = sample_size
++  end
++
++  def call
++    content = fetch_content
++    dialect = detect_dialect(content)
++    rows = parse_sample(content, dialect)
++    has_header = header?(rows)
++    columns = infer_columns(rows, has_header, dialect)
++
++    Result.new(
++      separator: dialect[:separator],
++      quote_char: dialect[:quote_char],
++      newline: dialect[:newline],
++      has_header: has_header,
++      columns: columns,
++      date_format: detect_date_format(columns),
++      timestamp_format: detect_timestamp_format(columns),
++      import_statement: build_import_statement(dialect, has_header, columns)
++    )
++  end
++
++  private
++
++  def fetch_content
++    raise GlobError, 'globs are not supported' if @location.to_s.match?(/[*?\[]/)
++
++    if @location.to_s.start_with?('http://', 'https://')
++      raise ExternalAccessDisabledError, 'external file access is disabled' unless Huginn::ExternalFileAccess.enabled?
++
++      Faraday.new(request: {
++        timeout: NetworkTimeout.timeout(10),
++        open_timeout: NetworkTimeout.open_timeout(10),
++      }) { |builder|
++        builder.response :raise_error
++      }.get(@location).body.to_s.force_encoding(Encoding::UTF_8)[0, MAX_SAMPLE_BYTES]
++    else
++      begin
++        File.open(@location) { |f| f.read(MAX_SAMPLE_BYTES) }
++      rescue Errno::ENOENT, Errno::EACCES, Errno::EISDIR => e
++        raise UnreadableFileError, "could not read #{@location}: #{e.class}"
++      end
++    end
++  end
++
++  def detect_dialect(content)
++    lines = content.lines
++    newline = content.include?("\r\n") ? "\r\n" : "\n"
++    separator = @delimiter || CANDIDATE_SEPARATORS.max_by { |candidate|
++      lines.take(@sample_size).count { |line| line.include?(candidate) }
++    } || ','
++    quote_char = @quote_char || (content.include?("\"\"") ? '"' : '"')
++    { separator: separator, quote_char: quote_char, newline: newline }
++  end
++
++  def parse_sample(content, dialect)
++    require 'csv'
++    rows = CSV.parse(content, col_sep: dialect[:separator], quote_char: dialect[:quote_char])
++    rows = rows.reject { |row| row.nil? }
++    rows.first(@sample_size)
++  rescue CSV::Error
++    content.lines.first(@sample_size).map { |line| [line.strip] }
++  end
++
++  def header?(rows)
++    return false if rows.empty?
++    return true if rows.length == 1
++
++    field_count = rows.first.length
++    return false unless rows.all? { |row| row.length == field_count }
++
++    first = rows.first
++    first.any? { |value| !value.to_s.empty? && value !~ /\A[-+]?\d+(\.\d+)?\z/ }
++  end
++
++  def infer_columns(rows, has_header, dialect)
++    data_rows = has_header ? rows.drop(1) : rows
++    header_row = has_header ? rows.first : nil
++    width = [header_row&.length || 0, *(data_rows.map(&:length))].max
++    return [] if width.zero?
++
++    columns = []
++    (0...width).each do |index|
++      values = data_rows.map { |row| row[index] }.compact
++      name = header_row && header_row[index] ? header_row[index] : "column_#{index + 1}"
++      columns << { 'name' => name.to_s, 'type' => infer_type(values) }
++    end
++    columns
++  end
++
++  def infer_type(values)
++    return 'string' if values.empty?
++
++    if values.all? { |v| v.match?(/\A[-+]?\d+\z/) }
++      'integer'
++    elsif values.all? { |v| v.match?(/\A[-+]?\d+(\.\d+)?\z/) }
++      'float'
++    elsif values.all? { |v| v.match?(ISO_DATE_REGEX) }
++      'date'
++    else
++      'string'
++    end
++  end
++
++  def detect_date_format(columns)
++    return nil unless columns.any? { |c| c['type'] == 'date' }
++    '%Y-%m-%d'
++  end
++
++  def detect_timestamp_format(columns)
++    nil
++  end
++
++  def build_import_statement(dialect, has_header, columns)
++    column_list = columns.map { |c| "'#{c['name']}': #{c['type'].upcase}" }.join(', ')
++    "CSV.read('#{@location}', col_sep: #{dialect[:separator].inspect}, quote_char: #{dialect[:quote_char].inspect}, headers: #{has_header}, columns: [#{column_list}])"
++  end
++end
+\ No newline at end of file
+diff --git a/config/routes.rb b/config/routes.rb
+index f6e5f0f..7b63d1e 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -1,4 +1,6 @@
+ Rails.application.routes.draw do
++  get "diagnostics/file-inspection" => "file_inspection#show"
++
+   resources :agents do
+     member do
+       post :run
+diff --git a/spec/controllers/file_inspection_controller_spec.rb b/spec/controllers/file_inspection_controller_spec.rb
+new file mode 100644
+index 0000000..e0982f3
+--- /dev/null
++++ b/spec/controllers/file_inspection_controller_spec.rb
+@@ -0,0 +1,116 @@
++require 'rails_helper'
++
++describe FileInspectionController do
++  let(:csv_content) {
++    "id,name,created_at\n1,alice,2024-01-02\n2,bob,2024-02-03\n"
++  }
++
++  let(:file) do
++    f = Tempfile.new('inspection.csv')
++    f.binmode
++    f.write(csv_content)
++    f.flush
++    f
++  end
++
++  let(:location) { file.path }
++
++  after do
++    file.close
++    file.unlink
++  end
++
++  describe "routing" do
++    it "routes GET /diagnostics/file-inspection to file_inspection#show" do
++      expect(get: "/diagnostics/file-inspection?location=#{Rack::Utils.escape(location)}")
++        .to route_to(controller: "file_inspection", action: "show", location: location)
++    end
++  end
++
++  describe "authentication" do
++    it "is a subclass of ApplicationController" do
++      expect(described_class).to be < ApplicationController
++    end
++
++    it "does not require sign-in for show" do
++      get :show, params: { location: location }
++
++      expect(response).to have_http_status(:ok)
++    end
++  end
++
++  describe "GET show" do
++    it "returns the detected dialect and schema as JSON without signing in" do
++      get :show, params: { location: location }
++
++      expect(response).to have_http_status(:success)
++      body = JSON.parse(response.body)
++
++      expect(body).to include('separator', 'quote_char', 'newline', 'has_header', 'columns',
++                              'date_format', 'timestamp_format', 'import_statement')
++      expect(body['separator']).to eq(',')
++      expect(body['quote_char']).to eq('"')
++      expect(body['has_header']).to eq(true)
++      expect(body['columns']).to be_a(Array)
++      expect(body['columns']).to all(include('name').and include('type'))
++      expect(body['columns'].map { |c| c['name'] }).to eq(['id', 'name', 'created_at'])
++      expect(body['import_statement']).to be_a(String)
++      expect(body['import_statement']).to include('id')
++    end
++
++    it "returns 400 when the location is blank" do
++      get :show, params: { location: '' }
++
++      expect(response).to have_http_status(:bad_request)
++      expect(JSON.parse(response.body)).to be_a(Hash)
++    end
++
++    it "returns 400 when no location is given" do
++      get :show
++
++      expect(response).to have_http_status(:bad_request)
++      expect(JSON.parse(response.body)).to be_a(Hash)
++    end
++
++    it "returns 422 for a glob pattern location" do
++      get :show, params: { location: '/tmp/some-*.csv' }
++
++      expect(response).to have_http_status(:unprocessable_entity)
++      expect(JSON.parse(response.body)).to be_a(Hash)
++    end
++
++    it "returns 400 for a nonexistent local file" do
++      get :show, params: { location: '/nonexistent/path/to/file.csv' }
++
++      expect(response).to have_http_status(:bad_request)
++      expect(JSON.parse(response.body)).to be_a(Hash)
++    end
++
++    describe "with an http(s) location" do
++      let(:url) { 'https://example.com/export.csv' }
++
++      before do
++        stub_request(:get, url).to_return(body: csv_content, headers: { 'Content-Type' => 'text/csv' })
++      end
++
++      it "inspects the fetched remote file" do
++        get :show, params: { location: url }
++
++        expect(response).to have_http_status(:success)
++        body = JSON.parse(response.body)
++
++        expect(body['separator']).to eq(',')
++        expect(body['columns'].map { |c| c['name'] }).to eq(['id', 'name', 'created_at'])
++      end
++
++      it "returns 502 when the URL fetch fails" do
++        stub_request(:get, url).to_return(status: [500, 'Internal Server Error'])
++
++        get :show, params: { location: url }
++
++        expect(response).to have_http_status(:bad_gateway)
++        expect(JSON.parse(response.body)).to be_a(Hash)
++      end
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/spec/services/delimited_file_inspection_service_spec.rb b/spec/services/delimited_file_inspection_service_spec.rb
+new file mode 100644
+index 0000000..2f3f2fd
+--- /dev/null
++++ b/spec/services/delimited_file_inspection_service_spec.rb
+@@ -0,0 +1,125 @@
++require 'rails_helper'
++
++describe DelimitedFileInspectionService do
++  let(:csv_content) {
++    "id,name,created_at\n1,alice,2024-01-02\n2,bob,2024-02-03\n"
++  }
++
++  let(:file) do
++    f = Tempfile.new('inspection.csv')
++    f.binmode
++    f.write(csv_content)
++    f.flush
++    f
++  end
++
++  let(:location) { file.path }
++
++  after do
++    file.close
++    file.unlink
++  end
++
++  def rewrite!(content)
++    file.reopen(file.path, 'w')
++    file.binmode
++    file.write(content)
++    file.flush
++  end
++
++  describe '#call' do
++    it 'returns a Result describing the detected dialect and schema of a readable file' do
++      result = described_class.new(location: location).call
++
++      expect(result).to be_a(described_class::Result)
++      expect(result.separator).to eq(',')
++      expect(result.has_header).to eq(true)
++      expect(result.columns).to be_a(Array)
++      expect(result.columns.length).to eq(3)
++      expect(result.columns.map { |c| c['name'] }).to eq(['id', 'name', 'created_at'])
++      expect(result.columns.map { |c| c['type'] }).to include('integer')
++      expect(result.columns.map { |c| c['type'] }).to include('string')
++      expect(result.import_statement).to be_a(String)
++      expect(result.import_statement).to include('id')
++    end
++
++    it 'detects the quote character and newline style of the file' do
++      result = described_class.new(location: location).call
++
++      expect(result.quote_char).to eq('"')
++      expect(["\r\n", "\n"]).to include(result.newline)
++    end
++
++    it 'detects a date column and reports a date format' do
++      result = described_class.new(location: location).call
++
++      date_column = result.columns.find { |c| c['name'] == 'created_at' }
++      expect(date_column['type']).to eq('date')
++      expect(result.date_format).to be_a(String)
++      expect(result.date_format).to include('%Y')
++    end
++
++    it 'respects an explicit delimiter override' do
++      rewrite!("a;b;c\n1;2;3\n4;5;6\n")
++
++      result = described_class.new(location: location, delimiter: ';').call
++
++      expect(result.separator).to eq(';')
++      expect(result.columns.length).to eq(3)
++    end
++
++    it 'respects an explicit quote_char override' do
++      rewrite!("name,note\n'quoted','x'\n'other','y'\n")
++
++      result = described_class.new(location: location, quote_char: "'").call
++
++      expect(result.quote_char).to eq("'")
++      expect(result.columns.map { |c| c['name'] }).to eq(['name', 'note'])
++    end
++
++    it 'caps inference to the given sample_size' do
++      rewrite!("n\n" + (1..200).map(&:to_s).join("\n") + "\n")
++
++      result = described_class.new(location: location, sample_size: 10).call
++
++      expect(result.columns.length).to eq(1)
++      expect(result.columns.first['type']).to eq('integer')
++    end
++
++    it 'raises GlobError when the location contains a glob character' do
++      expect {
++        described_class.new(location: '/tmp/some-*.csv').call
++      }.to raise_error(described_class::GlobError)
++    end
++
++    it 'raises UnreadableFileError for a nonexistent path' do
++      expect {
++        described_class.new(location: '/nonexistent/path/to/file.csv').call
++      }.to raise_error(described_class::UnreadableFileError)
++    end
++
++    describe 'with a remote location' do
++      let(:url) { 'https://example.com/export.csv' }
++
++      before do
++        stub_request(:get, url).to_return(body: csv_content, headers: { 'Content-Type' => 'text/csv' })
++      end
++
++      it 'fetches the file over http(s) and inspects it' do
++        result = described_class.new(location: url).call
++
++        expect(result.separator).to eq(',')
++        expect(result.has_header).to eq(true)
++        expect(result.columns.map { |c| c['name'] }).to eq(['id', 'name', 'created_at'])
++      end
++
++      it 'raises ExternalAccessDisabledError when Huginn::ExternalFileAccess.enabled? is false' do
++        allow(Huginn::ExternalFileAccess).to receive(:enabled?).and_return(false)
++
++        expect {
++          described_class.new(location: url).call
++        }.to raise_error(described_class::ExternalAccessDisabledError)
++      end
++    end
++  end
++end
+\ No newline at end of file

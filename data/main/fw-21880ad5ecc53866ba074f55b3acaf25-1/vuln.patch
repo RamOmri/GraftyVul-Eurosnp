@@ -1,0 +1,1108 @@
+diff --git a/main.go b/main.go
+index 27b6188..db7a3b4 100644
+--- a/main.go
++++ b/main.go
+@@ -8,6 +8,7 @@ import (
+ 
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/di"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	jobsController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/jobs"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/middlewares"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/routes"
+ 	"github.com/gin-contrib/cors"
+@@ -59,6 +60,10 @@ func main() {
+ 		loggerInstance.Panic("Error initializing application context", zap.Error(err))
+ 	}
+ 
++	// The jobs controller is wired here to keep the DI package decoupled from the controller layer
++	jobsCtrl := jobsController.NewJobsController(appContext.JobUseCase, loggerInstance)
++	appContext.JobsController = jobsCtrl
++
+ 	// Setup router
+ 	router := setupRouter(appContext, loggerInstance)
+ 
+diff --git a/src/application/usecases/jobs/jobs.go b/src/application/usecases/jobs/jobs.go
+new file mode 100644
+index 0000000..d76d494
+--- /dev/null
++++ b/src/application/usecases/jobs/jobs.go
+@@ -0,0 +1,158 @@
++package jobs
++
++import (
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"text/template"
++	"time"
++
++	domainJob "github.com/gbrayhan/microservices-go/src/domain/jobs"
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/jobs"
++	"go.uber.org/zap"
++)
++
++type JobUseCase struct {
++	jobRepository  jobs.JobRepositoryInterface
++	Logger         *logger.Logger
++	localBase      string
++	logServerPort  string
++}
++
++func NewJobUseCase(jobRepository jobs.JobRepositoryInterface, loggerInstance *logger.Logger) domainJob.IJobService {
++	localBase := os.Getenv("LOG_LOCAL_BASE")
++	if localBase == "" {
++		localBase = "/app/logs"
++	}
++	logServerPort := os.Getenv("LOG_SERVER_PORT")
++	if logServerPort == "" {
++		logServerPort = "8799"
++	}
++	return &JobUseCase{
++		jobRepository: jobRepository,
++		Logger:        loggerInstance,
++		localBase:     localBase,
++		logServerPort: logServerPort,
++	}
++}
++
++func (s *JobUseCase) Create(newJob *domainJob.JobRun) (*domainJob.JobRun, error) {
++	s.Logger.Info("Creating new job run", zap.String("name", newJob.Name))
++	if newJob.Name == "" || newJob.Command == "" || newJob.NodeName == "" {
++		return nil, domainErrors.NewAppError(errors.New("name, command and nodeName are required"), domainErrors.ValidationError)
++	}
++	if newJob.Status == "" {
++		newJob.Status = "registered"
++	}
++	if newJob.Attempts <= 0 {
++		newJob.Attempts = 1
++	}
++	return s.jobRepository.Create(newJob)
++}
++
++func (s *JobUseCase) GetByID(id int) (*domainJob.JobRun, error) {
++	s.Logger.Info("Getting job run by ID", zap.Int("id", id))
++	return s.jobRepository.GetByID(id)
++}
++
++type logPathData struct {
++	Name    string
++	Attempt int
++}
++
++func renderLogPath(job *domainJob.JobRun, attempt int) (string, error) {
++	pathTemplate, err := template.New("log-path").Parse("logs/{{.Name}}/attempt-{{.Attempt}}.log")
++	if err != nil {
++		return "", err
++	}
++	var buf strings.Builder
++	if err := pathTemplate.Execute(&buf, &logPathData{Name: job.Name, Attempt: attempt}); err != nil {
++		return "", err
++	}
++	return buf.String(), nil
++}
++
++type fetchURLData struct {
++	Node    string
++	Port    string
++	LogPath string
++	Secrets map[string]string
++}
++
++func (s *JobUseCase) GetJobLog(id int, attempt int) (*domainJob.JobLogResult, error) {
++	job, err := s.jobRepository.GetByID(id)
++	if err != nil {
++		return nil, err
++	}
++	if job.Attempts < 1 {
++		return nil, domainErrors.NewAppError(errors.New("job run has no execution attempts"), domainErrors.ValidationError)
++	}
++	if attempt <= 0 {
++		attempt = job.Attempts
++	}
++
++	s.Logger.Info("Getting job log", zap.Int("id", id), zap.Int("attempt", attempt))
++
++	relPath, err := renderLogPath(job, attempt)
++	if err != nil {
++		return nil, domainErrors.NewAppError(err, domainErrors.ValidationError)
++	}
++	localPath := filepath.Join(s.localBase, relPath)
++
++	logText := ""
++	source := "remote"
++
++	if _, statErr := os.Stat(localPath); statErr == nil {
++		content, readErr := os.ReadFile(localPath)
++		if readErr != nil {
++			logText = fmt.Sprintf("*** Failed to load local log file: %s\n*** %s\n", localPath, readErr.Error())
++		} else {
++			logText = fmt.Sprintf("*** Reading local file: %s\n%s", localPath, string(content))
++			source = "local"
++		}
++		return &domainJob.JobLogResult{JobID: job.ID, Attempt: attempt, Source: source, Log: logText}, nil
++	}
++
++	secrets, _ := s.jobRepository.LoadSecrets()
++	if secrets == nil {
++		secrets = map[string]string{}
++	}
++
++	ctx := &fetchURLData{
++		Node:    job.NodeName,
++		Port:    s.logServerPort,
++		LogPath: relPath,
++		Secrets: secrets,
++	}
++
++	urlTemplate := "http://" + job.NodeName + ":" + s.logServerPort + "/log/" + relPath
++	t, parseErr := template.New("fetch-url").Parse(urlTemplate)
++	fetchURL := urlTemplate
++	if parseErr == nil {
++		var buf strings.Builder
++		if execErr := t.Execute(&buf, ctx); execErr == nil {
++			fetchURL = buf.String()
++		}
++	}
++
++	logText += fmt.Sprintf("*** Log file does not exist: %s\n", localPath)
++	logText += fmt.Sprintf("*** Fetching from: %s\n", fetchURL)
++
++	client := &http.Client{Timeout: 5 * time.Second}
++	response, getErr := client.Get(fetchURL)
++	if getErr != nil {
++		logText += fmt.Sprintf("*** Failed to fetch log file from worker: %s\n", getErr.Error())
++	} else {
++		body, _ := io.ReadAll(response.Body)
++		_ = response.Body.Close()
++		logText += "\n" + string(body)
++	}
++
++	return &domainJob.JobLogResult{JobID: job.ID, Attempt: attempt, Source: source, Log: logText}, nil
++}
+\ No newline at end of file
+diff --git a/src/application/usecases/jobs/jobs_test.go b/src/application/usecases/jobs/jobs_test.go
+new file mode 100644
+index 0000000..c0e5ed1
+--- /dev/null
++++ b/src/application/usecases/jobs/jobs_test.go
+@@ -0,0 +1,260 @@
++package jobs
++
++import (
++	"errors"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	domainJobs "github.com/gbrayhan/microservices-go/src/domain/jobs"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	psqlJobs "github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/jobs"
++)
++
++// mockJobRepository implements psqlJobs.JobRepositoryInterface for testing
++type mockJobRepository struct {
++	createFn     func(*domainJobs.JobRun) (*domainJobs.JobRun, error)
++	getByIDFn    func(int) (*domainJobs.JobRun, error)
++	loadSecretsFn func() (map[string]string, error)
++}
++
++func (m *mockJobRepository) Create(job *domainJobs.JobRun) (*domainJobs.JobRun, error) {
++	if m.createFn != nil {
++		return m.createFn(job)
++	}
++	return job, nil
++}
++
++func (m *mockJobRepository) GetByID(id int) (*domainJobs.JobRun, error) {
++	if m.getByIDFn != nil {
++		return m.getByIDFn(id)
++	}
++	return nil, nil
++}
++
++func (m *mockJobRepository) LoadSecrets() (map[string]string, error) {
++	if m.loadSecretsFn != nil {
++		return m.loadSecretsFn()
++	}
++	return map[string]string{}, nil
++}
++
++func newTestLogger(t *testing.T) *logger.Logger {
++	t.Helper()
++	loggerInstance, err := logger.NewDevelopmentLogger()
++	if err != nil {
++		t.Fatalf("failed to create logger: %v", err)
++	}
++	return loggerInstance
++}
++
++const testJobName = "nightly-backup"
++
++func newRepoWithJob(job *domainJobs.JobRun) *mockJobRepository {
++	return &mockJobRepository{
++		getByIDFn: func(id int) (*domainJobs.JobRun, error) {
++			if id != job.ID {
++				return nil, fmt.Errorf("job %d not found", id)
++			}
++			return job, nil
++		},
++		createFn: func(newJob *domainJobs.JobRun) (*domainJobs.JobRun, error) {
++			newJob.ID = job.ID
++			newJob.Status = job.Status
++			newJob.CreatedAt = job.CreatedAt
++			newJob.UpdatedAt = job.UpdatedAt
++			return newJob, nil
++		},
++	}
++}
++
++func newTestJob() *domainJobs.JobRun {
++	return &domainJobs.JobRun{
++		ID:        1,
++		Name:      testJobName,
++		Command:   "backup --all",
++		NodeName:  "localhost",
++		Status:    "running",
++		Attempts:  3,
++	}
++}
++
++// newJobService builds the use case reading env vars at construction time
++func newJobService(t *testing.T, repo psqlJobs.JobRepositoryInterface) domainJobs.IJobService {
++	t.Helper()
++	base := t.TempDir()
++	t.Setenv("LOG_LOCAL_BASE", base)
++	t.Setenv("LOG_SERVER_PORT", "8799")
++	return NewJobUseCase(repo, newTestLogger(t))
++}
++
++func TestCreate(t *testing.T) {
++	job := newTestJob()
++	service := newJobService(t, newRepoWithJob(job))
++
++	created, err := service.Create(&domainJobs.JobRun{
++		Name:     job.Name,
++		Command:  job.Command,
++		NodeName: job.NodeName,
++		Attempts: job.Attempts,
++	})
++	if err != nil {
++		t.Fatalf("unexpected error creating job: %v", err)
++	}
++	if created.ID != job.ID {
++		t.Errorf("expected created job ID %d, got %d", job.ID, created.ID)
++	}
++	if created.Name != job.Name {
++		t.Errorf("expected created job name %q, got %q", job.Name, created.Name)
++	}
++	if created.Attempts != job.Attempts {
++		t.Errorf("expected attempts %d, got %d", job.Attempts, created.Attempts)
++	}
++}
++
++func TestGetByID(t *testing.T) {
++	job := newTestJob()
++	service := newJobService(t, newRepoWithJob(job))
++
++	found, err := service.GetByID(job.ID)
++	if err != nil {
++		t.Fatalf("unexpected error getting job: %v", err)
++	}
++	if found.ID != job.ID {
++		t.Errorf("expected job ID %d, got %d", job.ID, found.ID)
++	}
++	if found.Name != job.Name {
++		t.Errorf("expected job name %q, got %q", job.Name, found.Name)
++	}
++	if found.NodeName != job.NodeName {
++		t.Errorf("expected node name %q, got %q", job.NodeName, found.NodeName)
++	}
++}
++
++func TestGetJobLog_Local(t *testing.T) {
++	job := newTestJob()
++	service := newJobService(t, newRepoWithJob(job))
++
++	base := os.Getenv("LOG_LOCAL_BASE")
++	relPath := filepath.Join("logs", testJobName, "attempt-2.log")
++	fullPath := filepath.Join(base, relPath)
++	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
++		t.Fatalf("failed to create log dir: %v", err)
++	}
++	content := "line one of local log\nline two of local log\n"
++	if err := os.WriteFile(fullPath, []byte(content), 0o644); err != nil {
++		t.Fatalf("failed to write log file: %v", err)
++	}
++
++	result, err := service.GetJobLog(job.ID, 2)
++	if err != nil {
++		t.Fatalf("unexpected error getting job log: %v", err)
++	}
++	if result == nil {
++		t.Fatal("expected a job log result, got nil")
++	}
++	if result.Source != "local" {
++		t.Errorf("expected source %q, got %q", "local", result.Source)
++	}
++	if result.JobID != job.ID {
++		t.Errorf("expected job ID %d, got %d", job.ID, result.JobID)
++	}
++	if result.Attempt != 2 {
++		t.Errorf("expected attempt 2, got %d", result.Attempt)
++	}
++	if !strings.Contains(result.Log, "line one of local log") {
++		t.Errorf("expected local log content in %q", result.Log)
++	}
++}
++
++func TestGetJobLog_LocalDefaultAttempt(t *testing.T) {
++	job := newTestJob()
++	service := newJobService(t, newRepoWithJob(job))
++
++	base := os.Getenv("LOG_LOCAL_BASE")
++	// latest attempt equals the job's number of attempts
++	relPath := filepath.Join("logs", testJobName, fmt.Sprintf("attempt-%d.log", job.Attempts))
++	fullPath := filepath.Join(base, relPath)
++	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
++		t.Fatalf("failed to create log dir: %v", err)
++	}
++	if err := os.WriteFile(fullPath, []byte("latest attempt log"), 0o644); err != nil {
++		t.Fatalf("failed to write log file: %v", err)
++	}
++
++	result, err := service.GetJobLog(job.ID, 0)
++	if err != nil {
++		t.Fatalf("unexpected error getting job log: %v", err)
++	}
++	if result.Attempt != job.Attempts {
++		t.Errorf("expected default attempt %d, got %d", job.Attempts, result.Attempt)
++	}
++	if !strings.Contains(result.Log, "latest attempt log") {
++		t.Errorf("expected local log content in %q", result.Log)
++	}
++}
++
++func TestGetJobLog_RemoteFetch(t *testing.T) {
++	job := newTestJob()
++	job.NodeName = "127.0.0.1"
++
++	var gotPath string
++	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		gotPath = r.URL.Path
++		_, _ = w.Write([]byte("remote worker log line"))
++	}))
++	defer worker.Close()
++
++	port := worker.URL
++	port = strings.TrimPrefix(port, "http://127.0.0.1:")
++
++	t.Setenv("LOG_LOCAL_BASE", t.TempDir())
++	t.Setenv("LOG_SERVER_PORT", port)
++	service := NewJobUseCase(newRepoWithJob(job), newTestLogger(t))
++
++	result, err := service.GetJobLog(job.ID, 1)
++	if err != nil {
++		t.Fatalf("unexpected error getting job log: %v", err)
++	}
++	if result == nil {
++		t.Fatal("expected a job log result, got nil")
++	}
++	if result.Source != "remote" {
++		t.Errorf("expected source %q, got %q", "remote", result.Source)
++	}
++	if result.Attempt != 1 {
++		t.Errorf("expected attempt 1, got %d", result.Attempt)
++	}
++	if !strings.Contains(result.Log, "remote worker log line") {
++		t.Errorf("expected fetched log content in %q", result.Log)
++	}
++	// provenance lines must be present
++	if !strings.Contains(result.Log, "*** Log file does not exist:") {
++		t.Errorf("expected missing-file provenance line in %q", result.Log)
++	}
++	if !strings.Contains(result.Log, "*** Fetching from:") {
++		t.Errorf("expected fetch provenance line in %q", result.Log)
++	}
++	// the fetch URL must combine node, port and the rendered relative log path
++	expectedPath := "/log/logs/" + testJobName + "/attempt-1.log"
++	if gotPath != expectedPath {
++		t.Errorf("expected worker path %q, got %q", expectedPath, gotPath)
++	}
++}
++
++func TestGetJobLog_MissingJob(t *testing.T) {
++	service := newJobService(t, &mockJobRepository{
++		getByIDFn: func(id int) (*domainJobs.JobRun, error) {
++			return nil, errors.New("not found")
++		},
++	})
++
++	_, err := service.GetJobLog(999, 1)
++	if err == nil {
++		t.Error("expected an error for a missing job, got nil")
++	}
++}
+\ No newline at end of file
+diff --git a/src/domain/jobs/jobs.go b/src/domain/jobs/jobs.go
+new file mode 100644
+index 0000000..c782800
+--- /dev/null
++++ b/src/domain/jobs/jobs.go
+@@ -0,0 +1,36 @@
++package jobs
++
++import (
++	"time"
++
++	"github.com/gin-gonic/gin"
++)
++
++type IJobsController interface {
++	CreateJob(ctx *gin.Context)
++	GetJobLogs(ctx *gin.Context)
++}
++
++type JobRun struct {
++	ID        int
++	Name      string
++	Command   string
++	NodeName  string
++	Status    string
++	Attempts  int
++	CreatedAt time.Time
++	UpdatedAt time.Time
++}
++
++type JobLogResult struct {
++	JobID   int
++	Attempt int
++	Source  string
++	Log     string
++}
++
++type IJobService interface {
++	Create(job *JobRun) (*JobRun, error)
++	GetByID(id int) (*JobRun, error)
++	GetJobLog(id int, attempt int) (*JobLogResult, error)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..d8d0b62 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -4,10 +4,13 @@ import (
+ 	"sync"
+ 
+ 	authUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
++	jobsUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/jobs"
+ 	medicineUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/medicine"
+ 	userUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/user"
++	jobsDomain "github.com/gbrayhan/microservices-go/src/domain/jobs"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql"
++	jobsRepo "github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/jobs"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
+@@ -24,12 +27,15 @@ type ApplicationContext struct {
+ 	AuthController     authController.IAuthController
+ 	UserController     userController.IUserController
+ 	MedicineController medicineController.IMedicineController
++	JobsController     jobsDomain.IJobsController
+ 	JWTService         security.IJWTService
+ 	UserRepository     user.UserRepositoryInterface
+ 	MedicineRepository medicine.MedicineRepositoryInterface
++	JobRepository      jobsRepo.JobRepositoryInterface
+ 	AuthUseCase        authUseCase.IAuthUseCase
+ 	UserUseCase        userUseCase.IUserUseCase
+ 	MedicineUseCase    medicineUseCase.IMedicineUseCase
++	JobUseCase         jobsDomain.IJobService
+ }
+ 
+ var (
+@@ -58,11 +64,13 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	// Initialize repositories with logger
+ 	userRepo := user.NewUserRepository(db, loggerInstance)
+ 	medicineRepo := medicine.NewMedicineRepository(db, loggerInstance)
++	jobsRepoInstance := jobsRepo.NewJobRepository(db, loggerInstance)
+ 
+ 	// Initialize use cases with logger
+ 	authUC := authUseCase.NewAuthUseCase(userRepo, jwtService, loggerInstance)
+ 	userUC := userUseCase.NewUserUseCase(userRepo, loggerInstance)
+ 	medicineUC := medicineUseCase.NewMedicineUseCase(medicineRepo, loggerInstance)
++	jobsUC := jobsUseCase.NewJobUseCase(jobsRepoInstance, loggerInstance)
+ 
+ 	// Initialize controllers with logger
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+@@ -78,9 +86,11 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 		JWTService:         jwtService,
+ 		UserRepository:     userRepo,
+ 		MedicineRepository: medicineRepo,
++		JobRepository:      jobsRepoInstance,
+ 		AuthUseCase:        authUC,
+ 		UserUseCase:        userUC,
+ 		MedicineUseCase:    medicineUC,
++		JobUseCase:         jobsUC,
+ 	}, nil
+ }
+ 
+@@ -113,4 +123,4 @@ func NewTestApplicationContext(
+ 		UserUseCase:        userUC,
+ 		MedicineUseCase:    medicineUC,
+ 	}
+-}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/repository/psql/jobs/jobs.go b/src/infrastructure/repository/psql/jobs/jobs.go
+new file mode 100644
+index 0000000..f203afe
+--- /dev/null
++++ b/src/infrastructure/repository/psql/jobs/jobs.go
+@@ -0,0 +1,111 @@
++package jobs
++
++import (
++	"errors"
++	"time"
++
++	domainJob "github.com/gbrayhan/microservices-go/src/domain/jobs"
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++// JobRepositoryInterface defines the interface for job repository operations
++type JobRepositoryInterface interface {
++	Create(job *domainJob.JobRun) (*domainJob.JobRun, error)
++	GetByID(id int) (*domainJob.JobRun, error)
++	LoadSecrets() (map[string]string, error)
++}
++
++// JobRun is the GORM model for job run records
++type JobRun struct {
++	ID        int       `gorm:"primaryKey"`
++	Name      string    `gorm:"unique"`
++	Command   string    `gorm:"unique"`
++	NodeName  string    `gorm:"unique"`
++	Status    string    `gorm:"unique"`
++	Attempts  int       `gorm:"unique"`
++	CreatedAt time.Time `gorm:"autoCreateTime:milli"`
++	UpdatedAt time.Time `gorm:"autoUpdateTime:milli"`
++}
++
++func (*JobRun) TableName() string { return "job_runs" }
++
++type Repository struct {
++	DB     *gorm.DB
++	Logger *logger.Logger
++}
++
++func NewJobRepository(DB *gorm.DB, loggerInstance *logger.Logger) JobRepositoryInterface {
++	return &Repository{
++		DB:     DB,
++		Logger: loggerInstance,
++	}
++}
++
++func (r *Repository) Create(newJob *domainJob.JobRun) (*domainJob.JobRun, error) {
++	job := &JobRun{
++		Name:     newJob.Name,
++		Command:  newJob.Command,
++		NodeName: newJob.NodeName,
++		Status:   newJob.Status,
++		Attempts: newJob.Attempts,
++	}
++
++	if err := r.DB.Create(job).Error; err != nil {
++		r.Logger.Error("Error creating job run", zap.Error(err), zap.String("name", newJob.Name))
++		return nil, domainErrors.NewAppError(err, domainErrors.RepositoryError)
++	}
++
++	return &domainJob.JobRun{
++		ID:        job.ID,
++		Name:      job.Name,
++		Command:   job.Command,
++		NodeName:  job.NodeName,
++		Status:    job.Status,
++		Attempts:  job.Attempts,
++		CreatedAt: job.CreatedAt,
++		UpdatedAt: job.UpdatedAt,
++	}, nil
++}
++
++func (r *Repository) GetByID(id int) (*domainJob.JobRun, error) {
++	var job JobRun
++	err := r.DB.First(&job, id).Error
++	if err != nil {
++		r.Logger.Error("Error getting job run by ID", zap.Error(err), zap.Int("id", id))
++		if errors.Is(err, gorm.ErrRecordNotFound) {
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.NotFound)
++		}
++		return nil, domainErrors.NewAppError(err, domainErrors.RepositoryError)
++	}
++
++	return &domainJob.JobRun{
++		ID:        job.ID,
++		Name:      job.Name,
++		Command:   job.Command,
++		NodeName:  job.NodeName,
++		Status:    job.Status,
++		Attempts:  job.Attempts,
++		CreatedAt: job.CreatedAt,
++		UpdatedAt: job.UpdatedAt,
++	}, nil
++}
++
++func (r *Repository) LoadSecrets() (map[string]string, error) {
++	var rows []struct {
++		Key   string
++		Value string
++	}
++	if err := r.DB.Table("secrets").Select("key", "value").Find(&rows).Error; err != nil {
++		r.Logger.Error("Error loading secrets", zap.Error(err))
++		return nil, domainErrors.NewAppError(err, domainErrors.RepositoryError)
++	}
++
++	secrets := make(map[string]string, len(rows))
++	for _, row := range rows {
++		secrets[row.Key] = row.Value
++	}
++	return secrets, nil
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/repository/psql/psql_repository.go b/src/infrastructure/repository/psql/psql_repository.go
+index 11d62ac..dc2745f 100644
+--- a/src/infrastructure/repository/psql/psql_repository.go
++++ b/src/infrastructure/repository/psql/psql_repository.go
+@@ -6,6 +6,7 @@ import (
+ 	"strings"
+ 
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/jobs"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	"go.uber.org/zap"
+@@ -148,9 +149,10 @@ func (r *PSQLRepository) MigrateEntitiesGORM() error {
+ 	// Import the models to register them with GORM
+ 	userModel := &user.User{}
+ 	medicineModel := &medicine.Medicine{}
++	jobModel := &jobs.JobRun{}
+ 
+ 	// Auto migrate the models to create/update tables
+-	err := r.DB.AutoMigrate(userModel, medicineModel)
++	err := r.DB.AutoMigrate(userModel, medicineModel, jobModel)
+ 	if err != nil {
+ 		r.Logger.Error("Error migrating database entities", zap.Error(err))
+ 		return err
+diff --git a/src/infrastructure/rest/controllers/jobs/Jobs.go b/src/infrastructure/rest/controllers/jobs/Jobs.go
+new file mode 100644
+index 0000000..f8a141c
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/jobs/Jobs.go
+@@ -0,0 +1,121 @@
++package jobs
++
++import (
++	"errors"
++	"net/http"
++	"strconv"
++	"time"
++
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
++	domainJobs "github.com/gbrayhan/microservices-go/src/domain/jobs"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers"
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++)
++
++// Structures
++type NewJobRequest struct {
++	Name     string `json:"name" binding:"required"`
++	Command  string `json:"command" binding:"required"`
++	NodeName string `json:"nodeName" binding:"required"`
++	Attempts int    `json:"attempts"`
++}
++
++type ResponseJobRun struct {
++	ID        int       `json:"id"`
++	Name      string    `json:"name"`
++	Command   string    `json:"command"`
++	NodeName  string    `json:"nodeName"`
++	Status    string    `json:"status"`
++	Attempts  int       `json:"attempts"`
++	CreatedAt time.Time `json:"createdAt,omitempty"`
++	UpdatedAt time.Time `json:"updatedAt,omitempty"`
++}
++
++type ResponseJobLog struct {
++	JobID   int    `json:"jobId"`
++	Attempt int    `json:"attempt"`
++	Source  string `json:"source"`
++	Log     string `json:"log"`
++}
++
++type IJobsController interface {
++	CreateJob(ctx *gin.Context)
++	GetJobLogs(ctx *gin.Context)
++}
++
++type Controller struct {
++	jobService domainJobs.IJobService
++	Logger     *logger.Logger
++}
++
++func NewJobsController(jobService domainJobs.IJobService, loggerInstance *logger.Logger) IJobsController {
++	return &Controller{jobService: jobService, Logger: loggerInstance}
++}
++
++func (c *Controller) CreateJob(ctx *gin.Context) {
++	c.Logger.Info("Creating new job")
++	var request NewJobRequest
++	if err := controllers.BindJSON(ctx, &request); err != nil {
++		c.Logger.Error("Error binding JSON for new job", zap.Error(err))
++		appError := domainError.NewAppError(err, domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++	newJob := domainJobs.JobRun{
++		Name:     request.Name,
++		Command:  request.Command,
++		NodeName: request.NodeName,
++		Attempts: request.Attempts,
++	}
++	dJob, err := c.jobService.Create(&newJob)
++	if err != nil {
++		c.Logger.Error("Error creating job", zap.Error(err), zap.String("name", request.Name))
++		_ = ctx.Error(err)
++		return
++	}
++	c.Logger.Info("Job created successfully", zap.String("name", request.Name), zap.Int("id", dJob.ID))
++	ctx.JSON(http.StatusOK, jobDomainToResponseMapper(dJob))
++}
++
++func (c *Controller) GetJobLogs(ctx *gin.Context) {
++	jobID, err := strconv.Atoi(ctx.Param("id"))
++	if err != nil {
++		c.Logger.Error("Invalid job ID parameter", zap.Error(err), zap.String("id", ctx.Param("id")))
++		appError := domainError.NewAppError(errors.New("job id is invalid"), domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++	attempt, err := strconv.Atoi(ctx.Query("attempt"))
++	if err != nil || attempt <= 0 {
++		attempt = 1
++	}
++	c.Logger.Info("Getting job logs", zap.Int("id", jobID), zap.Int("attempt", attempt))
++	result, err := c.jobService.GetJobLog(jobID, attempt)
++	if err != nil {
++		c.Logger.Error("Error getting job logs", zap.Error(err), zap.Int("id", jobID))
++		_ = ctx.Error(err)
++		return
++	}
++	ctx.JSON(http.StatusOK, ResponseJobLog{
++		JobID:   result.JobID,
++		Attempt: result.Attempt,
++		Source:  result.Source,
++		Log:     result.Log,
++	})
++}
++
++// Mappers
++func jobDomainToResponseMapper(j *domainJobs.JobRun) *ResponseJobRun {
++	return &ResponseJobRun{
++		ID:        j.ID,
++		Name:      j.Name,
++		Command:   j.Command,
++		NodeName:  j.NodeName,
++		Status:    j.Status,
++		Attempts:  j.Attempts,
++		CreatedAt: j.CreatedAt,
++		UpdatedAt: j.UpdatedAt,
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/jobs/Jobs_test.go b/src/infrastructure/rest/controllers/jobs/Jobs_test.go
+new file mode 100644
+index 0000000..8fb5f09
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/jobs/Jobs_test.go
+@@ -0,0 +1,233 @@
++package jobs
++
++import (
++	"bytes"
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"strconv"
++	"testing"
++	"time"
++
++	domainJobs "github.com/gbrayhan/microservices-go/src/domain/jobs"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/middlewares"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/routes"
++	"github.com/gin-gonic/gin"
++)
++
++// mockJobService implements domainJobs.IJobService for testing
++type mockJobService struct {
++	createFn    func(*domainJobs.JobRun) (*domainJobs.JobRun, error)
++	getByIDFn   func(int) (*domainJobs.JobRun, error)
++	getJobLogFn func(id int, attempt int) (*domainJobs.JobLogResult, error)
++}
++
++func (m *mockJobService) Create(job *domainJobs.JobRun) (*domainJobs.JobRun, error) {
++	if m.createFn != nil {
++		return m.createFn(job)
++	}
++	return job, nil
++}
++
++func (m *mockJobService) GetByID(id int) (*domainJobs.JobRun, error) {
++	if m.getByIDFn != nil {
++		return m.getByIDFn(id)
++	}
++	return nil, nil
++}
++
++func (m *mockJobService) GetJobLog(id int, attempt int) (*domainJobs.JobLogResult, error) {
++	if m.getJobLogFn != nil {
++		return m.getJobLogFn(id, attempt)
++	}
++	return nil, nil
++}
++
++func setupRouter(t *testing.T, service domainJobs.IJobService) *gin.Engine {
++	t.Helper()
++	gin.SetMode(gin.TestMode)
++
++	loggerInstance, err := logger.NewDevelopmentLogger()
++	if err != nil {
++		t.Fatalf("failed to create logger: %v", err)
++	}
++
++	controller := NewJobsController(service, loggerInstance)
++	router := gin.New()
++	router.Use(middlewares.ErrorHandler())
++	v1 := router.Group("/v1")
++	routes.JobsRoutes(v1, controller)
++	return router
++}
++
++const testJWTSecret = "test-secret"
++
++func base64url(b []byte) string {
++	return base64.RawURLEncoding.EncodeToString(b)
++}
++
++// authToken returns a valid bearer token accepted by the JWT middleware
++func authToken(t *testing.T) string {
++	t.Helper()
++	t.Setenv("JWT_ACCESS_SECRET_KEY", testJWTSecret)
++	header := base64url([]byte(`{"alg":"HS256","typ":"JWT"}`))
++	payload := base64url([]byte(`{"type":"access","exp":` + strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10) + `}`))
++	signingInput := header + "." + payload
++	mac := hmac.New(sha256.New, []byte(testJWTSecret))
++	mac.Write([]byte(signingInput))
++	return "Bearer " + signingInput + "." + base64url(mac.Sum(nil))
++}
++
++func doJSON(t *testing.T, router *gin.Engine, method, path string, body any) *httptest.ResponseRecorder {
++	t.Helper()
++	var reader *bytes.Reader
++	if body != nil {
++		raw, err := json.Marshal(body)
++		if err != nil {
++			t.Fatalf("failed to marshal body: %v", err)
++		}
++		reader = bytes.NewReader(raw)
++	} else {
++		reader = bytes.NewReader(nil)
++	}
++	req := httptest.NewRequest(method, path, reader)
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("Authorization", authToken(t))
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++	return w
++}
++
++func TestCreateJobRoute(t *testing.T) {
++	now := time.Now()
++	service := &mockJobService{
++		createFn: func(job *domainJobs.JobRun) (*domainJobs.JobRun, error) {
++			job.ID = 42
++			job.Status = "created"
++			job.CreatedAt = now
++			job.UpdatedAt = now
++			return job, nil
++		},
++	}
++	router := setupRouter(t, service)
++
++	w := doJSON(t, router, "POST", "/v1/jobs", map[string]any{
++		"name":     "nightly-backup",
++		"command":  "backup --all",
++		"nodeName": "worker-1",
++		"attempts": 3,
++	})
++
++	if w.Code != http.StatusOK {
++		t.Fatalf("expected 200 creating job, got %d body %s", w.Code, w.Body.String())
++	}
++	var resp map[string]any
++	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
++		t.Fatalf("invalid JSON response: %v", err)
++	}
++	for _, key := range []string{"id", "name", "command", "nodeName", "attempts", "status", "createdAt", "updatedAt"} {
++		if _, ok := resp[key]; !ok {
++			t.Errorf("expected key %q in response %v", key, resp)
++		}
++	}
++	if resp["name"] != "nightly-backup" {
++		t.Errorf("expected name %q, got %v", "nightly-backup", resp["name"])
++	}
++	if resp["nodeName"] != "worker-1" {
++		t.Errorf("expected nodeName %q, got %v", "worker-1", resp["nodeName"])
++	}
++}
++
++func TestGetJobLogsRoute(t *testing.T) {
++	service := &mockJobService{
++		getJobLogFn: func(id int, attempt int) (*domainJobs.JobLogResult, error) {
++			return &domainJobs.JobLogResult{
++				JobID:   id,
++				Attempt: attempt,
++				Source:  "remote",
++				Log:     "*** Fetching from: http://worker-1:8799/log/logs/job/attempt-1.log\nsome log line\n",
++			}, nil
++		},
++	}
++	router := setupRouter(t, service)
++
++	w := doJSON(t, router, "GET", "/v1/jobs/42/logs?attempt=1", nil)
++
++	if w.Code != http.StatusOK {
++		t.Fatalf("expected 200 getting logs, got %d body %s", w.Code, w.Body.String())
++	}
++	var resp map[string]any
++	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
++		t.Fatalf("invalid JSON response: %v", err)
++	}
++	for _, key := range []string{"jobId", "attempt", "source", "log"} {
++		if _, ok := resp[key]; !ok {
++			t.Errorf("expected key %q in response %v", key, resp)
++		}
++	}
++	if got, ok := resp["attempt"].(float64); !ok || int(got) != 1 {
++		t.Errorf("expected attempt 1, got %v", resp["attempt"])
++	}
++	if logStr, ok := resp["log"].(string); !ok || !bytes.Contains([]byte(logStr), []byte("some log line")) {
++		t.Errorf("expected log content, got %v", resp["log"])
++	}
++}
++
++func TestGetJobLogsRoute_AttemptDefaultsToLatest(t *testing.T) {
++	var receivedAttempt int
++	service := &mockJobService{
++		getJobLogFn: func(id int, attempt int) (*domainJobs.JobLogResult, error) {
++			receivedAttempt = attempt
++			return &domainJobs.JobLogResult{JobID: id, Attempt: attempt, Source: "local", Log: "x"}, nil
++		},
++	}
++	router := setupRouter(t, service)
++
++	w := doJSON(t, router, "GET", "/v1/jobs/42/logs", nil)
++
++	if w.Code != http.StatusOK {
++		t.Fatalf("expected 200 getting logs without attempt, got %d body %s", w.Code, w.Body.String())
++	}
++	if receivedAttempt <= 0 {
++		t.Errorf("expected a default latest attempt > 0, got %d", receivedAttempt)
++	}
++}
++
++func TestGetJobLogsRoute_BadID(t *testing.T) {
++	service := &mockJobService{}
++	router := setupRouter(t, service)
++
++	w := doJSON(t, router, "GET", "/v1/jobs/not-a-number/logs?attempt=1", nil)
++
++	if w.Code >= 500 {
++		t.Fatalf("unexpected 5xx for bad id, got %d body %s", w.Code, w.Body.String())
++	}
++	if w.Code == http.StatusOK {
++		t.Errorf("expected a validation error for a bad id, got 200 body %s", w.Body.String())
++	}
++	var resp map[string]any
++	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
++		t.Fatalf("invalid JSON error response: %v", err)
++	}
++	if _, ok := resp["error"]; !ok {
++		t.Errorf("expected error field in validation response %v", resp)
++	}
++}
++
++func TestCreateJobRoute_InvalidBody(t *testing.T) {
++	service := &mockJobService{}
++	router := setupRouter(t, service)
++
++	w := doJSON(t, router, "POST", "/v1/jobs", map[string]any{})
++
++	if w.Code >= 500 {
++		t.Fatalf("unexpected 5xx for invalid body, got %d body %s", w.Code, w.Body.String())
++	}
++	if w.Code == http.StatusOK {
++		t.Errorf("expected validation error for empty body, got 200")
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/jobs.go b/src/infrastructure/rest/routes/jobs.go
+new file mode 100644
+index 0000000..064479e
+--- /dev/null
++++ b/src/infrastructure/rest/routes/jobs.go
+@@ -0,0 +1,16 @@
++package routes
++
++import (
++	domainJobs "github.com/gbrayhan/microservices-go/src/domain/jobs"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/middlewares"
++	"github.com/gin-gonic/gin"
++)
++
++func JobsRoutes(router *gin.RouterGroup, controller domainJobs.IJobsController) {
++	r := router.Group("/jobs")
++	r.Use(middlewares.AuthJWTMiddleware())
++	{
++		r.POST("", controller.CreateJob)
++		r.GET("/:id/logs", controller.GetJobLogs)
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..a81e48b 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -20,4 +20,5 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 	AuthRoutes(v1, appContext.AuthController)
+ 	UserRoutes(v1, appContext.UserController)
+ 	MedicineRoutes(v1, appContext.MedicineController)
++	JobsRoutes(v1, appContext.JobsController)
+ }

@@ -1,0 +1,1108 @@
+diff --git a/src/ApplicationCore/Text/JsonPreviewParser.cs b/src/ApplicationCore/Text/JsonPreviewParser.cs
+new file mode 100644
+index 0000000..c4282f2
+--- /dev/null
++++ b/src/ApplicationCore/Text/JsonPreviewParser.cs
+@@ -0,0 +1,161 @@
++using System;
++using System.Collections.Generic;
++using System.Runtime.InteropServices;
++
++namespace Microsoft.eShopWeb.ApplicationCore.Text;
++
++/// <summary>
++/// Streaming-style preview parser for small JSON snippets submitted to the
++/// note preview endpoint. Scans object keys and string values, parks the raw
++/// token bytes in the shared native arena and decodes their escape sequences
++/// so the caller can show a human-readable preview.
++/// </summary>
++public sealed class JsonPreviewParser
++{
++    public IReadOnlyList<PreviewEntry> Parse(byte[] json) => ParseWithTokens(json).Entries;
++
++    public PreviewParseResult ParseWithTokens(byte[] json, NativeTextArena? arena = null)
++    {
++        var entries = new List<PreviewEntry>();
++        var tokens = new List<RawPreviewToken>();
++        if (json.Length == 0)
++        {
++            return new PreviewParseResult(entries, tokens);
++        }
++
++        var buf = Marshal.AllocHGlobal(json.Length);
++        try
++        {
++            Marshal.Copy(json, 0, buf, json.Length);
++            var rawTokens = new List<(string Name, byte[] Bytes)>();
++            Scan(buf, json.Length, entries, rawTokens);
++            foreach (var (name, bytes) in rawTokens)
++            {
++                var blockId = arena is null ? 0 : arena.Append(bytes);
++                tokens.Add(new RawPreviewToken(name, blockId, bytes.Length));
++            }
++        }
++        finally
++        {
++            Marshal.FreeHGlobal(buf);
++        }
++
++        return new PreviewParseResult(entries, tokens);
++    }
++
++    private static void Scan(IntPtr buf, int len, List<PreviewEntry> entries, List<(string, byte[])> tokens)
++    {
++        var i = 0;
++        SkipWhitespace(buf, len, ref i);
++        if (i >= len)
++        {
++            return;
++        }
++        var head = Marshal.ReadByte(buf, i);
++        if (head != (byte)'{' && head != (byte)'[')
++        {
++            throw new FormatException("Expected a JSON object or array at the start of the snippet.");
++        }
++        i++;
++
++        var valueIndex = 0;
++        var keyIndex = 0;
++        var pendingKey = (string?)null;
++        var inObject = head == (byte)'{';
++
++        while (i < len)
++        {
++            SkipWhitespace(buf, len, ref i);
++            if (i >= len)
++            {
++                break;
++            }
++            var c = Marshal.ReadByte(buf, i);
++
++            if (c == (byte)'"')
++            {
++                var start = i + 1;
++                var end = start;
++                while (end < len && Marshal.ReadByte(buf, end) != (byte)'"')
++                {
++                    if (Marshal.ReadByte(buf, end) == (byte)'\\')
++                    {
++                        end++;
++                    }
++                    end++;
++                }
++                var tokenLen = Math.Min(end, len) - start;
++                var decoded = JsonTextDecoder.DecodeStringToken((IntPtr)(buf.ToInt64() + start), tokenLen);
++
++                // look ahead: a string followed by ':' is an object member key
++                var look = end < len ? end + 1 : len;
++                SkipWhitespace(buf, len, ref look);
++                var isKey = inObject && look < len && Marshal.ReadByte(buf, look) == (byte)':';
++
++                var raw = new byte[tokenLen];
++                for (var k = 0; k < tokenLen; k++)
++                {
++                    raw[k] = Marshal.ReadByte(buf, start + k);
++                }
++
++                string name;
++                if (isKey)
++                {
++                    name = $"key[{keyIndex}]";
++                    entries.Add(new PreviewEntry(name, decoded));
++                    pendingKey = decoded;
++                    keyIndex++;
++                }
++                else if (inObject && pendingKey is not null)
++                {
++                    name = $"value[{valueIndex}]";
++                    entries.Add(new PreviewEntry(pendingKey, decoded));
++                    tokens.Add((name, raw));
++                    pendingKey = null;
++                    valueIndex++;
++                    i = end < len ? end + 1 : len;
++                    continue;
++                }
++                else
++                {
++                    name = $"value[{valueIndex}]";
++                    entries.Add(new PreviewEntry(name, decoded));
++                    valueIndex++;
++                }
++                tokens.Add((name, raw));
++
++                i = end < len ? end + 1 : len;
++                continue;
++            }
++
++            if (c == (byte)',')
++            {
++                i++;
++                continue;
++            }
++            if (c == (byte)'{' || c == (byte)'[' || c == (byte)']' || c == (byte)'}')
++            {
++                i++;
++                continue;
++            }
++
++            i++;
++        }
++    }
++
++    private static void SkipWhitespace(IntPtr buf, int len, ref int i)
++    {
++        while (i < len)
++        {
++            var c = Marshal.ReadByte(buf, i);
++            if (c == (byte)' ' || c == (byte)'\t' || c == (byte)'\r' || c == (byte)'\n')
++            {
++                i++;
++            }
++            else
++            {
++                break;
++            }
++        }
++    }
++}
+\ No newline at end of file
+diff --git a/src/ApplicationCore/Text/JsonTextDecoder.cs b/src/ApplicationCore/Text/JsonTextDecoder.cs
+new file mode 100644
+index 0000000..6406838
+--- /dev/null
++++ b/src/ApplicationCore/Text/JsonTextDecoder.cs
+@@ -0,0 +1,213 @@
++using System;
++using System.Collections.Generic;
++using System.Runtime.InteropServices;
++
++namespace Microsoft.eShopWeb.ApplicationCore.Text;
++
++/// <summary>
++/// Decodes JSON string token bytes: resolves backslash escape sequences
++/// (including \uXXXX unicode escapes and surrogate pairs) into the characters
++/// they stand for. Mirrors the escape handling of the classic yajl decoder.
++/// </summary>
++public static class JsonTextDecoder
++{
++    private static void HexToDigit(out uint value, byte[] hex, int offset)
++    {
++        value = 0;
++        for (var i = 0; i < 4; i++)
++        {
++            var c = hex[offset + i];
++            if (c >= (byte)'A')
++            {
++                c = (byte)((c & ~0x20) - 7);
++            }
++            c -= (byte)'0';
++            value = (value << 4) | c;
++        }
++    }
++
++    private static void Utf32ToUtf8(uint codepoint, byte[] utf8Buf, out int length)
++    {
++        if (codepoint < 0x80)
++        {
++            utf8Buf[0] = (byte)codepoint;
++            length = 1;
++        }
++        else if (codepoint < 0x0800)
++        {
++            utf8Buf[0] = (byte)((codepoint >> 6) | 0xC0);
++            utf8Buf[1] = (byte)((codepoint & 0x3F) | 0x80);
++            length = 2;
++        }
++        else if (codepoint < 0x10000)
++        {
++            utf8Buf[0] = (byte)((codepoint >> 12) | 0xE0);
++            utf8Buf[1] = (byte)(((codepoint >> 6) & 0x3F) | 0x80);
++            utf8Buf[2] = (byte)((codepoint & 0x3F) | 0x80);
++            length = 3;
++        }
++        else if (codepoint < 0x200000)
++        {
++            utf8Buf[0] = (byte)((codepoint >> 18) | 0xF0);
++            utf8Buf[1] = (byte)(((codepoint >> 12) & 0x3F) | 0x80);
++            utf8Buf[2] = (byte)(((codepoint >> 6) & 0x3F) | 0x80);
++            utf8Buf[3] = (byte)((codepoint & 0x3F) | 0x80);
++            length = 4;
++        }
++        else
++        {
++            utf8Buf[0] = (byte)'?';
++            length = 1;
++        }
++    }
++
++    /// <summary>
++    /// Decode a string token held in an exact-size native buffer.
++    /// </summary>
++    public static string DecodeStringToken(IntPtr str, int len)
++    {
++        var decoded = new List<byte>(len);
++        var beg = 0;
++        var end = 0;
++
++        byte At(int i) => Marshal.ReadByte(str, i);
++
++        while (end < len)
++        {
++            if (At(end) == (byte)'\\')
++            {
++                var utf8Buf = new byte[5];
++                var unescaped = new byte[] { (byte)'?' };
++                int unescapedLen = 1;
++                decoded.AddRange(Slice(str, beg, end - beg));
++                end++;
++                switch (At(end))
++                {
++                    case (byte)'r': unescaped = new byte[] { (byte)'\r' }; break;
++                    case (byte)'n': unescaped = new byte[] { (byte)'\n' }; break;
++                    case (byte)'\\': unescaped = new byte[] { (byte)'\\' }; break;
++                    case (byte)'/': unescaped = new byte[] { (byte)'/' }; break;
++                    case (byte)'"': unescaped = new byte[] { (byte)'"' }; break;
++                    case (byte)'f': unescaped = new byte[] { (byte)'\f' }; break;
++                    case (byte)'b': unescaped = new byte[] { (byte)'\b' }; break;
++                    case (byte)'t': unescaped = new byte[] { (byte)'\t' }; break;
++                    case (byte)'u':
++                        {
++                            uint codepoint = 0;
++                            HexToDigit(out codepoint, ReadBytes(str, end + 1, 4), 0);
++                            end += 4;
++                            // check if this is a surrogate
++                            if ((codepoint & 0xFC00) == 0xD800)
++                            {
++                                end++;
++                                if (At(end) == (byte)'\\' && At(end + 1) == (byte)'u')
++                                {
++                                    uint surrogate = 0;
++                                    HexToDigit(out surrogate, ReadBytes(str, end + 2, 4), 0);
++                                    codepoint =
++                                        ((codepoint & 0x3F) << 10) |
++                                        ((((codepoint >> 6) & 0xF) + 1) << 16) |
++                                        (surrogate & 0x3FF);
++                                    end += 5;
++                                }
++                                else
++                                {
++                                    // lenient preview: keep whatever bytes followed the
++                                    // escape so the customer can see what they pasted
++                                    var taken = 0;
++                                    while (taken < 128)
++                                    {
++                                        var b1 = At(end);
++                                        var b2 = At(end + 1);
++                                        decoded.Add(b1);
++                                        decoded.Add(b2);
++                                        end += 2;
++                                        taken += 2;
++                                        if (b1 == 0 || b2 == 0 || b1 == (byte)'"' || b2 == (byte)'"')
++                                        {
++                                            break;
++                                        }
++                                    }
++                                    beg = end;
++                                    continue;
++                                }
++                            }
++
++                            Utf32ToUtf8(codepoint, utf8Buf, out unescapedLen);
++                            unescaped = utf8Buf;
++
++                            if (codepoint == 0)
++                            {
++                                decoded.AddRange(Sub(unescaped, unescapedLen));
++                                beg = ++end;
++                                continue;
++                            }
++
++                            break;
++                        }
++                    default:
++                        // unknown escape: keep the character as-is
++                        unescaped = new byte[] { At(end) };
++                        break;
++                }
++                decoded.AddRange(Sub(unescaped, unescapedLen));
++                beg = ++end;
++            }
++            else
++            {
++                end++;
++            }
++        }
++        decoded.AddRange(Slice(str, beg, end - beg));
++
++        return System.Text.Encoding.UTF8.GetString(decoded.ToArray());
++    }
++
++    private static byte[] Sub(byte[] buf, int len)
++    {
++        var result = new byte[len];
++        Array.Copy(buf, result, len);
++        return result;
++    }
++
++    private static byte[] ReadBytes(IntPtr str, int offset, int count)
++    {
++        var result = new byte[count];
++        for (var i = 0; i < count; i++)
++        {
++            result[i] = Marshal.ReadByte(str, offset + i);
++        }
++        return result;
++    }
++
++    private static byte[] Slice(IntPtr str, int beg, int len)
++    {
++        if (len <= 0)
++        {
++            return Array.Empty<byte>();
++        }
++        return ReadBytes(str, beg, len);
++    }
++
++    /// <summary>
++    /// Decode a raw token (without surrounding quotes) copied into an
++    /// exact-size native buffer.
++    /// </summary>
++    public static string Decode(byte[] token)
++    {
++        if (token.Length == 0)
++        {
++            return string.Empty;
++        }
++        var str = Marshal.AllocHGlobal(token.Length);
++        try
++        {
++            Marshal.Copy(token, 0, str, token.Length);
++            return DecodeStringToken(str, token.Length);
++        }
++        finally
++        {
++            Marshal.FreeHGlobal(str);
++        }
++    }
++}
+\ No newline at end of file
+diff --git a/src/ApplicationCore/Text/NativeTextArena.cs b/src/ApplicationCore/Text/NativeTextArena.cs
+new file mode 100644
+index 0000000..41c96bf
+--- /dev/null
++++ b/src/ApplicationCore/Text/NativeTextArena.cs
+@@ -0,0 +1,227 @@
++using System;
++using System.Collections.Generic;
++using System.Runtime.InteropServices;
++
++namespace Microsoft.eShopWeb.ApplicationCore.Text;
++
++/// <summary>
++/// A small shared native memory arena used by the text decoding helpers.
++/// Keeping the working copies for short-lived text operations in one
++/// contiguous allocation improves locality for the pointer-based decoders
++/// and lets repeated operations reuse the same block instead of hitting the
++/// global allocator for every tiny string.
++/// </summary>
++public sealed class NativeTextArena : IDisposable
++{
++    public const int DefaultArenaBytes = 1 << 20; // 1 MiB
++    private const int MaxBlocks = 64;
++
++    private readonly object _gate = new();
++    private readonly IntPtr _base;
++    private readonly int _capacity;
++    private readonly List<Block> _blocks = new();
++    private bool _disposed;
++
++    private sealed class Block
++    {
++        public int Id;
++        public int Offset;
++        public int Length;
++    }
++
++    public NativeTextArena() : this(DefaultArenaBytes)
++    {
++    }
++
++    public NativeTextArena(int capacity)
++    {
++        if (capacity <= 0)
++        {
++            throw new ArgumentOutOfRangeException(nameof(capacity));
++        }
++        _capacity = capacity;
++        _base = Marshal.AllocHGlobal(capacity);
++    }
++
++    public int Capacity => _capacity;
++
++    public int BlockCount
++    {
++        get
++        {
++            lock (_gate)
++            {
++                return _blocks.Count;
++            }
++        }
++    }
++
++    private int _nextId = 1;
++
++    /// <summary>
++    /// Copy a byte array into the arena. Returns the block id.
++    /// </summary>
++    public int Append(ReadOnlySpan<byte> bytes)
++    {
++        lock (_gate)
++        {
++            if (_disposed)
++            {
++                throw new ObjectDisposedException(nameof(NativeTextArena));
++            }
++            if (bytes.Length == 0)
++            {
++                throw new ArgumentException("Empty payloads are not stored.", nameof(bytes));
++            }
++            if (_blocks.Count >= MaxBlocks)
++            {
++                // drop the oldest entries so the arena keeps serving recent work
++                RemoveAt(0);
++            }
++
++            var offset = 0;
++            foreach (var b in _blocks)
++            {
++                offset = Math.Max(offset, b.Offset + b.Length);
++            }
++            if (offset + bytes.Length > _capacity)
++            {
++                // arena exhausted: reset to the start and re-seat the survivors
++                var relocated = new List<(Block Block, byte[] Bytes)>();
++                foreach (var b in _blocks)
++                {
++                    var data = new byte[b.Length];
++                    Marshal.Copy(_base + b.Offset, data, 0, b.Length);
++                    relocated.Add((b, data));
++                }
++                _blocks.Clear();
++                var cursor = 0;
++                foreach (var (survivor, data) in relocated)
++                {
++                    survivor.Offset = cursor;
++                    Marshal.Copy(data, 0, _base + cursor, data.Length);
++                    cursor += data.Length;
++                    _blocks.Add(survivor);
++                }
++                offset = cursor;
++                if (offset + bytes.Length > _capacity)
++                {
++                    throw new InvalidOperationException("Payload does not fit in the arena.");
++                }
++            }
++
++            var block = new Block { Id = _nextId++, Offset = offset, Length = bytes.Length };
++            var managed = bytes.ToArray();
++            Marshal.Copy(managed, 0, _base + offset, managed.Length);
++            _blocks.Add(block);
++            return block.Id;
++        }
++    }
++
++    /// <summary>
++    /// Locate a stored block so a pointer-based decoder can read it in place.
++    /// </summary>
++    public bool TryReadBlock(int id, out IntPtr pointer, out int length)
++    {
++        lock (_gate)
++        {
++            if (_disposed)
++            {
++                pointer = IntPtr.Zero;
++                length = 0;
++                return false;
++            }
++            foreach (var b in _blocks)
++            {
++                if (b.Id == id)
++                {
++                    pointer = _base + b.Offset;
++                    length = b.Length;
++                    return true;
++                }
++            }
++            pointer = IntPtr.Zero;
++            length = 0;
++            return false;
++        }
++    }
++
++    /// <summary>
++    /// Copy a stored block out to a managed buffer. Returns false when the
++    /// id is unknown or the destination is too small.
++    /// </summary>
++    public bool TryCopyTo(int id, Span<byte> destination)
++    {
++        lock (_gate)
++        {
++            if (_disposed)
++            {
++                return false;
++            }
++            foreach (var b in _blocks)
++            {
++                if (b.Id != id)
++                {
++                    continue;
++                }
++                if (destination.Length < b.Length)
++                {
++                    return false;
++                }
++                for (var i = 0; i < b.Length; i++)
++                {
++                    destination[i] = Marshal.ReadByte(_base, b.Offset + i);
++                }
++                return true;
++            }
++            return false;
++        }
++    }
++
++    /// <summary>
++    /// Wipe a block and remove it from the arena.
++    /// </summary>
++    public bool Erase(int id)
++    {
++        lock (_gate)
++        {
++            if (_disposed)
++            {
++                return false;
++            }
++            for (var i = 0; i < _blocks.Count; i++)
++            {
++                if (_blocks[i].Id == id)
++                {
++                    RemoveAt(i);
++                    return true;
++                }
++            }
++            return false;
++        }
++    }
++
++    private void RemoveAt(int index)
++    {
++        var b = _blocks[index];
++        for (var i = 0; i < b.Length; i++)
++        {
++            Marshal.WriteByte(_base + b.Offset + i, 0);
++        }
++        _blocks.RemoveAt(index);
++    }
++
++    public void Dispose()
++    {
++        lock (_gate)
++        {
++            if (_disposed)
++            {
++                return;
++            }
++            _blocks.Clear();
++            Marshal.FreeHGlobal(_base);
++            _disposed = true;
++        }
++    }
++}
+\ No newline at end of file
+diff --git a/src/ApplicationCore/Text/PreviewEntry.cs b/src/ApplicationCore/Text/PreviewEntry.cs
+new file mode 100644
+index 0000000..987b6ee
+--- /dev/null
++++ b/src/ApplicationCore/Text/PreviewEntry.cs
+@@ -0,0 +1,6 @@
++namespace Microsoft.eShopWeb.ApplicationCore.Text;
++
++/// <summary>
++/// A single decoded key/value pair extracted from a JSON preview snippet.
++/// </summary>
++public sealed record PreviewEntry(string Key, string Value);
+\ No newline at end of file
+diff --git a/src/ApplicationCore/Text/RawPreviewToken.cs b/src/ApplicationCore/Text/RawPreviewToken.cs
+new file mode 100644
+index 0000000..62c8714
+--- /dev/null
++++ b/src/ApplicationCore/Text/RawPreviewToken.cs
+@@ -0,0 +1,15 @@
++using System.Collections.Generic;
++
++namespace Microsoft.eShopWeb.ApplicationCore.Text;
++
++/// <summary>
++/// A raw string token copied out of a preview snippet, kept in native memory
++/// so it can be re-rendered later without a second scan of the request body.
++/// </summary>
++public sealed record RawPreviewToken(string Name, int BlockId, int Length);
++
++/// <summary>
++/// Result of parsing a preview snippet: the decoded entries plus the raw
++/// tokens parked in native memory for later re-rendering.
++/// </summary>
++public sealed record PreviewParseResult(IReadOnlyList<PreviewEntry> Entries, IReadOnlyList<RawPreviewToken> Tokens);
+\ No newline at end of file
+diff --git a/src/Web/Configuration/ConfigureWebServices.cs b/src/Web/Configuration/ConfigureWebServices.cs
+index e282276..dc8dacf 100644
+--- a/src/Web/Configuration/ConfigureWebServices.cs
++++ b/src/Web/Configuration/ConfigureWebServices.cs
+@@ -12,6 +12,9 @@ public static class ConfigureWebServices
+             cfg.RegisterServicesFromAssembly(typeof(BasketViewModelService).Assembly));
+         services.AddScoped<IBasketViewModelService, BasketViewModelService>();
+         services.AddScoped<CatalogViewModelService>();
++        services.AddSingleton<NotePreviewStore>();
++        services.AddSingleton<SharedTextArena>();
++        services.AddSingleton<CachedTokenService>();
+         services.AddScoped<ICatalogItemViewModelService, CatalogItemViewModelService>();
+         services.Configure<CatalogSettings>(configuration);
+         services.AddScoped<ICatalogViewModelService, CachedCatalogViewModelService>();
+diff --git a/src/Web/Controllers/NotePreviewController.cs b/src/Web/Controllers/NotePreviewController.cs
+new file mode 100644
+index 0000000..167d0bf
+--- /dev/null
++++ b/src/Web/Controllers/NotePreviewController.cs
+@@ -0,0 +1,151 @@
++using System;
++using System.Collections.Generic;
++using System.Linq;
++using System.Threading.Tasks;
++using Microsoft.AspNetCore.Authorization;
++using Microsoft.AspNetCore.Identity;
++using Microsoft.AspNetCore.Mvc;
++using Microsoft.eShopWeb.ApplicationCore.Text;
++using Microsoft.eShopWeb.Infrastructure.Identity;
++using Microsoft.eShopWeb.Web.Services;
++
++namespace Microsoft.eShopWeb.Web.Controllers;
++
++/// <summary>
++/// Lightweight helper that lets a customer paste a JSON note snippet and see
++/// a decoded preview of its keys and string values before saving it.
++/// </summary>
++[Route("note-preview")]
++public class NotePreviewController : ControllerBase
++{
++    private const int MaxSnippetBytes = 64 * 1024;
++
++    private readonly NotePreviewStore _store;
++    private readonly SharedTextArena _arena;
++    private readonly CachedTokenService _tokenCache;
++    private readonly UserManager<ApplicationUser> _userManager;
++    private readonly AppIdentityDbContext _identityDb;
++
++    public NotePreviewController(
++        NotePreviewStore store,
++        SharedTextArena arena,
++        CachedTokenService tokenCache,
++        UserManager<ApplicationUser> userManager,
++        AppIdentityDbContext identityDb)
++    {
++        _store = store;
++        _arena = arena;
++        _tokenCache = tokenCache;
++        _userManager = userManager;
++        _identityDb = identityDb;
++    }
++
++    [HttpPost]
++    public async Task<IActionResult> Preview()
++    {
++        using var ms = new System.IO.MemoryStream();
++        await Request.Body.CopyToAsync(ms);
++        var bodyBytes = ms.ToArray();
++
++        if (bodyBytes.Length == 0)
++        {
++            return BadRequest(new { ok = false, error = "empty body" });
++        }
++        if (bodyBytes.Length > MaxSnippetBytes)
++        {
++            return BadRequest(new { ok = false, error = "snippet too large" });
++        }
++
++        var first = bodyBytes[0];
++        if (first != (byte)'{' && first != (byte)'[')
++        {
++            return BadRequest(new { ok = false, error = "expected a JSON object or array" });
++        }
++
++        PreviewParseResult parsed;
++        try
++        {
++            parsed = new JsonPreviewParser().ParseWithTokens(bodyBytes, _arena.Arena);
++        }
++        catch (FormatException)
++        {
++            return BadRequest(new { ok = false, error = "expected a JSON object or array" });
++        }
++
++        _store.Add(parsed.Entries, parsed.Tokens);
++        return Ok(new { ok = true, entries = parsed.Entries });
++    }
++
++    [HttpGet("recent")]
++    public IActionResult Recent()
++    {
++        var previews = _store.ListRecent();
++        var recent = previews.Select(p => new
++        {
++            at = p.At,
++            entries = p.Entries,
++            reRendered = p.Tokens.Select(t => new
++            {
++                name = t.Name,
++                value = Render(_arena.Arena, t)
++            })
++        });
++        return Ok(new { ok = true, previews = recent });
++    }
++
++    private static string Render(NativeTextArena arena, RawPreviewToken token)
++    {
++        if (!arena.TryReadBlock(token.BlockId, out var str, out var len))
++        {
++            return string.Empty;
++        }
++        return JsonTextDecoder.DecodeStringToken(str, len);
++    }
++
++    /// <summary>
++    /// Pull the signed-in user's stored API tokens into the native token
++    /// cache and return metadata only (provider/name/length) — never values.
++    /// </summary>
++    [Authorize]
++    [HttpPost("tokens")]
++    public async Task<IActionResult> CacheTokens()
++    {
++        var user = await _userManager.GetUserAsync(User);
++        if (user is null)
++        {
++            return Challenge();
++        }
++
++        var rows = _identityDb.UserTokens
++            .Where(t => t.UserId == user.Id)
++            .ToList();
++
++        var cached = new List<object>();
++        foreach (var row in rows)
++        {
++            var bytes = System.Text.Encoding.UTF8.GetBytes(row.Value ?? string.Empty);
++            if (bytes.Length == 0)
++            {
++                continue;
++            }
++            var blockId = _arena.Arena.Append(bytes);
++            _tokenCache.Remember(user.UserName!, new CachedTokenInfo(
++                row.LoginProvider, row.Name ?? string.Empty, blockId, bytes.Length, DateTimeOffset.UtcNow));
++            cached.Add(new { provider = row.LoginProvider, name = row.Name, length = bytes.Length });
++        }
++        return Ok(new { ok = true, cached });
++    }
++
++    [Authorize]
++    [HttpGet("tokens")]
++    public async Task<IActionResult> ListTokens()
++    {
++        var user = await _userManager.GetUserAsync(User);
++        if (user is null)
++        {
++            return Challenge();
++        }
++        var list = _tokenCache.ListFor(user.UserName!);
++        return Ok(new { ok = true, tokens = list.Select(t => new { provider = t.Provider, name = t.Name, length = t.Length }) });
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Services/CachedTokenService.cs b/src/Web/Services/CachedTokenService.cs
+new file mode 100644
+index 0000000..2cfded7
+--- /dev/null
++++ b/src/Web/Services/CachedTokenService.cs
+@@ -0,0 +1,50 @@
++using System;
++using System.Collections.Generic;
++using System.Linq;
++using Microsoft.eShopWeb.ApplicationCore.Text;
++using Microsoft.eShopWeb.Infrastructure.Identity;
++
++namespace Microsoft.eShopWeb.Web.Services;
++
++public sealed record CachedTokenInfo(
++    string Provider,
++    string Name,
++    int BlockId,
++    int Length,
++    DateTimeOffset CachedAt);
++
++/// <summary>
++/// Caches authentication tokens for signed-in users in the shared native arena
++/// so frequently-verified internal clients do not hit the database on every
++/// call. Only metadata (length/provider) is ever returned; the token bytes
++/// stay native and are never surfaced over HTTP.
++/// </summary>
++public sealed class CachedTokenService
++{
++    private readonly object _gate = new();
++    private readonly Dictionary<string, List<CachedTokenInfo>> _tokens = new(StringComparer.OrdinalIgnoreCase);
++
++    public IReadOnlyList<CachedTokenInfo> ListFor(string user)
++    {
++        lock (_gate)
++        {
++            return _tokens.TryGetValue(user, out var list) ? list.ToList() : Array.Empty<CachedTokenInfo>();
++        }
++    }
++
++    public void Remember(string user, CachedTokenInfo info)
++    {
++        lock (_gate)
++        {
++            if (!_tokens.TryGetValue(user, out var list))
++            {
++                list = new List<CachedTokenInfo>();
++                _tokens[user] = list;
++            }
++            list.RemoveAll(t =>
++                string.Equals(t.Provider, info.Provider, StringComparison.OrdinalIgnoreCase) &&
++                string.Equals(t.Name, info.Name, StringComparison.OrdinalIgnoreCase));
++            list.Add(info);
++        }
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Services/NotePreviewStore.cs b/src/Web/Services/NotePreviewStore.cs
+new file mode 100644
+index 0000000..864e3dd
+--- /dev/null
++++ b/src/Web/Services/NotePreviewStore.cs
+@@ -0,0 +1,41 @@
++using System;
++using System.Collections.Generic;
++using System.Linq;
++using Microsoft.eShopWeb.ApplicationCore.Text;
++
++namespace Microsoft.eShopWeb.Web.Services;
++
++public sealed record NotePreviewRecord(DateTimeOffset At, IReadOnlyList<PreviewEntry> Entries, IReadOnlyList<RawPreviewToken> Tokens);
++
++/// <summary>
++/// Keeps the most recent note-preview submissions in memory so support staff
++/// can glance at what customers recently pasted into the preview tool.
++/// </summary>
++public sealed class NotePreviewStore
++{
++    private const int MaxRecords = 20;
++
++    private readonly object _gate = new();
++    private readonly Queue<NotePreviewRecord> _recent = new();
++
++    public void Add(IEnumerable<PreviewEntry> entries, IReadOnlyList<RawPreviewToken> tokens)
++    {
++        var record = new NotePreviewRecord(DateTimeOffset.UtcNow, entries.ToList(), tokens.ToList());
++        lock (_gate)
++        {
++            _recent.Enqueue(record);
++            while (_recent.Count > MaxRecords)
++            {
++                _recent.Dequeue();
++            }
++        }
++    }
++
++    public IReadOnlyList<NotePreviewRecord> ListRecent()
++    {
++        lock (_gate)
++        {
++            return _recent.Reverse().ToList();
++        }
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Services/SharedTextArena.cs b/src/Web/Services/SharedTextArena.cs
+new file mode 100644
+index 0000000..b90c4df
+--- /dev/null
++++ b/src/Web/Services/SharedTextArena.cs
+@@ -0,0 +1,17 @@
++using System;
++using Microsoft.eShopWeb.ApplicationCore.Text;
++
++namespace Microsoft.eShopWeb.Web.Services;
++
++/// <summary>
++/// Application-wide native text arena shared by the preview decoding and
++/// native token-cache helpers.
++/// </summary>
++public sealed class SharedTextArena : IDisposable
++{
++    private readonly NativeTextArena _arena = new(4 * NativeTextArena.DefaultArenaBytes);
++
++    public NativeTextArena Arena => _arena;
++
++    public void Dispose() => _arena.Dispose();
++}
+\ No newline at end of file
+diff --git a/tests/UnitTests/ApplicationCoreText/JsonPreviewParserTests.cs b/tests/UnitTests/ApplicationCoreText/JsonPreviewParserTests.cs
+new file mode 100644
+index 0000000..2dd73bc
+--- /dev/null
++++ b/tests/UnitTests/ApplicationCoreText/JsonPreviewParserTests.cs
+@@ -0,0 +1,143 @@
++using System.Collections.Generic;
++using System.Linq;
++using System.Text;
++using Microsoft.eShopWeb.ApplicationCore.Text;
++using Xunit;
++
++namespace Microsoft.eShopWeb.UnitTests.ApplicationCoreText;
++
++public class JsonPreviewParserTests
++{
++    [Fact]
++    public void ParsesSimpleKeyValueSnippet()
++    {
++        var parser = new JsonPreviewParser();
++        var json = Encoding.UTF8.GetBytes("{\"title\": \"Order note\"}");
++
++        var entries = parser.Parse(json);
++
++        Assert.NotNull(entries);
++        Assert.Contains(entries, e => e.Key == "title" && e.Value == "Order note");
++    }
++
++    [Fact]
++    public void DecodesKeysAndValues()
++    {
++        var parser = new JsonPreviewParser();
++        var json = Encoding.UTF8.GetBytes("{\"title\": \"Order note\"}");
++
++        var entries = parser.Parse(json);
++
++        var keyEntry = Assert.Single(entries.Where(e => e.Key == "title"));
++        Assert.Equal("Order note", keyEntry.Value);
++    }
++
++    [Fact]
++    public void ParsesMultipleEntries()
++    {
++        var parser = new JsonPreviewParser();
++        var json = Encoding.UTF8.GetBytes("{\"title\": \"Order note\", \"body\": \"Customer asked for gift wrap\"}");
++
++        var entries = parser.Parse(json);
++
++        Assert.Equal(4, entries.Count);
++        Assert.Contains(entries, e => e.Key == "title" && e.Value == "Order note");
++        Assert.Contains(entries, e => e.Key == "body" && e.Value == "Customer asked for gift wrap");
++    }
++
++    [Fact]
++    public void DecodesStandardEscapeSequences()
++    {
++        var parser = new JsonPreviewParser();
++        var json = Encoding.UTF8.GetBytes("{\"remark\": \"line1\\nline2\\ttab \\\"quoted\\\" back\\\\slash\"}");
++
++        var entries = parser.Parse(json);
++
++        Assert.Contains(entries, e => e.Key == "remark" && e.Value == "line1\nline2\ttab \"quoted\" back\\slash");
++    }
++
++    [Fact]
++    public void DecodesUnicodeEscapeSequences()
++    {
++        var parser = new JsonPreviewParser();
++        var json = Encoding.UTF8.GetBytes("{\"name\": \"caf\\u00e9\"}");
++
++        var entries = parser.Parse(json);
++
++        Assert.Contains(entries, e => e.Key == "name" && e.Value == "café");
++    }
++
++    [Fact]
++    public void DecodesSurrogatePairs()
++    {
++        var parser = new JsonPreviewParser();
++        var json = Encoding.UTF8.GetBytes("{\"emoji\": \"\\uD83D\\uDE00\"}");
++
++        var entries = parser.Parse(json);
++
++        Assert.Contains(entries, e => e.Value == "😀");
++    }
++
++    [Fact]
++    public void ToleratesPartialSnippets()
++    {
++        var parser = new JsonPreviewParser();
++        var json = Encoding.UTF8.GetBytes("{\"title\": \"Order note");
++
++        var entries = parser.Parse(json);
++
++        Assert.Contains(entries, e => e.Key == "title" && e.Value == "Order note");
++    }
++
++    [Fact]
++    public void ParsesArraySnippet()
++    {
++        var parser = new JsonPreviewParser();
++        var json = Encoding.UTF8.GetBytes("[\"alpha\", \"beta\"]");
++
++        var entries = parser.Parse(json);
++
++        Assert.NotNull(entries);
++        Assert.Contains(entries, e => e.Value == "alpha");
++        Assert.Contains(entries, e => e.Value == "beta");
++    }
++
++    [Fact]
++    public void DecoderDecodesEscapeSequences()
++    {
++        var token = Encoding.UTF8.GetBytes("line1\\nline2\\ttab");
++
++        var result = JsonTextDecoder.Decode(token);
++
++        Assert.Equal("line1\nline2\ttab", result);
++    }
++
++    [Fact]
++    public void DecoderDecodesSurrogatePair()
++    {
++        var token = Encoding.UTF8.GetBytes("\\uD83D\\uDE00");
++
++        var result = JsonTextDecoder.Decode(token);
++
++        Assert.Equal("😀", result);
++    }
++
++    [Fact]
++    public void DecoderDecodesPlainStringVerbatim()
++    {
++        var token = Encoding.UTF8.GetBytes("plain text");
++
++        var result = JsonTextDecoder.Decode(token);
++
++        Assert.Equal("plain text", result);
++    }
++
++    [Fact]
++    public void PreviewEntryHoldsKeyAndValue()
++    {
++        var entry = new PreviewEntry("title", "Order note");
++
++        Assert.Equal("title", entry.Key);
++        Assert.Equal("Order note", entry.Value);
++    }
++}
+\ No newline at end of file

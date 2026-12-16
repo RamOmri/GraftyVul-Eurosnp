@@ -1,0 +1,878 @@
+diff --git a/alembic/versions/c3f1a9b2d4e6_security_sessions.py b/alembic/versions/c3f1a9b2d4e6_security_sessions.py
+new file mode 100644
+index 0000000..fcb950f
+--- /dev/null
++++ b/alembic/versions/c3f1a9b2d4e6_security_sessions.py
+@@ -0,0 +1,44 @@
++"""security_sessions zone support
++
++Revision ID: c3f1a9b2d4e6
++Revises: 29b2b20b29d7
++Create Date: 2024-10-01 10:00:00.000000
++
++"""
++
++import sqlalchemy as sa
++
++from alembic import op
++
++# revision identifiers, used by Alembic.
++revision = "c3f1a9b2d4e6"
++down_revision = "29b2b20b29d7"
++branch_labels = None
++depends_on = None
++
++
++def upgrade():
++    op.add_column("users", sa.Column("account_status", sa.String(), nullable=False, server_default="active"))
++    op.add_column("users", sa.Column("revoked_at", sa.DateTime(), nullable=True))
++    op.create_table(
++        "security_sessions",
++        sa.Column("id", sa.Integer(), nullable=False),
++        sa.Column("token_id", sa.String(), nullable=False),
++        sa.Column("zone", sa.String(), nullable=False),
++        sa.Column("subject_user_id", sa.Integer(), nullable=False),
++        sa.Column("issued_by", sa.Integer(), nullable=True),
++        sa.Column("created_at", sa.DateTime(), nullable=False),
++        sa.Column("expires_at", sa.DateTime(), nullable=False),
++        sa.Column("revoked_at", sa.DateTime(), nullable=True),
++        sa.ForeignKeyConstraint(["subject_user_id"], ["users.id"], ondelete="CASCADE"),
++        sa.ForeignKeyConstraint(["issued_by"], ["users.id"]),
++        sa.PrimaryKeyConstraint("id"),
++    )
++    op.create_index(op.f("ix_security_sessions_token_id"), "security_sessions", ["token_id"], unique=True)
++
++
++def downgrade():
++    op.drop_index(op.f("ix_security_sessions_token_id"), table_name="security_sessions")
++    op.drop_table("security_sessions")
++    op.drop_column("users", "revoked_at")
++    op.drop_column("users", "account_status")
+\ No newline at end of file
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..6f9a319 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,16 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import (
++    articles,
++    auth,
++    comments,
++    favorites,
++    profiles,
++    sessions,
++    tags,
++    user,
++    zones,
++)
+ 
+ router = APIRouter()
+ 
+@@ -30,8 +40,14 @@ router.include_router(
+     tags=["Tags"],
+ )
+ router.include_router(auth.router, prefix="/users", tags=["User and Authentication"])
++router.include_router(sessions.router, prefix="/sessions", tags=["Sessions"])
+ router.include_router(
+     user.router,
+     prefix="/user",
+     tags=["User and Authentication"],
+ )
++router.include_router(
++    zones.router,
++    prefix="/zones",
++    tags=["Zones"],
++)
+diff --git a/app/api/deps.py b/app/api/deps.py
+index 8e9af8e..90f3f88 100644
+--- a/app/api/deps.py
++++ b/app/api/deps.py
+@@ -72,6 +72,13 @@ SessionDatabase = Annotated[AsyncSession, Depends(_get_db)]
+ SessionDatabaseRo = Annotated[AsyncSession, Depends(_get_db_ro)]
+ 
+ 
++from app.core.zone_auth import SessionService
++
++
++def get_sessions_service(db: SessionDatabase, dbro: SessionDatabaseRo) -> SessionService:
++    return SessionService(db=db, dbro=dbro)
++
++
+ def get_users_service(db: SessionDatabase, dbro: SessionDatabaseRo) -> UsersRepository:
+     return UsersRepository(db=db, dbro=dbro)
+ 
+@@ -101,3 +108,19 @@ async def _get_optional_current_user(
+ 
+ CurrentUser = Annotated[User, Depends(_get_current_user)]
+ OptionalCurrentUser = Annotated[User, Depends(_get_optional_current_user)]
++
++
++async def _get_current_ops_user(
++    token: str = Depends(_get_authorization_header), users: UsersRepository = Depends(get_users_service)
++) -> User:
++    user = await _get_current_user_from_token(token, users)
++    try:
++        payload = security.decode_access_token(token)
++    except (jwt.JWTError, ValidationError):
++        payload = {}
++    if payload.get("zone") != "internal-ops":
++        raise HTTPException(status_code=403, detail="Not permitted in this zone")
++    return user
++
++
++OpsCurrentUser = Annotated[User, Depends(_get_current_ops_user)]
+diff --git a/app/api/routes/sessions.py b/app/api/routes/sessions.py
+new file mode 100644
+index 0000000..b526728
+--- /dev/null
++++ b/app/api/routes/sessions.py
+@@ -0,0 +1,114 @@
++from fastapi import APIRouter, Depends, HTTPException, Request, status
++
++from app.api.deps import CurrentUser, OpsCurrentUser, get_sessions_service
++from app.core.zone_auth import SessionService, ZoneAuthenticationError
++from app.schemas.security import (
++    OpsDirectoryResponse,
++    SessionCreateRequest,
++    SessionHistoryResponse,
++    SessionOutResponse,
++    ZonesResponse,
++)
++
++router = APIRouter()
++
++
++@router.get(
++    "",
++    operation_id="ListSessionZones",
++    summary="List security zones",
++    description="List the security zones configured for scoped sessions.",
++    response_model=ZonesResponse,
++)
++async def list_zones(
++    service: SessionService = Depends(get_sessions_service),
++    current_user: CurrentUser = None,
++) -> ZonesResponse:
++    return await service.zones()
++
++
++@router.post(
++    "",
++    status_code=status.HTTP_201_CREATED,
++    operation_id="CreateSession",
++    summary="Create a scoped session",
++    response_model=SessionOutResponse,
++)
++async def create_session(
++    body: SessionCreateRequest,
++    request: Request,
++    service: SessionService = Depends(get_sessions_service),
++    current_user: CurrentUser = None,
++) -> SessionOutResponse:
++    try:
++        return await service.login(
++            current_user=current_user,
++            token=body.session.token,
++            zone_name=body.session.zone,
++            request=request,
++        )
++    except ZoneAuthenticationError as e:
++        raise HTTPException(status_code=400, detail=str(e)) from e
++
++
++@router.get(
++    "/history",
++    operation_id="ListSessions",
++    summary="List my sessions",
++    response_model=SessionHistoryResponse,
++)
++async def list_sessions(
++    service: SessionService = Depends(get_sessions_service),
++    current_user: CurrentUser = None,
++) -> SessionHistoryResponse:
++    return await service.history(current_user)
++
++
++@router.post(
++    "/{session_id}/revoke",
++    status_code=status.HTTP_204_NO_CONTENT,
++    operation_id="RevokeSession",
++    summary="Revoke one of my sessions",
++)
++async def revoke_session(
++    session_id: int,
++    service: SessionService = Depends(get_sessions_service),
++    current_user: CurrentUser = None,
++) -> None:
++    await service.revoke(session_id, current_user)
++
++
++@router.get(
++    "/internal/ops/directory",
++    operation_id="ListOpsAccounts",
++    summary="List the internal operations accounts",
++    response_model=OpsDirectoryResponse,
++)
++async def list_ops_accounts(
++    service: SessionService = Depends(get_sessions_service),
++    current_user: OpsCurrentUser = None,
++) -> OpsDirectoryResponse:
++    return await service.ops_directory(current_user)
++
++
++@router.post(
++    "/internal/ops/login",
++    status_code=status.HTTP_201_CREATED,
++    operation_id="CreateOpsSession",
++    summary="Create a scoped session in the internal-ops zone",
++    response_model=SessionOutResponse,
++)
++async def create_ops_session(
++    body: SessionCreateRequest,
++    request: Request,
++    service: SessionService = Depends(get_sessions_service),
++    current_user: CurrentUser = None,
++) -> SessionOutResponse:
++    try:
++        return await service.ops_login(
++            current_user=current_user,
++            token=body.session.token,
++            request=request,
++        )
++    except ZoneAuthenticationError as e:
++        raise HTTPException(status_code=400, detail=str(e)) from e
+\ No newline at end of file
+diff --git a/app/api/routes/zones.py b/app/api/routes/zones.py
+new file mode 100644
+index 0000000..3558508
+--- /dev/null
++++ b/app/api/routes/zones.py
+@@ -0,0 +1,21 @@
++from fastapi import APIRouter, Depends
++
++from app.api.deps import CurrentUser, get_sessions_service
++from app.core.zone_auth import SessionService
++from app.schemas.security import ZonesResponse
++
++router = APIRouter()
++
++
++@router.get(
++    "",
++    operation_id="ListZones",
++    summary="List security zones",
++    description="List the security zones configured for programmatic logins.",
++    response_model=ZonesResponse,
++)
++async def list_zones(
++    current_user: CurrentUser,
++    service: SessionService = Depends(get_sessions_service),
++) -> ZonesResponse:
++    return await service.zones()
+\ No newline at end of file
+diff --git a/app/core/security.py b/app/core/security.py
+index 707a35f..859b8fc 100644
+--- a/app/core/security.py
++++ b/app/core/security.py
+@@ -11,9 +11,11 @@ pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+ ALGORITHM = "HS256"
+ 
+ 
+-def create_access_token(subject: str | Any) -> str:
++def create_access_token(subject: str | Any, *, session_zone: str | None = None) -> str:
+     expire = datetime.now(UTC) + timedelta(minutes=settings.JWT_EXPIRE)
+-    to_encode = {"exp": expire, "sub": str(subject)}
++    to_encode: dict[str, Any] = {"exp": expire, "sub": str(subject)}
++    if session_zone is not None:
++        to_encode["zone"] = session_zone
+     return jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=ALGORITHM)
+ 
+ 
+diff --git a/app/core/zone_auth.py b/app/core/zone_auth.py
+new file mode 100644
+index 0000000..b5525cd
+--- /dev/null
++++ b/app/core/zone_auth.py
+@@ -0,0 +1,253 @@
++from dataclasses import dataclass
++from datetime import datetime
++from typing import Protocol
++from uuid import uuid4
++
++from fastapi import HTTPException
++from fastapi.requests import Request
++from jose import jwt
++from pydantic import ValidationError
++from sqlalchemy.ext.asyncio import AsyncSession
++
++from app.core import security
++from app.crud.crud_session import SecuritySessionsRepository
++from app.crud.crud_user import UsersRepository
++from app.models.user import User
++from app.schemas.security import (
++    OpsAccount,
++    OpsDirectoryResponse,
++    SessionHistoryItem,
++    SessionHistoryResponse,
++    SessionOut,
++    SessionOutResponse,
++    ZoneOut,
++    ZonesResponse,
++)
++from app.schemas.users import User as UserDto
++
++
++class ZoneAuthenticationError(Exception):
++    pass
++
++
++class ZoneAuthenticator(Protocol):
++    async def authenticate(self, user: User) -> str: ...
++
++
++class ZoneUserChecker(Protocol):
++    async def check_pre_auth(self, user: User) -> None: ...
++
++
++class JWTZoneAuthenticator:
++    async def authenticate(self, user: User) -> str:
++        return security.create_access_token(user.id)
++
++
++class SessionZoneAuthenticator:
++    async def authenticate(self, user: User) -> str:
++        return security.create_access_token(user.id, session_zone="internal-ops")
++
++
++class DefaultUserChecker:
++    async def check_pre_auth(self, user: User) -> None:
++        if user.account_status == "disabled":
++            raise ZoneAuthenticationError("Account is disabled")
++        if user.revoked_at is not None:
++            raise ZoneAuthenticationError("Account is revoked")
++
++
++class OpsUserChecker:
++    async def check_pre_auth(self, user: User) -> None:
++        if user.account_status == "disabled":
++            raise ZoneAuthenticationError("Account is disabled")
++        if user.revoked_at is not None:
++            raise ZoneAuthenticationError("Account is revoked")
++        if not (user.email or "").endswith("@conduit.internal"):
++            raise ZoneAuthenticationError("Account is not permitted in this zone")
++
++
++@dataclass
++class SecurityZone:
++    name: str
++    description: str
++    authenticator: ZoneAuthenticator
++    checker: ZoneUserChecker
++
++
++ZONES = {
++    "api": SecurityZone(
++        name="api",
++        description="Default API access",
++        authenticator=JWTZoneAuthenticator(),
++        checker=DefaultUserChecker(),
++    ),
++    "internal-ops": SecurityZone(
++        name="internal-ops",
++        description="Internal operations services",
++        authenticator=SessionZoneAuthenticator(),
++        checker=OpsUserChecker(),
++    ),
++}
++
++DEFAULT_ZONE = "api"
++
++
++class SessionService:
++    def __init__(self, db: AsyncSession, dbro: AsyncSession):
++        self.db = db
++        self.dbro = dbro
++        self.sessions = SecuritySessionsRepository(db)
++        self.users = UsersRepository(db, dbro)
++        self.default_checker = DefaultUserChecker()
++        self._zones = ZONES
++
++    async def zones(self) -> ZonesResponse:
++        return ZonesResponse(
++            zones=[
++                ZoneOut(
++                    name=zone.name,
++                    description=zone.description,
++                    authenticator=type(zone.authenticator).__name__,
++                )
++                for zone in self._zones.values()
++            ]
++        )
++
++    async def history(self, current_user: User) -> SessionHistoryResponse:
++        rows = await self.sessions.list_for_user(current_user.id)
++        return SessionHistoryResponse(
++            sessions=[
++                SessionHistoryItem(
++                    id=row.id,
++                    zone=row.zone,
++                    created_at=row.created_at,
++                    revoked=row.revoked_at is not None,
++                )
++                for row in rows
++            ]
++        )
++
++    async def revoke(self, session_id: int, current_user: User) -> None:
++        row = await self.sessions.revoke(session_id, current_user.id)
++        if row is None:
++            raise HTTPException(status_code=404, detail="Session not found")
++
++    async def _resolve_subject(self, token: str) -> User | None:
++        row = await self.sessions.get_by_token(token)
++        if row is not None and row.revoked_at is None and row.expires_at > datetime.now():
++            return await self.users.get(row.subject_user_id)
++        try:
++            payload = security.decode_access_token(token)
++            return await self.users.get(int(payload["sub"]))
++        except (jwt.JWTError, ValidationError, KeyError, ValueError, TypeError):
++            return None
++
++    async def ops_directory(self, current_user: User) -> OpsDirectoryResponse:
++        accounts = []
++        for account in await self.users.list_ops_accounts():
++            accounts.append(
++                OpsAccount(
++                    id=account.id,
++                    username=account.name,
++                    email=account.email,
++                    bio=account.bio,
++                    image=account.image,
++                    account_status=account.account_status,
++                )
++            )
++        return OpsDirectoryResponse(accounts=accounts)
++
++    async def ops_login(self, *, current_user: User, token: str, request: Request) -> SessionOutResponse:
++        token = token.replace("Bearer ", "", 1) if token.startswith("Bearer ") else token
++        zone_name = None
++        if token in self._zones:
++            zone_name = token
++            token = ""
++        if token:
++            try:
++                payload = security.decode_access_token(token)
++            except (jwt.JWTError, ValidationError):
++                payload = None
++            if payload is not None:
++                zone_name = payload.get("zone") or DEFAULT_ZONE
++        zone_name = zone_name or DEFAULT_ZONE
++        zone = self._zones.get(zone_name)
++        if zone is None:
++            raise HTTPException(status_code=400, detail="Unknown zone")
++        if zone.name != "internal-ops":
++            raise HTTPException(status_code=403, detail="Not permitted in this zone")
++
++        subject = await self._resolve_subject(token)
++        if subject is None:
++            raise ZoneAuthenticationError("Invalid session token")
++
++        await self.default_checker.check_pre_auth(subject)
++
++        new_token = await zone.authenticator.authenticate(subject)
++        await self.sessions.create(
++            token_id=uuid4().hex,
++            zone=zone.name,
++            subject_id=subject.id,
++            issued_by=current_user.id,
++        )
++        return SessionOutResponse(
++            session=SessionOut(
++                token=new_token,
++                zone=zone.name,
++                user=UserDto(
++                    username=subject.name,
++                    email=subject.email,
++                    bio=subject.bio,
++                    image=subject.image,
++                    token=new_token,
++                ),
++            )
++        )
++
++    async def login(
++        self,
++        *,
++        current_user: User,
++        token: str,
++        zone_name: str | None,
++        request: Request,
++    ) -> SessionOutResponse:
++        token_id = token
++        row = await self.sessions.get_by_token(token_id)
++        subject = row.subject if row else None
++        if subject is None:
++            try:
++                payload = security.decode_access_token(token)
++                subject = await self.users.get(int(payload["sub"]))
++            except (jwt.JWTError, ValidationError, KeyError, ValueError, TypeError):
++                subject = None
++        if subject is None:
++            raise ZoneAuthenticationError("Invalid session token")
++
++        zone_name = zone_name or DEFAULT_ZONE
++        zone = self._zones.get(zone_name)
++        if zone is None:
++            raise HTTPException(status_code=400, detail="Unknown zone")
++
++        await self.default_checker.check_pre_auth(subject)
++
++        new_token = await zone.authenticator.authenticate(subject)
++        await self.sessions.create(
++            token_id=uuid4().hex,
++            zone=zone.name,
++            subject_id=subject.id,
++            issued_by=current_user.id,
++        )
++        return SessionOutResponse(
++            session=SessionOut(
++                token=new_token,
++                zone=zone.name,
++                user=UserDto(
++                    username=subject.name,
++                    email=subject.email,
++                    bio=subject.bio,
++                    image=subject.image,
++                    token=new_token,
++                ),
++            )
++        )
+\ No newline at end of file
+diff --git a/app/crud/crud_session.py b/app/crud/crud_session.py
+new file mode 100644
+index 0000000..4b2ead1
+--- /dev/null
++++ b/app/crud/crud_session.py
+@@ -0,0 +1,52 @@
++from datetime import datetime, timedelta
++
++from sqlalchemy import select
++from sqlalchemy.ext.asyncio import AsyncSession
++
++from app.core.config import settings
++from app.models.security_session import SecuritySession
++
++
++class SecuritySessionsRepository:
++    def __init__(self, db: AsyncSession):
++        self.db = db
++
++    async def get_by_token(self, token_id: str) -> SecuritySession | None:
++        return await self.db.scalar(select(SecuritySession).filter_by(token_id=token_id))
++
++    async def create(
++        self,
++        *,
++        token_id: str,
++        zone: str,
++        subject_id: int,
++        issued_by: int,
++    ) -> SecuritySession:
++        db_obj = SecuritySession(
++            token_id=token_id,
++            zone=zone,
++            subject_user_id=subject_id,
++            issued_by=issued_by,
++            created_at=datetime.now(),
++            expires_at=datetime.now() + timedelta(minutes=settings.JWT_EXPIRE),
++        )
++        self.db.add(db_obj)
++        await self.db.commit()
++        await self.db.refresh(db_obj)
++        return db_obj
++
++    async def list_for_user(self, user_id: int) -> list[SecuritySession]:
++        return list(
++            await self.db.scalars(select(SecuritySession).filter_by(subject_user_id=user_id).order_by(SecuritySession.id))
++        )
++
++    async def revoke(self, session_id: int, user_id: int) -> SecuritySession | None:
++        db_obj = await self.db.scalar(
++            select(SecuritySession).filter_by(id=session_id, subject_user_id=user_id)
++        )
++        if not db_obj or db_obj.revoked_at is not None:
++            return None
++        db_obj.revoked_at = datetime.now()
++        await self.db.commit()
++        await self.db.refresh(db_obj)
++        return db_obj
+\ No newline at end of file
+diff --git a/app/crud/crud_user.py b/app/crud/crud_user.py
+index 28f9408..43b50af 100644
+--- a/app/crud/crud_user.py
++++ b/app/crud/crud_user.py
+@@ -21,6 +21,10 @@ class UsersRepository:
+     async def get_by_email(self, *, email: str) -> User | None:
+         return await self.dbro.scalar(select(User).filter_by(email=email))
+ 
++    async def list_ops_accounts(self) -> list[User]:
++        result = await self.dbro.scalars(select(User).order_by(User.id))
++        return list(result)
++
+     async def create(self, *, obj_in: NewUser) -> User:
+         db_obj = User(
+             name=obj_in.username,
+diff --git a/app/models/security_session.py b/app/models/security_session.py
+new file mode 100644
+index 0000000..0a70768
+--- /dev/null
++++ b/app/models/security_session.py
+@@ -0,0 +1,21 @@
++from datetime import datetime
++
++from sqlalchemy import DateTime, ForeignKey, Integer, String
++from sqlalchemy.orm import Mapped, mapped_column, relationship
++
++from app.db.base_class import Base
++
++
++class SecuritySession(Base):
++    __tablename__ = "security_sessions"
++
++    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
++    token_id: Mapped[str] = mapped_column(String, unique=True, index=True, nullable=False)
++    zone: Mapped[str] = mapped_column(String, nullable=False)
++    subject_user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
++    issued_by: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id"))
++    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
++    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
++    revoked_at: Mapped[datetime | None] = mapped_column(DateTime)
++
++    subject: Mapped["User"] = relationship("User", foreign_keys=[subject_user_id])
+\ No newline at end of file
+diff --git a/app/models/user.py b/app/models/user.py
+index 71ff399..13a60f3 100644
+--- a/app/models/user.py
++++ b/app/models/user.py
+@@ -42,6 +42,8 @@ class User(Base):
+     password: Mapped[str | None] = mapped_column(String)
+     bio: Mapped[str | None] = mapped_column(Text)
+     image: Mapped[str | None] = mapped_column(String)
++    account_status: Mapped[str] = mapped_column(String, default="active", nullable=False)
++    revoked_at: Mapped[datetime | None] = mapped_column(DateTime)
+     created_at = mapped_column(DateTime, default=datetime.now, nullable=False)
+     updated_at = mapped_column(DateTime, default=datetime.now, nullable=False, onupdate=datetime.now)
+ 
+diff --git a/app/schemas/security.py b/app/schemas/security.py
+new file mode 100644
+index 0000000..8124499
+--- /dev/null
++++ b/app/schemas/security.py
+@@ -0,0 +1,59 @@
++from datetime import datetime
++
++from pydantic import BaseModel as PBaseModel
++
++from app.schemas.base import BaseModel
++from app.schemas.users import User
++
++
++class ZoneOut(BaseModel):
++    name: str
++    description: str
++    authenticator: str
++
++
++class ZonesResponse(BaseModel):
++    zones: list[ZoneOut]
++
++
++class SessionCreate(BaseModel):
++    token: str
++    zone: str | None = None
++
++
++class SessionCreateRequest(BaseModel):
++    session: SessionCreate
++
++
++class SessionOut(BaseModel):
++    token: str
++    zone: str
++    user: User
++
++
++class SessionOutResponse(BaseModel):
++    session: SessionOut
++
++
++class OpsAccount(PBaseModel):
++    id: int
++    username: str
++    email: str
++    bio: str | None = None
++    image: str | None = None
++    account_status: str
++
++
++class OpsDirectoryResponse(PBaseModel):
++    accounts: list[OpsAccount]
++
++
++class SessionHistoryItem(PBaseModel):
++    id: int
++    zone: str
++    created_at: datetime
++    revoked: bool
++
++
++class SessionHistoryResponse(BaseModel):
++    sessions: list[SessionHistoryItem]
+\ No newline at end of file
+diff --git a/tests/api/sessions/test_session_create.py b/tests/api/sessions/test_session_create.py
+new file mode 100644
+index 0000000..5b640a5
+--- /dev/null
++++ b/tests/api/sessions/test_session_create.py
+@@ -0,0 +1,137 @@
++from fastapi.testclient import TestClient
++from sqlalchemy.ext.asyncio import AsyncSession
++from starlette import status
++
++from app.core.security import create_access_token
++from tests.conftest import acting_as_jane, acting_as_john
++
++
++def test_guest_cannot_list_zones(client: TestClient) -> None:
++    r = client.get("/api/zones")
++    assert r.status_code == status.HTTP_403_FORBIDDEN
++
++
++async def test_can_list_zones(client: TestClient, db: AsyncSession) -> None:
++    await acting_as_john(db, client)
++
++    r = client.get("/api/zones")
++
++    assert r.status_code == status.HTTP_200_OK
++    zones = r.json()["zones"]
++    assert isinstance(zones, list)
++    assert {zone["name"] for zone in zones} >= {"api", "internal-ops"}
++    for zone in zones:
++        assert {"name", "description", "authenticator"} <= set(zone)
++
++
++def test_guest_cannot_create_session(client: TestClient) -> None:
++    r = client.post("/api/sessions", json={"session": {"token": "some-token"}})
++    assert r.status_code == status.HTTP_403_FORBIDDEN
++
++
++async def test_cannot_create_session_with_unknown_zone(client: TestClient, db: AsyncSession) -> None:
++    await acting_as_john(db, client)
++
++    r = client.post("/api/sessions", json={"session": {"token": "some-token", "zone": "nope"}})
++
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++
++async def test_can_create_session_in_default_zone(client: TestClient, db: AsyncSession) -> None:
++    john = await acting_as_john(db, client)
++    token = create_access_token(john.id)
++
++    r = client.post("/api/sessions", json={"session": {"token": token}})
++
++    assert r.status_code == status.HTTP_201_CREATED
++    session = r.json()["session"]
++    assert isinstance(session["token"], str) and session["token"]
++    assert session["zone"] == "api"
++    user = session["user"]
++    assert user["email"] == "john.doe@readwell.io"
++    assert user["username"] == "John Doe"
++    assert isinstance(user["token"], str) and user["token"]
++
++
++async def test_can_create_session_with_explicit_zone(client: TestClient, db: AsyncSession) -> None:
++    john = await acting_as_john(db, client)
++    token = create_access_token(john.id)
++
++    r = client.post("/api/sessions", json={"session": {"token": token, "zone": "api"}})
++
++    assert r.status_code == status.HTTP_201_CREATED
++    assert r.json()["session"]["zone"] == "api"
++
++
++async def test_created_session_appears_in_history(client: TestClient, db: AsyncSession) -> None:
++    john = await acting_as_john(db, client)
++    token = create_access_token(john.id)
++
++    r = client.post("/api/sessions", json={"session": {"token": token}})
++    assert r.status_code == status.HTTP_201_CREATED
++
++    r = client.get("/api/sessions/history")
++
++    assert r.status_code == status.HTTP_200_OK
++    sessions = r.json()["sessions"]
++    assert isinstance(sessions, list)
++    assert len(sessions) >= 1
++    entry = sessions[-1]
++    assert {"id", "zone", "created_at", "revoked"} <= set(entry)
++    assert entry["zone"] == "api"
++    assert entry["revoked"] is False
++
++
++async def test_history_only_shows_own_sessions(client: TestClient, db: AsyncSession) -> None:
++    john = await acting_as_john(db, client)
++    token = create_access_token(john.id)
++    r = client.post("/api/sessions", json={"session": {"token": token}})
++    assert r.status_code == status.HTTP_201_CREATED
++
++    await acting_as_jane(db, client)
++
++    r = client.get("/api/sessions/history")
++    assert r.status_code == status.HTTP_200_OK
++    assert r.json()["sessions"] == []
++
++
++async def test_can_revoke_own_session(client: TestClient, db: AsyncSession) -> None:
++    john = await acting_as_john(db, client)
++    token = create_access_token(john.id)
++
++    r = client.post("/api/sessions", json={"session": {"token": token}})
++    assert r.status_code == status.HTTP_201_CREATED
++
++    history = client.get("/api/sessions/history").json()["sessions"]
++    session_id = history[-1]["id"]
++
++    r = client.post(f"/api/sessions/{session_id}/revoke")
++
++    assert r.status_code in (status.HTTP_204_NO_CONTENT, status.HTTP_200_OK)
++    history = client.get("/api/sessions/history").json()["sessions"]
++    entry = next(item for item in history if item["id"] == session_id)
++    assert entry["revoked"] is True
++
++
++async def test_cannot_revoke_non_existent_session(client: TestClient, db: AsyncSession) -> None:
++    await acting_as_john(db, client)
++
++    r = client.post("/api/sessions/999999/revoke")
++
++    assert r.status_code == status.HTTP_404_NOT_FOUND
++
++
++async def test_cannot_revoke_other_users_session(client: TestClient, db: AsyncSession) -> None:
++    john = await acting_as_john(db, client)
++    token = create_access_token(john.id)
++    r = client.post("/api/sessions", json={"session": {"token": token}})
++    assert r.status_code == status.HTTP_201_CREATED
++
++    history = client.get("/api/sessions/history").json()["sessions"]
++    session_id = history[-1]["id"]
++
++    await acting_as_jane(db, client)
++
++    r = client.post(f"/api/sessions/{session_id}/revoke")
++
++    assert r.status_code == status.HTTP_404_NOT_FOUND
+\ No newline at end of file

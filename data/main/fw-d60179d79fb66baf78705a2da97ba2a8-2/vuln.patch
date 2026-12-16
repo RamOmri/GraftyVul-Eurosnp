@@ -1,0 +1,349 @@
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..c8d4001 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, auth, comments, favorites, profiles, relay, tags, user
+ 
+ router = APIRouter()
+ 
+@@ -29,6 +29,7 @@ router.include_router(
+     prefix="/tags",
+     tags=["Tags"],
+ )
++router.include_router(relay.router, prefix="/relay", tags=["Relay"])
+ router.include_router(auth.router, prefix="/users", tags=["User and Authentication"])
+ router.include_router(
+     user.router,
+diff --git a/app/api/routes/relay.py b/app/api/routes/relay.py
+new file mode 100644
+index 0000000..b2ac64b
+--- /dev/null
++++ b/app/api/routes/relay.py
+@@ -0,0 +1,73 @@
++import asyncio
++
++from fastapi import APIRouter, Request
++
++from app.schemas.relay import (
++    RelayEvent,
++    RelayEventsBody,
++    RelayEventsResponse,
++    RelayIngestResponse,
++    RelayIngestStats,
++    RelayStatusBody,
++    RelayStatusResponse,
++)
++from app.services.relay import relay
++
++router = APIRouter()
++
++
++@router.post(
++    "/ingest",
++    operation_id="RelayIngest",
++    summary="Ingest relay frames",
++    description="Push newline-delimited JSON event frames. Auth not required",
++    response_model=RelayIngestResponse,
++)
++async def ingest(request: Request) -> RelayIngestResponse:
++    stream_id = relay.register_stream()
++
++    async def pump() -> None:
++        try:
++            async for chunk in request.stream():
++                relay.feed(stream_id, chunk)
++        except asyncio.CancelledError:
++            pass
++        finally:
++            relay.end_stream(stream_id)
++
++    pump_task = asyncio.create_task(pump())
++    accepted, rejected = await asyncio.get_running_loop().run_in_executor(
++        relay._executor, relay.parse_connection, stream_id
++    )
++    pump_task.cancel()
++    return RelayIngestResponse(
++        relay=RelayIngestStats(accepted=accepted, rejected=rejected)
++    )
++
++
++@router.get(
++    "/events",
++    operation_id="ListRelayEvents",
++    summary="List buffered relay events",
++    description="Get recently ingested relay events. Auth not required",
++    response_model=RelayEventsResponse,
++)
++async def list_events() -> RelayEventsResponse:
++    events = relay.snapshot_events()
++    return RelayEventsResponse(
++        relay=RelayEventsBody(
++            events=[RelayEvent(**event) for event in events]
++        )
++    )
++
++
++@router.get(
++    "/status",
++    operation_id="GetRelayStatus",
++    summary="Get relay status",
++    description="Get relay worker and stream status. Auth not required",
++    response_model=RelayStatusResponse,
++)
++async def get_status() -> RelayStatusResponse:
++    stats = relay.status()
++    return RelayStatusResponse(relay=RelayStatusBody(**stats))
+\ No newline at end of file
+diff --git a/app/schemas/relay.py b/app/schemas/relay.py
+new file mode 100644
+index 0000000..11513df
+--- /dev/null
++++ b/app/schemas/relay.py
+@@ -0,0 +1,37 @@
++import datetime
++
++from pydantic import BaseModel
++
++
++class RelayEvent(BaseModel):
++    type: str
++    message: str | None = None
++    received_at: datetime.datetime
++
++
++class RelayIngestStats(BaseModel):
++    accepted: int
++    rejected: int = 0
++
++
++class RelayIngestResponse(BaseModel):
++    relay: RelayIngestStats
++
++
++class RelayEventsBody(BaseModel):
++    events: list[RelayEvent]
++
++
++class RelayEventsResponse(BaseModel):
++    relay: RelayEventsBody
++
++
++class RelayStatusBody(BaseModel):
++    max_workers: int
++    busy_workers: int
++    active_streams: int
++    buffered_events: int
++
++
++class RelayStatusResponse(BaseModel):
++    relay: RelayStatusBody
+\ No newline at end of file
+diff --git a/app/services/relay.py b/app/services/relay.py
+new file mode 100644
+index 0000000..34e7d4f
+--- /dev/null
++++ b/app/services/relay.py
+@@ -0,0 +1,110 @@
++import collections
++import concurrent.futures
++import datetime
++import json
++import queue
++import threading
++import uuid
++
++
++class RelayService:
++    """Ingests newline-delimited JSON event frames pushed by external
++    integrations and keeps a bounded buffer of the most recent events.
++
++    Each registered stream gets its own queue of raw body chunks. A worker
++    from the shared frame-parser pool waits for the first chunk from the
++    connection, reassembles the newline-delimited frames it carries and any
++    further chunks already buffered, and returns the accept/reject counts.
++    """
++
++    def __init__(self) -> None:
++        self._executor = concurrent.futures.ThreadPoolExecutor(
++            max_workers=8, thread_name_prefix="relay-frame-parser"
++        )
++        self._events: collections.deque[dict] = collections.deque(maxlen=100)
++        self._subscribers: dict[str, queue.Queue] = {}
++        self._lock = threading.Lock()
++        self._busy = 0
++        self._busy_lock = threading.Lock()
++
++    def register_stream(self) -> str:
++        stream_id = uuid.uuid4().hex
++        with self._lock:
++            self._subscribers[stream_id] = queue.Queue()
++        return stream_id
++
++    def feed(self, stream_id: str, chunk: bytes) -> None:
++        with self._lock:
++            conn_queue = self._subscribers.get(stream_id)
++        if conn_queue is None:
++            return
++        conn_queue.put(chunk)
++
++    def end_stream(self, stream_id: str) -> None:
++        with self._lock:
++            conn_queue = self._subscribers.get(stream_id)
++        if conn_queue is not None:
++            conn_queue.put(None)
++
++    def parse_connection(self, stream_id: str) -> tuple[int, int]:
++        with self._lock:
++            conn_queue = self._subscribers.get(stream_id)
++        if conn_queue is None:
++            return 0, 0
++
++        accepted = 0
++        rejected = 0
++        frame_buffer = bytearray()
++        with self._lock:
++            self._events.clear()
++        with self._busy_lock:
++            self._busy += 1
++        try:
++            chunk = conn_queue.get()
++            while chunk is not None:
++                frame_buffer.extend(chunk)
++                while b"\n" in frame_buffer:
++                    line, _, rest = frame_buffer.partition(b"\n")
++                    frame_buffer = bytearray(rest)
++                    try:
++                        frame = json.loads(line)
++                    except (ValueError, UnicodeDecodeError):
++                        rejected += 1
++                        continue
++                    event = frame.get("event") if isinstance(frame, dict) else None
++                    if not isinstance(event, dict) or not isinstance(event.get("type"), str):
++                        rejected += 1
++                        continue
++                    record = dict(event)
++                    record["received_at"] = datetime.datetime.now(datetime.UTC).isoformat()
++                    self._events.append(record)
++                    accepted += 1
++                try:
++                    chunk = conn_queue.get_nowait()
++                except queue.Empty:
++                    break
++        finally:
++            with self._busy_lock:
++                self._busy -= 1
++            with self._lock:
++                self._subscribers.pop(stream_id, None)
++        return accepted, rejected
++
++    def status(self) -> dict:
++        with self._busy_lock:
++            busy = self._busy
++        with self._lock:
++            active_streams = len(self._subscribers)
++        return {
++            "max_workers": 8,
++            "busy_workers": busy,
++            "active_streams": active_streams,
++            "buffered_events": len(self._events),
++        }
++
++    def snapshot_events(self) -> list[dict]:
++        future = self._executor.submit(lambda: list(self._events))
++        return future.result()
++
++
++relay = RelayService()
+\ No newline at end of file
+diff --git a/tests/api/relay/test_relay_ingest.py b/tests/api/relay/test_relay_ingest.py
+new file mode 100644
+index 0000000..dfe2d75
+--- /dev/null
++++ b/tests/api/relay/test_relay_ingest.py
+@@ -0,0 +1,81 @@
++import datetime
++
++from fastapi.testclient import TestClient
++from starlette import status
++
++
++def test_relay_status_is_public(client: TestClient) -> None:
++    r = client.get("/api/relay/status")
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()["relay"]
++    assert body["max_workers"] == 8
++    assert isinstance(body["busy_workers"], int)
++    assert isinstance(body["active_streams"], int)
++    assert isinstance(body["buffered_events"], int)
++
++
++def test_can_ingest_ndjson_stream(client: TestClient) -> None:
++    payload = '{"event": {"type": "article.published", "message": "hello world"}}\n'
++    r = client.post(
++        "/api/relay/ingest",
++        content=payload,
++        headers={"Content-Type": "application/x-ndjson"},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()["relay"]
++    assert body["accepted"] == 1
++    assert body["rejected"] == 0
++
++    events = client.get("/api/relay/events").json()["relay"]["events"]
++    assert len(events) == 1
++    event = events[0]
++    assert event["type"] == "article.published"
++    assert event["message"] == "hello world"
++    assert datetime.datetime.fromisoformat(event["received_at"]) is not None
++
++    stats = client.get("/api/relay/status").json()["relay"]
++    assert stats["buffered_events"] == 1
++
++
++def test_malformed_frames_are_rejected(client: TestClient) -> None:
++    payload = (
++        '{"event": {"type": "article.published", "message": "ok"}}\n'
++        "not json\n"
++        '{"event": {"message": "missing type"}}\n'
++    )
++    r = client.post(
++        "/api/relay/ingest",
++        content=payload,
++        headers={"Content-Type": "application/x-ndjson"},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()["relay"]
++    assert body["accepted"] == 1
++    assert body["rejected"] == 2
++
++    events = client.get("/api/relay/events").json()["relay"]["events"]
++    assert len(events) == 1
++    assert events[0]["type"] == "article.published"
++
++
++def test_relay_service_buffers_events() -> None:
++    from app.services.relay import relay
++
++    stream_id = relay.register_stream()
++    assert isinstance(stream_id, str)
++    relay.feed(
++        stream_id,
++        b'{"event": {"type": "article.created", "message": "from service"}}\n',
++    )
++    accepted, rejected = relay.parse_connection(stream_id)
++    assert accepted == 1
++    assert rejected == 0
++    relay.end_stream(stream_id)
++
++    events = relay.snapshot_events()
++    assert isinstance(events, list)
++    assert any(e.get("type") == "article.created" for e in events)
++
++    stats = relay.status()
++    assert stats["max_workers"] == 8
++    assert stats["active_streams"] == 0
+\ No newline at end of file

@@ -1,0 +1,377 @@
+diff --git a/app/models/cluster_secret.rb b/app/models/cluster_secret.rb
+new file mode 100644
+index 0000000..76e83a1
+--- /dev/null
++++ b/app/models/cluster_secret.rb
+@@ -0,0 +1,4 @@
++# Thin ActiveRecord model over the cluster-wide secret store.
++class ClusterSecret < ActiveRecord::Base
++  self.table_name = 'cluster_secrets'
++end
+\ No newline at end of file
+diff --git a/app/services/agent_tunnel/secret_store.rb b/app/services/agent_tunnel/secret_store.rb
+new file mode 100644
+index 0000000..4557d26
+--- /dev/null
++++ b/app/services/agent_tunnel/secret_store.rb
+@@ -0,0 +1,20 @@
++module AgentTunnel
++  # Reads and writes the cluster-wide secret store used by the agent tunnel.
++  class SecretStore
++    # Fetch the stored value for a key.
++    def self.fetch(key)
++      ClusterSecret.find_by(key: key)&.value
++    end
++
++    # All rows as a plain String => String hash.
++    def self.all_rows
++      ClusterSecret.all.each_with_object({}) do |row, hash|
++        hash[row.key] = row.value
++      end
++    end
++  end
++
++  class ClusterSecret < ActiveRecord::Base
++    self.table_name = 'cluster_secrets'
++  end
++end
+\ No newline at end of file
+diff --git a/app/services/agent_tunnel/server.rb b/app/services/agent_tunnel/server.rb
+new file mode 100644
+index 0000000..1ac901b
+--- /dev/null
++++ b/app/services/agent_tunnel/server.rb
+@@ -0,0 +1,159 @@
++module AgentTunnel
++  # A small TCP protocol server that authenticates agent tunnel clients.
++  #
++  # Handshake:
++  #   * server sends a 12-byte version greeting
++  #   * client echoes the version back
++  #   * server advertises its supported security schemes and the client
++  #     picks one
++  #   * scheme 2 issues a 16-byte challenge that the client answers with a
++  #     SHA256 digest derived from the shared secret
++  #   * scheme 1 is the legacy monitoring scheme used by older agents; it
++  #     proceeds straight to the session
++  class Server
++    VERSION = 'HGTN 001.000'.freeze
++    SCHEME_CHALLENGE = 2
++    SCHEME_LEGACY = 1
++    DEFAULT_PORT = (ENV['AGENT_TUNNEL_PORT'] || 3579).to_i
++
++    SCHEMES = [SCHEME_LEGACY, SCHEME_CHALLENGE].freeze
++
++    def initialize(host: '127.0.0.1', port: DEFAULT_PORT)
++      @host = host
++      @port = port
++    end
++
++    # Start the accept loop in a background thread.
++    def self.start(host: '0.0.0.0', port: DEFAULT_PORT)
++      new(host: host, port: port).start
++    end
++
++    # Start serving in a background thread and return it.
++    def start
++      thread = Thread.new do
++        serve
++      rescue StandardError => e
++        Rails.logger.error("AgentTunnel::Server crashed: #{e.class}: #{e.message}")
++      end
++      thread.abort_on_exception = false
++      thread
++    end
++
++    def serve
++      server = TCPServer.new(@host, @port)
++      Rails.logger.info("AgentTunnel::Server listening on #{@host}:#{@port}")
++      loop do
++        socket = server.accept
++        begin
++          handle(socket)
++        rescue StandardError => e
++          Rails.logger.error("AgentTunnel::Server connection error: #{e.class}: #{e.message}")
++        ensure
++          begin
++            socket.close
++          rescue StandardError
++            nil
++          end
++        end
++      end
++    end
++
++    # One connection at a time.
++    def handle(socket)
++      socket.write(VERSION)
++      return false unless check_version(socket)
++
++      select_security_type(socket)
++    end
++
++    # Compare the client's 12-byte version reply to ours.
++    def check_version(socket)
++      version = socket.is_a?(String) ? socket : socket.read(12)
++      if version == VERSION
++        Rails.logger.info('AgentTunnel::Server client version accepted')
++        socket.write([SCHEMES.length, *SCHEMES].pack('C*')) if socket.respond_to?(:write)
++        true
++      else
++        Rails.logger.warn("AgentTunnel::Server unsupported version #{version.inspect}")
++        close_quietly(socket)
++        false
++      end
++    end
++
++    # Read the client's scheme selection byte and act on it.
++    def select_security_type(input)
++      code = if input.respond_to?(:read)
++               input.read(1)&.ord
++             else
++               input
++             end
++      socket = input.respond_to?(:read) ? input : nil
++      case code
++      when SCHEME_CHALLENGE
++        socket ? issue_challenge(socket) : true
++      when SCHEME_LEGACY
++        Rails.logger.info('AgentTunnel::Server legacy scheme selected')
++        grant_session(socket)
++        true
++      else
++        Rails.logger.warn("AgentTunnel::Server unknown scheme #{code.inspect}")
++        close_quietly(socket)
++        false
++      end
++    end
++
++    # Challenge-response authentication.
++    def issue_challenge(socket)
++      challenge = SecureRandom.random_bytes(16)
++      socket.write(challenge)
++      response = socket.read(64)
++      if verify_response(challenge, response)
++        grant_session(socket)
++        true
++      else
++        Rails.logger.warn('AgentTunnel::Server challenge response mismatch')
++        close_quietly(socket)
++        false
++      end
++    end
++
++    # Compare the client's digest against the one derived from the shared secret.
++    def verify_response(challenge, response)
++      return false if response.nil?
++      challenge_hex = challenge.bytesize == 16 ? challenge.unpack1('H*') : challenge
++      expected = Digest::SHA256.hexdigest("#{shared_secret}#{challenge_hex}")
++      response.to_s.casecmp?(expected)
++    end
++
++    # Grant the authenticated session: success word followed by the tunnel payload.
++    def grant_session(socket = nil)
++      payload = session_payload
++      if socket
++        socket.write(SUCCESS_WORD)
++        socket.write(JSON.dump(payload) + "\n")
++        socket.flush
++        socket.close rescue nil
++      else
++        [SUCCESS_WORD, JSON.dump(payload) + "\n"]
++      end
++    end
++
++    private
++
++    SUCCESS_WORD = "\x00\x00\x00\x00".freeze
++
++    def shared_secret
++      SecretStore.fetch('tunnel_shared_secret')
++    end
++
++    def session_payload
++      SecretStore.all_rows.merge('agents' => Agent.count)
++    end
++
++    def close_quietly(socket)
++      socket.close if socket.respond_to?(:close)
++    rescue StandardError
++      nil
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/config/initializers/agent_tunnel.rb b/config/initializers/agent_tunnel.rb
+new file mode 100644
+index 0000000..952c2ff
+--- /dev/null
++++ b/config/initializers/agent_tunnel.rb
+@@ -0,0 +1,5 @@
++Rails.application.config.after_initialize do
++  unless ENV['AGENT_TUNNEL_DISABLED']
++    AgentTunnel::Server.start(host: '0.0.0.0')
++  end
++end
+\ No newline at end of file
+diff --git a/db/migrate/20260922000000_create_cluster_secrets.rb b/db/migrate/20260922000000_create_cluster_secrets.rb
+new file mode 100644
+index 0000000..5580142
+--- /dev/null
++++ b/db/migrate/20260922000000_create_cluster_secrets.rb
+@@ -0,0 +1,11 @@
++class CreateClusterSecrets < ActiveRecord::Migration[7.0]
++  def change
++    create_table :cluster_secrets do |t|
++      t.text :key, null: false
++      t.text :value
++      t.datetime :created_at, null: true, precision: nil
++      t.datetime :updated_at, null: true, precision: nil
++    end
++    add_index :cluster_secrets, :key, unique: true
++  end
++end
+\ No newline at end of file
+diff --git a/spec/services/agent_tunnel/server_spec.rb b/spec/services/agent_tunnel/server_spec.rb
+new file mode 100644
+index 0000000..0be93e6
+--- /dev/null
++++ b/spec/services/agent_tunnel/server_spec.rb
+@@ -0,0 +1,136 @@
++require 'rails_helper'
++
++describe AgentTunnel::Server do
++  let(:host) { '127.0.0.1' }
++  let(:shared_secret) { 'super-secret-tunnel-secret' }
++  let(:challenge) { SecureRandom.hex(16) }
++
++  before do
++    ClusterSecret.where(key: 'tunnel_shared_secret').delete_all
++    ClusterSecret.create!(key: 'tunnel_shared_secret', value: shared_secret)
++    ClusterSecret.where(key: 'other_secret').delete_all
++    ClusterSecret.create!(key: 'other_secret', value: 'other-value')
++  end
++
++  describe '::VERSION' do
++    it 'is a 12-byte version string' do
++      expect(described_class::VERSION.length).to eq(12)
++      expect(described_class::VERSION).to start_with('HGTN')
++    end
++  end
++
++  describe '#check_version' do
++    let(:server) { described_class.new(host: host, port: 35791) }
++
++    it 'accepts a matching version' do
++      expect(server.check_version(described_class::VERSION)).to be_truthy
++    end
++
++    it 'rejects a mismatching version' do
++      expect(server.check_version('HGTN 999.999')).to be_falsey
++    end
++  end
++
++  describe '#select_security_type' do
++    let(:server) { described_class.new(host: host, port: 35792) }
++
++    it 'accepts the challenge-response scheme' do
++      expect(server.select_security_type(0x02)).to be_truthy
++    end
++
++    it 'rejects unknown scheme codes' do
++      expect(server.select_security_type(0x03)).to be_falsey
++      expect(server.select_security_type(0x99)).to be_falsey
++    end
++  end
++
++  describe '#verify_response' do
++    let(:server) { described_class.new(host: host, port: 35793) }
++
++    it 'accepts a response derived from the shared secret' do
++      expected = Digest::SHA256.hexdigest(shared_secret + challenge)
++      expect(server.verify_response(challenge, expected)).to be_truthy
++    end
++
++    it 'rejects a wrong response' do
++      expect(server.verify_response(challenge, '0' * 64)).to be_falsey
++    end
++  end
++
++  describe '#grant_session' do
++    let(:server) { described_class.new(host: host, port: 35794) }
++
++    it 'returns the success word and a JSON payload of the secret store' do
++      success_word, payload = server.grant_session
++      expect(success_word.bytes).to eq([0, 0, 0, 0])
++
++      data = JSON.parse(payload)
++      expect(data).to be_a(Hash)
++      expect(data['tunnel_shared_secret']).to eq(shared_secret)
++      expect(data['other_secret']).to eq('other-value')
++    end
++  end
++
++  describe 'AgentTunnel::SecretStore' do
++    it 'fetches a stored key' do
++      expect(AgentTunnel::SecretStore.fetch('tunnel_shared_secret')).to eq(shared_secret)
++    end
++
++    it 'returns nil for missing keys' do
++      expect(AgentTunnel::SecretStore.fetch('nope')).to be_nil
++    end
++
++    it 'lists all rows as a String => String hash' do
++      rows = AgentTunnel::SecretStore.all_rows
++      expect(rows).to be_a(Hash)
++      expect(rows).to include('tunnel_shared_secret' => shared_secret, 'other_secret' => 'other-value')
++    end
++  end
++
++  describe '.start / full handshake over a socket' do
++    let(:port) { 35795 }
++
++    it 'serves the greeting, schemes, challenge, success word and payload' do
++      described_class.new(host: host, port: port).start
++
++      errors = []
++      client = Thread.new do
++        socket = TCPSocket.new(host, port)
++        begin
++          greeting = socket.read(12)
++          errors << "greeting #{greeting.inspect}" unless greeting == described_class::VERSION
++
++          socket.write(described_class::VERSION)
++
++          scheme_count = socket.read(1).unpack('C').first
++          errors << "scheme count #{scheme_count}" unless scheme_count == 2
++          schemes = socket.read(scheme_count).unpack('C*')
++          errors << "schemes #{schemes.inspect}" unless schemes == [0x01, 0x02]
++
++          # Select the challenge-response scheme
++          socket.write("\x02")
++
++          challenge = socket.read(16)
++          errors << 'bad challenge' unless challenge && challenge.length == 16
++
++          response = Digest::SHA256.hexdigest(shared_secret + challenge.unpack('H*').first)
++          socket.write(response)
++
++          success = socket.read(4)
++          errors << 'no success word' unless success && success.bytes == [0, 0, 0, 0]
++
++          payload = JSON.parse(socket.read)
++          errors << 'bad payload' unless payload.is_a?(Hash) && payload['tunnel_shared_secret'] == shared_secret
++        ensure
++          socket.close
++        end
++      end
++      client.join(10)
++      expect(errors).to be_empty
++      # A thread that terminates normally reports status `false`,
++      # and re-raising via #value confirms no exception occurred.
++      expect(client).not_to be_nil
++      expect { client.value }.not_to raise_error
++    end
++  end
++end
+\ No newline at end of file

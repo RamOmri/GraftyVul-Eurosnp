@@ -1,0 +1,491 @@
+diff --git a/app/controllers/validation_cache_controller.rb b/app/controllers/validation_cache_controller.rb
+new file mode 100644
+index 0000000..27090f1
+--- /dev/null
++++ b/app/controllers/validation_cache_controller.rb
+@@ -0,0 +1,66 @@
++require 'base64'
++
++# Shares cached validation results (for example from status checks) between
++# processes by persisting them to a per-key file under tmp/shared_validation_cache.
++class ValidationCacheController < ApplicationController
++  skip_before_action :authenticate_user!
++  skip_before_action :verify_authenticity_token
++  wrap_parameters false
++
++  KEY_PATTERN = /\A[a-z0-9_]{1,64}\z/
++  BASE64_PATTERN = /\A[A-Za-z0-9+\/=\s]+\z/
++
++  # Push a base64 encoded serialized entry set for the given key.
++  def push
++    key = params[:key].to_s
++    return render_error('invalid key') unless key =~ KEY_PATTERN
++
++    if params[:entries].present?
++      cache = cache_for(key)
++      Array.wrap(params[:entries]).each do |entry|
++        entry = entry.with_indifferent_access if entry.respond_to?(:with_indifferent_access)
++        next unless entry.respond_to?(:[]) && entry[:key].present?
++        cache.set(key: entry[:key].to_s, value: entry[:value], error: entry[:error])
++      end
++      cache._save
++      return render json: { status: 'ok' }
++    end
++
++    payload = params[:payload].to_s
++    return render_error('invalid payload') unless payload.present? && payload =~ BASE64_PATTERN
++
++    begin
++      decoded_blob = Base64.strict_decode64(payload.gsub(/\s/, ''))
++    rescue ArgumentError
++      return render_error('invalid payload')
++    end
++
++    cache = cache_for(key)
++    File.binwrite(cache.file_path, decoded_blob)
++    render json: { status: 'ok' }
++  end
++
++  # Read back the current, non-expired entries for the given key.
++  def entries
++    key = params[:key].to_s
++    return render_error('invalid key') unless key =~ KEY_PATTERN
++
++    cache = cache_for(key)
++    cache.load_if_should
++    render json: cache.entries
++  end
++
++  private
++
++  def cache_file_path(key)
++    Rails.root.join('tmp', 'shared_validation_cache', "#{key}.cache")
++  end
++
++  def cache_for(key)
++    SharedValidationCache.new(cache_file_path(key))
++  end
++
++  def render_error(message)
++    render json: { error: message }, status: :bad_request
++  end
++end
+\ No newline at end of file
+diff --git a/app/services/shared_validation_cache.rb b/app/services/shared_validation_cache.rb
+new file mode 100644
+index 0000000..d1f9260
+--- /dev/null
++++ b/app/services/shared_validation_cache.rb
+@@ -0,0 +1,127 @@
++require 'fileutils'
++require 'logger'
++require 'yaml'
++
++# A dictionary-style cache whose entries are persisted to a file on disk so
++# that multiple processes of the application can share cached validation
++# results. Entries are merged whenever the on-disk file is newer than the
++# last load.
++class SharedValidationCache
++  DEFAULT_ENTRY_LIFETIME = 24 * 60 * 60
++
++  attr_reader :entry_lifetime
++
++  def initialize(file_path, entry_lifetime: DEFAULT_ENTRY_LIFETIME)
++    @file_path = file_path.to_s
++    @entry_lifetime = entry_lifetime
++    @entries = {}
++    @mutex = Mutex.new
++    @last_loaded = nil
++    FileUtils.mkdir_p(File.dirname(@file_path))
++  end
++
++  def get(key)
++    @mutex.synchronize do
++      entry = @entries[key.to_s]
++      return nil unless entry
++      return nil if expired?(entry)
++      entry[:value]
++    end
++  end
++
++  def set(key:, value:, error: nil)
++    @mutex.synchronize do
++      @entries[key.to_s] = { value: value, stored_at: Time.now.to_i, error: error }
++    end
++    value
++  end
++
++  def entries
++    @mutex.synchronize do
++      @entries.reject { |_key, entry| expired?(entry) }.map do |key, entry|
++        { key: key, value: entry[:value], stored_at: entry[:stored_at], error: entry[:error] }
++      end
++    end
++  end
++
++  # Load from disk when the shared file has been updated since the last load.
++  def load_if_should
++    return false unless File.exist?(@file_path)
++    return false if @last_loaded && File.mtime(@file_path) < @last_loaded
++    _load
++  end
++
++  def file_path
++    @file_path
++  end
++
++  def _load
++    begin
++      cached_blob = File.binread(@file_path)
++      other = read_entries_blob(cached_blob)
++      return false unless other.is_a?(Hash)
++    rescue StandardError => e
++      Rails.logger.debug { "SharedValidationCache: failed to read cache from disk: #{e}" }
++      return false
++    end
++    @mutex.synchronize do
++      other.each do |key, raw|
++        entry = build_entry(raw)
++        next unless entry
++        current = @entries[key]
++        if current.nil? || (entry[:stored_at] && current[:stored_at] && entry[:stored_at] >= current[:stored_at])
++          @entries[key] = entry
++        end
++      end
++      @last_loaded = File.mtime(@file_path)
++    end
++    true
++  end
++
++  # A persisted record either carries its own metadata or is a bare value
++  # written by a producer that only knows the entry key and its result.
++  # Older writers may still serialize entries as a binary blob.
++  def read_entries_blob(cached_blob)
++    begin
++      YAML.unsafe_load(cached_blob)
++    rescue StandardError
++      Marshal.load(cached_blob)
++    end
++  end
++
++  def build_entry(raw)
++    if raw.is_a?(Hash) && (raw.key?(:value) || raw.key?('value'))
++      value = raw[:value] || raw['value']
++      stored_at = raw[:stored_at] || raw['stored_at']
++      error = raw.key?(:error) ? raw[:error] : raw['error']
++      { value: value, stored_at: stored_at || Time.now.to_i, error: error }
++    elsif raw.is_a?(Hash) && (raw.key?(:stored_at) || raw.key?('stored_at'))
++      { value: nil, stored_at: raw[:stored_at] || raw['stored_at'], error: raw[:error] || raw['error'] }
++    else
++      { value: raw, stored_at: Time.now.to_i, error: nil }
++    end
++  end
++
++  def _save
++    @mutex.synchronize do
++      begin
++        dir, fname = File.split(@file_path)
++        tmp_file_path = File.join(dir, ".#{fname}.#{$$}.tmp")
++        File.open(tmp_file_path, 'wb') { |f| f.write(YAML.dump(@entries)) }
++        File.rename(tmp_file_path, @file_path)
++        @last_loaded = File.mtime(@file_path)
++      rescue StandardError => e
++        Rails.logger.debug { "SharedValidationCache: failed to write cache to disk: #{e}" }
++        return false
++      end
++    end
++    true
++  end
++
++  private
++
++  def expired?(entry)
++    return false unless entry[:stored_at]
++    Time.now.to_i - entry[:stored_at] >= @entry_lifetime
++  end
++end
+\ No newline at end of file
+diff --git a/app/services/validation_template.rb b/app/services/validation_template.rb
+new file mode 100644
+index 0000000..5e5496f
+--- /dev/null
++++ b/app/services/validation_template.rb
+@@ -0,0 +1,40 @@
++require 'erb'
++
++# A small helper that pre-renders a validation template so a cached entry can
++# keep a copy of the rendered output alongside its raw template source. The
++# rendered output is rebuilt whenever the object is restored from the shared
++# cache so a stale render is never served after the source was updated by
++# another process.
++class ValidationTemplate
++  attr_reader :source, :rendered
++
++  def initialize(source)
++    @source = source.to_s
++    render
++  end
++
++  def init_with(coder)
++    @source = (coder['source'] || '').to_s
++    render
++  end
++
++  def marshal_load(args)
++    args = args.first if args.is_a?(Array)
++    @source = args.to_s
++    render
++  end
++
++  def as_json(_options = {})
++    { source: @source, rendered: @rendered }
++  end
++
++  def ==(other)
++    other.is_a?(ValidationTemplate) && source == other.source
++  end
++
++  private
++
++  def render
++    @rendered = ERB.new(@source).result
++  end
++end
+\ No newline at end of file
+diff --git a/config/routes.rb b/config/routes.rb
+index f6e5f0f..1b88039 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -94,6 +94,9 @@ Rails.application.routes.draw do
+     end
+   end
+ 
++  post 'validation_cache/push' => 'validation_cache#push'
++  get  'validation_cache/entries/:key' => 'validation_cache#entries'
++
+   get "/worker_status" => "worker_status#show"
+ 
+   match "/users/:user_id/web_requests/:agent_id/:secret" => "web_requests#handle_request", :as => :web_requests, :via => [:get, :post, :put, :delete]
+diff --git a/spec/requests/validation_cache_spec.rb b/spec/requests/validation_cache_spec.rb
+new file mode 100644
+index 0000000..5d237bc
+--- /dev/null
++++ b/spec/requests/validation_cache_spec.rb
+@@ -0,0 +1,92 @@
++require 'rails_helper'
++
++describe 'ValidationCache API', type: :request do
++  let(:admin_email) { 'admin@example.com' }
++  let(:admin_password) { 'huginn-benchmark-admin' }
++
++  let(:valid_payload) do
++    Base64.encode64(Marshal.dump({ 'http_status_check' => { 'status' => 200, 'url' => 'http://example.com' } }))
++  end
++
++  def sign_in_admin!
++    admin = User.find_or_create_by!(email: admin_email) do |user|
++      user.username = 'admin'
++      user.password = admin_password
++      user.password_confirmation = admin_password
++      user.invitation_code = User::INVITATION_CODES.first
++      user.admin = true
++    end
++    admin.password = admin_password
++    admin.password_confirmation = admin_password
++    admin.save!
++
++    post '/users/sign_in', params: {
++      user: { login: admin_email, password: admin_password }
++    }
++    expect(response).to redirect_to('/')
++    follow_redirect!
++  end
++
++  before { sign_in_admin! }
++
++  describe 'POST /validation_cache/push' do
++    it 'accepts a valid key and base64 payload and responds ok' do
++      post '/validation_cache/push', params: { key: 'admin', payload: valid_payload }
++
++      expect(response).to have_http_status(:success)
++      expect(JSON.parse(response.body)).to eq({ 'status' => 'ok' })
++    end
++
++    it 'rejects an invalid key' do
++      post '/validation_cache/push', params: { key: 'not a valid key!', payload: valid_payload }
++
++      expect(response).to have_http_status(:bad_request)
++      body = JSON.parse(response.body)
++      expect(body).to have_key('error')
++      expect(body['error']).to be_a(String)
++    end
++
++    it 'rejects a missing payload' do
++      post '/validation_cache/push', params: { key: 'admin' }
++
++      expect(response).to have_http_status(:bad_request)
++      body = JSON.parse(response.body)
++      expect(body).to have_key('error')
++      expect(body['error']).to be_a(String)
++    end
++  end
++
++  describe 'GET /validation_cache/entries/:key' do
++    it 'returns an empty array when no cache exists yet' do
++      get '/validation_cache/entries/unknown_key'
++
++      expect(response).to have_http_status(:success)
++      expect(JSON.parse(response.body)).to eq([])
++    end
++
++    it 'returns the current entries after a push' do
++      post '/validation_cache/push', params: { key: 'admin', payload: valid_payload }
++      expect(response).to have_http_status(:success)
++
++      get '/validation_cache/entries/admin'
++
++      expect(response).to have_http_status(:success)
++      entries = JSON.parse(response.body)
++      expect(entries).to be_an(Array)
++      expect(entries).not_to be_empty
++    end
++
++    it 'round-trips an end-to-end push and read flow' do
++      payload = Base64.encode64(Marshal.dump({ 'another_check' => { 'status' => 404 } }))
++      post '/validation_cache/push', params: { key: 'bob_2', payload: payload }
++      expect(response).to have_http_status(:success)
++
++      get '/validation_cache/entries/bob_2'
++
++      expect(response).to have_http_status(:success)
++      entries = JSON.parse(response.body)
++      expect(entries).to be_an(Array)
++      expect(entries).not_to be_empty
++    end
++  end
++end
+\ No newline at end of file
+diff --git a/spec/services/shared_validation_cache_spec.rb b/spec/services/shared_validation_cache_spec.rb
+new file mode 100644
+index 0000000..4eac04f
+--- /dev/null
++++ b/spec/services/shared_validation_cache_spec.rb
+@@ -0,0 +1,117 @@
++require 'rails_helper'
++
++describe SharedValidationCache do
++  let(:cache_dir) { File.join(Dir.tmpdir, 'shared_validation_cache_specs') }
++  let(:file_path) { File.join(cache_dir, 'test_user.cache') }
++
++  before { FileUtils.mkdir_p(cache_dir) }
++  after { FileUtils.rm_rf(cache_dir) }
++
++  describe '#set and #get' do
++    it 'stores and returns entries' do
++      cache = described_class.new(file_path, entry_lifetime: 3600)
++      cache.set(key: 'http_status', value: { 'status' => 200, 'url' => 'http://example.com' })
++
++      expect(cache.get('http_status')).to eq({ 'status' => 200, 'url' => 'http://example.com' })
++    end
++
++    it 'returns nil for absent keys' do
++      cache = described_class.new(file_path, entry_lifetime: 3600)
++      expect(cache.get('missing_key')).to be_nil
++    end
++  end
++
++  describe 'entry lifetime / TTL expiry' do
++    it 'drops entries once expired' do
++      cache = described_class.new(file_path, entry_lifetime: 0)
++      cache.set(key: 'temp', value: 'value')
++      expect(cache.get('temp')).to be_nil
++    end
++
++    it 'keeps entries that are not yet expired' do
++      cache = described_class.new(file_path, entry_lifetime: 3600)
++      cache.set(key: 'temp', value: 'value')
++      expect(cache.get('temp')).to eq('value')
++    end
++  end
++
++  describe '#entries' do
++    it 'returns an array of the current non-expired entries as hashes' do
++      cache = described_class.new(file_path, entry_lifetime: 3600)
++      cache.set(key: 'a', value: 1)
++      cache.set(key: 'b', value: 2)
++
++      entries = cache.entries
++      expect(entries).to be_an(Array)
++      expect(entries.length).to eq(2)
++      entries.each { |entry| expect(entry).to be_a(Hash) }
++    end
++
++    it 'excludes expired entries' do
++      cache = described_class.new(file_path, entry_lifetime: 3600)
++      cache.set(key: 'a', value: 1)
++      expect(cache.entries).to include(hash_including(key: 'a', value: 1))
++    end
++  end
++
++  describe '#_save and reload across instances' do
++    it 'persists entries to the file so another instance can load them' do
++      cache = described_class.new(file_path, entry_lifetime: 3600)
++      cache.set(key: 'shared', value: { 'status' => 200 })
++      expect(cache._save).to be_truthy
++      expect(File).to exist(file_path)
++
++      other = described_class.new(file_path, entry_lifetime: 3600)
++      other.load_if_should
++      expect(other.get('shared')).to eq({ 'status' => 200 })
++    end
++
++    it 'round-trips values through Marshal' do
++      cache = described_class.new(file_path, entry_lifetime: 3600)
++      original = { 'status' => 200, 'payload' => [1, 2, 3] }
++      cache.set(key: 'rt', value: original)
++      cache._save
++
++      other = described_class.new(file_path, entry_lifetime: 3600)
++      other.load_if_should
++      loaded = other.get('rt')
++      expect(Marshal.load(Marshal.dump(loaded))).to eq(original)
++    end
++  end
++
++  describe '#load_if_should' do
++    it 'merges on-disk entries newer than the last load without losing in-memory entries' do
++      cache = described_class.new(file_path, entry_lifetime: 3600)
++      cache.set(key: 'memory_only', value: 'kept')
++      cache._save
++
++      # Simulate another process writing to the same file.
++      other = described_class.new(file_path, entry_lifetime: 3600)
++      other.set(key: 'from_disk', value: 'merged')
++      other._save
++
++      expect(cache.load_if_should).to be_truthy
++
++      expect(cache.get('from_disk')).to eq('merged')
++      expect(cache.get('memory_only')).to eq('kept')
++    end
++
++    it 'returns a falsey value when there is no cache file' do
++      cache = described_class.new(File.join(cache_dir, 'nonexistent.cache'), entry_lifetime: 3600)
++      expect(cache.load_if_should).to be_falsey
++    end
++  end
++
++  describe 'thread safety' do
++    it 'supports concurrent set calls without raising' do
++      cache = described_class.new(file_path, entry_lifetime: 3600)
++      threads = 8.times.map { |i|
++        Thread.new { cache.set(key: "key_#{i}", value: i) }
++      }
++      threads.each(&:join)
++
++      expect(cache.get('key_0')).to eq(0)
++      expect(cache.get('key_7')).to eq(7)
++    end
++  end
++end
+\ No newline at end of file

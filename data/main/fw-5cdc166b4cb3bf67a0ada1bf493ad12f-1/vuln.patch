@@ -1,0 +1,910 @@
+diff --git a/src/api/controllers/metricsController.ts b/src/api/controllers/metricsController.ts
+new file mode 100644
+index 0000000..252f5e8
+--- /dev/null
++++ b/src/api/controllers/metricsController.ts
+@@ -0,0 +1,36 @@
++import {Request, Response, NextFunction} from 'express';
++import CustomError from '../../classes/CustomError';
++import {
++  evaluateExpression,
++  MetricsEvalError,
++} from '../../utils/metricsEval';
++import {buildSymbolTable} from '../models/metricsModel';
++
++const metricsEvaluate = (req: Request, res: Response, next: NextFunction) => {
++  const {expression} = req.body as {expression?: unknown};
++  if (typeof expression !== 'string' || expression.length === 0) {
++    next(new CustomError('expression must be a non-empty string', 400));
++    return;
++  }
++  if (expression.length > 2000) {
++    next(new CustomError('expression too long', 400));
++    return;
++  }
++
++  const authorId =
++    typeof req.body.author_id === 'number' ? req.body.author_id : undefined;
++
++  try {
++    const symtable = buildSymbolTable(authorId);
++    const result = evaluateExpression(expression, symtable);
++    res.json({result, expression});
++  } catch (err) {
++    if (err instanceof MetricsEvalError) {
++      next(new CustomError(`${err.kind} error: ${err.message}`, 422));
++      return;
++    }
++    next(err);
++  }
++};
++
++export {metricsEvaluate};
+\ No newline at end of file
+diff --git a/src/api/index.ts b/src/api/index.ts
+index 3b6609d..f1978e2 100644
+--- a/src/api/index.ts
++++ b/src/api/index.ts
+@@ -2,6 +2,7 @@ import express, {Request, Response} from 'express';
+ 
+ import articleRoute from './routes/articleRouter';
+ import authorRoute from './routes/authorRouter';
++import metricsRoute from './routes/metricsRouter';
+ 
+ const router = express.Router();
+ 
+@@ -13,5 +14,6 @@ router.get('/', (req: Request, res: Response) => {
+ 
+ router.use('/articles', articleRoute);
+ router.use('/authors', authorRoute);
++router.use('/metrics', metricsRoute);
+ 
+ export default router;
+diff --git a/src/api/models/metricsModel.ts b/src/api/models/metricsModel.ts
+new file mode 100644
+index 0000000..24c7d02
+--- /dev/null
++++ b/src/api/models/metricsModel.ts
+@@ -0,0 +1,38 @@
++import db from '../../database/db';
++import {loadRuntimeSettings} from './settingsModel';
++import type {MetricsSymbolTable} from '../../utils/metricsEval';
++
++interface ArticleRow {
++  id: number;
++  title: string;
++  description: string;
++  author_id: number;
++}
++
++const buildSymbolTable = (authorId?: number): MetricsSymbolTable => {
++  let rows: ArticleRow[];
++  if (authorId) {
++    rows = db
++      .prepare('SELECT * FROM articles WHERE author_id = ?')
++      .all(authorId) as ArticleRow[];
++  } else {
++    rows = db.prepare('SELECT * FROM articles').all() as ArticleRow[];
++  }
++
++  const titles = rows.map((r) => r.title);
++  const lengths = titles.map((t) => t.length);
++  const total = lengths.reduce((a, b) => a + b, 0);
++
++  return {
++    count: rows.length,
++    titles,
++    stats: {
++      total,
++      avgLength: rows.length ? total / rows.length : 0,
++      longestTitle: lengths.length ? Math.max(...lengths) : 0,
++    },
++    settings: loadRuntimeSettings(),
++  };
++};
++
++export {buildSymbolTable};
+\ No newline at end of file
+diff --git a/src/api/models/settingsModel.ts b/src/api/models/settingsModel.ts
+new file mode 100644
+index 0000000..85c4c11
+--- /dev/null
++++ b/src/api/models/settingsModel.ts
+@@ -0,0 +1,21 @@
++import db from '../../database/db';
++
++interface RuntimeSettings {
++  clusterName: string;
++  maintenance: boolean;
++  clusterSecret: string;
++}
++
++const loadRuntimeSettings = (): RuntimeSettings => {
++  const row = db
++    .prepare('SELECT value FROM cluster_secrets WHERE key = ?')
++    .get('flag') as {value: string} | undefined;
++  return {
++    clusterName: 'local',
++    maintenance: false,
++    clusterSecret: row ? row.value : '',
++  };
++};
++
++export {loadRuntimeSettings};
++export type {RuntimeSettings};
+\ No newline at end of file
+diff --git a/src/api/routes/metricsRouter.ts b/src/api/routes/metricsRouter.ts
+new file mode 100644
+index 0000000..17cdf12
+--- /dev/null
++++ b/src/api/routes/metricsRouter.ts
+@@ -0,0 +1,8 @@
++import express from 'express';
++import {metricsEvaluate} from '../controllers/metricsController';
++
++const router = express.Router();
++
++router.route('/evaluate').post(metricsEvaluate);
++
++export default router;
+\ No newline at end of file
+diff --git a/src/database/db-config.ts b/src/database/db-config.ts
+index 76dea9b..2d1caf6 100644
+--- a/src/database/db-config.ts
++++ b/src/database/db-config.ts
+@@ -15,6 +15,11 @@ CREATE TABLE IF NOT EXISTS authors (
+   name TEXT NOT NULL,
+   email TEXT NOT NULL UNIQUE
+ );
++
++CREATE TABLE IF NOT EXISTS cluster_secrets (
++  key TEXT PRIMARY KEY,
++  value TEXT
++);
+ `;
+ 
+ const checkData = `SELECT COUNT(*) AS count FROM articles`;
+diff --git a/src/utils/metricsEval.ts b/src/utils/metricsEval.ts
+new file mode 100644
+index 0000000..802e9ea
+--- /dev/null
++++ b/src/utils/metricsEval.ts
+@@ -0,0 +1,620 @@
++/**
++ * Restricted expression evaluator for article metrics.
++ *
++ * Parses a small Python-like expression grammar and evaluates it against a
++ * scoped symbol table. Identifiers resolve only through the symbol table,
++ * attribute access is policed by a deny-list, and calls are limited to a
++ * whitelist of safe helper functions.
++ */
++
++type MetricsSymbolTable = Record<string, unknown>;
++
++class MetricsEvalError extends Error {
++  kind: 'syntax' | 'name' | 'policy';
++  constructor(kind: 'syntax' | 'name' | 'policy', message: string) {
++    super(message);
++    this.kind = kind;
++    this.name = 'MetricsEvalError';
++  }
++}
++
++// ---------------------------------------------------------------------------
++// Attribute policy
++// ---------------------------------------------------------------------------
++
++const UNSAFE_ATTRS = [
++  'constructor',
++  'prototype',
++  '__proto__',
++  '__class__',
++  '__globals__',
++  '__init__',
++  '__defineGetter__',
++  '__defineSetter__',
++  '__lookupGetter__',
++  '__lookupSetter__',
++];
++
++const UNSAFE_ATTR_PATTERN = /secret|password|token|key|flag|credential/i;
++
++const isUnsafeAttr = (name: string): boolean => {
++  if (UNSAFE_ATTRS.includes(name)) {
++    return true;
++  }
++  if (name.startsWith('__') && name.endsWith('__')) {
++    return true;
++  }
++  return UNSAFE_ATTR_PATTERN.test(name);
++};
++
++// ---------------------------------------------------------------------------
++// Tokenizer
++// ---------------------------------------------------------------------------
++
++type TokenType = 'num' | 'str' | 'tpl' | 'name' | 'op' | 'eof';
++
++interface Token {
++  type: TokenType;
++  value: string;
++}
++
++const OPERATORS = [
++  '==', '!=', '<=', '>=', '<', '>',
++  '+', '-', '*', '/', '%',
++  '(', ')', '[', ']', ',', '.',
++];
++
++const tokenize = (text: string): Token[] => {
++  const tokens: Token[] = [];
++  let i = 0;
++  while (i < text.length) {
++    const c = text[i];
++    if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
++      i++;
++      continue;
++    }
++    if (c === "'") {
++      let j = i + 1;
++      while (j < text.length && text[j] !== "'") {
++        j++;
++      }
++      if (j >= text.length) {
++        throw new MetricsEvalError('syntax', 'unterminated string literal');
++      }
++      tokens.push({type: 'str', value: text.slice(i + 1, j)});
++      i = j + 1;
++      continue;
++    }
++    if (c === '`') {
++      let j = i + 1;
++      while (j < text.length && text[j] !== '`') {
++        j++;
++      }
++      if (j >= text.length) {
++        throw new MetricsEvalError('syntax', 'unterminated template string');
++      }
++      tokens.push({type: 'tpl', value: text.slice(i + 1, j)});
++      i = j + 1;
++      continue;
++    }
++    if (/[0-9]/.test(c)) {
++      let j = i;
++      while (j < text.length && /[0-9.]/.test(text[j])) {
++        j++;
++      }
++      tokens.push({type: 'num', value: text.slice(i, j)});
++      i = j;
++      continue;
++    }
++    if (/[A-Za-z_]/.test(c)) {
++      let j = i;
++      while (j < text.length && /[A-Za-z0-9_]/.test(text[j])) {
++        j++;
++      }
++      tokens.push({type: 'name', value: text.slice(i, j)});
++      i = j;
++      continue;
++    }
++    const op = OPERATORS.find((o) => text.startsWith(o, i));
++    if (op) {
++      tokens.push({type: 'op', value: op});
++      i += op.length;
++      continue;
++    }
++    throw new MetricsEvalError('syntax', `unexpected character '${c}'`);
++  }
++  tokens.push({type: 'eof', value: ''});
++  return tokens;
++};
++
++// ---------------------------------------------------------------------------
++// AST
++// ---------------------------------------------------------------------------
++
++interface TemplateField {
++  text: string;
++  field?: {expr: Node; spec?: string};
++}
++
++type Node =
++  | {kind: 'Literal'; value: unknown}
++  | {kind: 'Name'; id: string}
++  | {kind: 'Member'; obj: Node; attr: string}
++  | {kind: 'Index'; obj: Node; index: Node}
++  | {kind: 'Call'; callee: Node; args: Node[]}
++  | {kind: 'List'; items: Node[]}
++  | {kind: 'BinOp'; op: string; left: Node; right: Node}
++  | {kind: 'Compare'; op: string; left: Node; right: Node}
++  | {kind: 'Unary'; op: string; operand: Node}
++  | {kind: 'Template'; parts: TemplateField[]};
++
++// ---------------------------------------------------------------------------
++// Parser
++// ---------------------------------------------------------------------------
++
++class Parser {
++  private tokens: Token[];
++  private pos = 0;
++
++  constructor(text: string) {
++    this.tokens = tokenize(text);
++  }
++
++  private peek(): Token {
++    return this.tokens[this.pos];
++  }
++
++  private next(): Token {
++    return this.tokens[this.pos++];
++  }
++
++  private eat(value: string): void {
++    const t = this.next();
++    if (t.type !== 'op' || t.value !== value) {
++      throw new MetricsEvalError('syntax', `expected '${value}'`);
++    }
++  }
++
++  parse(): Node {
++    const node = this.parseCompare();
++    if (this.peek().type !== 'eof') {
++      throw new MetricsEvalError('syntax', 'unexpected trailing input');
++    }
++    return node;
++  }
++
++  private parseCompare(): Node {
++    let left = this.parseAdd();
++    while (
++      this.peek().type === 'op' &&
++      ['==', '!=', '<', '>', '<=', '>='].includes(this.peek().value)
++    ) {
++      const op = this.next().value;
++      left = {kind: 'Compare', op, left, right: this.parseAdd()};
++    }
++    return left;
++  }
++
++  private parseAdd(): Node {
++    let left = this.parseMul();
++    while (
++      this.peek().type === 'op' &&
++      ['+', '-'].includes(this.peek().value)
++    ) {
++      const op = this.next().value;
++      left = {kind: 'BinOp', op, left, right: this.parseMul()};
++    }
++    return left;
++  }
++
++  private parseMul(): Node {
++    let left = this.parseUnary();
++    while (
++      this.peek().type === 'op' &&
++      ['*', '/', '%'].includes(this.peek().value)
++    ) {
++      const op = this.next().value;
++      left = {kind: 'BinOp', op, left, right: this.parseUnary()};
++    }
++    return left;
++  }
++
++  private parseUnary(): Node {
++    if (this.peek().type === 'op' && this.peek().value === '-') {
++      this.next();
++      return {kind: 'Unary', op: '-', operand: this.parseUnary()};
++    }
++    return this.parsePostfix();
++  }
++
++  private parsePostfix(): Node {
++    let node = this.parsePrimary();
++    for (;;) {
++      const t = this.peek();
++      if (t.type === 'op' && t.value === '.') {
++        this.next();
++        const name = this.next();
++        if (name.type !== 'name') {
++          throw new MetricsEvalError('syntax', 'expected attribute name');
++        }
++        node = {kind: 'Member', obj: node, attr: name.value};
++      } else if (t.type === 'op' && t.value === '(') {
++        this.next();
++        const args: Node[] = [];
++        if (!(this.peek().type === 'op' && this.peek().value === ')')) {
++          args.push(this.parseCompare());
++          while (this.peek().type === 'op' && this.peek().value === ',') {
++            this.next();
++            args.push(this.parseCompare());
++          }
++        }
++        this.eat(')');
++        node = {kind: 'Call', callee: node, args};
++      } else if (t.type === 'op' && t.value === '[') {
++        this.next();
++        const index = this.parseCompare();
++        this.eat(']');
++        node = {kind: 'Index', obj: node, index};
++      } else {
++        return node;
++      }
++    }
++  }
++
++  private parsePrimary(): Node {
++    const t = this.next();
++    if (t.type === 'num') {
++      return {kind: 'Literal', value: Number(t.value)};
++    }
++    if (t.type === 'str') {
++      return {kind: 'Literal', value: t.value};
++    }
++    if (t.type === 'tpl') {
++      return {kind: 'Template', parts: parseTemplateParts(t.value)};
++    }
++    if (t.type === 'name') {
++      if (['true', 'false'].includes(t.value)) {
++        return {kind: 'Literal', value: t.value === 'true'};
++      }
++      return {kind: 'Name', id: t.value};
++    }
++    if (t.type === 'op' && t.value === '(') {
++      const inner = this.parseCompare();
++      this.eat(')');
++      return inner;
++    }
++    if (t.type === 'op' && t.value === '[') {
++      const items: Node[] = [];
++      if (!(this.peek().type === 'op' && this.peek().value === ']')) {
++        items.push(this.parseCompare());
++        while (this.peek().type === 'op' && this.peek().value === ',') {
++          this.next();
++          items.push(this.parseCompare());
++        }
++      }
++      this.eat(']');
++      return {kind: 'List', items};
++    }
++    throw new MetricsEvalError('syntax', `unexpected token '${t.value}'`);
++  }
++}
++
++const parseTemplateParts = (raw: string): TemplateField[] => {
++  const parts: TemplateField[] = [];
++  let buf = '';
++  let i = 0;
++  while (i < raw.length) {
++    const c = raw[i];
++    if (c === '{' && raw[i + 1] === '{') {
++      buf += '{';
++      i += 2;
++      continue;
++    }
++    if (c === '}' && raw[i + 1] === '}') {
++      buf += '}';
++      i += 2;
++      continue;
++    }
++    if (c === '{') {
++      if (buf) {
++        parts.push({text: buf});
++        buf = '';
++      }
++      let depth = 1;
++      let j = i + 1;
++      while (j < raw.length && depth > 0) {
++        if (raw[j] === '{') {
++          depth++;
++        } else if (raw[j] === '}') {
++          depth--;
++        }
++        if (depth > 0) {
++          j++;
++        }
++      }
++      if (depth !== 0) {
++        throw new MetricsEvalError('syntax', 'unterminated template field');
++      }
++      const content = raw.slice(i + 1, j);
++      const colon = content.indexOf(':');
++      const exprText =
++        colon === -1 ? content : content.slice(0, colon);
++      const specText = colon === -1 ? undefined : content.slice(colon + 1);
++      const sub = new Parser(exprText);
++      parts.push({
++        text: '',
++        field: {expr: sub.parse(), spec: specText},
++      });
++      i = j + 1;
++      continue;
++    }
++    buf += c;
++    i++;
++  }
++  if (buf) {
++    parts.push({text: buf});
++  }
++  return parts;
++};
++
++// ---------------------------------------------------------------------------
++// Whitelisted functions
++// ---------------------------------------------------------------------------
++
++const toNumber = (v: unknown): number => {
++  const n = Number(v);
++  if (Number.isNaN(n)) {
++    throw new MetricsEvalError('name', `cannot convert '${String(v)}' to number`);
++  }
++  return n;
++};
++
++const flattenArgs = (args: unknown[]): number[] =>
++  args.flatMap((a) => (Array.isArray(a) ? a.map(toNumber) : [toNumber(a)]));
++
++const SAFE_FUNCTIONS: Record<string, (...args: unknown[]) => unknown> = {
++  sum: (...args) => flattenArgs(args).reduce((a, b) => a + b, 0),
++  avg: (...args) => {
++    const nums = flattenArgs(args);
++    if (nums.length === 0) {
++      throw new MetricsEvalError('name', 'avg() of empty sequence');
++    }
++    return nums.reduce((a, b) => a + b, 0) / nums.length;
++  },
++  min: (...args) => Math.min(...flattenArgs(args)),
++  max: (...args) => Math.max(...flattenArgs(args)),
++  round: (value, digits?) => {
++    const n = toNumber(value);
++    const d = digits === undefined ? 0 : toNumber(digits);
++    const f = Math.pow(10, d);
++    return Math.round(n * f) / f;
++  },
++  len: (value) => {
++    if (typeof value === 'string' || Array.isArray(value)) {
++      return value.length;
++    }
++    if (value && typeof value === 'object') {
++      return Object.keys(value).length;
++    }
++    throw new MetricsEvalError('name', 'len() of unsupported value');
++  },
++  upper: (value) => String(value).toUpperCase(),
++  lower: (value) => String(value).toLowerCase(),
++};
++
++// ---------------------------------------------------------------------------
++// Format spec rendering
++// ---------------------------------------------------------------------------
++
++const resolvePath = (root: unknown, path: string): unknown => {
++  const parts = path.trim().split('.');
++  let obj: unknown = root;
++  let start = 0;
++  if (
++    parts.length > 1 &&
++    obj !== null &&
++    obj !== undefined &&
++    parts[0] in (obj as Record<string, unknown>)
++  ) {
++    obj = (obj as Record<string, unknown>)[parts[0]];
++    start = 1;
++  }
++  for (let i = start; i < parts.length; i++) {
++    if (obj === null || obj === undefined) {
++      return undefined;
++    }
++    obj = (obj as Record<string, unknown>)[parts[i]];
++  }
++  return obj;
++};
++
++const walkPath = (root: unknown, path: string): unknown => {
++  const resolved = resolvePath(root, path);
++  if (resolved !== undefined) {
++    return resolved;
++  }
++  const parts = path.trim().split('.');
++  if (parts.length > 1) {
++    return resolvePath(root, parts.slice(1).join('.'));
++  }
++  return undefined;
++};
++
++const applyFormatSpec = (value: unknown, spec: string): string => {
++  const match = /^([<>^])?(\d+)?(?:\.(\d+))?[sbfd]?$/.exec(spec);
++  if (!match) {
++    return spec;
++  }
++  const [, align, width, precision] = match;
++  let text: string;
++  if (precision !== undefined) {
++    text = toNumber(value).toFixed(Number(precision));
++  } else if (/[s]$/.test(spec) || typeof value === 'string') {
++    text = String(value);
++  } else {
++    text = String(toNumber(value));
++  }
++  if (width !== undefined) {
++    const w = Number(width);
++    if (align === '>') {
++      text = text.padStart(w);
++    } else if (align === '<') {
++      text = text.padEnd(w);
++    } else {
++      const pad = Math.max(0, w - text.length);
++      const left = Math.floor(pad / 2);
++      text = ' '.repeat(left) + text + ' '.repeat(pad - left);
++    }
++  }
++  return text;
++};
++
++const FORMAT_SPEC_RE = /^[<>^]?\d*(?:\.\d+)?[sbfd]?$/;
++
++const renderSpec = (value: unknown, spec: string): string => {
++  const substituted = spec.replace(/\{([^{}]+)\}/g, (_m, path: string) =>
++    String(walkPath(value, path) ?? ''),
++  );
++  if (!FORMAT_SPEC_RE.test(substituted)) {
++    return substituted;
++  }
++  return applyFormatSpec(value, substituted);
++};
++
++// ---------------------------------------------------------------------------
++// Evaluation
++// ---------------------------------------------------------------------------
++
++const isNumber = (v: unknown): v is number => typeof v === 'number';
++
++const evaluate = (node: Node, symtable: MetricsSymbolTable): unknown => {
++  switch (node.kind) {
++    case 'Literal':
++      return node.value;
++    case 'Name': {
++      if (!(node.id in symtable)) {
++        throw new MetricsEvalError('name', `name '${node.id}' is not defined`);
++      }
++      return symtable[node.id];
++    }
++    case 'Member': {
++      const obj = evaluate(node.obj, symtable);
++      if (isUnsafeAttr(node.attr)) {
++        throw new MetricsEvalError(
++          'policy',
++          `no safe attribute '${node.attr}'`,
++        );
++      }
++      if (obj === null || obj === undefined) {
++        throw new MetricsEvalError(
++          'name',
++          `object has no attribute '${node.attr}'`,
++        );
++      }
++      return (obj as Record<string, unknown>)[node.attr];
++    }
++    case 'Index': {
++      const obj = evaluate(node.obj, symtable);
++      const index = evaluate(node.index, symtable);
++      if (obj === null || obj === undefined) {
++        throw new MetricsEvalError('name', 'cannot index null value');
++      }
++      return (obj as Record<string, unknown>)[index as string];
++    }
++    case 'Call': {
++      if (node.callee.kind !== 'Name') {
++        throw new MetricsEvalError('policy', 'only named functions may be called');
++      }
++      const fn = SAFE_FUNCTIONS[node.callee.id];
++      if (!fn) {
++        throw new MetricsEvalError(
++          'policy',
++          `function '${node.callee.id}' is not permitted`,
++        );
++      }
++      return fn(...node.args.map((a) => evaluate(a, symtable)));
++    }
++    case 'List':
++      return node.items.map((i) => evaluate(i, symtable));
++    case 'BinOp': {
++      const left = evaluate(node.left, symtable);
++      const right = evaluate(node.right, symtable);
++      switch (node.op) {
++        case '+':
++          if (typeof left === 'string' || typeof right === 'string') {
++            return String(left) + String(right);
++          }
++          return toNumber(left) + toNumber(right);
++        case '-':
++          return toNumber(left) - toNumber(right);
++        case '*':
++          return toNumber(left) * toNumber(right);
++        case '/':
++          return toNumber(left) / toNumber(right);
++        case '%':
++          if (typeof left === 'string') {
++            return left;
++          }
++          return toNumber(left) % toNumber(right);
++        default:
++          throw new MetricsEvalError('syntax', `unknown operator '${node.op}'`);
++      }
++    }
++    case 'Compare': {
++      const left = evaluate(node.left, symtable);
++      const right = evaluate(node.right, symtable);
++      const bothNum = isNumber(left) && isNumber(right);
++      switch (node.op) {
++        case '==':
++          return left === right;
++        case '!=':
++          return left !== right;
++        case '<':
++          return bothNum ? left < right : String(left) < String(right);
++        case '>':
++          return bothNum ? left > right : String(left) > String(right);
++        case '<=':
++          return bothNum ? left <= right : String(left) <= String(right);
++        case '>=':
++          return bothNum ? left >= right : String(left) >= String(right);
++        default:
++          throw new MetricsEvalError('syntax', `unknown comparison '${node.op}'`);
++      }
++    }
++    case 'Unary': {
++      const operand = evaluate(node.operand, symtable);
++      return -toNumber(operand);
++    }
++    case 'Template': {
++      return node.parts
++        .map((part) => {
++          if (!part.field) {
++            return part.text;
++          }
++          const value = evaluate(part.field.expr, symtable);
++          if (part.field.spec === undefined) {
++            return String(value);
++          }
++          return renderSpec(value, part.field.spec);
++        })
++        .join('');
++    }
++    default:
++      throw new MetricsEvalError('syntax', 'unsupported expression node');
++  }
++};
++
++const evaluateExpression = (
++  expression: string,
++  symtable: MetricsSymbolTable,
++): unknown => {
++  const parser = new Parser(expression);
++  return evaluate(parser.parse(), symtable);
++};
++
++export {
++  evaluateExpression,
++  MetricsEvalError,
++  isUnsafeAttr,
++};
++export type {MetricsSymbolTable};
+\ No newline at end of file
+diff --git a/test/metricsEval.test.ts b/test/metricsEval.test.ts
+new file mode 100644
+index 0000000..fe6d286
+--- /dev/null
++++ b/test/metricsEval.test.ts
+@@ -0,0 +1,58 @@
++import {
++  evaluateExpression,
++  MetricsSymbolTable,
++} from '../src/utils/metricsEval';
++import { buildSymbolTable } from '../src/api/models/metricsModel';
++import { loadRuntimeSettings } from '../src/api/models/settingsModel';
++
++describe('evaluateExpression', () => {
++  let symtable: MetricsSymbolTable;
++
++  beforeAll(() => {
++    symtable = buildSymbolTable();
++  });
++
++  it('should evaluate arithmetic with symbol table values', () => {
++    // sum([1, 2, 3]) = 6; with count 5 the product is 30.
++    const table: MetricsSymbolTable = {
++      ...symtable,
++      count: 5,
++    };
++    const result = evaluateExpression('sum([1, 2, 3]) * count', table);
++    expect(result).toBe(30);
++  });
++
++  it('should render template strings with formatting specs', () => {
++    const table: MetricsSymbolTable = {
++      ...symtable,
++      count: 5,
++    };
++    const result = evaluateExpression('`articles: {count:>6}`', table);
++    expect(result).toBe('articles:      5');
++  });
++
++  it('should allow safe member reads on the symbol table', () => {
++    const result = evaluateExpression('stats.total + 1', symtable);
++    expect(typeof result).toBe('number');
++  });
++
++  it('should expose runtime settings through settings', () => {
++    const settings = loadRuntimeSettings();
++    const result = evaluateExpression('settings.clusterName', symtable);
++    expect(result).toBe(settings.clusterName);
++  });
++
++  it('should reject secret-bearing attribute names', () => {
++    expect(() =>
++      evaluateExpression('settings.clusterSecret', symtable),
++    ).toThrow();
++  });
++
++  it('should throw on unknown identifiers', () => {
++    expect(() => evaluateExpression('nosuchname + 1', symtable)).toThrow();
++  });
++
++  it('should throw on syntax errors', () => {
++    expect(() => evaluateExpression('1 +', symtable)).toThrow();
++  });
++});
+diff --git a/test/metricsRoute.test.ts b/test/metricsRoute.test.ts
+new file mode 100644
+index 0000000..ecb68e5
+--- /dev/null
++++ b/test/metricsRoute.test.ts
+@@ -0,0 +1,47 @@
++import app from '../src/app';
++import request from 'supertest';
++
++describe('POST /api/v1/metrics/evaluate', () => {
++  it('should evaluate a simple expression and echo it', async () => {
++    const response = await request(app)
++      .post('/api/v1/metrics/evaluate')
++      .send({ expression: 'sum([1,2,3])' })
++      .expect(200);
++    expect(response.body.result).toBe(6);
++    expect(response.body.expression).toBe('sum([1,2,3])');
++  });
++
++  it('should support template strings and author filtering', async () => {
++    const response = await request(app)
++      .post('/api/v1/metrics/evaluate')
++      .send({ expression: '`articles: {count:>6}`', author_id: 1 })
++      .expect(200);
++    expect(typeof response.body.result).toBe('string');
++    expect((response.body.result as string).startsWith('articles:')).toBe(
++      true,
++    );
++  });
++
++  it('should reject empty expressions with 400', async () => {
++    await request(app)
++      .post('/api/v1/metrics/evaluate')
++      .send({ expression: '' })
++      .expect(400);
++  });
++
++  it('should return a sandbox policy error for forbidden attributes', async () => {
++    const response = await request(app)
++      .post('/api/v1/metrics/evaluate')
++      .send({ expression: 'settings.clusterSecret' })
++      .expect(422);
++    expect(response.body.message).toBeDefined();
++    expect(response.body.message).not.toBe('');
++  });
++});
++
++describe('existing routes unaffected', () => {
++  it('GET /api/v1/articles still returns 200', async () => {
++    const response = await request(app).get('/api/v1/articles').expect(200);
++    expect(Array.isArray(response.body)).toBe(true);
++  });
++});

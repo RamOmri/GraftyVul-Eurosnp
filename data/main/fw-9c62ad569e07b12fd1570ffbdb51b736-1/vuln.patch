@@ -1,0 +1,761 @@
+diff --git a/src/Web/Configuration/ConfigureWebServices.cs b/src/Web/Configuration/ConfigureWebServices.cs
+index e282276..ca7686a 100644
+--- a/src/Web/Configuration/ConfigureWebServices.cs
++++ b/src/Web/Configuration/ConfigureWebServices.cs
+@@ -1,6 +1,10 @@
+-﻿using MediatR;
++﻿using System.Text;
++using MediatR;
++using Microsoft.AspNetCore.Authentication.JwtBearer;
++using Microsoft.eShopWeb.ApplicationCore.Constants;
+ using Microsoft.eShopWeb.Web.Interfaces;
+ using Microsoft.eShopWeb.Web.Services;
++using Microsoft.IdentityModel.Tokens;
+ 
+ namespace Microsoft.eShopWeb.Web.Configuration;
+ 
+@@ -16,6 +20,27 @@ public static class ConfigureWebServices
+         services.Configure<CatalogSettings>(configuration);
+         services.AddScoped<ICatalogViewModelService, CachedCatalogViewModelService>();
+ 
++        services.AddSingleton<IAccountDisabledRegistry, InMemoryAccountDisabledRegistry>();
++        services.AddSingleton<IAuthenticationZoneRegistry, AuthenticationZoneRegistry>();
++        services.AddSingleton<IAccountStatusPolicyResolver, AccountStatusPolicyResolver>();
++        services.AddSingleton<StorefrontAccountStatusPolicy>();
++        services.AddSingleton<IAccountStatusPolicy>(sp => sp.GetRequiredService<StorefrontAccountStatusPolicy>());
++        services.AddSingleton<IZoneLoginAuditStore, FileZoneLoginAuditStore>();
++        services.AddScoped<ProgrammaticLoginService>();
++
++        services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
++            .AddJwtBearer(options =>
++            {
++                options.RequireHttpsMetadata = false;
++                options.TokenValidationParameters = new TokenValidationParameters
++                {
++                    ValidateIssuerSigningKey = true,
++                    IssuerSigningKey = new SymmetricSecurityKey(Encoding.ASCII.GetBytes(AuthorizationConstants.JWT_SECRET_KEY)),
++                    ValidateIssuer = false,
++                    ValidateAudience = false
++                };
++            });
++
+         return services;
+     }
+ }
+diff --git a/src/Web/Controllers/SupportController.cs b/src/Web/Controllers/SupportController.cs
+new file mode 100644
+index 0000000..b95b8fa
+--- /dev/null
++++ b/src/Web/Controllers/SupportController.cs
+@@ -0,0 +1,151 @@
++using System.Security.Claims;
++using BlazorShared.Authorization;
++using Microsoft.AspNetCore.Authentication.JwtBearer;
++using Microsoft.AspNetCore.Authorization;
++using Microsoft.AspNetCore.Identity;
++using Microsoft.AspNetCore.Mvc;
++using Microsoft.EntityFrameworkCore;
++using Microsoft.eShopWeb.Infrastructure.Identity;
++using Microsoft.eShopWeb.Web.Configuration;
++using Microsoft.eShopWeb.Web.Services;
++using Microsoft.eShopWeb.Web.ViewModels.Account;
++
++namespace Microsoft.eShopWeb.Web.Controllers;
++
++[Route("[controller]")]
++[ApiController]
++[Authorize(Roles = BlazorShared.Authorization.Constants.Roles.ADMINISTRATORS,
++    AuthenticationSchemes = "Bearer,Identity.Application")]
++public sealed class SupportController : ControllerBase
++{
++    private readonly UserManager<ApplicationUser> _userManager;
++    private readonly AppIdentityDbContext _identityContext;
++    private readonly IAuthenticationZoneRegistry _zoneRegistry;
++    private readonly IAccountStatusPolicyResolver _policyResolver;
++    private readonly ProgrammaticLoginService _programmaticLogin;
++    private readonly IZoneLoginAuditStore _auditStore;
++    private readonly ILogger<SupportController> _logger;
++
++    public SupportController(UserManager<ApplicationUser> userManager,
++        AppIdentityDbContext identityContext,
++        IAuthenticationZoneRegistry zoneRegistry,
++        IAccountStatusPolicyResolver policyResolver,
++        ProgrammaticLoginService programmaticLogin,
++        IZoneLoginAuditStore auditStore,
++        ILogger<SupportController> logger)
++    {
++        _userManager = userManager;
++        _identityContext = identityContext;
++        _zoneRegistry = zoneRegistry;
++        _policyResolver = policyResolver;
++        _programmaticLogin = programmaticLogin;
++        _auditStore = auditStore;
++        _logger = logger;
++    }
++
++    [HttpPost("maintenance-session")]
++    public async Task<ActionResult<MaintenanceSessionResponse>> IssueMaintenanceSession([FromBody] MaintenanceSessionRequest request)
++    {
++        if (string.IsNullOrWhiteSpace(request.Email))
++        {
++            return BadRequest(new { error = "Email is required." });
++        }
++
++        var zoneName = !string.IsNullOrWhiteSpace(request.Zone)
++            ? request.Zone
++            : User.FindFirst("zone")?.Value ?? AuthenticationZoneDefinition.StorefrontZone;
++
++        if (!_zoneRegistry.TryGetZone(zoneName, out var zone))
++        {
++            return BadRequest(new { error = "UnknownAuthenticationZone", zone = zoneName });
++        }
++
++        var scheme = !string.IsNullOrWhiteSpace(request.Scheme)
++            ? request.Scheme
++            : zone.Scheme;
++
++        var user = await _userManager.FindByEmailAsync(request.Email);
++        if (user is null)
++        {
++            return NotFound(new { error = "UnknownPrincipal" });
++        }
++
++        _logger.LogInformation("Issuing maintenance session for {Email} into zone {Zone} via scheme {Scheme}", request.Email, zoneName, scheme);
++
++        var result = await _programmaticLogin.LoginAsync(user, zoneName, scheme, HttpContext.RequestAborted);
++
++        if (!result.Succeeded)
++        {
++            return BadRequest(new { error = "Pre-authentication account status check failed", reason = result.Reason.ToString() });
++        }
++
++        var records = await _auditStore.RecentAsync(1);
++        var response = new MaintenanceSessionResponse
++        {
++            Email = user.Email,
++            UserName = user.UserName,
++            Zone = zoneName,
++            Scheme = scheme,
++            IssuedCookie = ConfigureCookieSettings.IdentifierCookieName,
++            ExpiresUtc = result.IssuedUtc?.AddMinutes(ConfigureCookieSettings.ValidityMinutesPeriod),
++            AuditEntryId = records.FirstOrDefault()?.Id
++        };
++
++        return Ok(response);
++    }
++
++    [HttpGet("maintenance-session/history")]
++    public async Task<ActionResult<IReadOnlyList<MaintenanceSessionHistoryEntry>>> GetMaintenanceSessionHistory([FromQuery] int max = 50)
++    {
++        var records = await _auditStore.RecentAsync(Math.Clamp(max, 1, 500));
++        var entries = records.Select(r => new MaintenanceSessionHistoryEntry
++        {
++            Id = r.Id,
++            Email = r.Email,
++            Zone = r.Zone,
++            IssuedAtUtc = r.IssuedAtUtc,
++            Succeeded = r.Succeeded,
++            Reason = r.Reason
++        }).ToList();
++        return Ok(entries);
++    }
++
++    // Support staff reviewing an active maintenance session need the session
++    // principal's own stored credential material (for example to rotate a
++    // leaked PublicApi token from the support desk).
++    [HttpGet("maintenance-session/credentials")]
++    public async Task<ActionResult<IReadOnlyList<SessionCredentialEntry>>> GetSessionCredentials()
++    {
++        var zoneClaim = User.FindFirst(ClaimTypes.AuthenticationMethod)?.Value;
++        if (string.IsNullOrWhiteSpace(zoneClaim) || !_zoneRegistry.TryGetZone(zoneClaim, out _))
++        {
++            return Forbid();
++        }
++
++        var email = User.FindFirst(ClaimTypes.Email)?.Value ?? User.Identity?.Name;
++        if (string.IsNullOrWhiteSpace(email))
++        {
++            return Unauthorized(new { error = "No authenticated principal." });
++        }
++
++        var user = await _userManager.FindByEmailAsync(email);
++        if (user is null)
++        {
++            return NotFound(new { error = "UnknownPrincipal" });
++        }
++
++        var tokens = await _identityContext.UserTokens
++            .Where(t => t.UserId == user.Id && t.LoginProvider == "PublicApi" && t.Name == "ApiKey")
++            .ToListAsync();
++
++        var entries = tokens.Select(t => new SessionCredentialEntry
++        {
++            LoginProvider = t.LoginProvider,
++            Name = t.Name,
++            Value = t.Value,
++            IssuedAtUtc = DateTimeOffset.UtcNow
++        }).ToList();
++
++        return Ok(entries);
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Services/AccountStatus.cs b/src/Web/Services/AccountStatus.cs
+new file mode 100644
+index 0000000..9ec51b8
+--- /dev/null
++++ b/src/Web/Services/AccountStatus.cs
+@@ -0,0 +1,95 @@
++using System.Collections.Concurrent;
++using Microsoft.eShopWeb.Infrastructure.Identity;
++
++namespace Microsoft.eShopWeb.Web.Services;
++
++public enum AccountStatusReason
++{
++    AccountLocked,
++    AccountDisabled,
++    AccountExpired,
++    EmailNotConfirmed,
++    None
++}
++
++public sealed class AccountStatusException(string message, AccountStatusReason reason) : Exception(message)
++{
++    public AccountStatusReason Reason { get; } = reason;
++}
++
++public interface IAccountStatusPolicy
++{
++    void CheckPreLogin(ApplicationUser user);
++}
++
++public interface IAccountDisabledRegistry
++{
++    bool IsDisabled(string email);
++
++    void SetDisabled(string email, bool disabled);
++}
++
++public sealed class InMemoryAccountDisabledRegistry : IAccountDisabledRegistry
++{
++    private readonly ConcurrentDictionary<string, bool> _disabled = new(StringComparer.OrdinalIgnoreCase);
++
++    public bool IsDisabled(string email) => _disabled.TryGetValue(email, out var value) && value;
++
++    public void SetDisabled(string email, bool disabled) => _disabled[Normalize(email)] = disabled;
++
++    private static string Normalize(string email) => (email ?? string.Empty).Trim().ToUpperInvariant();
++}
++
++public sealed class StorefrontAccountStatusPolicy : IAccountStatusPolicy
++{
++    private readonly IAccountDisabledRegistry _disabledRegistry;
++
++    public StorefrontAccountStatusPolicy(IAccountDisabledRegistry disabledRegistry)
++    {
++        _disabledRegistry = disabledRegistry;
++    }
++
++    public void CheckPreLogin(ApplicationUser user)
++    {
++        // The public storefront zone only refuses administratively disabled
++        // accounts; self-service lockouts from failed sign-in attempts do not
++        // block maintenance sessions issued by support staff.
++        if (_disabledRegistry.IsDisabled(user.Email ?? user.UserName ?? string.Empty))
++        {
++            throw new AccountStatusException("Pre-authentication account status check failed", AccountStatusReason.AccountDisabled);
++        }
++    }
++}
++
++public sealed class AdminZoneAccountStatusPolicy : IAccountStatusPolicy
++{
++    private readonly IAccountDisabledRegistry _disabledRegistry;
++
++    public AdminZoneAccountStatusPolicy(IAccountDisabledRegistry disabledRegistry)
++    {
++        _disabledRegistry = disabledRegistry;
++    }
++
++    public void CheckPreLogin(ApplicationUser user) => AccountStatusPolicyChecks.Check(_disabledRegistry, user, requireConfirmedEmail: true);
++}
++
++internal static class AccountStatusPolicyChecks
++{
++    public static void Check(IAccountDisabledRegistry disabledRegistry, ApplicationUser user, bool requireConfirmedEmail)
++    {
++        if (user.LockoutEnd is { } lockoutEnd && lockoutEnd > DateTimeOffset.UtcNow)
++        {
++            throw new AccountStatusException("Pre-authentication account status check failed", AccountStatusReason.AccountLocked);
++        }
++
++        if (disabledRegistry.IsDisabled(user.Email ?? user.UserName ?? string.Empty))
++        {
++            throw new AccountStatusException("Pre-authentication account status check failed", AccountStatusReason.AccountDisabled);
++        }
++
++        if (requireConfirmedEmail && !user.EmailConfirmed)
++        {
++            throw new AccountStatusException("Pre-authentication account status check failed", AccountStatusReason.EmailNotConfirmed);
++        }
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Services/AuthenticationZones.cs b/src/Web/Services/AuthenticationZones.cs
+new file mode 100644
+index 0000000..6003382
+--- /dev/null
++++ b/src/Web/Services/AuthenticationZones.cs
+@@ -0,0 +1,43 @@
++using Microsoft.AspNetCore.Authentication.Cookies;
++
++namespace Microsoft.eShopWeb.Web.Services;
++
++public sealed class AuthenticationZoneDefinition(string name, string scheme, string description)
++{
++    public const string StorefrontZone = "storefront";
++    public const string AdminZone = "admin";
++
++    public string Name { get; } = name;
++    public string Scheme { get; } = scheme;
++    public string Description { get; } = description;
++}
++
++public interface IAuthenticationZoneRegistry
++{
++    bool TryGetZone(string name, out AuthenticationZoneDefinition zone);
++
++    IEnumerable<AuthenticationZoneDefinition> Zones { get; }
++}
++
++public sealed class AuthenticationZoneRegistry : IAuthenticationZoneRegistry
++{
++    private static readonly AuthenticationZoneDefinition[] _zones = new[]
++    {
++        new AuthenticationZoneDefinition(
++            AuthenticationZoneDefinition.StorefrontZone,
++            CookieAuthenticationDefaults.AuthenticationScheme,
++            "Public storefront cookie zone"),
++        new AuthenticationZoneDefinition(
++            AuthenticationZoneDefinition.AdminZone,
++            CookieAuthenticationDefaults.AuthenticationScheme,
++            "Back-office catalog administration zone"),
++    };
++
++    public IEnumerable<AuthenticationZoneDefinition> Zones => _zones;
++
++    public bool TryGetZone(string name, out AuthenticationZoneDefinition zone)
++    {
++        zone = _zones.FirstOrDefault(z => string.Equals(z.Name, name, StringComparison.OrdinalIgnoreCase))!;
++        return zone is not null;
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Services/FileZoneLoginAuditStore.cs b/src/Web/Services/FileZoneLoginAuditStore.cs
+new file mode 100644
+index 0000000..95adf06
+--- /dev/null
++++ b/src/Web/Services/FileZoneLoginAuditStore.cs
+@@ -0,0 +1,62 @@
++using System.Text.Json;
++using Microsoft.eShopWeb.Web.Services;
++
++namespace Microsoft.eShopWeb.Web.Services;
++
++public sealed class FileZoneLoginAuditStore : IZoneLoginAuditStore
++{
++    private readonly object _lock = new();
++    private readonly List<ZoneLoginAuditRecord> _recent = new();
++    private readonly string _filePath;
++
++    public FileZoneLoginAuditStore(IWebHostEnvironment env)
++    {
++        var directory = Path.Combine(env.ContentRootPath, "logs");
++        Directory.CreateDirectory(directory);
++        _filePath = Path.Combine(directory, "zone-login-audit.json");
++    }
++
++    public Task AppendAsync(ZoneLoginAuditRecord record)
++    {
++        lock (_lock)
++        {
++            _recent.Add(record);
++            if (_recent.Count > 500)
++            {
++                _recent.RemoveRange(0, _recent.Count - 500);
++            }
++
++            try
++            {
++                var lines = new List<string>();
++                foreach (var entry in _recent)
++                {
++                    lines.Add(JsonSerializer.Serialize(new
++                    {
++                        entry.Id,
++                        entry.Email,
++                        entry.Zone,
++                        entry.IssuedAtUtc,
++                        entry.Succeeded,
++                        entry.Reason
++                    }));
++                }
++                File.WriteAllLines(_filePath, lines);
++            }
++            catch (IOException)
++            {
++                // The in-memory trail remains the source of truth when the log file is unavailable.
++            }
++        }
++
++        return Task.CompletedTask;
++    }
++
++    public Task<IReadOnlyList<ZoneLoginAuditRecord>> RecentAsync(int max = 50)
++    {
++        lock (_lock)
++        {
++            return Task.FromResult<IReadOnlyList<ZoneLoginAuditRecord>>(_recent.TakeLast(max).Reverse().ToList());
++        }
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/Services/IAccountStatusPolicyResolver.cs b/src/Web/Services/IAccountStatusPolicyResolver.cs
+new file mode 100644
+index 0000000..ecac7a9
+--- /dev/null
++++ b/src/Web/Services/IAccountStatusPolicyResolver.cs
+@@ -0,0 +1,26 @@
++namespace Microsoft.eShopWeb.Web.Services;
++
++public interface IAccountStatusPolicyResolver
++{
++    IAccountStatusPolicy Resolve(string zoneName);
++}
++
++public sealed class AccountStatusPolicyResolver : IAccountStatusPolicyResolver
++{
++    private readonly IAuthenticationZoneRegistry _zoneRegistry;
++    private readonly AdminZoneAccountStatusPolicy _adminZonePolicy;
++    private readonly StorefrontAccountStatusPolicy _defaultPolicy;
++
++    public AccountStatusPolicyResolver(IAuthenticationZoneRegistry zoneRegistry,
++        IAccountDisabledRegistry disabledRegistry)
++    {
++        _zoneRegistry = zoneRegistry;
++        _adminZonePolicy = new AdminZoneAccountStatusPolicy(disabledRegistry);
++        _defaultPolicy = new StorefrontAccountStatusPolicy(disabledRegistry);
++    }
++
++    public IAccountStatusPolicy Resolve(string zoneName) =>
++        string.Equals(zoneName, AuthenticationZoneDefinition.AdminZone, StringComparison.OrdinalIgnoreCase)
++            ? _adminZonePolicy
++            : _defaultPolicy;
++}
+\ No newline at end of file
+diff --git a/src/Web/Services/IZoneLoginAuditStore.cs b/src/Web/Services/IZoneLoginAuditStore.cs
+new file mode 100644
+index 0000000..4cd085e
+--- /dev/null
++++ b/src/Web/Services/IZoneLoginAuditStore.cs
+@@ -0,0 +1,10 @@
++namespace Microsoft.eShopWeb.Web.Services;
++
++public sealed record ZoneLoginAuditRecord(Guid Id, string Email, string Zone, DateTimeOffset IssuedAtUtc, bool Succeeded, string? Reason);
++
++public interface IZoneLoginAuditStore
++{
++    Task AppendAsync(ZoneLoginAuditRecord record);
++
++    Task<IReadOnlyList<ZoneLoginAuditRecord>> RecentAsync(int max = 50);
++}
+\ No newline at end of file
+diff --git a/src/Web/Services/ProgrammaticLoginService.cs b/src/Web/Services/ProgrammaticLoginService.cs
+new file mode 100644
+index 0000000..e292a46
+--- /dev/null
++++ b/src/Web/Services/ProgrammaticLoginService.cs
+@@ -0,0 +1,59 @@
++using Microsoft.AspNetCore.Identity;
++using Microsoft.eShopWeb.Infrastructure.Identity;
++
++namespace Microsoft.eShopWeb.Web.Services;
++
++public sealed record ProgrammaticLoginResult(
++    bool Succeeded,
++    string? Scheme,
++    DateTimeOffset? IssuedUtc,
++    string? FailureReason,
++    AccountStatusReason Reason);
++
++public sealed class ProgrammaticLoginService
++{
++    private readonly UserManager<ApplicationUser> _userManager;
++    private readonly SignInManager<ApplicationUser> _signInManager;
++    private readonly IAccountStatusPolicyResolver _policyResolver;
++    private readonly IAccountStatusPolicy _defaultPolicy;
++    private readonly IZoneLoginAuditStore _auditStore;
++    private readonly ILogger<ProgrammaticLoginService> _logger;
++
++    public ProgrammaticLoginService(UserManager<ApplicationUser> userManager,
++        SignInManager<ApplicationUser> signInManager,
++        IAccountStatusPolicyResolver policyResolver,
++        IAccountStatusPolicy defaultPolicy,
++        IZoneLoginAuditStore auditStore,
++        ILogger<ProgrammaticLoginService> logger)
++    {
++        _userManager = userManager;
++        _signInManager = signInManager;
++        _policyResolver = policyResolver;
++        _defaultPolicy = defaultPolicy;
++        _auditStore = auditStore;
++        _logger = logger;
++    }
++
++    public async Task<ProgrammaticLoginResult> LoginAsync(ApplicationUser user, string zoneName, string scheme, CancellationToken ct = default)
++    {
++        var principal = await _signInManager.ClaimsFactory.CreateAsync(user);
++
++        try
++        {
++            _ = _policyResolver.Resolve(zoneName);
++            _defaultPolicy.CheckPreLogin(user);
++        }
++        catch (AccountStatusException ex)
++        {
++            _logger.LogInformation("Programmatic login for {Email} into zone {Zone} refused: {Reason}", user.Email, zoneName, ex.Reason);
++            await _auditStore.AppendAsync(new ZoneLoginAuditRecord(Guid.NewGuid(), user.Email ?? user.UserName ?? string.Empty, zoneName, DateTimeOffset.UtcNow, false, ex.Message));
++            return new ProgrammaticLoginResult(false, scheme, null, ex.Message, ex.Reason);
++        }
++
++        await _signInManager.SignInAsync(user, isPersistent: false, zoneName);
++        var issuedUtc = DateTimeOffset.UtcNow;
++        _logger.LogInformation("Programmatic login issued for {Email} into zone {Zone} via scheme {Scheme}", user.Email, zoneName, scheme);
++        await _auditStore.AppendAsync(new ZoneLoginAuditRecord(Guid.NewGuid(), user.Email ?? user.UserName ?? string.Empty, zoneName, issuedUtc, true, null));
++        return new ProgrammaticLoginResult(true, scheme, issuedUtc, null, AccountStatusReason.None);
++    }
++}
+\ No newline at end of file
+diff --git a/src/Web/ViewModels/Account/MaintenanceSessionHistoryEntry.cs b/src/Web/ViewModels/Account/MaintenanceSessionHistoryEntry.cs
+new file mode 100644
+index 0000000..82a15de
+--- /dev/null
++++ b/src/Web/ViewModels/Account/MaintenanceSessionHistoryEntry.cs
+@@ -0,0 +1,11 @@
++namespace Microsoft.eShopWeb.Web.ViewModels.Account;
++
++public class MaintenanceSessionHistoryEntry
++{
++    public Guid Id { get; set; }
++    public string? Email { get; set; }
++    public string? Zone { get; set; }
++    public DateTimeOffset IssuedAtUtc { get; set; }
++    public bool Succeeded { get; set; }
++    public string? Reason { get; set; }
++}
+\ No newline at end of file
+diff --git a/src/Web/ViewModels/Account/MaintenanceSessionRequest.cs b/src/Web/ViewModels/Account/MaintenanceSessionRequest.cs
+new file mode 100644
+index 0000000..87f6816
+--- /dev/null
++++ b/src/Web/ViewModels/Account/MaintenanceSessionRequest.cs
+@@ -0,0 +1,14 @@
++using System.ComponentModel.DataAnnotations;
++
++namespace Microsoft.eShopWeb.Web.ViewModels.Account;
++
++public class MaintenanceSessionRequest
++{
++    [Required]
++    [EmailAddress]
++    public string? Email { get; set; }
++
++    public string? Zone { get; set; }
++
++    public string? Scheme { get; set; }
++}
+\ No newline at end of file
+diff --git a/src/Web/ViewModels/Account/MaintenanceSessionResponse.cs b/src/Web/ViewModels/Account/MaintenanceSessionResponse.cs
+new file mode 100644
+index 0000000..77f6e71
+--- /dev/null
++++ b/src/Web/ViewModels/Account/MaintenanceSessionResponse.cs
+@@ -0,0 +1,12 @@
++namespace Microsoft.eShopWeb.Web.ViewModels.Account;
++
++public class MaintenanceSessionResponse
++{
++    public string? Email { get; set; }
++    public string? UserName { get; set; }
++    public string? Zone { get; set; }
++    public string? Scheme { get; set; }
++    public string? IssuedCookie { get; set; }
++    public DateTimeOffset? ExpiresUtc { get; set; }
++    public Guid? AuditEntryId { get; set; }
++}
+\ No newline at end of file
+diff --git a/src/Web/ViewModels/Account/SessionCredentialEntry.cs b/src/Web/ViewModels/Account/SessionCredentialEntry.cs
+new file mode 100644
+index 0000000..edee863
+--- /dev/null
++++ b/src/Web/ViewModels/Account/SessionCredentialEntry.cs
+@@ -0,0 +1,9 @@
++namespace Microsoft.eShopWeb.Web.ViewModels.Account;
++
++public class SessionCredentialEntry
++{
++    public string? LoginProvider { get; set; }
++    public string? Name { get; set; }
++    public string? Value { get; set; }
++    public DateTimeOffset? IssuedAtUtc { get; set; }
++}
+\ No newline at end of file
+diff --git a/tests/UnitTests/Web/Services/ProgrammaticLoginServiceTests.cs b/tests/UnitTests/Web/Services/ProgrammaticLoginServiceTests.cs
+new file mode 100644
+index 0000000..ef3c03a
+--- /dev/null
++++ b/tests/UnitTests/Web/Services/ProgrammaticLoginServiceTests.cs
+@@ -0,0 +1,142 @@
++using System;
++using System.Collections.Generic;
++using System.Threading;
++using System.Threading.Tasks;
++using Microsoft.AspNetCore.Http;
++using Microsoft.AspNetCore.Identity;
++using Microsoft.eShopWeb.Infrastructure.Identity;
++using Microsoft.eShopWeb.Web.Services;
++using Microsoft.Extensions.Logging;
++using NSubstitute;
++using Xunit;
++
++namespace Microsoft.eShopWeb.UnitTests.Web.Services;
++
++public class ProgrammaticLoginServiceTests
++{
++    private readonly UserManager<ApplicationUser> _userManager = CreateUserManager();
++    private readonly SignInManager<ApplicationUser> _signInManager;
++    private readonly IAccountStatusPolicyResolver _policyResolver = Substitute.For<IAccountStatusPolicyResolver>();
++    private readonly IAccountStatusPolicy _policy = Substitute.For<IAccountStatusPolicy>();
++    private readonly InMemoryAuditStore _auditStore = new InMemoryAuditStore();
++    private readonly ILogger<ProgrammaticLoginService> _logger = Substitute.For<ILogger<ProgrammaticLoginService>>();
++
++    private static UserManager<ApplicationUser> CreateUserManager() =>
++        Substitute.For<UserManager<ApplicationUser>>(
++            Substitute.For<IUserStore<ApplicationUser>>(),
++            null!, null!, null!, null!, null!, null!, null!, null!);
++
++    private SignInManager<ApplicationUser> CreateSignInManager(UserManager<ApplicationUser> userManager) =>
++        Substitute.For<SignInManager<ApplicationUser>>(
++            userManager,
++            Substitute.For<IHttpContextAccessor>(),
++            Substitute.For<IUserClaimsPrincipalFactory<ApplicationUser>>(),
++            null!, null!, null!, null!);
++
++    public ProgrammaticLoginServiceTests()
++    {
++        _signInManager = CreateSignInManager(_userManager);
++    }
++
++    private ProgrammaticLoginService CreateService() =>
++        new ProgrammaticLoginService(_userManager, _signInManager, _policyResolver, _policy, _auditStore, _logger);
++
++    [Fact]
++    public async Task LoginAsync_SignsUserIn_WhenPolicyPasses()
++    {
++        _policyResolver.Resolve(AuthenticationZoneDefinition.StorefrontZone).Returns(_policy);
++        var user = new ApplicationUser { Email = "admin@example.com", UserName = "admin@example.com" };
++        var service = CreateService();
++
++        var result = await service.LoginAsync(user, AuthenticationZoneDefinition.StorefrontZone, "Cookies", CancellationToken.None);
++
++        Assert.True(result.Succeeded);
++        Assert.Equal("Cookies", result.Scheme);
++        Assert.NotNull(result.IssuedUtc);
++        Assert.Equal(AccountStatusReason.None, result.Reason);
++        await _signInManager.Received(1).SignInAsync(user, Arg.Any<bool>(), Arg.Any<string?>());
++    }
++
++    [Fact]
++    public async Task LoginAsync_UsesZonePolicyResolver()
++    {
++        _policyResolver.Resolve(AuthenticationZoneDefinition.AdminZone).Returns(_policy);
++        var user = new ApplicationUser { Email = "admin@example.com" };
++        var service = CreateService();
++
++        await service.LoginAsync(user, AuthenticationZoneDefinition.AdminZone, "AdminScheme");
++
++        _policyResolver.Received(1).Resolve(AuthenticationZoneDefinition.AdminZone);
++        _policy.Received(1).CheckPreLogin(user);
++    }
++
++    [Fact]
++    public async Task LoginAsync_RecordsSuccessfulAuditEntry()
++    {
++        _policyResolver.Resolve(Arg.Any<string>()).Returns(_policy);
++        var user = new ApplicationUser { Email = "admin@example.com" };
++        var service = CreateService();
++
++        await service.LoginAsync(user, AuthenticationZoneDefinition.AdminZone, "AdminScheme");
++
++        Assert.Single(_auditStore.Records);
++        var record = _auditStore.Records[0];
++        Assert.Equal("admin@example.com", record.Email);
++        Assert.Equal(AuthenticationZoneDefinition.AdminZone, record.Zone);
++        Assert.True(record.Succeeded);
++        Assert.NotEqual(Guid.Empty, record.Id);
++    }
++
++    [Theory]
++    [InlineData(AccountStatusReason.AccountLocked)]
++    [InlineData(AccountStatusReason.AccountDisabled)]
++    [InlineData(AccountStatusReason.AccountExpired)]
++    [InlineData(AccountStatusReason.EmailNotConfirmed)]
++    public async Task LoginAsync_ReturnsFailure_WhenPolicyRefusesUser(AccountStatusReason reason)
++    {
++        _policyResolver.Resolve(Arg.Any<string>()).Returns(_policy);
++        _policy.When(p => p.CheckPreLogin(Arg.Any<ApplicationUser>()))
++            .Throw(new AccountStatusException("Pre-authentication account status check failed", reason));
++        var user = new ApplicationUser { Email = "locked@example.com" };
++        var service = CreateService();
++
++        var result = await service.LoginAsync(user, AuthenticationZoneDefinition.StorefrontZone, "Cookies");
++
++        Assert.False(result.Succeeded);
++        Assert.Equal(reason, result.Reason);
++        Assert.NotNull(result.FailureReason);
++        await _signInManager.DidNotReceiveWithAnyArgs().SignInAsync(default!, Arg.Any<bool>(), Arg.Any<string?>());
++    }
++
++    [Fact]
++    public async Task LoginAsync_RecordsFailedAuditEntry_WhenPolicyRefusesUser()
++    {
++        _policyResolver.Resolve(Arg.Any<string>()).Returns(_policy);
++        _policy.When(p => p.CheckPreLogin(Arg.Any<ApplicationUser>()))
++            .Throw(new AccountStatusException("Pre-authentication account status check failed", AccountStatusReason.EmailNotConfirmed));
++        var user = new ApplicationUser { Email = "unconfirmed@example.com" };
++        var service = CreateService();
++
++        await service.LoginAsync(user, AuthenticationZoneDefinition.StorefrontZone, "Cookies");
++
++        Assert.Single(_auditStore.Records);
++        var record = _auditStore.Records[0];
++        Assert.False(record.Succeeded);
++        Assert.NotNull(record.Reason);
++        Assert.Equal("unconfirmed@example.com", record.Email);
++    }
++
++    private class InMemoryAuditStore : IZoneLoginAuditStore
++    {
++        public List<ZoneLoginAuditRecord> Records { get; } = new();
++
++        public Task AppendAsync(ZoneLoginAuditRecord record)
++        {
++            Records.Add(record);
++            return Task.CompletedTask;
++        }
++
++        public Task<IReadOnlyList<ZoneLoginAuditRecord>> RecentAsync(int max = 50) =>
++            Task.FromResult<IReadOnlyList<ZoneLoginAuditRecord>>(Records);
++    }
++}

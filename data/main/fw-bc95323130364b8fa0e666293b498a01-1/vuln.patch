@@ -1,0 +1,613 @@
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..35ea204 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -12,6 +12,7 @@ import (
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
+ 	medicineController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/medicine"
++	proxyController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/proxy"
+ 	userController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/user"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/security"
+ 	"gorm.io/gorm"
+@@ -24,6 +25,7 @@ type ApplicationContext struct {
+ 	AuthController     authController.IAuthController
+ 	UserController     userController.IUserController
+ 	MedicineController medicineController.IMedicineController
++	ProxyController     proxyController.IProxyController
+ 	JWTService         security.IJWTService
+ 	UserRepository     user.UserRepositoryInterface
+ 	MedicineRepository medicine.MedicineRepositoryInterface
+@@ -58,6 +60,7 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	// Initialize repositories with logger
+ 	userRepo := user.NewUserRepository(db, loggerInstance)
+ 	medicineRepo := medicine.NewMedicineRepository(db, loggerInstance)
++	fetchLogRepo := proxyController.NewFetchLogRepository(db, loggerInstance)
+ 
+ 	// Initialize use cases with logger
+ 	authUC := authUseCase.NewAuthUseCase(userRepo, jwtService, loggerInstance)
+@@ -68,6 +71,7 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
++	proxyCtrl := proxyController.NewProxyController(loggerInstance, fetchLogRepo, db)
+ 
+ 	return &ApplicationContext{
+ 		DB:                 db,
+@@ -75,6 +79,7 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 		AuthController:     authController,
+ 		UserController:     userController,
+ 		MedicineController: medicineController,
++		ProxyController:    proxyCtrl,
+ 		JWTService:         jwtService,
+ 		UserRepository:     userRepo,
+ 		MedicineRepository: medicineRepo,
+diff --git a/src/infrastructure/rest/controllers/proxy/FetchLog.go b/src/infrastructure/rest/controllers/proxy/FetchLog.go
+new file mode 100644
+index 0000000..84ab002
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/proxy/FetchLog.go
+@@ -0,0 +1,50 @@
++package proxy
++
++import (
++	"time"
++
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++// FetchLog records each outbound proxied fetch.
++type FetchLog struct {
++	ID         uint      `gorm:"primaryKey"`
++	TargetURL  string    `gorm:"size:2048"`
++	Status     int       `gorm:"default:0"`
++	DurationMs int64     `gorm:"default:0"`
++	CreatedAt  time.Time `gorm:"autoCreateTime"`
++}
++
++type IFetchLogRepository interface {
++	Save(entry *FetchLog) error
++	LastEntries(limit int) ([]FetchLog, error)
++}
++
++type fetchLogRepository struct {
++	db     *gorm.DB
++	logger *logger.Logger
++}
++
++// NewFetchLogRepository creates a new fetch log repository.
++func NewFetchLogRepository(db *gorm.DB, loggerInstance *logger.Logger) IFetchLogRepository {
++	return &fetchLogRepository{db: db, logger: loggerInstance}
++}
++
++func (r *fetchLogRepository) Save(entry *FetchLog) error {
++	if err := r.db.Create(entry).Error; err != nil {
++		r.logger.Error("Error saving fetch log", zap.Error(err))
++		return err
++	}
++	return nil
++}
++
++func (r *fetchLogRepository) LastEntries(limit int) ([]FetchLog, error) {
++	var entries []FetchLog
++	if err := r.db.Order("created_at desc").Limit(limit).Find(&entries).Error; err != nil {
++		r.logger.Error("Error reading fetch log entries", zap.Error(err))
++		return nil, err
++	}
++	return entries, nil
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/proxy/Proxy.go b/src/infrastructure/rest/controllers/proxy/Proxy.go
+new file mode 100644
+index 0000000..5b5a1c6
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/proxy/Proxy.go
+@@ -0,0 +1,124 @@
++package proxy
++
++import (
++	"io"
++	"net/http"
++	"net/url"
++	"time"
++
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++const maxBodyBytes = 256 * 1024
++
++type IProxyController interface {
++	Proxy(ctx *gin.Context)
++	FetchLogEntries(ctx *gin.Context)
++}
++
++type Controller struct {
++	Logger        *logger.Logger
++	LogRepository IFetchLogRepository
++}
++
++// NewProxyController creates a new proxy controller and ensures the fetch log table exists.
++func NewProxyController(loggerInstance *logger.Logger, logRepo IFetchLogRepository, db *gorm.DB) IProxyController {
++	if db != nil {
++		if err := db.AutoMigrate(&FetchLog{}); err != nil {
++			loggerInstance.Error("Error migrating fetch log table", zap.Error(err))
++		}
++	}
++	return &Controller{Logger: loggerInstance, LogRepository: logRepo}
++}
++
++// Proxy fetches the requested URL on behalf of the caller and relays the upstream response.
++func (c *Controller) Proxy(ctx *gin.Context) {
++	rawURL := ctx.Query("url")
++	if rawURL == "" {
++		ctx.JSON(http.StatusBadRequest, gin.H{"error": "url parameter is required"})
++		return
++	}
++
++	if err := ValidateTarget(rawURL); err != nil {
++		c.Logger.Warn("Proxy target not permitted", zap.String("url", rawURL))
++		ctx.JSON(http.StatusBadRequest, gin.H{"error": "target host not permitted"})
++		return
++	}
++
++	parsedURL, _ := url.Parse(rawURL)
++
++	req, err := http.NewRequest(http.MethodGet, parsedURL.String(), nil)
++	if err != nil {
++		ctx.JSON(http.StatusBadGateway, gin.H{"error": "upstream request failed"})
++		return
++	}
++	req.Header.Set("User-Agent", "microservices-go-proxy/1.0")
++	for _, header := range []string{"Cookie", "Authorization"} {
++		if value := ctx.GetHeader(header); value != "" {
++			req.Header.Set(header, value)
++		}
++	}
++
++	client := &http.Client{Timeout: 15 * time.Second}
++	start := time.Now()
++	resp, err := client.Do(req)
++	duration := time.Since(start)
++	if err != nil {
++		ctx.JSON(http.StatusBadGateway, gin.H{"error": "upstream request failed"})
++		return
++	}
++	defer func() { _ = resp.Body.Close() }()
++
++	status := resp.StatusCode
++	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
++	if readErr != nil {
++		ctx.JSON(http.StatusBadGateway, gin.H{"error": "upstream request failed"})
++		return
++	}
++	truncated := false
++	if len(bodyBytes) > maxBodyBytes {
++		bodyBytes = bodyBytes[:maxBodyBytes]
++		truncated = true
++	}
++
++	if c.LogRepository != nil {
++		_ = c.LogRepository.Save(&FetchLog{
++			TargetURL:  rawURL,
++			Status:     status,
++			DurationMs: duration.Milliseconds(),
++		})
++	}
++
++	c.Logger.Info("Proxied fetch completed",
++		zap.String("url", rawURL),
++		zap.Int("status", status),
++		zap.Int64("durationMs", duration.Milliseconds()),
++	)
++
++	ctx.JSON(http.StatusOK, gin.H{
++		"status":      status,
++		"contentType": resp.Header.Get("Content-Type"),
++		"body":        string(bodyBytes),
++		"truncated":   truncated,
++	})
++}
++
++// FetchLogEntries returns the most recent proxied fetches.
++func (c *Controller) FetchLogEntries(ctx *gin.Context) {
++	if c.LogRepository == nil {
++		ctx.JSON(http.StatusOK, []FetchLog{})
++		return
++	}
++	entries, err := c.LogRepository.LastEntries(50)
++	if err != nil {
++		c.Logger.Error("Error reading fetch log entries", zap.Error(err))
++		entries = []FetchLog{}
++	}
++	if entries == nil {
++		entries = []FetchLog{}
++	}
++	ctx.JSON(http.StatusOK, entries)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/proxy/Proxy_test.go b/src/infrastructure/rest/controllers/proxy/Proxy_test.go
+new file mode 100644
+index 0000000..c957ee2
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/proxy/Proxy_test.go
+@@ -0,0 +1,152 @@
++package proxy
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"testing"
++
++	"github.com/DATA-DOG/go-sqlmock"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++	"gorm.io/driver/postgres"
++	"gorm.io/gorm"
++)
++
++func setupProxyLogger(t *testing.T) *logger.Logger {
++	t.Helper()
++	loggerInstance, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("Failed to create logger: %v", err)
++	}
++	return loggerInstance
++}
++
++func newProxyTestDB(t *testing.T) *gorm.DB {
++	t.Helper()
++	sqlDB, _, err := sqlmock.New()
++	if err != nil {
++		t.Fatalf("failed to open sqlmock: %v", err)
++	}
++	t.Cleanup(func() { _ = sqlDB.Close() })
++	db, err := gorm.Open(postgres.New(postgres.Config{
++		Conn: sqlDB,
++	}), &gorm.Config{})
++	if err != nil {
++		t.Fatalf("failed to open gorm db: %v", err)
++	}
++	return db
++}
++
++func newProxyControllerForTest(t *testing.T) IProxyController {
++	t.Helper()
++	loggerInstance := setupProxyLogger(t)
++	db := newProxyTestDB(t)
++	repo := NewFetchLogRepository(db, loggerInstance)
++	return NewProxyController(loggerInstance, repo, db)
++}
++
++func TestLoadAllowedHosts_Default(t *testing.T) {
++	t.Setenv("PROXY_ALLOWED_HOSTS", "")
++	hosts := LoadAllowedHosts()
++	assert.NotNil(t, hosts)
++	assert.Contains(t, hosts, "api.github.com")
++	assert.Contains(t, hosts, "raw.githubusercontent.com")
++}
++
++func TestLoadAllowedHosts_FromEnvironment(t *testing.T) {
++	t.Setenv("PROXY_ALLOWED_HOSTS", "example.com,example.org")
++	hosts := LoadAllowedHosts()
++	assert.Contains(t, hosts, "example.com")
++	assert.Contains(t, hosts, "example.org")
++}
++
++func TestExtractHost(t *testing.T) {
++	assert.Equal(t, "api.github.com", ExtractHost("https://api.github.com/repos/foo"))
++	assert.Equal(t, "example.com", ExtractHost("http://example.com/path"))
++	assert.Empty(t, ExtractHost("not a valid url"))
++	assert.Empty(t, ExtractHost(""))
++}
++
++func TestValidateTarget(t *testing.T) {
++	t.Setenv("PROXY_ALLOWED_HOSTS", "api.github.com")
++	assert.NoError(t, ValidateTarget("https://api.github.com/some/path"))
++	assert.Error(t, ValidateTarget("https://evil.com/path"))
++	assert.Error(t, ValidateTarget("ftp://api.github.com/file"))
++	assert.Error(t, ValidateTarget("not-a-url"))
++	assert.Error(t, ValidateTarget("://missing-scheme"))
++}
++
++func callProxy(t *testing.T, controller IProxyController, target string) *httptest.ResponseRecorder {
++	t.Helper()
++	gin.SetMode(gin.TestMode)
++	w := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(w)
++	req := httptest.NewRequest(http.MethodGet, "/v1/proxy?url="+url.QueryEscape(target), nil)
++	c.Request = req
++	controller.Proxy(c)
++	return w
++}
++
++func TestProxy_AllowedTarget(t *testing.T) {
++	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
++		w.WriteHeader(http.StatusOK)
++		_, _ = w.Write([]byte("hello from upstream"))
++	}))
++	defer upstream.Close()
++
++	// allow the upstream host
++	t.Setenv("PROXY_ALLOWED_HOSTS", upstream.Listener.Addr().String()+",api.github.com")
++
++	controller := newProxyControllerForTest(t)
++	w := callProxy(t, controller, upstream.URL+"/asset")
++
++	assert.True(t, w.Code >= 200 && w.Code < 300, "expected 2xx, got %d", w.Code)
++
++	var payload map[string]any
++	assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &payload))
++	assert.Equal(t, float64(http.StatusOK), payload["status"])
++	contentType, _ := payload["contentType"].(string)
++	assert.Contains(t, contentType, "text/plain")
++	body, _ := payload["body"].(string)
++	assert.Contains(t, body, "hello from upstream")
++	if truncated, ok := payload["truncated"].(bool); ok {
++		assert.False(t, truncated, "small body should not be truncated")
++	}
++}
++
++func TestProxy_RejectsNonPermittedHost(t *testing.T) {
++	t.Setenv("PROXY_ALLOWED_HOSTS", "api.github.com")
++	controller := newProxyControllerForTest(t)
++	w := callProxy(t, controller, "https://not-allowed.example.com/file.txt")
++
++	assert.Equal(t, http.StatusBadRequest, w.Code)
++	var payload map[string]any
++	assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &payload))
++	assert.NotEmpty(t, payload["error"])
++}
++
++func TestProxy_RejectsMalformedURL(t *testing.T) {
++	t.Setenv("PROXY_ALLOWED_HOSTS", "api.github.com")
++	controller := newProxyControllerForTest(t)
++	w := callProxy(t, controller, "not a url at all")
++	assert.Equal(t, http.StatusBadRequest, w.Code)
++}
++
++func TestFetchLogEntries_ReturnsArray(t *testing.T) {
++	controller := newProxyControllerForTest(t)
++
++	gin.SetMode(gin.TestMode)
++	w := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(w)
++	c.Request = httptest.NewRequest(http.MethodGet, "/v1/proxy/log", nil)
++	controller.FetchLogEntries(c)
++
++	assert.True(t, w.Code >= 200 && w.Code < 300, "expected 2xx, got %d", w.Code)
++
++	var entries []map[string]any
++	assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &entries))
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/proxy/Validation.go b/src/infrastructure/rest/controllers/proxy/Validation.go
+new file mode 100644
+index 0000000..0da47cd
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/proxy/Validation.go
+@@ -0,0 +1,82 @@
++package proxy
++
++import (
++	"net/url"
++	"os"
++	"regexp"
++	"strings"
++
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
++)
++
++var (
++	ipRegex     = regexp.MustCompile(`^(?:http://|https://)([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})`)
++	domainRegex = regexp.MustCompile(`^(?:http://|https://)([a-zA-Z0-9.-]+)`)
++)
++
++func getEnvOrDefault(key, defaultValue string) string {
++	value := os.Getenv(key)
++	if strings.TrimSpace(value) == "" {
++		return defaultValue
++	}
++	return value
++}
++
++// ExtractHost returns the host part of an http(s) URL as it appears in the raw string.
++func ExtractHost(rawURL string) string {
++	match := ipRegex.FindStringSubmatch(rawURL)
++	if len(match) > 1 {
++		return match[1]
++	}
++
++	match = domainRegex.FindStringSubmatch(rawURL)
++	if len(match) > 1 {
++		return match[1]
++	}
++
++	return ""
++}
++
++// LoadAllowedHosts returns the administrator-approved hosts for the proxy.
++func LoadAllowedHosts() []string {
++	raw := getEnvOrDefault("PROXY_ALLOWED_HOSTS", "api.github.com,raw.githubusercontent.com")
++	hosts := make([]string, 0)
++	for _, host := range strings.Split(raw, ",") {
++		trimmed := strings.TrimSpace(host)
++		if trimmed != "" {
++			hosts = append(hosts, trimmed)
++		}
++	}
++	return hosts
++}
++
++// ValidateTarget checks that the target host is on the allow-list.
++func ValidateTarget(rawURL string) error {
++	parsedURL, err := url.Parse(rawURL)
++	if err != nil {
++		return domainError.NewAppErrorWithType(domainError.ValidationError)
++	}
++	if !parsedURL.IsAbs() || parsedURL.Host == "" {
++		return domainError.NewAppErrorWithType(domainError.ValidationError)
++	}
++	if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
++		return domainError.NewAppErrorWithType(domainError.ValidationError)
++	}
++
++	hostFromURL := strings.ToLower(ExtractHost(rawURL))
++	if hostFromURL == "" {
++		return domainError.NewAppErrorWithType(domainError.ValidationError)
++	}
++
++	for _, allowed := range LoadAllowedHosts() {
++		allowedHost := strings.ToLower(strings.TrimSpace(allowed))
++		if idx := strings.LastIndex(allowedHost, ":"); idx > -1 && !strings.Contains(allowedHost, "]") {
++			allowedHost = allowedHost[:idx]
++		}
++		if hostFromURL == allowedHost {
++			return nil
++		}
++	}
++
++	return domainError.NewAppErrorWithType(domainError.ValidationError)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/proxy.go b/src/infrastructure/rest/routes/proxy.go
+new file mode 100644
+index 0000000..13bc065
+--- /dev/null
++++ b/src/infrastructure/rest/routes/proxy.go
+@@ -0,0 +1,14 @@
++package routes
++
++import (
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/proxy"
++	"github.com/gin-gonic/gin"
++)
++
++func ProxyRoutes(router *gin.RouterGroup, controller proxy.IProxyController) {
++	p := router.Group("/proxy")
++	{
++		p.GET("", controller.Proxy)
++		p.GET("/log", controller.FetchLogEntries)
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/proxy_test.go b/src/infrastructure/rest/routes/proxy_test.go
+new file mode 100644
+index 0000000..7b853e5
+--- /dev/null
++++ b/src/infrastructure/rest/routes/proxy_test.go
+@@ -0,0 +1,95 @@
++package routes
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/DATA-DOG/go-sqlmock"
++	"github.com/gin-gonic/gin"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/proxy"
++	"github.com/stretchr/testify/assert"
++	"gorm.io/driver/postgres"
++	"gorm.io/gorm"
++)
++
++func setupRoutesLogger(t *testing.T) *logger.Logger {
++	loggerInstance, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("Failed to create logger: %v", err)
++	}
++	return loggerInstance
++}
++
++func newRoutesTestDB(t *testing.T) *gorm.DB {
++	t.Helper()
++	sqlDB, _, err := sqlmock.New()
++	if err != nil {
++		t.Fatalf("failed to open sqlmock: %v", err)
++	}
++	t.Cleanup(func() { _ = sqlDB.Close() })
++	db, err := gorm.Open(postgres.New(postgres.Config{
++		Conn: sqlDB,
++	}), &gorm.Config{})
++	if err != nil {
++		t.Fatalf("failed to open gorm db: %v", err)
++	}
++	return db
++}
++
++func newProxyController(t *testing.T) proxy.IProxyController {
++	t.Helper()
++	loggerInstance := setupRoutesLogger(t)
++	db := newRoutesTestDB(t)
++	repo := proxy.NewFetchLogRepository(db, loggerInstance)
++	return proxy.NewProxyController(loggerInstance, repo, db)
++}
++
++func TestProxyRoutes_RegistersEndpoints(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	router := gin.New()
++	v1 := router.Group("/v1")
++	controller := newProxyController(t)
++
++	ProxyRoutes(v1, controller)
++
++	assert.NotEmpty(t, router.Routes())
++	proxyRegistered := false
++	logRegistered := false
++	for _, r := range router.Routes() {
++		if r.Method == http.MethodGet && r.Path == "/v1/proxy" {
++			proxyRegistered = true
++		}
++		if r.Method == http.MethodGet && r.Path == "/v1/proxy/log" {
++			logRegistered = true
++		}
++	}
++	assert.True(t, proxyRegistered, "GET /v1/proxy should be registered")
++	assert.True(t, logRegistered, "GET /v1/proxy/log should be registered")
++}
++
++func TestProxyRoutes_ReachableWithoutJWT(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	router := gin.New()
++	v1 := router.Group("/v1")
++	ProxyRoutes(v1, newProxyController(t))
++
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest(http.MethodGet, "/v1/proxy?url=https://not-allowed.example.com/x", nil)
++	router.ServeHTTP(w, req)
++
++	// No Authorization header sent: the routes are public, so no auth middleware
++	// should reject the request with 401/403 before the controller runs.
++	assert.NotEqual(t, http.StatusUnauthorized, w.Code)
++	assert.NotEqual(t, http.StatusForbidden, w.Code)
++
++	w2 := httptest.NewRecorder()
++	req2 := httptest.NewRequest(http.MethodGet, "/v1/proxy/log", nil)
++	router.ServeHTTP(w2, req2)
++
++	assert.NotEqual(t, http.StatusUnauthorized, w2.Code)
++	assert.NotEqual(t, http.StatusForbidden, w2.Code)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..64ac955 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -20,4 +20,5 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 	AuthRoutes(v1, appContext.AuthController)
+ 	UserRoutes(v1, appContext.UserController)
+ 	MedicineRoutes(v1, appContext.MedicineController)
++	ProxyRoutes(v1, appContext.ProxyController)
+ }

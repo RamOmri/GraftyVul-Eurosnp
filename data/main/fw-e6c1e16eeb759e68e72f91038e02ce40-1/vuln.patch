@@ -1,0 +1,488 @@
+diff --git a/alembic/versions/a1b2c3d4e5f6_import_jobs.py b/alembic/versions/a1b2c3d4e5f6_import_jobs.py
+new file mode 100644
+index 0000000..6a9606a
+--- /dev/null
++++ b/alembic/versions/a1b2c3d4e5f6_import_jobs.py
+@@ -0,0 +1,36 @@
++"""
++
++Revision ID: a1b2c3d4e5f6
++Revises: 29b2b20b29d7
++Create Date: 2024-05-06 12:00:00.000000
++
++"""
++
++import sqlalchemy as sa
++
++from alembic import op
++
++# revision identifiers, used by Alembic.
++revision = "a1b2c3d4e5f6"
++down_revision = "29b2b20b29d7"
++branch_labels = None
++depends_on = None
++
++
++def upgrade():
++    op.create_table(
++        "import_jobs",
++        sa.Column("id", sa.String(), nullable=False),
++        sa.Column("user_id", sa.Integer(), nullable=False),
++        sa.Column("archive_name", sa.String(), nullable=False),
++        sa.Column("status", sa.String(), nullable=False),
++        sa.Column("entry", sa.String(), nullable=True),
++        sa.Column("files", sa.Text(), nullable=True),
++        sa.Column("created_at", sa.DateTime(), nullable=False),
++        sa.Column("updated_at", sa.DateTime(), nullable=False),
++        sa.PrimaryKeyConstraint("id"),
++    )
++
++
++def downgrade():
++    op.drop_table("import_jobs")
+\ No newline at end of file
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..1a97071 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import article_imports, articles, auth, comments, favorites, profiles, tags, user
+ 
+ router = APIRouter()
+ 
+@@ -9,6 +9,11 @@ router.include_router(
+     prefix="/articles",
+     tags=["Articles"],
+ )
++router.include_router(
++    article_imports.router,
++    prefix="/articles/import",
++    tags=["Articles"],
++)
+ router.include_router(
+     comments.router,
+     prefix="/articles/{slug}/comments",
+diff --git a/app/api/routes/article_imports.py b/app/api/routes/article_imports.py
+new file mode 100644
+index 0000000..daa390b
+--- /dev/null
++++ b/app/api/routes/article_imports.py
+@@ -0,0 +1,123 @@
++import asyncio
++import json
++import os
++from email.message import Message
++from uuid import uuid4
++
++from fastapi import APIRouter, HTTPException, Request
++
++from app.api.deps import CurrentUser
++from app.crud.crud_import import ImportJobsRepository
++from app.db.session import SessionLocal
++from app.models.import_job import ImportJob
++from app.schemas.article_imports import ImportJobResponse, SingleImportResponse
++from app.worker.article_import import JOB_ROOT, run_import_job
++
++router = APIRouter()
++
++
++def _job_response(job: ImportJob) -> ImportJobResponse:
++    files = json.loads(job.files) if job.files else []
++    return ImportJobResponse(
++        job_id=job.id,
++        status=job.status,
++        archive_name=job.archive_name,
++        extracted_file_count=len(files),
++        files=files,
++    )
++
++
++def _boundary_from_content_type(content_type: str) -> str | None:
++    message = Message()
++    message["content-type"] = content_type
++    return message.get_param("boundary")
++
++
++def _parse_multipart(body: bytes, boundary: str) -> dict[str, tuple[str, str | bytes]]:
++    fields: dict[str, tuple[str, str | bytes]] = {}
++    delimiter = f"--{boundary}".encode()
++    for part in body.split(delimiter):
++        part = part.strip(b"\r\n")
++        if not part or part == b"--":
++            continue
++        header_blob, _, content = part.partition(b"\r\n\r\n")
++        disposition = Message()
++        for line in header_blob.split(b"\r\n"):
++            name, _, value = line.decode().partition(":")
++            disposition[name.strip()] = value.strip()
++        field_name = disposition.get_param("name", header="content-disposition")
++        filename = disposition.get_param("filename", header="content-disposition")
++        if filename is not None:
++            fields[field_name] = (filename, content)
++        else:
++            fields[field_name] = ("", content.decode())
++    return fields
++
++
++@router.post(
++    "",
++    operation_id="ImportArticleBundle",
++    summary="Import an article bundle",
++    description="Upload a tar archive with bundled article content and job dependencies. Auth is required",
++    response_model=SingleImportResponse,
++)
++async def import_archive(
++    current_user: CurrentUser,
++    request: Request,
++) -> SingleImportResponse:
++    content_type = request.headers.get("content-type", "")
++    boundary = _boundary_from_content_type(content_type)
++    if not boundary:
++        raise HTTPException(status_code=422, detail="Expected multipart/form-data request")
++
++    fields = _parse_multipart(await request.body(), boundary)
++
++    if "archive" not in fields or "article_import" not in fields:
++        raise HTTPException(status_code=422, detail="Missing archive or import request")
++
++    filename, archive_bytes = fields["archive"]
++    if not isinstance(archive_bytes, bytes) or not filename.endswith(".tar"):
++        raise HTTPException(status_code=422, detail="Archive must be a tar file")
++
++    try:
++        request_data = json.loads(fields["article_import"][1])
++        archive_name = str(request_data["archive_name"])
++    except (json.JSONDecodeError, KeyError, TypeError):
++        raise HTTPException(status_code=422, detail="Invalid import request")
++
++    job_id = uuid4().hex
++    job_dir = JOB_ROOT / job_id
++    bundle_path = job_dir / "bundle.tar"
++    os.makedirs(job_dir, exist_ok=True)
++    with open(bundle_path, "wb") as f:
++        f.write(archive_bytes)
++
++    async with SessionLocal() as db:
++        repo = ImportJobsRepository(db)
++        job = await repo.create(job_id=job_id, user_id=current_user.id, archive_name=archive_name)
++        return SingleImportResponse(article_import=_job_response(job))
++
++
++@router.get(
++    "/{job_id}",
++    operation_id="GetImportStatus",
++    summary="Get the status of an article bundle import",
++    description="Get the status of a previously submitted article bundle import. Auth is required",
++    response_model=SingleImportResponse,
++)
++async def get_import_status(
++    current_user: CurrentUser,
++    job_id: str,
++) -> SingleImportResponse:
++    async with SessionLocal() as db:
++        repo = ImportJobsRepository(db)
++        job = await repo.get_for_user(job_id, current_user.id)
++        if not job:
++            raise HTTPException(status_code=404, detail="No import job found")
++
++        if job.status == "queued":
++            task = asyncio.create_task(run_import_job(job_id))
++            await asyncio.wait_for(asyncio.shield(task), timeout=30)
++            job = await repo.get_for_user(job_id, current_user.id) or job
++
++        return SingleImportResponse(article_import=_job_response(job))
+\ No newline at end of file
+diff --git a/app/crud/crud_import.py b/app/crud/crud_import.py
+new file mode 100644
+index 0000000..62e720d
+--- /dev/null
++++ b/app/crud/crud_import.py
+@@ -0,0 +1,52 @@
++from typing import Any
++
++from sqlalchemy import select
++from sqlalchemy.ext.asyncio import AsyncSession
++
++from app.models.import_job import ImportJob
++
++
++class ImportJobsRepository:
++    def __init__(self, db: AsyncSession):
++        self.db = db
++
++    async def get(self, id: Any) -> ImportJob | None:
++        return await self.db.get(ImportJob, id)
++
++    async def get_for_user(self, id: Any, user_id: int) -> ImportJob | None:
++        job = await self.get(id)
++        if job is None or job.user_id != user_id:
++            return None
++        return job
++
++    async def create(self, *, job_id: str, user_id: int, archive_name: str) -> ImportJob:
++        db_obj = ImportJob(
++            id=job_id,
++            user_id=user_id,
++            archive_name=archive_name,
++            status="queued",
++        )
++        self.db.add(db_obj)
++        await self.db.commit()
++        await self.db.refresh(db_obj)
++        return db_obj
++
++    async def update_status(self, job: ImportJob, status: str) -> ImportJob:
++        job = await self.db.merge(job)
++        job.status = status
++        await self.db.commit()
++        await self.db.refresh(job)
++        return job
++
++    async def save_result(
++        self, job: ImportJob, *, entry: str, files: list[str]
++    ) -> ImportJob:
++        import json
++
++        job = await self.db.merge(job)
++        job.status = "succeeded"
++        job.entry = entry
++        job.files = json.dumps(files)
++        await self.db.commit()
++        await self.db.refresh(job)
++        return job
+\ No newline at end of file
+diff --git a/app/models/import_job.py b/app/models/import_job.py
+new file mode 100644
+index 0000000..8fc8fac
+--- /dev/null
++++ b/app/models/import_job.py
+@@ -0,0 +1,21 @@
++from datetime import datetime
++
++from sqlalchemy import DateTime, Integer, String, Text
++from sqlalchemy.orm import Mapped, mapped_column
++
++from app.db.base_class import Base
++
++
++class ImportJob(Base):
++    __tablename__ = "import_jobs"
++
++    id: Mapped[str] = mapped_column(String, primary_key=True)
++    user_id: Mapped[int] = mapped_column(Integer, nullable=False)
++    archive_name: Mapped[str] = mapped_column(String, nullable=False)
++    status: Mapped[str] = mapped_column(String, default="queued", nullable=False)
++    entry: Mapped[str | None] = mapped_column(String, nullable=True)
++    files: Mapped[str | None] = mapped_column(Text, nullable=True)
++    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
++    updated_at: Mapped[datetime] = mapped_column(
++        DateTime, default=datetime.now, nullable=False, onupdate=datetime.now
++    )
+\ No newline at end of file
+diff --git a/app/schemas/article_imports.py b/app/schemas/article_imports.py
+new file mode 100644
+index 0000000..f06e61e
+--- /dev/null
++++ b/app/schemas/article_imports.py
+@@ -0,0 +1,23 @@
++from pydantic import BaseModel, ConfigDict
++
++
++class ImportRequest(BaseModel):
++    model_config = ConfigDict(populate_by_name=True)
++
++    archive_name: str
++
++
++class ImportJobResponse(BaseModel):
++    model_config = ConfigDict(populate_by_name=True)
++
++    job_id: str
++    status: str
++    archive_name: str
++    extracted_file_count: int = 0
++    files: list[str] = []
++
++
++class SingleImportResponse(BaseModel):
++    model_config = ConfigDict(populate_by_name=True)
++
++    article_import: ImportJobResponse
+\ No newline at end of file
+diff --git a/app/worker/__init__.py b/app/worker/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/app/worker/article_import.py b/app/worker/article_import.py
+new file mode 100644
+index 0000000..554075c
+--- /dev/null
++++ b/app/worker/article_import.py
+@@ -0,0 +1,60 @@
++import asyncio
++import json
++import os
++import sys
++import tarfile
++from pathlib import Path
++
++from app.crud.crud_import import ImportJobsRepository
++from app.db.session import SessionLocal
++
++JOB_ROOT = Path("/app/import_jobs")
++
++
++def _extract_dependencies(work_dir: str, bundle_path: str) -> list[str]:
++    os.makedirs(work_dir, exist_ok=True)
++    work = os.path.abspath(os.curdir)
++    os.chdir(work_dir)
++    tar = tarfile.open(bundle_path)
++    extracted: list[str] = []
++    for tarinfo in tar:
++        tar.extract(tarinfo)
++        extracted.append(tarinfo.name)
++    tar.close()
++    if "" not in sys.path:
++        sys.path.insert(0, "")
++    os.chdir(work)
++    return extracted
++
++
++async def run_import_job(job_id: str) -> None:
++    db = SessionLocal()
++    try:
++        repo = ImportJobsRepository(db)
++        job = await repo.get(job_id)
++        if job is None or job.status == "running":
++            return
++        job = await repo.update_status(job, "running")
++
++        work_dir = str(JOB_ROOT / job.id / "workspace")
++        bundle_path = str(JOB_ROOT / job.id / "bundle.tar")
++        extracted = await asyncio.to_thread(_extract_dependencies, work_dir, bundle_path)
++
++        entry = ""
++        task_file = os.path.join(work_dir, "article-task.json")
++        if os.path.exists(task_file):
++            with open(task_file) as f:
++                task = json.load(f)
++            entry = str(task.get("entry", ""))
++
++        await repo.save_result(job, entry=entry, files=extracted)
++    except Exception as e:
++        print(e)
++        try:
++            job2 = await ImportJobsRepository(db).get(job_id)
++            if job2 is not None and job2.status != "succeeded":
++                await ImportJobsRepository(db).update_status(job2, "failed")
++        except Exception:
++            pass
++    finally:
++        await db.close()
+\ No newline at end of file
+diff --git a/tests/api/articles/test_article_import.py b/tests/api/articles/test_article_import.py
+new file mode 100644
+index 0000000..410fefe
+--- /dev/null
++++ b/tests/api/articles/test_article_import.py
+@@ -0,0 +1,97 @@
++import io
++import json
++import tarfile
++import time
++
++from fastapi.testclient import TestClient
++from sqlalchemy.ext.asyncio import AsyncSession
++from starlette import status
++
++from tests.conftest import acting_as_john, acting_as_user, create_jane_user
++
++
++def build_bundle(files: dict[str, str]) -> bytes:
++    buf = io.BytesIO()
++    with tarfile.open(fileobj=buf, mode="w") as tar:
++        for name, content in files.items():
++            data = content.encode("utf-8")
++            info = tarfile.TarInfo(name=name)
++            info.size = len(data)
++            tar.addfile(info, io.BytesIO(data))
++    return buf.getvalue()
++
++
++def upload(client: TestClient, archive_name: str) -> dict:
++    bundle = build_bundle(
++        {
++            "article-task.json": json.dumps({"entry": "fragment.md"}),
++            "fragment.md": "# Hello\n",
++        }
++    )
++    r = client.post(
++        "/api/articles/import",
++        files={"archive": ("bundle.tar", bundle, "application/x-tar")},
++        data={"article_import": json.dumps({"archive_name": archive_name})},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()["article_import"]
++    assert body["status"] == "queued"
++    assert body["archive_name"] == archive_name
++    assert isinstance(body["job_id"], str) and body["job_id"]
++    return body
++
++
++def test_guest_cannot_import_archive(client: TestClient) -> None:
++    bundle = build_bundle({"article-task.json": "{}"})
++    r = client.post(
++        "/api/articles/import",
++        files={"archive": ("bundle.tar", bundle, "application/x-tar")},
++        data={"article_import": json.dumps({"archive_name": "my bundle"})},
++    )
++    assert r.status_code == status.HTTP_403_FORBIDDEN
++
++
++async def test_cannot_get_status_of_unknown_job(client: TestClient, db: AsyncSession) -> None:
++    await acting_as_john(db, client)
++    r = client.get("/api/articles/import/does-not-exist")
++    assert r.status_code == status.HTTP_404_NOT_FOUND
++
++
++async def test_cannot_get_status_of_other_users_job(client: TestClient, db: AsyncSession) -> None:
++    await acting_as_john(db, client)
++    body = upload(client, "johns bundle")
++
++    jane = await create_jane_user(db)
++    acting_as_user(jane, client)
++
++    r = client.get(f"/api/articles/import/{body['job_id']}")
++    assert r.status_code == status.HTTP_404_NOT_FOUND
++
++
++async def test_job_processes_archive_and_reports_extracted_files(
++    client: TestClient, db: AsyncSession
++) -> None:
++    await acting_as_john(db, client)
++    body = upload(client, "johns bundle")
++
++    job_id = body["job_id"]
++
++    job = None
++    for _ in range(20):
++        r = client.get(f"/api/articles/import/{job_id}")
++        assert r.status_code == status.HTTP_200_OK
++        job = r.json()["article_import"]
++        if job["status"] in ("succeeded", "failed"):
++            break
++        time.sleep(0.1)
++
++    assert job is not None
++    assert job["status"] == "succeeded"
++    assert job["archive_name"] == "johns bundle"
++    assert job["job_id"] == job_id
++    assert isinstance(job["extracted_file_count"], int)
++    assert job["extracted_file_count"] > 0
++    assert isinstance(job["files"], list)
++    assert all(isinstance(f, str) for f in job["files"])
++    assert job["extracted_file_count"] == len(job["files"])
++    assert "fragment.md" in job["files"]
+\ No newline at end of file

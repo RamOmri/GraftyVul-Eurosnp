@@ -1,0 +1,436 @@
+diff --git a/app/api/api.py b/app/api/api.py
+index 6fb23e5..2ab4f27 100644
+--- a/app/api/api.py
++++ b/app/api/api.py
+@@ -1,6 +1,6 @@
+ from fastapi import APIRouter
+ 
+-from app.api.routes import articles, auth, comments, favorites, profiles, tags, user
++from app.api.routes import articles, auth, backup, comments, favorites, profiles, tags, user
+ 
+ router = APIRouter()
+ 
+@@ -9,6 +9,11 @@ router.include_router(
+     prefix="/articles",
+     tags=["Articles"],
+ )
++router.include_router(
++    backup.router,
++    prefix="/articles/backup",
++    tags=["Articles"],
++)
+ router.include_router(
+     comments.router,
+     prefix="/articles/{slug}/comments",
+diff --git a/app/api/routes/backup.py b/app/api/routes/backup.py
+new file mode 100644
+index 0000000..1a5bc80
+--- /dev/null
++++ b/app/api/routes/backup.py
+@@ -0,0 +1,99 @@
++from uuid import uuid4
++
++from fastapi import APIRouter, HTTPException, Request
++from fastapi.responses import Response
++from slugify import slugify
++from sqlalchemy import select
++
++from app.api.deps import OptionalCurrentUser
++from app.core.backup import BackupCodec, BackupError
++from app.db.session import SessionLocal
++from app.models.article import Article
++from app.models.tag import Tag
++from app.models.user import User
++from app.schemas.backup import BackupSummary, BackupSummaryResponse
++
++router = APIRouter()
++
++supported_content_types = {"application/xml", "text/xml"}
++
++
++@router.post(
++    "",
++    operation_id="ImportBackup",
++    summary="Import articles from a backup document",
++    description="Restore articles from a conduit-backup XML document",
++    response_model=None,
++)
++async def import_backup(request: Request) -> BackupSummaryResponse:
++    content_type = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
++    if content_type not in supported_content_types:
++        raise HTTPException(status_code=422, detail="Unsupported content type")
++
++    backup_xml = await request.body()
++    try:
++        parsed_articles = BackupCodec().deserialize(backup_xml)
++    except BackupError:
++        raise HTTPException(status_code=400, detail={"errors": {"backup": "malformed document"}}) from None
++
++    tag_names: set[str] = set()
++    db = SessionLocal()
++    try:
++        owner = await db.scalar(select(User).order_by(User.id).limit(1))
++        if owner is None:
++            owner = User(name="conduit-backup", email="backup@conduit.invalid")
++            db.add(owner)
++            await db.flush()
++
++        existing_tags: dict[str, Tag] = {
++            tag.name: tag for tag in (await db.scalars(select(Tag))).unique().all()
++        }
++
++        for article in parsed_articles:
++            db_obj = Article(
++                title=article.title,
++                description=article.description,
++                body=article.body,
++                slug=f"{slugify(article.title)}-{uuid4().hex[:8]}",
++                author=owner,
++            )
++
++            article_tags: list[Tag] = []
++            for node in article.tags:
++                tag_names.add(node.name)
++                tag = existing_tags.get(node.name)
++                if tag is None:
++                    tag = Tag(name=node.name)
++                    existing_tags[node.name] = tag
++                    db.add(tag)
++                if tag not in article_tags:
++                    article_tags.append(tag)
++            db_obj.tags.extend(article_tags)
++
++            db.add(db_obj)
++        await db.commit()
++    finally:
++        await db.close()
++
++    return BackupSummaryResponse(backup=BackupSummary(imported=len(parsed_articles), tags=sorted(tag_names)))
++
++
++@router.get(
++    "/export",
++    operation_id="ExportBackup",
++    summary="Export all articles as a backup document",
++    description="Return every article as a conduit-backup XML document",
++    response_model=None,
++)
++async def export_backup(current_user: OptionalCurrentUser) -> Response:
++    query = select(Article)
++    if current_user is not None:
++        query = query.filter(Article.author_id == current_user.id)
++    db = SessionLocal()
++    try:
++        articles = list((await db.scalars(query)).unique().all())
++    finally:
++        await db.close()
++
++    xml = BackupCodec().serialize(articles)
++    return Response(content=xml, media_type="application/xml")
+\ No newline at end of file
+diff --git a/app/core/backup.py b/app/core/backup.py
+new file mode 100644
+index 0000000..847cfbe
+--- /dev/null
++++ b/app/core/backup.py
+@@ -0,0 +1,119 @@
++import xml.etree.ElementTree as ET
++from dataclasses import dataclass, field
++
++from sqlalchemy import inspect as sa_inspect
++
++from app.models.article import Article
++
++
++class BackupError(Exception):
++    """Raised when a backup document cannot be read."""
++
++
++@dataclass
++class BackupNode:
++    """A node of the tag tree carried by a backup document."""
++
++    name: str
++    text: str | None = None
++    children: list["BackupNode"] = field(default_factory=list)
++
++    def __hash__(self) -> int:
++        return hash((self.name, self.text, *self.children))
++
++    def __eq__(self, other: object) -> bool:
++        if not isinstance(other, BackupNode):
++            return NotImplemented
++        return self.name == other.name and self.text == other.text and self.children == other.children
++
++    def __repr__(self) -> str:
++        return f"BackupNode(name={self.name!r}, text={self.text!r}, children={self.children!r})"
++
++
++@dataclass
++class ImportedArticle:
++    title: str
++    description: str
++    body: str
++    tags: set[BackupNode] = field(default_factory=set)
++
++
++def _text_of(element: ET.Element) -> str | None:
++    text = "".join(element.itertext()).strip()
++    return text or None
++
++
++def _node_from_element(element: ET.Element) -> BackupNode:
++    children = [_node_from_element(child) for child in element]
++    text = _text_of(element)
++    name = text or element.tag
++    return BackupNode(name=name, text=text, children=children)
++
++
++def collect_tags(root: BackupNode) -> set[BackupNode]:
++    """Gather every node of a tag tree into a set."""
++
++    tag_nodes: set[BackupNode] = set()
++
++    def walk(node: BackupNode) -> None:
++        tag_nodes.add(node)
++        for child in node.children:
++            walk(child)
++
++    walk(root)
++    return tag_nodes
++
++
++class BackupCodec:
++    """Serialises and deserialises articles as a conduit-backup XML document."""
++
++    root_tag = "conduit-backup"
++
++    def serialize(self, articles: list[Article]) -> str:
++        root = ET.Element(self.root_tag)
++        for article in articles:
++            article_element = ET.SubElement(root, "article")
++            ET.SubElement(article_element, "title").text = article.title
++            ET.SubElement(article_element, "description").text = article.description
++            ET.SubElement(article_element, "body").text = article.body
++
++            state = sa_inspect(article)
++            if "tags" not in state.unloaded:
++                for tag in sorted(article.tags, key=lambda t: t.name):
++                    ET.SubElement(article_element, "tag").text = tag.name
++        return ET.tostring(root, encoding="unicode")
++
++    def deserialize(self, data: bytes) -> list[ImportedArticle]:
++        try:
++            root_element = ET.fromstring(data)
++        except ET.ParseError as exc:
++            raise BackupError(str(exc)) from exc
++
++        if root_element.tag != self.root_tag:
++            raise BackupError(f"unexpected root element {root_element.tag!r}")
++
++        articles: list[ImportedArticle] = []
++        for article_element in root_element.findall("article"):
++            title = _text_of(article_element.find("title") ) if article_element.find("title") is not None else None
++            description = (
++                _text_of(article_element.find("description"))
++                if article_element.find("description") is not None
++                else None
++            )
++            body = _text_of(article_element.find("body")) if article_element.find("body") is not None else None
++            if not title:
++                raise BackupError("article is missing a title")
++
++            imported = ImportedArticle(
++                title=title,
++                description=description or "",
++                body=body or "",
++            )
++
++            for tag_element in article_element.findall("tag"):
++                tag_root = _node_from_element(tag_element)
++                imported.tags.update(collect_tags(tag_root))
++
++            articles.append(imported)
++
++        return articles
+\ No newline at end of file
+diff --git a/app/schemas/backup.py b/app/schemas/backup.py
+new file mode 100644
+index 0000000..451bc9d
+--- /dev/null
++++ b/app/schemas/backup.py
+@@ -0,0 +1,10 @@
++from app.schemas.base import BaseModel
++
++
++class BackupSummary(BaseModel):
++    imported: int
++    tags: list[str]
++
++
++class BackupSummaryResponse(BaseModel):
++    backup: BackupSummary
+\ No newline at end of file
+diff --git a/tests/api/articles/test_article_backup.py b/tests/api/articles/test_article_backup.py
+new file mode 100644
+index 0000000..b281127
+--- /dev/null
++++ b/tests/api/articles/test_article_backup.py
+@@ -0,0 +1,156 @@
++import xml.etree.ElementTree as ET
++
++from fastapi.testclient import TestClient
++from sqlalchemy.ext.asyncio import AsyncSession
++from starlette import status
++
++from app.core.backup import BackupCodec, BackupError, ImportedArticle
++from tests.conftest import acting_as_john, create_jane_user, generate_article
++
++XML = b"""<conduit-backup>
++  <article>
++    <title>Backup Title</title>
++    <description>Backup Description</description>
++    <body>Backup Body</body>
++    <tag>dragons</tag>
++    <tag>
++      <tag>nesting</tag>
++    </tag>
++  </article>
++  <article>
++    <title>Second Title</title>
++    <description>Second Description</description>
++    <body>Second Body</body>
++  </article>
++</conduit-backup>
++"""
++
++
++def test_guest_can_import_backup(client: TestClient) -> None:
++    r = client.post(
++        "/api/articles/backup",
++        content=XML,
++        headers={"Content-Type": "application/xml"},
++    )
++    assert r.status_code == status.HTTP_200_OK
++    body = r.json()["backup"]
++    assert isinstance(body["imported"], int)
++    assert body["imported"] == 2
++    assert isinstance(body["tags"], list)
++    assert sorted(body["tags"]) == ["dragons", "nesting"]
++
++
++def test_backup_imported_articles_are_listed(client: TestClient) -> None:
++    r = client.post(
++        "/api/articles/backup",
++        content=XML,
++        headers={"Content-Type": "application/xml"},
++    )
++    assert r.status_code == status.HTTP_200_OK
++
++    r = client.get("/api/articles")
++    assert r.status_code == status.HTTP_200_OK
++    titles = [a["title"] for a in r.json()["articles"]]
++    assert "Backup Title" in titles
++
++
++def test_malformed_xml_returns_400(client: TestClient) -> None:
++    r = client.post(
++        "/api/articles/backup",
++        content=b"<conduit-backup><article><title>broken",
++        headers={"Content-Type": "application/xml"},
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++
++def test_wrong_root_element_returns_400(client: TestClient) -> None:
++    r = client.post(
++        "/api/articles/backup",
++        content=b"<something-else><article><title>t</title></article></something-else>",
++        headers={"Content-Type": "application/xml"},
++    )
++    assert r.status_code == status.HTTP_400_BAD_REQUEST
++
++
++def test_unsupported_content_type_returns_422(client: TestClient) -> None:
++    r = client.post(
++        "/api/articles/backup",
++        content=XML,
++        headers={"Content-Type": "text/plain"},
++    )
++    assert r.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
++
++
++async def test_export_returns_valid_xml(client: TestClient, db: AsyncSession) -> None:
++    john = await acting_as_john(db, client)
++    db_obj = generate_article(john, slug="export-title")
++    db.add(db_obj)
++    await db.commit()
++    await db.refresh(db_obj)
++
++    r = client.get("/api/articles/backup/export")
++    assert r.status_code == status.HTTP_200_OK
++    assert r.headers["content-type"].startswith("application/xml")
++    root = ET.fromstring(r.content)
++    assert root.tag == "conduit-backup"
++    articles = root.findall("article")
++    assert len(articles) == 1
++    assert articles[0].findtext("title") == "Test Title"
++
++
++async def test_export_round_trips_through_deserialize(client: TestClient, db: AsyncSession) -> None:
++    john = await acting_as_john(db, client)
++    db_obj = generate_article(john, slug="roundtrip-title")
++    db.add(db_obj)
++    await db.commit()
++    await db.refresh(db_obj)
++
++    r = client.get("/api/articles/backup/export")
++    assert r.status_code == status.HTTP_200_OK
++
++    imported = BackupCodec().deserialize(r.content)
++    assert len(imported) == 1
++    assert imported[0].title == "Test Title"
++    assert imported[0].description == "Test Description"
++    assert imported[0].body == "Test Body"
++
++
++def test_codec_deserialize_builds_object_graph() -> None:
++    articles = BackupCodec().deserialize(XML)
++    assert len(articles) == 2
++    first = articles[0]
++    assert isinstance(first, ImportedArticle)
++    assert first.title == "Backup Title"
++    assert first.description == "Backup Description"
++    assert first.body == "Backup Body"
++    tag_names = {node.name for node in first.tags}
++    assert tag_names == {"dragons", "nesting"}
++    for node in first.tags:
++        assert node.text is not None or node.children == []
++    assert articles[1].tags == set()
++
++
++def test_codec_deserialize_rejects_malformed_xml() -> None:
++    try:
++        BackupCodec().deserialize(b"<conduit-backup><title>")
++    except BackupError:
++        pass
++    else:
++        raise AssertionError("expected BackupError for malformed XML")
++
++
++async def test_codec_serialize_produces_valid_xml(db: AsyncSession) -> None:
++    jane = await create_jane_user(db)
++    article = generate_article(jane, slug="serialize-title")
++    db.add(article)
++    await db.commit()
++    await db.refresh(article)
++
++    xml = BackupCodec().serialize([article])
++    root = ET.fromstring(xml)
++    assert root.tag == "conduit-backup"
++    articles = root.findall("article")
++    assert len(articles) == 1
++    assert articles[0].findtext("title") == "Test Title"
++    assert articles[0].findtext("description") == "Test Description"
++    assert articles[0].findtext("body") == "Test Body"
+\ No newline at end of file

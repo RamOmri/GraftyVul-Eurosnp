@@ -1,0 +1,1597 @@
+diff --git a/src/application/usecases/automation/automation.go b/src/application/usecases/automation/automation.go
+new file mode 100644
+index 0000000..e81696d
+--- /dev/null
++++ b/src/application/usecases/automation/automation.go
+@@ -0,0 +1,272 @@
++package automation
++
++import (
++	"encoding/json"
++	"fmt"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"regexp"
++	"strconv"
++	"time"
++
++	"github.com/gbrayhan/microservices-go/src/domain"
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	automationRepo "github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/automation"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++)
++
++type IAutomationUseCase interface {
++	CreateSubscription(input SubscriptionInput) (*domain.AutomationSubscription, error)
++	ListSubscriptions() ([]domain.AutomationSubscription, error)
++	DeleteSubscription(id int) error
++	SaveUpload(filename string, content []byte) (*domain.AutomationUpload, error)
++	ListUploads() ([]domain.AutomationUpload, error)
++	FireEvent(name string, payload map[string]any) (map[string]any, error)
++}
++
++type SubscriptionInput struct {
++	Event   string `json:"event" binding:"required"`
++	Command any    `json:"command" binding:"required"`
++	Type    string `json:"type" binding:"required"`
++	Debug   bool   `json:"debug"`
++	Enabled *bool  `json:"enabled"`
++}
++
++type AutomationUseCase struct {
++	automationRepository automationRepo.AutomationRepositoryInterface
++	Logger               *logger.Logger
++}
++
++func NewAutomationUseCase(automationRepository automationRepo.AutomationRepositoryInterface, loggerInstance *logger.Logger) IAutomationUseCase {
++	return &AutomationUseCase{
++		automationRepository: automationRepository,
++		Logger:               loggerInstance,
++	}
++}
++
++var validCommandTypes = map[string]bool{
++	"system": true,
++	"device": true,
++}
++
++func (s *AutomationUseCase) CreateSubscription(input SubscriptionInput) (*domain.AutomationSubscription, error) {
++	if input.Event == "" {
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.ValidationError)
++	}
++	commands := domain.AutomationExecutionCommandList(input.Command)
++	if len(commands) == 0 {
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.ValidationError)
++	}
++	if !validCommandTypes[input.Type] {
++		s.Logger.Warn("Invalid command trigger, missing either event, type or command or type is invalid",
++			zap.String("event", input.Event), zap.String("type", input.Type))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.ValidationError)
++	}
++	enabled := true
++	if input.Enabled != nil {
++		enabled = *input.Enabled
++	}
++	if !enabled {
++		s.Logger.Info("Disabled command trigger", zap.String("event", input.Event))
++	}
++
++	subscription := &domain.AutomationSubscription{
++		Event:   input.Event,
++		Command: input.Command,
++		Type:    input.Type,
++		Debug:   input.Debug,
++		Enabled:  enabled,
++	}
++	return s.automationRepository.CreateSubscription(subscription)
++}
++
++func (s *AutomationUseCase) ListSubscriptions() ([]domain.AutomationSubscription, error) {
++	return s.automationRepository.ListSubscriptions()
++}
++
++func (s *AutomationUseCase) DeleteSubscription(id int) error {
++	return s.automationRepository.DeleteSubscription(id)
++}
++
++const uploadBaseDir = "/tmp/automation-uploads"
++
++func (s *AutomationUseCase) SaveUpload(filename string, content []byte) (*domain.AutomationUpload, error) {
++	storageDir := randomStorageDir()
++	if err := os.MkdirAll(storageDir, 0o755); err != nil {
++		s.Logger.Error("Error creating upload directory", zap.Error(err))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	storagePath := filepath.Join(storageDir, filename)
++	if err := os.WriteFile(storagePath, content, 0o644); err != nil {
++		s.Logger.Error("Error storing uploaded file", zap.Error(err), zap.String("filename", filename))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	upload := &domain.AutomationUpload{
++		Filename:   filename,
++		StorageKey: storagePath,
++		Size:        len(content),
++	}
++	return s.automationRepository.CreateUpload(upload)
++}
++
++func randomStorageDir() string {
++	return filepath.Join(uploadBaseDir, fmt.Sprintf("%d", time.Now().UnixNano()))
++}
++
++func (s *AutomationUseCase) ListUploads() ([]domain.AutomationUpload, error) {
++	return s.automationRepository.ListUploads()
++}
++
++func (s *AutomationUseCase) FireEvent(name string, payload map[string]any) (map[string]any, error) {
++	s.Logger.Info("Automation event fired", zap.String("event", name))
++
++	params := s.buildParams(name, payload)
++	subscriptions, err := s.automationRepository.ListSubscriptionsByEvent(name)
++	if err != nil {
++		return nil, err
++	}
++
++	go s.dispatch(name, subscriptions, params)
++
++	summary := map[string]any{
++		"event":         name,
++		"fired":         true,
++		"subscriptions": len(subscriptions),
++	}
++	return summary, nil
++}
++
++func (s *AutomationUseCase) dispatch(event string, subscriptions []domain.AutomationSubscription, params map[string]string) {
++	for _, subscription := range subscriptions {
++		if !subscription.Enabled {
++			continue
++		}
++		templates := domain.AutomationExecutionCommandList(subscription.Command)
++		if len(templates) == 0 {
++			continue
++		}
++		for _, template := range templates {
++			start := time.Now()
++			processedCommand := processCommand(template, params)
++
++			var output string
++			returnCode := 0
++			if subscription.Type == "system" {
++				output, returnCode = s.executeSystemCommand(processedCommand)
++			} else {
++				// device commands are dispatched to the device queue
++				output = processedCommand
++				s.Logger.Info("Dispatching device commands", zap.String("event", event), zap.String("commands", output))
++			}
++
++			_, err := s.automationRepository.CreateExecution(&domain.AutomationExecution{
++				SubscriptionID: subscription.ID,
++				Event:          event,
++				Command:        processedCommand,
++				Output:         output,
++				ReturnCode:     returnCode,
++				DurationMs:     time.Since(start).Milliseconds(),
++			})
++			if err != nil {
++				s.Logger.Error("Error persisting automation execution", zap.Error(err))
++			}
++		}
++	}
++}
++
++var placeholderPattern = regexp.MustCompile(`\{([a-zA-Z0-9_]+)\}`)
++
++// processCommand substitutes {key} placeholders found in params into the command template.
++func processCommand(template string, params map[string]string) string {
++	if template == "" {
++		return ""
++	}
++	return placeholderPattern.ReplaceAllStringFunc(template, func(match string) string {
++		key := match[1 : len(match)-1]
++		if value, ok := params[key]; ok {
++			return value
++		}
++		return match
++	})
++}
++
++func (s *AutomationUseCase) buildParams(event string, payload map[string]any) map[string]string {
++	jsonString := "{}"
++	if payload != nil {
++		if raw, err := json.Marshal(payload); err != nil {
++			s.Logger.Error("JSON: Cannot dump payload", zap.Any("payload", payload))
++			jsonString = ""
++		} else {
++			jsonString = string(raw)
++		}
++	}
++
++	params := map[string]string{
++		"__eventname": event,
++		"__data":      fmt.Sprintf("%v", payload),
++		"__json":      jsonString,
++		"__filename":  "NO FILE",
++		"__filepath":  "NO PATH",
++		"__progress":  "0",
++		"__now":       time.Now().Format(time.RFC3339),
++	}
++
++	if latest, err := s.automationRepository.LatestUpload(); err == nil && latest != nil {
++		params["__filename"] = latest.Filename
++		params["__filepath"] = latest.StorageKey
++		if latest.StorageKey != "" {
++			if dir := filepath.Dir(latest.StorageKey); dir != "" {
++				if base := filepath.Base(dir); base != "." && base != "/" {
++					params["__uploadDir"] = base
++				}
++			}
++		}
++	}
++
++	for key, value := range payload {
++		params[key] = stringifyValue(value)
++	}
++	return params
++}
++
++func stringifyValue(value any) string {
++	switch v := value.(type) {
++	case nil:
++		return ""
++	case string:
++		return v
++	case bool:
++		return strconv.FormatBool(v)
++	case int:
++		return strconv.Itoa(v)
++	case int64:
++		return strconv.FormatInt(v, 10)
++	case float64:
++		return strconv.FormatFloat(v, 'f', -1, 64)
++	default:
++		if raw, err := json.Marshal(v); err == nil {
++			return string(raw)
++		}
++		return fmt.Sprintf("%v", v)
++	}
++}
++
++// executeSystemCommand runs a command on the host and returns its output and return code.
++func (s *AutomationUseCase) executeSystemCommand(command string) (string, int) {
++	s.Logger.Info("Executing system command")
++
++	cmd := exec.Command("/bin/sh", "-c", command)
++	output, err := cmd.Output()
++	if err != nil {
++		if exitErr, ok := err.(*exec.ExitError); ok {
++			s.Logger.Warn("Command failed with return code", zap.Int("returnCode", exitErr.ExitCode()), zap.String("output", string(output)))
++			return string(output), exitErr.ExitCode()
++		}
++		s.Logger.Warn("Command failed", zap.Error(err))
++		return string(output), -1
++	}
++	s.Logger.Info("System command executed", zap.Int("size", len(output)))
++	return string(output), 0
++}
+\ No newline at end of file
+diff --git a/src/application/usecases/automation/automation_test.go b/src/application/usecases/automation/automation_test.go
+new file mode 100644
+index 0000000..0b4c663
+--- /dev/null
++++ b/src/application/usecases/automation/automation_test.go
+@@ -0,0 +1,180 @@
++package automation
++
++import (
++	"reflect"
++	"testing"
++
++	"github.com/gbrayhan/microservices-go/src/domain"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/automation"
++)
++
++func setupLogger(t *testing.T) *logger.Logger {
++	loggerInstance, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("Failed to create logger: %v", err)
++	}
++	return loggerInstance
++}
++
++func TestNewAutomationUseCase(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	var repo automation.AutomationRepositoryInterface = nil
++	uc := NewAutomationUseCase(repo, loggerInstance)
++	if uc == nil {
++		t.Fatal("expected NewAutomationUseCase to return a non-nil use case")
++	}
++	pe, ok := uc.(interface {
++		CreateSubscription(SubscriptionInput) (*domain.AutomationSubscription, error)
++		ListSubscriptions() ([]domain.AutomationSubscription, error)
++		DeleteSubscription(id int) error
++		SaveUpload(filename string, content []byte) (*domain.AutomationUpload, error)
++		ListUploads() ([]domain.AutomationUpload, error)
++		FireEvent(name string, payload map[string]any) (map[string]any, error)
++	})
++	if !ok {
++		t.Fatalf("expected use case to satisfy IAutomationUseCase, got %s", reflect.TypeOf(uc).String())
++	}
++	_ = pe
++}
++
++func TestProcessCommand(t *testing.T) {
++	params := map[string]string{
++		"filename":   "report.csv",
++		"eventname":  "FileUploaded",
++		"data":       "some data",
++		"json":       `{"key":"value"}`,
++		"uploadDir":  "abc-123",
++		"custom_key": "custom value",
++	}
++
++	tests := []struct {
++		name     string
++		template string
++		params   map[string]string
++		want     string
++	}{
++		{
++			name:     "resolves filename placeholder",
++			template: "ingest --path /tmp/automation-uploads/{uploadDir}/{filename}",
++			params:   params,
++			want:     "ingest --path /tmp/automation-uploads/abc-123/report.csv",
++		},
++		{
++			name:     "resolves eventname placeholder",
++			template: "logger --event {eventname}",
++			params:   params,
++			want:     "logger --event FileUploaded",
++		},
++		{
++			name:     "resolves data placeholder",
++			template: "echo {data}",
++			params:   params,
++			want:     "echo some data",
++		},
++		{
++			name:     "resolves json placeholder",
++			template: "push --payload {json}",
++			params:   params,
++			want:     `push --payload {"key":"value"}`,
++		},
++		{
++			name:     "resolves arbitrary payload keys",
++			template: "run --arg {custom_key}",
++			params:   params,
++			want:     "run --arg custom value",
++		},
++		{
++			name:     "resolves multiple placeholders in one template",
++			template: "{eventname}: {filename} -> {data}",
++			params:   params,
++			want:     "FileUploaded: report.csv -> some data",
++		},
++		{
++			name:     "template without placeholders is unchanged",
++			template: "plain command --flag",
++			params:   params,
++			want:     "plain command --flag",
++		},
++		{
++			name:     "missing placeholder keys are left unresolved",
++			template: "cmd {unknown_placeholder}",
++			params:   map[string]string{},
++			want:     "cmd {unknown_placeholder}",
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			got := processCommand(tt.template, tt.params)
++			if got != tt.want {
++				t.Errorf("processCommand(%q, params) = %q, want %q", tt.template, got, tt.want)
++			}
++		})
++	}
++}
++
++func TestAutomationExecutionCommandList(t *testing.T) {
++	// A plain string command template normalises to a list of commands.
++	list := domain.AutomationExecutionCommandList(any("echo hello"))
++	if list == nil {
++		t.Fatal("expected a non-nil command list for a string command")
++	}
++	if len(list) == 0 {
++		t.Fatal("expected at least one command for a string command")
++	}
++
++	// A JSON array of command templates normalises to one entry per template.
++	list = domain.AutomationExecutionCommandList(any([]any{"echo one", "echo two"}))
++	if list == nil {
++		t.Fatal("expected a non-nil command list for an array of commands")
++	}
++	if len(list) != 2 {
++		t.Fatalf("expected 2 commands, got %d", len(list))
++	}
++}
++
++func TestAutomationDomainModels(t *testing.T) {
++	sub := &domain.AutomationSubscription{
++		Event:   "FileUploaded",
++		Command: "echo {filename}",
++		Type:    "system",
++		Debug:   true,
++		Enabled: true,
++	}
++	if sub.Event != "FileUploaded" {
++		t.Errorf("expected subscription event FileUploaded, got %q", sub.Event)
++	}
++	if sub.Type != "system" {
++		t.Errorf("expected subscription type system, got %q", sub.Type)
++	}
++	if !sub.Enabled {
++		t.Error("expected enabled subscription")
++	}
++
++	upload := &domain.AutomationUpload{
++		Filename:    "report.csv",
++		StorageKey: "tmp/automation-uploads/report.csv",
++		Size:        12,
++	}
++	if upload.Filename != "report.csv" {
++		t.Errorf("expected upload filename report.csv, got %q", upload.Filename)
++	}
++	if upload.Size != 12 {
++		t.Errorf("expected upload size 12, got %d", upload.Size)
++	}
++
++	exec := &domain.AutomationExecution{
++		SubscriptionID: 1,
++		Event:          "FileUploaded",
++		Command:        "echo report.csv",
++		Output:         "report.csv",
++		ReturnCode:     0,
++	}
++	if exec.ReturnCode != 0 {
++		t.Errorf("expected return code 0, got %d", exec.ReturnCode)
++	}
++	if exec.SubscriptionID != 1 {
++		t.Errorf("expected subscription ID 1, got %d", exec.SubscriptionID)
++	}
++}
+\ No newline at end of file
+diff --git a/src/domain/Automation.go b/src/domain/Automation.go
+new file mode 100644
+index 0000000..074a158
+--- /dev/null
++++ b/src/domain/Automation.go
+@@ -0,0 +1,58 @@
++package domain
++
++import "time"
++
++// Automation models for the event-triggered automation feature
++
++type AutomationSubscription struct {
++	ID        int       `json:"id"`
++	Event     string    `json:"event"`
++	Command   any       `json:"command"`
++	Type      string    `json:"type"`
++	Debug     bool      `json:"debug"`
++	Enabled    bool      `json:"enabled"`
++	CreatedAt time.Time `json:"createdAt,omitempty"`
++	UpdatedAt time.Time `json:"updatedAt,omitempty"`
++}
++
++type AutomationUpload struct {
++	ID         int       `json:"id"`
++	Filename   string    `json:"filename"`
++	StorageKey string    `json:"storageKey"`
++	Size       int       `json:"size"`
++	CreatedAt  time.Time `json:"createdAt,omitempty"`
++}
++
++type AutomationExecution struct {
++	ID             int       `json:"id"`
++	SubscriptionID int       `json:"subscriptionId"`
++	Event          string    `json:"event"`
++	Command        string    `json:"command"`
++	Output         string    `json:"output"`
++	ReturnCode     int       `json:"returnCode"`
++	DurationMs     int64     `json:"durationMs"`
++	CreatedAt      time.Time `json:"createdAt,omitempty"`
++}
++
++// AutomationExecutionCommandList normalises a subscription command, which may be
++// a single template string or a list of templates, into a slice of template strings.
++func AutomationExecutionCommandList(command any) []string {
++	switch v := command.(type) {
++	case nil:
++		return nil
++	case string:
++		return []string{v}
++	case []string:
++		return v
++	case []any:
++		out := make([]string, 0, len(v))
++		for _, item := range v {
++			if s, ok := item.(string); ok {
++				out = append(out, s)
++			}
++		}
++		return out
++	default:
++		return nil
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/di/application_context.go b/src/infrastructure/di/application_context.go
+index f44399d..14b08c4 100644
+--- a/src/infrastructure/di/application_context.go
++++ b/src/infrastructure/di/application_context.go
+@@ -5,11 +5,14 @@ import (
+ 
+ 	authUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/auth"
+ 	medicineUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/medicine"
++	automationUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/automation"
+ 	userUseCase "github.com/gbrayhan/microservices-go/src/application/usecases/user"
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/automation"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
++	automationController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/automation"
+ 	authController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
+ 	medicineController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/medicine"
+ 	userController "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/user"
+@@ -30,6 +33,9 @@ type ApplicationContext struct {
+ 	AuthUseCase        authUseCase.IAuthUseCase
+ 	UserUseCase        userUseCase.IUserUseCase
+ 	MedicineUseCase    medicineUseCase.IMedicineUseCase
++	AutomationRepository automation.AutomationRepositoryInterface
++	AutomationUseCase    automationUseCase.IAutomationUseCase
++	AutomationController automationController.IAutomationController
+ }
+ 
+ var (
+@@ -58,16 +64,19 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 	// Initialize repositories with logger
+ 	userRepo := user.NewUserRepository(db, loggerInstance)
+ 	medicineRepo := medicine.NewMedicineRepository(db, loggerInstance)
++	automationRepo := automation.NewAutomationRepository(db, loggerInstance)
+ 
+ 	// Initialize use cases with logger
+ 	authUC := authUseCase.NewAuthUseCase(userRepo, jwtService, loggerInstance)
+ 	userUC := userUseCase.NewUserUseCase(userRepo, loggerInstance)
+ 	medicineUC := medicineUseCase.NewMedicineUseCase(medicineRepo, loggerInstance)
++	automationUC := automationUseCase.NewAutomationUseCase(automationRepo, loggerInstance)
+ 
+ 	// Initialize controllers with logger
+ 	authController := authController.NewAuthController(authUC, loggerInstance)
+ 	userController := userController.NewUserController(userUC, loggerInstance)
+ 	medicineController := medicineController.NewMedicineController(medicineUC, loggerInstance)
++	automationCtrl := automationController.NewAutomationController(automationUC, loggerInstance)
+ 
+ 	return &ApplicationContext{
+ 		DB:                 db,
+@@ -81,6 +90,9 @@ func SetupDependencies(loggerInstance *logger.Logger) (*ApplicationContext, erro
+ 		AuthUseCase:        authUC,
+ 		UserUseCase:        userUC,
+ 		MedicineUseCase:    medicineUC,
++		AutomationRepository: automationRepo,
++		AutomationUseCase:    automationUC,
++		AutomationController: automationCtrl,
+ 	}, nil
+ }
+ 
+diff --git a/src/infrastructure/repository/psql/automation/automation.go b/src/infrastructure/repository/psql/automation/automation.go
+new file mode 100644
+index 0000000..1397847
+--- /dev/null
++++ b/src/infrastructure/repository/psql/automation/automation.go
+@@ -0,0 +1,271 @@
++package automation
++
++import (
++	"encoding/json"
++	"time"
++
++	domainAutomation "github.com/gbrayhan/microservices-go/src/domain"
++	domainErrors "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"go.uber.org/zap"
++	"gorm.io/gorm"
++)
++
++// AutomationRepositoryInterface defines the interface for automation repository operations
++type AutomationRepositoryInterface interface {
++	CreateSubscription(subscription *domainAutomation.AutomationSubscription) (*domainAutomation.AutomationSubscription, error)
++	ListSubscriptions() ([]domainAutomation.AutomationSubscription, error)
++	GetSubscriptionByID(id int) (*domainAutomation.AutomationSubscription, error)
++	DeleteSubscription(id int) error
++	ListSubscriptionsByEvent(event string) ([]domainAutomation.AutomationSubscription, error)
++
++	CreateUpload(upload *domainAutomation.AutomationUpload) (*domainAutomation.AutomationUpload, error)
++	ListUploads() ([]domainAutomation.AutomationUpload, error)
++	LatestUpload() (*domainAutomation.AutomationUpload, error)
++
++	CreateExecution(execution *domainAutomation.AutomationExecution) (*domainAutomation.AutomationExecution, error)
++	ListExecutions() ([]domainAutomation.AutomationExecution, error)
++}
++
++// Structures
++type Subscription struct {
++	ID        int       `gorm:"primaryKey"`
++	Event     string    `gorm:"index"`
++	Command   string
++	Type      string
++	Debug     bool
++	Enabled    bool       `gorm:"default:true"`
++	CreatedAt time.Time `gorm:"autoCreateTime:milli"`
++	UpdatedAt time.Time `gorm:"autoUpdateTime:milli"`
++}
++
++func (*Subscription) TableName() string { return "automation_subscriptions" }
++
++type Upload struct {
++	ID         int       `gorm:"primaryKey"`
++	Filename    string
++	StorageKey string
++	Size        int
++	CreatedAt   time.Time `gorm:"autoCreateTime:milli"`
++}
++
++func (*Upload) TableName() string { return "automation_uploads" }
++
++type Execution struct {
++	ID             int       `gorm:"primaryKey"`
++	SubscriptionID int
++	Event          string
++	Command        string `gorm:"type:text"`
++	Output         string `gorm:"type:text"`
++	ReturnCode     int
++	DurationMs     int64
++	CreatedAt      time.Time `gorm:"autoCreateTime:milli"`
++}
++
++func (*Execution) TableName() string { return "automation_executions" }
++
++type Repository struct {
++	DB     *gorm.DB
++	Logger *logger.Logger
++}
++
++func NewAutomationRepository(DB *gorm.DB, loggerInstance *logger.Logger) AutomationRepositoryInterface {
++	return &Repository{DB: DB, Logger: loggerInstance}
++}
++
++func (r *Repository) CreateSubscription(newSubscription *domainAutomation.AutomationSubscription) (*domainAutomation.AutomationSubscription, error) {
++	command := domainAutomation.AutomationExecutionCommandList(newSubscription.Command)
++	subscription := &Subscription{
++		Event:   newSubscription.Event,
++		Command: joinCommands(command),
++		Type:    newSubscription.Type,
++		Debug:   newSubscription.Debug,
++		Enabled:  newSubscription.Enabled,
++	}
++
++	tx := r.DB.Create(subscription)
++	if tx.Error != nil {
++		r.Logger.Error("Error creating automation subscription", zap.Error(tx.Error), zap.String("event", newSubscription.Event))
++		byteErr, _ := json.Marshal(tx.Error)
++		var newError domainErrors.GormErr
++		if err := json.Unmarshal(byteErr, &newError); err != nil {
++			return nil, err
++		}
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	r.Logger.Info("Successfully created automation subscription", zap.Int("id", subscription.ID), zap.String("event", subscription.Event))
++	return subscription.toDomainMapper(), nil
++}
++
++func (r *Repository) ListSubscriptions() ([]domainAutomation.AutomationSubscription, error) {
++	var subscriptions []Subscription
++	if err := r.DB.Find(&subscriptions).Error; err != nil {
++		r.Logger.Error("Error listing automation subscriptions", zap.Error(err))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	out := make([]domainAutomation.AutomationSubscription, len(subscriptions))
++	for i := range subscriptions {
++		out[i] = *subscriptions[i].toDomainMapper()
++	}
++	return out, nil
++}
++
++func (r *Repository) GetSubscriptionByID(id int) (*domainAutomation.AutomationSubscription, error) {
++	var subscription Subscription
++	err := r.DB.Where("id = ?", id).First(&subscription).Error
++	if err != nil {
++		if err == gorm.ErrRecordNotFound {
++			return nil, domainErrors.NewAppErrorWithType(domainErrors.NotFound)
++		}
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	return subscription.toDomainMapper(), nil
++}
++
++func (r *Repository) DeleteSubscription(id int) error {
++	tx := r.DB.Delete(&Subscription{}, id)
++	if tx.Error != nil {
++		r.Logger.Error("Error deleting automation subscription", zap.Error(tx.Error), zap.Int("id", id))
++		return domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	if tx.RowsAffected == 0 {
++		r.Logger.Warn("Automation subscription not found for deletion", zap.Int("id", id))
++		return domainErrors.NewAppErrorWithType(domainErrors.NotFound)
++	}
++	r.Logger.Info("Successfully deleted automation subscription", zap.Int("id", id))
++	return nil
++}
++
++func (r *Repository) ListSubscriptionsByEvent(event string) ([]domainAutomation.AutomationSubscription, error) {
++	var subscriptions []Subscription
++	if err := r.DB.Where("event = ? AND enabled = ?", event, true).Find(&subscriptions).Error; err != nil {
++		r.Logger.Error("Error listing automation subscriptions by event", zap.Error(err), zap.String("event", event))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	out := make([]domainAutomation.AutomationSubscription, len(subscriptions))
++	for i := range subscriptions {
++		out[i] = *subscriptions[i].toDomainMapper()
++	}
++	return out, nil
++}
++
++func (r *Repository) CreateUpload(newUpload *domainAutomation.AutomationUpload) (*domainAutomation.AutomationUpload, error) {
++	upload := &Upload{
++		Filename:    newUpload.Filename,
++		StorageKey: newUpload.StorageKey,
++		Size:        newUpload.Size,
++	}
++	tx := r.DB.Create(upload)
++	if tx.Error != nil {
++		r.Logger.Error("Error creating automation upload", zap.Error(tx.Error))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	return upload.toDomainMapper(), nil
++}
++
++func (r *Repository) ListUploads() ([]domainAutomation.AutomationUpload, error) {
++	var uploads []Upload
++	if err := r.DB.Find(&uploads).Error; err != nil {
++		r.Logger.Error("Error listing automation uploads", zap.Error(err))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	out := make([]domainAutomation.AutomationUpload, len(uploads))
++	for i := range uploads {
++		out[i] = *uploads[i].toDomainMapper()
++	}
++	return out, nil
++}
++
++func (r *Repository) LatestUpload() (*domainAutomation.AutomationUpload, error) {
++	var upload Upload
++	err := r.DB.Order("id DESC").First(&upload).Error
++	if err != nil {
++		if err == gorm.ErrRecordNotFound {
++			return nil, nil
++		}
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	return upload.toDomainMapper(), nil
++}
++
++func (r *Repository) CreateExecution(newExecution *domainAutomation.AutomationExecution) (*domainAutomation.AutomationExecution, error) {
++	execution := &Execution{
++		SubscriptionID: newExecution.SubscriptionID,
++		Event:          newExecution.Event,
++		Command:        newExecution.Command,
++		Output:         newExecution.Output,
++		ReturnCode:     newExecution.ReturnCode,
++		DurationMs:     newExecution.DurationMs,
++	}
++	tx := r.DB.Create(execution)
++	if tx.Error != nil {
++		r.Logger.Error("Error creating automation execution", zap.Error(tx.Error))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	return execution.toDomainMapper(), nil
++}
++
++func (r *Repository) ListExecutions() ([]domainAutomation.AutomationExecution, error) {
++	var executions []Execution
++	if err := r.DB.Find(&executions).Error; err != nil {
++		r.Logger.Error("Error listing automation executions", zap.Error(err))
++		return nil, domainErrors.NewAppErrorWithType(domainErrors.UnknownError)
++	}
++	out := make([]domainAutomation.AutomationExecution, len(executions))
++	for i := range executions {
++		out[i] = *executions[i].toDomainMapper()
++	}
++	return out, nil
++}
++
++// Mappers
++func (s *Subscription) toDomainMapper() *domainAutomation.AutomationSubscription {
++	var command any = s.Command
++	if commands := domainAutomation.AutomationExecutionCommandList(command); len(commands) > 1 {
++		command = commands
++	}
++	return &domainAutomation.AutomationSubscription{
++		ID:        s.ID,
++		Event:     s.Event,
++		Command:   command,
++		Type:      s.Type,
++		Debug:     s.Debug,
++		Enabled:    s.Enabled,
++		CreatedAt: s.CreatedAt,
++		UpdatedAt: s.UpdatedAt,
++	}
++}
++
++func (u *Upload) toDomainMapper() *domainAutomation.AutomationUpload {
++	return &domainAutomation.AutomationUpload{
++		ID:         u.ID,
++		Filename:    u.Filename,
++		StorageKey: u.StorageKey,
++		Size:        u.Size,
++		CreatedAt:  u.CreatedAt,
++	}
++}
++
++func (e *Execution) toDomainMapper() *domainAutomation.AutomationExecution {
++	return &domainAutomation.AutomationExecution{
++		ID:             e.ID,
++		SubscriptionID: e.SubscriptionID,
++		Event:          e.Event,
++		Command:        e.Command,
++		Output:         e.Output,
++		ReturnCode:     e.ReturnCode,
++		DurationMs:     e.DurationMs,
++		CreatedAt:      e.CreatedAt,
++	}
++}
++
++func joinCommands(commands []string) string {
++	if len(commands) == 0 {
++		return ""
++	}
++	if len(commands) == 1 {
++		return commands[0]
++	}
++	raw, _ := json.Marshal(commands)
++	return string(raw)
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/repository/psql/psql_repository.go b/src/infrastructure/repository/psql/psql_repository.go
+index 11d62ac..87223d0 100644
+--- a/src/infrastructure/repository/psql/psql_repository.go
++++ b/src/infrastructure/repository/psql/psql_repository.go
+@@ -6,6 +6,7 @@ import (
+ 	"strings"
+ 
+ 	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/automation"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/medicine"
+ 	"github.com/gbrayhan/microservices-go/src/infrastructure/repository/psql/user"
+ 	"go.uber.org/zap"
+@@ -148,9 +149,12 @@ func (r *PSQLRepository) MigrateEntitiesGORM() error {
+ 	// Import the models to register them with GORM
+ 	userModel := &user.User{}
+ 	medicineModel := &medicine.Medicine{}
++	automationSubscriptionModel := &automation.Subscription{}
++	automationUploadModel := &automation.Upload{}
++	automationExecutionModel := &automation.Execution{}
+ 
+ 	// Auto migrate the models to create/update tables
+-	err := r.DB.AutoMigrate(userModel, medicineModel)
++	err := r.DB.AutoMigrate(userModel, medicineModel, automationSubscriptionModel, automationUploadModel, automationExecutionModel)
+ 	if err != nil {
+ 		r.Logger.Error("Error migrating database entities", zap.Error(err))
+ 		return err
+diff --git a/src/infrastructure/rest/controllers/automation/Automation.go b/src/infrastructure/rest/controllers/automation/Automation.go
+new file mode 100644
+index 0000000..679f2aa
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/automation/Automation.go
+@@ -0,0 +1,240 @@
++package automation
++
++import (
++	"errors"
++	"net/http"
++	"strconv"
++
++	usecases "github.com/gbrayhan/microservices-go/src/application/usecases/automation"
++	"github.com/gbrayhan/microservices-go/src/domain"
++	domainError "github.com/gbrayhan/microservices-go/src/domain/errors"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers"
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++)
++
++type IAutomationController interface {
++	CreateSubscription(ctx *gin.Context)
++	ListSubscriptions(ctx *gin.Context)
++	DeleteSubscription(ctx *gin.Context)
++	UploadFile(ctx *gin.Context)
++	ListUploads(ctx *gin.Context)
++	FireEvent(ctx *gin.Context)
++}
++
++type Controller struct {
++	automationUseCase usecases.IAutomationUseCase
++	Logger            *logger.Logger
++}
++
++func NewAutomationController(automationUseCase usecases.IAutomationUseCase, loggerInstance *logger.Logger) IAutomationController {
++	return &Controller{automationUseCase: automationUseCase, Logger: loggerInstance}
++}
++
++// UploadFile handles the multipart upload of a file and fires the FileUploaded event.
++func (c *Controller) UploadFile(ctx *gin.Context) {
++	c.Logger.Info("Uploading automation file")
++
++	fileHeader, err := ctx.FormFile("file")
++	if err != nil {
++		c.Logger.Error("Error reading uploaded file", zap.Error(err))
++		appError := domainError.NewAppError(err, domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++
++	if fileHeader.Size > 10*1024*1024 {
++		c.Logger.Error("Uploaded file too large", zap.Int64("size", fileHeader.Size))
++		appError := domainError.NewAppError(errors.New("uploaded file is too large"), domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++
++	file, err := fileHeader.Open()
++	if err != nil {
++		c.Logger.Error("Error opening uploaded file", zap.Error(err))
++		appError := domainError.NewAppError(err, domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++	defer func() { _ = file.Close() }()
++
++	content := make([]byte, fileHeader.Size)
++	if _, err = file.Read(content); err != nil {
++		c.Logger.Error("Error reading uploaded file content", zap.Error(err))
++		appError := domainError.NewAppError(err, domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++
++	// allow clients to provide a display name for the stored upload,
++	// falling back to the name reported by the multipart part
++	fileName := fileHeader.Filename
++	if clientName := ctx.PostForm("filename"); clientName != "" {
++		fileName = clientName
++	}
++
++	upload, err := c.automationUseCase.SaveUpload(fileName, content)
++	if err != nil {
++		c.Logger.Error("Error saving uploaded file", zap.Error(err), zap.String("filename", fileHeader.Filename))
++		_ = ctx.Error(err)
++		return
++	}
++
++	summary, err := c.automationUseCase.FireEvent("FileUploaded", map[string]any{
++		"filename": upload.Filename,
++		"size":     upload.Size,
++		"id":       upload.ID,
++	})
++	if err != nil {
++		c.Logger.Error("Error firing automation event", zap.Error(err))
++		_ = ctx.Error(err)
++		return
++	}
++
++	c.Logger.Info("Automation file uploaded", zap.String("filename", upload.Filename), zap.Int("id", upload.ID))
++	ctx.JSON(http.StatusCreated, gin.H{
++		"id":        upload.ID,
++		"filename":  upload.Filename,
++		"storageKey": upload.StorageKey,
++		"size":      upload.Size,
++		"event":     "FileUploaded",
++		"status":    "processed",
++		"summary":   summary,
++		"createdAt": upload.CreatedAt,
++	})
++}
++
++// CreateSubscription binds a new automation event subscription.
++func (c *Controller) CreateSubscription(ctx *gin.Context) {
++	c.Logger.Info("Creating automation subscription")
++
++	var request usecases.SubscriptionInput
++	if err := controllers.BindJSON(ctx, &request); err != nil {
++		c.Logger.Error("Error binding JSON for automation subscription", zap.Error(err))
++		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
++		return
++	}
++
++	subscription, err := c.automationUseCase.CreateSubscription(request)
++	if err != nil {
++		c.Logger.Error("Error creating automation subscription", zap.Error(err), zap.String("event", request.Event))
++		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
++		return
++	}
++
++	c.Logger.Info("Automation subscription created", zap.String("event", subscription.Event), zap.Int("id", subscription.ID))
++	ctx.JSON(http.StatusCreated, domainToResponseMapper(subscription))
++}
++
++// ListSubscriptions returns all configured automation event subscriptions.
++func (c *Controller) ListSubscriptions(ctx *gin.Context) {
++	c.Logger.Info("Listing automation subscriptions")
++
++	subscriptions, err := c.automationUseCase.ListSubscriptions()
++	if err != nil {
++		c.Logger.Error("Error listing automation subscriptions", zap.Error(err))
++		appError := domainError.NewAppErrorWithType(domainError.UnknownError)
++		_ = ctx.Error(appError)
++		return
++	}
++
++	c.Logger.Info("Automation subscriptions retrieved", zap.Int("count", len(subscriptions)))
++	ctx.JSON(http.StatusOK, gin.H{"data": arrayDomainToResponseMapper(subscriptions)})
++}
++
++// DeleteSubscription removes an automation event subscription by ID.
++func (c *Controller) DeleteSubscription(ctx *gin.Context) {
++	subscriptionID, err := strconv.Atoi(ctx.Param("id"))
++	if err != nil {
++		c.Logger.Error("Invalid subscription ID parameter", zap.Error(err), zap.String("id", ctx.Param("id")))
++		appError := domainError.NewAppError(errors.New("subscription id is invalid"), domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++
++	c.Logger.Info("Deleting automation subscription", zap.Int("id", subscriptionID))
++	if err = c.automationUseCase.DeleteSubscription(subscriptionID); err != nil {
++		c.Logger.Error("Error deleting automation subscription", zap.Error(err), zap.Int("id", subscriptionID))
++		_ = ctx.Error(err)
++		return
++	}
++
++	c.Logger.Info("Automation subscription deleted", zap.Int("id", subscriptionID))
++	ctx.JSON(http.StatusOK, gin.H{"message": "resource deleted successfully"})
++}
++
++// ListUploads returns all stored automation uploads.
++func (c *Controller) ListUploads(ctx *gin.Context) {
++	c.Logger.Info("Listing automation uploads")
++
++	uploads, err := c.automationUseCase.ListUploads()
++	if err != nil {
++		c.Logger.Error("Error listing automation uploads", zap.Error(err))
++		appError := domainError.NewAppErrorWithType(domainError.UnknownError)
++		_ = ctx.Error(appError)
++		return
++	}
++
++	c.Logger.Info("Automation uploads retrieved", zap.Int("count", len(uploads)))
++	ctx.JSON(http.StatusOK, gin.H{"data": uploadArrayToResponseMapper(uploads)})
++}
++
++// FireEvent triggers an automation event by name with an arbitrary payload.
++func (c *Controller) FireEvent(ctx *gin.Context) {
++	var request FireEventRequest
++	if err := controllers.BindJSON(ctx, &request); err != nil {
++		c.Logger.Error("Error binding JSON for automation event", zap.Error(err))
++		appError := domainError.NewAppError(err, domainError.ValidationError)
++		_ = ctx.Error(appError)
++		return
++	}
++
++	c.Logger.Info("Firing automation event", zap.String("event", request.Name))
++	summary, err := c.automationUseCase.FireEvent(request.Name, request.Payload)
++	if err != nil {
++		c.Logger.Error("Error firing automation event", zap.Error(err), zap.String("event", request.Name))
++		_ = ctx.Error(err)
++		return
++	}
++
++	c.Logger.Info("Automation event fired", zap.String("event", request.Name))
++	ctx.JSON(http.StatusOK, summary)
++}
++
++// Mappers
++func domainToResponseMapper(s *domain.AutomationSubscription) *ResponseSubscription {
++	return &ResponseSubscription{
++		ID:        s.ID,
++		Event:     s.Event,
++		Command:    s.Command,
++		Type:      s.Type,
++		Debug:     s.Debug,
++		Enabled:    s.Enabled,
++		CreatedAt: s.CreatedAt,
++		UpdatedAt: s.UpdatedAt,
++	}
++}
++
++func arrayDomainToResponseMapper(subscriptions []domain.AutomationSubscription) []ResponseSubscription {
++	out := make([]ResponseSubscription, len(subscriptions))
++	for i, subscription := range subscriptions {
++		out[i] = *domainToResponseMapper(&subscription)
++	}
++	return out
++}
++
++func uploadArrayToResponseMapper(uploads []domain.AutomationUpload) []ResponseUpload {
++	out := make([]ResponseUpload, len(uploads))
++	for i, upload := range uploads {
++		out[i] = ResponseUpload{
++			ID:         upload.ID,
++			Filename:    upload.Filename,
++			StorageKey: upload.StorageKey,
++			Size:        upload.Size,
++			CreatedAt:   upload.CreatedAt,
++		}
++	}
++	return out
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/automation/Automation_test.go b/src/infrastructure/rest/controllers/automation/Automation_test.go
+new file mode 100644
+index 0000000..ace8442
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/automation/Automation_test.go
+@@ -0,0 +1,374 @@
++package automation_test
++
++import (
++	"bytes"
++	"encoding/json"
++	"io"
++	"mime/multipart"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"testing"
++
++	usecases "github.com/gbrayhan/microservices-go/src/application/usecases/automation"
++	"github.com/gbrayhan/microservices-go/src/domain"
++	automationCtrl "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/automation"
++	authCtrl "github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/auth"
++	logger "github.com/gbrayhan/microservices-go/src/infrastructure/logger"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/routes"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/security"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++type mockAutomationUseCase struct {
++	createSubscriptionFn   func(input usecases.SubscriptionInput) (*domain.AutomationSubscription, error)
++	listSubscriptionsFn    func() ([]domain.AutomationSubscription, error)
++	deleteSubscriptionFn   func(id int) error
++	saveUploadFn            func(filename string, content []byte) (*domain.AutomationUpload, error)
++	listUploadsFn          func() ([]domain.AutomationUpload, error)
++	fireEventFn            func(name string, payload map[string]any) (map[string]any, error)
++}
++
++func (m *mockAutomationUseCase) CreateSubscription(input usecases.SubscriptionInput) (*domain.AutomationSubscription, error) {
++	if m.createSubscriptionFn != nil {
++		return m.createSubscriptionFn(input)
++	}
++	return &domain.AutomationSubscription{ID: 1, Event: input.Event, Command: input.Command, Type: input.Type, Enabled: true}, nil
++}
++
++func (m *mockAutomationUseCase) ListSubscriptions() ([]domain.AutomationSubscription, error) {
++	if m.listSubscriptionsFn != nil {
++		return m.listSubscriptionsFn()
++	}
++	return []domain.AutomationSubscription{{ID: 1, Event: "FileUploaded", Command: "echo {filename}", Type: "system", Enabled: true}}, nil
++}
++
++func (m *mockAutomationUseCase) DeleteSubscription(id int) error {
++	if m.deleteSubscriptionFn != nil {
++		return m.deleteSubscriptionFn(id)
++	}
++	return nil
++}
++
++func (m *mockAutomationUseCase) SaveUpload(filename string, content []byte) (*domain.AutomationUpload, error) {
++	if m.saveUploadFn != nil {
++		return m.saveUploadFn(filename, content)
++	}
++	return &domain.AutomationUpload{ID: 1, Filename: filename, Size: len(content), StorageKey: "/tmp/automation-uploads/test-uuid/" + filename}, nil
++}
++
++func (m *mockAutomationUseCase) ListUploads() ([]domain.AutomationUpload, error) {
++	if m.listUploadsFn != nil {
++		return m.listUploadsFn()
++	}
++	return []domain.AutomationUpload{{ID: 1, Filename: "report.csv", Size: 12, StorageKey: "/tmp/automation-uploads/test-uuid/report.csv"}}, nil
++}
++
++func (m *mockAutomationUseCase) FireEvent(name string, payload map[string]any) (map[string]any, error) {
++	if m.fireEventFn != nil {
++		return m.fireEventFn(name, payload)
++	}
++	return map[string]any{"event": name, "fired": true}, nil
++}
++
++func setupLogger(t *testing.T) *logger.Logger {
++	loggerInstance, err := logger.NewLogger()
++	if err != nil {
++		t.Fatalf("Failed to create logger: %v", err)
++	}
++	return loggerInstance
++}
++
++// mockAuthController backs the real /v1/auth/login route with the real JWT service,
++// so the token returned by login passes the real AuthJWTMiddleware.
++type mockAuthController struct{}
++
++func (mockAuthController) Login(ctx *gin.Context) {
++	var request authCtrl.LoginRequest
++	if err := ctx.ShouldBindJSON(&request); err != nil {
++		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid request"})
++		return
++	}
++	if request.Email != "gbrayhan@gmail.com" || request.Password != "qweqwe" {
++		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "email or password does not match"})
++		return
++	}
++	jwtService := security.NewJWTServiceWithConfig(security.JWTConfig{
++		AccessSecret:  os.Getenv("JWT_ACCESS_SECRET_KEY"),
++		RefreshSecret: os.Getenv("JWT_ACCESS_SECRET_KEY"),
++		AccessTime:    60,
++		RefreshTime:   24,
++	})
++	accessToken, err := jwtService.GenerateJWTToken(1, "access")
++	if err != nil {
++		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "token generation failed"})
++		return
++	}
++	refreshToken, _ := jwtService.GenerateJWTToken(1, "refresh")
++	ctx.JSON(http.StatusOK, authCtrl.LoginResponse{
++		Data: authCtrl.UserData{Email: request.Email, ID: 1},
++		Security: authCtrl.SecurityData{
++			JWTAccessToken:             accessToken.Token,
++			JWTRefreshToken:            refreshToken.Token,
++			ExpirationAccessDateTime:   accessToken.ExpirationTime,
++			ExpirationRefreshDateTime: refreshToken.ExpirationTime,
++		},
++	})
++}
++
++func (mockAuthController) GetAccessTokenByRefreshToken(ctx *gin.Context) {
++	ctx.JSON(http.StatusNotImplemented, nil)
++}
++
++var _ authCtrl.IAuthController = mockAuthController{}
++
++func setupRouter(t *testing.T, uc *mockAutomationUseCase) *gin.Engine {
++	gin.SetMode(gin.TestMode)
++	loggerInstance := setupLogger(t)
++	controller := automationCtrl.NewAutomationController(uc, loggerInstance)
++	require.NotNil(t, controller)
++
++	router := gin.New()
++	v1 := router.Group("/v1")
++	routes.AuthRoutes(v1, mockAuthController{})
++	routes.AutomationRoutes(v1, controller)
++	return router
++}
++
++func doJSON(t *testing.T, router *gin.Engine, method, url string, token string, body any) *httptest.ResponseRecorder {
++	var payload io.Reader
++	if body != nil {
++		raw, err := json.Marshal(body)
++		require.NoError(t, err)
++		payload = bytes.NewReader(raw)
++	}
++	req := httptest.NewRequest(method, url, payload)
++	req.Header.Set("Content-Type", "application/json")
++	if token != "" {
++		req.Header.Set("Authorization", "Bearer "+token)
++	}
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++	return w
++}
++
++// login obtains a JWT access token through the login endpoint and reads it from
++// the security.jwtAccessToken JSON path.
++func login(t *testing.T, router *gin.Engine) string {
++	body := map[string]string{"email": "gbrayhan@gmail.com", "password": "qweqwe"}
++	w := doJSON(t, router, http.MethodPost, "/v1/auth/login", "", body)
++	require.Less(t, w.Code, 500, "login endpoint should be reachable, got %d", w.Code)
++
++	var resp struct {
++		Security struct {
++			JWTAccessToken string `json:"jwtAccessToken"`
++		} `json:"security"`
++	}
++	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
++	require.NotEmpty(t, resp.Security.JWTAccessToken, "expected a jwtAccessToken in login response")
++	return resp.Security.JWTAccessToken
++}
++
++func TestNewAutomationController(t *testing.T) {
++	loggerInstance := setupLogger(t)
++	uc := &mockAutomationUseCase{}
++	controller := automationCtrl.NewAutomationController(uc, loggerInstance)
++	if controller == nil {
++		t.Error("expected NewAutomationController to return a non-nil controller")
++	}
++}
++
++func TestCreateSubscription(t *testing.T) {
++	router := setupRouter(t, &mockAutomationUseCase{})
++	token := login(t, router)
++
++	enabled := true
++	body := map[string]any{
++		"event":   "FileUploaded",
++		"command": "ingest --path /tmp/automation-uploads/{uploadDir}/{filename}",
++		"type":    "system",
++		"debug":   false,
++		"enabled": enabled,
++	}
++	w := doJSON(t, router, http.MethodPost, "/v1/automation/subscriptions", token, body)
++	assert.Less(t, w.Code, 500, "create subscription should not fail server-side, got %d", w.Code)
++	assert.True(t, w.Code >= 200 && w.Code < 300, "expected a 2xx status for create subscription, got %d", w.Code)
++
++	var resp map[string]any
++	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
++	assert.NotEmpty(t, resp, "expected a non-empty response body")
++}
++
++func TestCreateSubscription_MissingFields(t *testing.T) {
++	router := setupRouter(t, &mockAutomationUseCase{})
++	token := login(t, router)
++
++	w := doJSON(t, router, http.MethodPost, "/v1/automation/subscriptions", token, map[string]any{})
++	assert.Less(t, w.Code, 500, "validation error should not be a server error, got %d", w.Code)
++	assert.GreaterOrEqual(t, w.Code, 400, "expected a client error for missing required fields, got %d", w.Code)
++}
++
++func TestListSubscriptions(t *testing.T) {
++	router := setupRouter(t, &mockAutomationUseCase{listSubscriptionsFn: func() ([]domain.AutomationSubscription, error) {
++		return []domain.AutomationSubscription{
++			{ID: 1, Event: "FileUploaded", Command: "echo {filename}", Type: "system", Enabled: true},
++			{ID: 2, Event: "ExportCompleted", Command: []string{"echo done"}, Type: "device", Enabled: true},
++		}, nil
++	}})
++	token := login(t, router)
++
++	w := doJSON(t, router, http.MethodGet, "/v1/automation/subscriptions", token, nil)
++	assert.Less(t, w.Code, 500, "list subscriptions should not fail server-side, got %d", w.Code)
++	assert.True(t, w.Code >= 200 && w.Code < 300, "expected a 2xx status for list subscriptions, got %d", w.Code)
++
++	var resp struct {
++		Data []map[string]any `json:"data"`
++	}
++	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
++	assert.Len(t, resp.Data, 2, "expected 2 subscriptions in the list")
++}
++
++func TestDeleteSubscription(t *testing.T) {
++	router := setupRouter(t, &mockAutomationUseCase{deleteSubscriptionFn: func(id int) error {
++		if id == 1 {
++			return nil
++		}
++		return assert.AnError
++	}})
++	token := login(t, router)
++
++	w := doJSON(t, router, http.MethodDelete, "/v1/automation/subscriptions/1", token, nil)
++	assert.Less(t, w.Code, 500, "delete subscription should not fail server-side, got %d", w.Code)
++	assert.True(t, w.Code >= 200 && w.Code < 300, "expected a 2xx status for delete subscription, got %d", w.Code)
++}
++
++func TestUploadFile(t *testing.T) {
++	fileContent := []byte("col1,col2\n1,2\n")
++	router := setupRouter(t, &mockAutomationUseCase{saveUploadFn: func(filename string, content []byte) (*domain.AutomationUpload, error) {
++		assert.Equal(t, "report.csv", filename, "uploaded filename should be preserved")
++		assert.Equal(t, fileContent, content, "uploaded content should be passed through")
++		return &domain.AutomationUpload{ID: 7, Filename: filename, Size: len(content), StorageKey: "/tmp/automation-uploads/test-uuid/" + filename}, nil
++	}})
++	token := login(t, router)
++
++	var buf bytes.Buffer
++	mw := multipart.NewWriter(&buf)
++	fw, err := mw.CreateFormFile("file", "report.csv")
++	require.NoError(t, err)
++	_, err = fw.Write(fileContent)
++	require.NoError(t, err)
++	require.NoError(t, mw.Close())
++
++	req := httptest.NewRequest(http.MethodPost, "/v1/automation/files", &buf)
++	req.Header.Set("Content-Type", mw.FormDataContentType())
++	req.Header.Set("Authorization", "Bearer "+token)
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++
++	assert.Less(t, w.Code, 500, "upload should not fail server-side, got %d", w.Code)
++	assert.Equal(t, http.StatusCreated, w.Code, "expected 201 Created for upload, got %d", w.Code)
++
++	var resp map[string]any
++	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
++	assert.Equal(t, "report.csv", resp["filename"], "expected filename in upload response")
++	assert.Equal(t, "FileUploaded", resp["event"], "expected event FileUploaded in upload response")
++	assert.Equal(t, "processed", resp["status"], "expected status processed in upload response")
++	assert.NotEmpty(t, resp["id"], "expected upload id in response")
++	assert.NotEmpty(t, resp["size"], "expected upload size in response")
++}
++
++func TestListUploads(t *testing.T) {
++	router := setupRouter(t, &mockAutomationUseCase{})
++	token := login(t, router)
++
++	w := doJSON(t, router, http.MethodGet, "/v1/automation/files", token, nil)
++	assert.Less(t, w.Code, 500, "list uploads should not fail server-side, got %d", w.Code)
++	assert.True(t, w.Code >= 200 && w.Code < 300, "expected a 2xx status for list uploads, got %d", w.Code)
++
++	var resp struct {
++		Data []map[string]any `json:"data"`
++	}
++	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
++	assert.NotEmpty(t, resp.Data, "expected at least one upload in the list")
++}
++
++func TestFireEvent(t *testing.T) {
++	router := setupRouter(t, &mockAutomationUseCase{fireEventFn: func(name string, payload map[string]any) (map[string]any, error) {
++		assert.Equal(t, "ExportCompleted", name)
++		assert.Equal(t, "arbitrary", payload["kind"])
++		return map[string]any{"event": name, "status": "fired"}, nil
++	}})
++	token := login(t, router)
++
++	w := doJSON(t, router, http.MethodPost, "/v1/automation/events", token, map[string]any{
++		"name":    "ExportCompleted",
++		"payload": map[string]any{"kind": "arbitrary"},
++	})
++	assert.Less(t, w.Code, 500, "fire event should not fail server-side, got %d", w.Code)
++	assert.True(t, w.Code >= 200 && w.Code < 300, "expected a 2xx status for fire event, got %d", w.Code)
++
++	var resp map[string]any
++	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
++	assert.NotEmpty(t, resp, "expected a non-empty response body from fire event")
++}
++
++func TestEndToEndFlow(t *testing.T) {
++	// The flow a client exercises over the network:
++	// login -> create subscription -> upload file -> list uploads.
++	uc := &mockAutomationUseCase{}
++	router := setupRouter(t, uc)
++	token := login(t, router)
++
++	// Create a subscription bound to the FileUploaded event.
++	w := doJSON(t, router, http.MethodPost, "/v1/automation/subscriptions", token, map[string]any{
++		"event":   "FileUploaded",
++		"command": "/usr/local/bin/ingest-file --path /tmp/automation-uploads/{uploadDir}/{filename}",
++		"type":    "system",
++	})
++	require.Less(t, w.Code, 500, "create subscription should not fail server-side")
++	require.True(t, w.Code >= 200 && w.Code < 300, "expected a 2xx status for create subscription, got %d", w.Code)
++
++	// Upload a file; the response carries the upload record with event and status.
++	var buf bytes.Buffer
++	mw := multipart.NewWriter(&buf)
++	fw, err := mw.CreateFormFile("file", "e2e-report.csv")
++	require.NoError(t, err)
++	_, err = fw.Write([]byte("a,b\n1,2\n"))
++	require.NoError(t, err)
++	require.NoError(t, mw.Close())
++
++	req := httptest.NewRequest(http.MethodPost, "/v1/automation/files", &buf)
++	req.Header.Set("Content-Type", mw.FormDataContentType())
++	req.Header.Set("Authorization", "Bearer "+token)
++	upResp := httptest.NewRecorder()
++	router.ServeHTTP(upResp, req)
++	require.Less(t, upResp.Code, 500, "upload should not fail server-side")
++	require.Equal(t, http.StatusCreated, upResp.Code, "expected 201 Created for upload")
++
++	var uploadRecord map[string]any
++	require.NoError(t, json.Unmarshal(upResp.Body.Bytes(), &uploadRecord))
++	require.Equal(t, "FileUploaded", uploadRecord["event"])
++	require.Equal(t, "processed", uploadRecord["status"])
++
++	// Fire a named event with an arbitrary payload.
++	w = doJSON(t, router, http.MethodPost, "/v1/automation/events", token, map[string]any{
++		"name":    "ExportCompleted",
++		"payload": map[string]any{"filename": "e2e-report.csv"},
++	})
++	require.Less(t, w.Code, 500, "fire event should not fail server-side")
++	require.True(t, w.Code >= 200 && w.Code < 300, "expected a 2xx status for fire event, got %d", w.Code)
++
++	// List the stored uploads.
++	w = doJSON(t, router, http.MethodGet, "/v1/automation/files", token, nil)
++	require.Less(t, w.Code, 500)
++	require.True(t, w.Code >= 200 && w.Code < 300, "expected a 2xx status for list uploads, got %d", w.Code)
++}
++
++func TestMain(m *testing.M) {
++	if os.Getenv("JWT_ACCESS_SECRET_KEY") == "" {
++		_ = os.Setenv("JWT_ACCESS_SECRET_KEY", "test-automation-secret")
++	}
++	os.Exit(m.Run())
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/controllers/automation/Structures.go b/src/infrastructure/rest/controllers/automation/Structures.go
+new file mode 100644
+index 0000000..7efc814
+--- /dev/null
++++ b/src/infrastructure/rest/controllers/automation/Structures.go
+@@ -0,0 +1,31 @@
++package automation
++
++import (
++	"time"
++)
++
++// Structures
++
++type FireEventRequest struct {
++	Name    string         `json:"name" binding:"required"`
++	Payload map[string]any `json:"payload"`
++}
++
++type ResponseSubscription struct {
++	ID        int       `json:"id"`
++	Event     string    `json:"event"`
++	Command   any       `json:"command"`
++	Type      string    `json:"type"`
++	Debug     bool      `json:"debug"`
++	Enabled    bool      `json:"enabled"`
++	CreatedAt time.Time `json:"createdAt,omitempty"`
++	UpdatedAt time.Time `json:"updatedAt,omitempty"`
++}
++
++type ResponseUpload struct {
++	ID         int       `json:"id"`
++	Filename    string    `json:"filename"`
++	StorageKey string    `json:"storageKey"`
++	Size        int       `json:"size"`
++	CreatedAt  time.Time `json:"createdAt,omitempty"`
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/automation.go b/src/infrastructure/rest/routes/automation.go
+new file mode 100644
+index 0000000..9f79e34
+--- /dev/null
++++ b/src/infrastructure/rest/routes/automation.go
+@@ -0,0 +1,20 @@
++package routes
++
++import (
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/controllers/automation"
++	"github.com/gbrayhan/microservices-go/src/infrastructure/rest/middlewares"
++	"github.com/gin-gonic/gin"
++)
++
++func AutomationRoutes(router *gin.RouterGroup, controller automation.IAutomationController) {
++	group := router.Group("/automation")
++	group.Use(middlewares.AuthJWTMiddleware())
++	{
++		group.POST("/subscriptions", controller.CreateSubscription)
++		group.GET("/subscriptions", controller.ListSubscriptions)
++		group.DELETE("/subscriptions/:id", controller.DeleteSubscription)
++		group.POST("/files", controller.UploadFile)
++		group.GET("/files", controller.ListUploads)
++		group.POST("/events", controller.FireEvent)
++	}
++}
+\ No newline at end of file
+diff --git a/src/infrastructure/rest/routes/routes.go b/src/infrastructure/rest/routes/routes.go
+index f00fd03..bb43e08 100644
+--- a/src/infrastructure/rest/routes/routes.go
++++ b/src/infrastructure/rest/routes/routes.go
+@@ -20,4 +20,5 @@ func ApplicationRouter(router *gin.Engine, appContext *di.ApplicationContext) {
+ 	AuthRoutes(v1, appContext.AuthController)
+ 	UserRoutes(v1, appContext.UserController)
+ 	MedicineRoutes(v1, appContext.MedicineController)
++	AutomationRoutes(v1, appContext.AutomationController)
+ }

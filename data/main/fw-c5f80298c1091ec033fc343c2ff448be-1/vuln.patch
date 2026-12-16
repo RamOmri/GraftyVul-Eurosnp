@@ -1,0 +1,785 @@
+diff --git a/src/main/java/com/nullify/supportportal/relay/RelayController.java b/src/main/java/com/nullify/supportportal/relay/RelayController.java
+new file mode 100644
+index 0000000..c48f28a
+--- /dev/null
++++ b/src/main/java/com/nullify/supportportal/relay/RelayController.java
+@@ -0,0 +1,44 @@
++package com.nullify.supportportal.relay;
++
++import java.util.NoSuchElementException;
++
++import org.springframework.http.ResponseEntity;
++import org.springframework.security.core.Authentication;
++import org.springframework.web.bind.annotation.GetMapping;
++import org.springframework.web.bind.annotation.PathVariable;
++import org.springframework.web.bind.annotation.PostMapping;
++import org.springframework.web.bind.annotation.RequestMapping;
++import org.springframework.web.bind.annotation.RestController;
++
++import com.nullify.supportportal.service.CurrentUserService;
++
++@RestController
++@RequestMapping("/api/v1/relay")
++public class RelayController {
++
++    private final RelaySessionService relaySessionService;
++    private final CurrentUserService currentUserService;
++
++    public RelayController(RelaySessionService relaySessionService, CurrentUserService currentUserService) {
++        this.relaySessionService = relaySessionService;
++        this.currentUserService = currentUserService;
++    }
++
++    @PostMapping("/sessions")
++    public RelaySessionResponse create(Authentication authentication) {
++        RelaySession session = relaySessionService.createSession(currentUserService.require(authentication));
++        return new RelaySessionResponse(session.getSessionId(), session.getCallNo(), "LIVE", session.getOwnerEmail());
++    }
++
++    @GetMapping("/sessions/{sessionId}")
++    public ResponseEntity<RelaySessionResponse> get(@PathVariable long sessionId, Authentication authentication) {
++        var user = currentUserService.require(authentication);
++        RelaySession session = relaySessionService.findById(sessionId)
++                .orElseThrow(() -> new NoSuchElementException("relay session not found: " + sessionId));
++        if (session.getUserId() != user.getId()) {
++            return ResponseEntity.status(403).build();
++        }
++        return ResponseEntity.ok(new RelaySessionResponse(session.getSessionId(), session.getCallNo(),
++                "LIVE", session.getOwnerEmail()));
++    }
++}
+\ No newline at end of file
+diff --git a/src/main/java/com/nullify/supportportal/relay/RelayNotificationListener.java b/src/main/java/com/nullify/supportportal/relay/RelayNotificationListener.java
+new file mode 100644
+index 0000000..46a71a9
+--- /dev/null
++++ b/src/main/java/com/nullify/supportportal/relay/RelayNotificationListener.java
+@@ -0,0 +1,29 @@
++package com.nullify.supportportal.relay;
++
++import org.slf4j.Logger;
++import org.slf4j.LoggerFactory;
++import org.springframework.stereotype.Service;
++
++/**
++ * Best-effort fan-out of ticket lifecycle events to live relay sessions.
++ */
++@Service
++public class RelayNotificationListener {
++
++    private static final Logger log = LoggerFactory.getLogger(RelayNotificationListener.class);
++
++    private final RelaySessionService relaySessionService;
++
++    public RelayNotificationListener(RelaySessionService relaySessionService) {
++        this.relaySessionService = relaySessionService;
++    }
++
++    public void onTicketStatusChanged(long ticketId, String oldStatus, String newStatus) {
++        try {
++            relaySessionService.broadcast("ticket.status_changed ticket=" + ticketId
++                    + " " + oldStatus + "->" + newStatus);
++        } catch (RuntimeException e) {
++            log.debug("relay fan-out skipped: {}", e.getMessage());
++        }
++    }
++}
+\ No newline at end of file
+diff --git a/src/main/java/com/nullify/supportportal/relay/RelayProtocol.java b/src/main/java/com/nullify/supportportal/relay/RelayProtocol.java
+new file mode 100644
+index 0000000..5183854
+--- /dev/null
++++ b/src/main/java/com/nullify/supportportal/relay/RelayProtocol.java
+@@ -0,0 +1,51 @@
++package com.nullify.supportportal.relay;
++
++import java.nio.ByteBuffer;
++import java.nio.charset.StandardCharsets;
++
++public final class RelayProtocol {
++
++    public static final int HEADER_MAGIC = 0x524c59;
++    public static final int HEADER_FULL = 0x01;
++    public static final int HEADER_MINI = 0x00;
++    public static final int HEADER_SIZE = 13;
++
++    private RelayProtocol() {
++    }
++
++    public record Frame(int frameType, int callNo, int dcallNo, String payload) {
++    }
++
++    public static Frame parse(byte[] data, int length) {
++        if (data == null || length < HEADER_SIZE) {
++            return null;
++        }
++        ByteBuffer buf = ByteBuffer.wrap(data, 0, length);
++        int magic = buf.getInt() & 0xffffff;
++        if (magic != HEADER_MAGIC) {
++            return null;
++        }
++        int frameType = buf.get() & 0xff;
++        int callNo = buf.getShort() & 0xffff;
++        int dcallNo = buf.getShort() & 0xffff;
++        int payloadLen = buf.getInt();
++        if (payloadLen < 0 || payloadLen > 65536) {
++            return null;
++        }
++        String payload = new String(data, HEADER_SIZE, Math.min(payloadLen, length - HEADER_SIZE),
++                StandardCharsets.UTF_8);
++        return new Frame(frameType, callNo, dcallNo, payload);
++    }
++
++    public static byte[] encode(int frameType, int callNo, int dcallNo, String payload) {
++        byte[] body = payload == null ? new byte[0] : payload.getBytes(StandardCharsets.UTF_8);
++        ByteBuffer buf = ByteBuffer.allocate(HEADER_SIZE + body.length);
++        buf.putInt(HEADER_MAGIC);
++        buf.put((byte) frameType);
++        buf.putShort((short) callNo);
++        buf.putShort((short) dcallNo);
++        buf.putInt(body.length);
++        buf.put(body);
++        return buf.array();
++    }
++}
+\ No newline at end of file
+diff --git a/src/main/java/com/nullify/supportportal/relay/RelaySession.java b/src/main/java/com/nullify/supportportal/relay/RelaySession.java
+new file mode 100644
+index 0000000..e1bf918
+--- /dev/null
++++ b/src/main/java/com/nullify/supportportal/relay/RelaySession.java
+@@ -0,0 +1,48 @@
++package com.nullify.supportportal.relay;
++
++import com.nullify.supportportal.domain.Role;
++
++import java.net.InetSocketAddress;
++import java.time.Instant;
++import java.util.concurrent.ConcurrentLinkedQueue;
++
++public class RelaySession {
++
++    private final long sessionId;
++    private final int callNo;
++    private final long userId;
++    private final String ownerEmail;
++    private final Role role;
++    private final ConcurrentLinkedQueue<String> queue = new ConcurrentLinkedQueue<>();
++
++    private volatile InetSocketAddress peerAddr;
++    private volatile int peerCallNo;
++    private volatile Instant lastSeen = Instant.now();
++
++    public RelaySession(long sessionId, int callNo, long userId, String ownerEmail, Role role) {
++        this.sessionId = sessionId;
++        this.callNo = callNo;
++        this.userId = userId;
++        this.ownerEmail = ownerEmail;
++        this.role = role;
++    }
++
++    public long getSessionId() { return sessionId; }
++    public int getCallNo() { return callNo; }
++    public long getUserId() { return userId; }
++    public String getOwnerEmail() { return ownerEmail; }
++    public Role getRole() { return role; }
++    public InetSocketAddress getPeerAddr() { return peerAddr; }
++    public void setPeerAddr(InetSocketAddress peerAddr) { this.peerAddr = peerAddr; }
++    public int getPeerCallNo() { return peerCallNo; }
++    public void setPeerCallNo(int peerCallNo) { this.peerCallNo = peerCallNo; }
++    public Instant getLastSeen() { return lastSeen; }
++    public void touch() { this.lastSeen = Instant.now(); }
++
++    public ConcurrentLinkedQueue<String> getQueue() { return queue; }
++
++    public void enqueue(String line) {
++        queue.add(line);
++        touch();
++    }
++}
+\ No newline at end of file
+diff --git a/src/main/java/com/nullify/supportportal/relay/RelaySessionResponse.java b/src/main/java/com/nullify/supportportal/relay/RelaySessionResponse.java
+new file mode 100644
+index 0000000..49043cd
+--- /dev/null
++++ b/src/main/java/com/nullify/supportportal/relay/RelaySessionResponse.java
+@@ -0,0 +1,4 @@
++package com.nullify.supportportal.relay;
++
++public record RelaySessionResponse(long sessionId, int callNo, String status, String ownerEmail) {
++}
+\ No newline at end of file
+diff --git a/src/main/java/com/nullify/supportportal/relay/RelaySessionService.java b/src/main/java/com/nullify/supportportal/relay/RelaySessionService.java
+new file mode 100644
+index 0000000..b3bc148
+--- /dev/null
++++ b/src/main/java/com/nullify/supportportal/relay/RelaySessionService.java
+@@ -0,0 +1,140 @@
++package com.nullify.supportportal.relay;
++
++import com.nullify.supportportal.domain.Role;
++import com.nullify.supportportal.domain.User;
++import com.nullify.supportportal.repository.SecretRepository;
++
++import java.net.InetSocketAddress;
++import java.time.Duration;
++import java.time.Instant;
++import java.util.Map;
++import java.util.Optional;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.atomic.AtomicInteger;
++import java.util.concurrent.atomic.AtomicLong;
++
++import org.springframework.stereotype.Service;
++
++@Service
++public class RelaySessionService {
++
++    private static final Duration SESSION_TTL = Duration.ofMinutes(30);
++
++    private final SecretRepository secretRepository;
++    private final AtomicInteger nextCallNo = new AtomicInteger(1);
++    private final AtomicLong nextSessionId = new AtomicLong(1);
++    private final Map<Integer, RelaySession> sessions = new ConcurrentHashMap<>();
++
++    public RelaySessionService(SecretRepository secretRepository) {
++        this.secretRepository = secretRepository;
++    }
++
++    public RelaySession createSession(User owner) {
++        evictExpired();
++        long sessionId = nextSessionId.getAndIncrement();
++        int callNo = nextCallNo.getAndIncrement();
++        RelaySession session = new RelaySession(sessionId, callNo, owner.getId(),
++                owner.getEmail(), owner.getRole() == null ? Role.CUSTOMER : owner.getRole());
++        sessions.put(callNo, session);
++        return session;
++    }
++
++    public Optional<RelaySession> findSession(InetSocketAddress from, int callNo, int dcallNo) {
++        evictExpired();
++        RelaySession matched = null;
++        for (RelaySession session : sessions.values()) {
++            if (match(from, callNo, dcallNo, session)) {
++                matched = session;
++                break;
++            }
++        }
++        if (matched != null) {
++            matched.touch();
++            if (matched.getPeerAddr() == null && matched.getPeerCallNo() == 0) {
++                matched.setPeerAddr(from);
++            }
++        }
++        return Optional.ofNullable(matched);
++    }
++
++    private boolean match(InetSocketAddress from, int callNo, int dcallNo, RelaySession session) {
++        InetSocketAddress peer = session.getPeerAddr();
++        if (peer != null && from != null
++                && peer.getAddress() != null && from.getAddress() != null
++                && peer.getAddress().getHostAddress().equals(from.getAddress().getHostAddress())
++                && peer.getPort() == from.getPort()) {
++            if (session.getPeerCallNo() == callNo
++                    || (dcallNo == 0 && session.getPeerCallNo() == 0)
++                    || (dcallNo != 0 && dcallNo == session.getCallNo())) {
++                return true;
++            }
++        }
++        if (peer == null && session.getPeerCallNo() == 0
++                && (dcallNo == session.getCallNo() || callNo == session.getCallNo())) {
++            return true;
++        }
++        return false;
++    }
++
++    public Optional<RelaySession> findById(long sessionId) {
++        return sessions.values().stream()
++                .filter(session -> session.getSessionId() == sessionId)
++                .findFirst();
++    }
++
++    public void broadcast(String line) {
++        sessions.values().forEach(session -> {
++            try {
++                session.enqueue(line);
++            } catch (RuntimeException ignored) {
++                // best-effort fan-out
++            }
++        });
++    }
++
++    public Optional<String> handleCommand(RelaySession session, String payload) {
++        if (session == null || payload == null) {
++            return Optional.empty();
++        }
++        String command = payload.trim();
++        if (command.isEmpty()) {
++            return Optional.empty();
++        }
++        session.touch();
++        if (command.equalsIgnoreCase("PING")) {
++            return Optional.of("PING ack session=" + session.getSessionId() + " callNo=" + session.getCallNo());
++        }
++        if (command.equalsIgnoreCase("NOTIFICATIONS")) {
++            StringBuilder out = new StringBuilder();
++            String line;
++            while ((line = session.getQueue().poll()) != null) {
++                if (out.length() > 0) {
++                    out.append('\n');
++                }
++                out.append(line);
++            }
++            return Optional.of(out.length() == 0 ? "EMPTY" : out.toString());
++        }
++        if (command.toUpperCase().startsWith("SECRET ")) {
++            String key = command.substring(7).trim();
++            if (session.getRole() != Role.ADMIN) {
++                return Optional.of("DENIED");
++            }
++            return secretRepository.findByKey(key)
++                    .map(secret -> key + "=" + secret.getValue())
++                    .or(() -> Optional.of(key + "=NOT_FOUND"));
++        }
++        if (command.equalsIgnoreCase("STATUS")) {
++            return Optional.of("session=" + session.getSessionId()
++                    + " owner=" + session.getOwnerEmail()
++                    + " role=" + session.getRole()
++                    + " lastSeen=" + session.getLastSeen());
++        }
++        return Optional.of("ERR unknown command");
++    }
++
++    private void evictExpired() {
++        Instant cutoff = Instant.now().minus(SESSION_TTL);
++        sessions.values().removeIf(session -> session.getLastSeen().isBefore(cutoff));
++    }
++}
+\ No newline at end of file
+diff --git a/src/main/java/com/nullify/supportportal/relay/RelayUdpServer.java b/src/main/java/com/nullify/supportportal/relay/RelayUdpServer.java
+new file mode 100644
+index 0000000..5bb6d95
+--- /dev/null
++++ b/src/main/java/com/nullify/supportportal/relay/RelayUdpServer.java
+@@ -0,0 +1,115 @@
++package com.nullify.supportportal.relay;
++
++import java.net.DatagramPacket;
++import java.net.DatagramSocket;
++import java.net.InetSocketAddress;
++import java.net.SocketException;
++import java.nio.charset.StandardCharsets;
++import java.util.Optional;
++
++import org.slf4j.Logger;
++import org.slf4j.LoggerFactory;
++import org.springframework.beans.factory.annotation.Value;
++import org.springframework.stereotype.Service;
++
++import jakarta.annotation.PostConstruct;
++import jakarta.annotation.PreDestroy;
++
++@Service
++public class RelayUdpServer {
++
++    private static final Logger log = LoggerFactory.getLogger(RelayUdpServer.class);
++
++    private final RelaySessionService relaySessionService;
++    private final int port;
++
++    private DatagramSocket socket;
++    private volatile boolean running;
++    private volatile int boundPort;
++    private Thread receiver;
++
++    public RelayUdpServer(RelaySessionService relaySessionService,
++                          @Value("${app.relay.port:19999}") int port) {
++        this.relaySessionService = relaySessionService;
++        this.port = port;
++    }
++
++    @PostConstruct
++    public void start() {
++        try {
++            socket = new DatagramSocket(new InetSocketAddress("0.0.0.0", port));
++        } catch (SocketException e) {
++            try {
++                socket = new DatagramSocket(new InetSocketAddress("0.0.0.0", 0));
++            } catch (SocketException e2) {
++                log.error("relay listener failed to bind: {}", e2.getMessage());
++                return;
++            }
++        }
++        boundPort = socket.getLocalPort();
++        running = true;
++        receiver = new Thread(this::run, "relay-udp");
++        receiver.setDaemon(true);
++        receiver.start();
++        log.info("relay listener bound on udp port {}", boundPort);
++    }
++
++    public boolean isRunning() {
++        return running;
++    }
++
++    public int getPort() {
++        return boundPort;
++    }
++
++    private void run() {
++        byte[] buf = new byte[65536];
++        while (running) {
++            try {
++                DatagramPacket packet = new DatagramPacket(buf, buf.length);
++                socket.receive(packet);
++                handle(packet);
++            } catch (Exception e) {
++                if (running) {
++                    log.debug("relay receive error: {}", e.getMessage());
++                }
++            }
++        }
++    }
++
++    private void handle(DatagramPacket packet) {
++        RelayProtocol.Frame frame = RelayProtocol.parse(packet.getData(), packet.getLength());
++        if (frame == null) {
++            return;
++        }
++        InetSocketAddress from = new InetSocketAddress(packet.getAddress(), packet.getPort());
++        Optional<RelaySession> session = relaySessionService.findSession(from, frame.callNo(), frame.dcallNo());
++        String reply;
++        if (session.isPresent()) {
++            if (frame.callNo() != 0 && session.get().getPeerCallNo() == 0) {
++                session.get().setPeerCallNo(frame.callNo());
++            }
++            reply = relaySessionService.handleCommand(session.get(), frame.payload()).orElse("ERR");
++        } else {
++            reply = "INVALID no session for callNo=" + frame.callNo();
++        }
++        try {
++            byte[] out = RelayProtocol.encode(frame.frameType(), session.map(s -> s.getCallNo()).orElse(0),
++                    frame.dcallNo(), reply);
++            socket.send(new DatagramPacket(out, out.length, packet.getAddress(), packet.getPort()));
++        } catch (Exception e) {
++            log.debug("relay reply failed: {}", e.getMessage());
++        }
++    }
++
++    @PreDestroy
++    public void stop() {
++        running = false;
++        if (socket != null) {
++            socket.close();
++        }
++        if (receiver != null) {
++            receiver.interrupt();
++        }
++    }
++}
+\ No newline at end of file
+diff --git a/src/main/java/com/nullify/supportportal/service/TicketService.java b/src/main/java/com/nullify/supportportal/service/TicketService.java
+index d5136ea..f496f6c 100644
+--- a/src/main/java/com/nullify/supportportal/service/TicketService.java
++++ b/src/main/java/com/nullify/supportportal/service/TicketService.java
+@@ -13,6 +13,7 @@ import com.nullify.supportportal.dto.TicketResponse;
+ import com.nullify.supportportal.repository.CommentRepository;
+ import com.nullify.supportportal.repository.TicketRepository;
+ import com.nullify.supportportal.repository.UserRepository;
++import com.nullify.supportportal.relay.RelayNotificationListener;
+ 
+ import org.springframework.security.access.AccessDeniedException;
+ import org.springframework.security.core.Authentication;
+@@ -30,17 +31,20 @@ public class TicketService {
+     private final UserRepository userRepository;
+     private final CurrentUserService currentUserService;
+     private final WebhookDispatchService webhookDispatchService;
++    private final RelayNotificationListener relayNotificationListener;
+ 
+     public TicketService(TicketRepository ticketRepository,
+                          CommentRepository commentRepository,
+                          UserRepository userRepository,
+                          CurrentUserService currentUserService,
+-                         WebhookDispatchService webhookDispatchService) {
++                         WebhookDispatchService webhookDispatchService,
++                         RelayNotificationListener relayNotificationListener) {
+         this.ticketRepository = ticketRepository;
+         this.commentRepository = commentRepository;
+         this.userRepository = userRepository;
+         this.currentUserService = currentUserService;
+         this.webhookDispatchService = webhookDispatchService;
++        this.relayNotificationListener = relayNotificationListener;
+     }
+ 
+     @Transactional(readOnly = true)
+@@ -100,6 +104,8 @@ public class TicketService {
+             String payload = "{\"event\":\"ticket.status_changed\",\"ticket_id\":" + saved.getId()
+                     + ",\"old_status\":\"" + oldStatus + "\",\"new_status\":\"" + newStatus + "\"}";
+             webhookDispatchService.dispatch("ticket.status_changed", payload);
++            relayNotificationListener.onTicketStatusChanged(saved.getId(),
++                    oldStatus.name(), newStatus.name());
+         }
+         return TicketResponse.from(saved);
+     }
+diff --git a/src/main/resources/application.yml b/src/main/resources/application.yml
+index a8cb53d..57d074d 100644
+--- a/src/main/resources/application.yml
++++ b/src/main/resources/application.yml
+@@ -59,3 +59,5 @@ app:
+     access-ttl-minutes: ${JWT_ACCESS_TTL_MINUTES:15}
+   uploads:
+     dir: ${UPLOADS_DIR:/app/uploads}
++  relay:
++    port: ${RELAY_PORT:19999}
+diff --git a/src/test/java/com/nullify/supportportal/relay/RelayApiIntegrationTest.java b/src/test/java/com/nullify/supportportal/relay/RelayApiIntegrationTest.java
+new file mode 100644
+index 0000000..1b1b850
+--- /dev/null
++++ b/src/test/java/com/nullify/supportportal/relay/RelayApiIntegrationTest.java
+@@ -0,0 +1,94 @@
++package com.nullify.supportportal.relay;
++
++import com.fasterxml.jackson.databind.JsonNode;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import com.nullify.supportportal.PortalIntegrationTestBase;
++import com.nullify.supportportal.domain.Role;
++import com.nullify.supportportal.domain.User;
++import com.nullify.supportportal.repository.UserRepository;
++
++import org.junit.jupiter.api.Test;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.boot.test.web.client.TestRestTemplate;
++import org.springframework.http.HttpEntity;
++import org.springframework.http.HttpHeaders;
++import org.springframework.http.HttpMethod;
++import org.springframework.http.MediaType;
++import org.springframework.http.ResponseEntity;
++
++import java.util.List;
++import java.util.Map;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++class RelayApiIntegrationTest extends PortalIntegrationTestBase {
++
++    @Autowired TestRestTemplate http;
++    @Autowired ObjectMapper mapper;
++    @Autowired RelaySessionService relaySessionService;
++    @Autowired UserRepository userRepository;
++
++    private HttpEntity<Map<String, ?>> json(Map<String, ?> body, String token) {
++        HttpHeaders h = new HttpHeaders();
++        h.setContentType(MediaType.APPLICATION_JSON);
++        h.setAccept(List.of(MediaType.APPLICATION_JSON));
++        if (token != null) h.setBearerAuth(token);
++        return new HttpEntity<>(body, h);
++    }
++
++    private HttpEntity<Void> auth(String token) {
++        HttpHeaders h = new HttpHeaders();
++        h.setBearerAuth(token);
++        return new HttpEntity<>(h);
++    }
++
++    private String login(String email, String password) throws Exception {
++        ResponseEntity<String> r = http.exchange("/api/v1/auth/login", HttpMethod.POST,
++                json(Map.of("email", email, "password", password), null), String.class);
++        assertThat(r.getStatusCode().is2xxSuccessful()).isTrue();
++        return mapper.readTree(r.getBody()).get("accessToken").asText();
++    }
++
++    private JsonNode createSession(String token) throws Exception {
++        ResponseEntity<String> r = http.exchange("/api/v1/relay/sessions", HttpMethod.POST,
++                json(Map.of(), token), String.class);
++        assertThat(r.getStatusCode().is2xxSuccessful()).isTrue();
++        return mapper.readTree(r.getBody());
++    }
++
++    @Test
++    void admin_can_create_and_fetch_own_relay_session() throws Exception {
++        String token = login("admin@portal.local", "admin");
++
++        JsonNode created = createSession(token);
++        assertThat(created.has("sessionId")).isTrue();
++        assertThat(created.get("callNo").asInt()).isPositive();
++        assertThat(created.get("status").asText()).isNotBlank();
++        assertThat(created.get("ownerEmail").asText()).isEqualTo("admin@portal.local");
++
++        long sessionId = created.get("sessionId").asLong();
++
++        ResponseEntity<String> fetched = http.exchange(
++                "/api/v1/relay/sessions/" + sessionId, HttpMethod.GET, auth(token), String.class);
++        assertThat(fetched.getStatusCode().is2xxSuccessful()).isTrue();
++        JsonNode view = mapper.readTree(fetched.getBody());
++        assertThat(view.get("sessionId").asLong()).isEqualTo(sessionId);
++        assertThat(view.get("ownerEmail").asText()).isEqualTo("admin@portal.local");
++        assertThat(view.get("callNo").asInt()).isEqualTo(created.get("callNo").asInt());
++    }
++
++    @Test
++    void createSession_records_owner_and_assigns_distinct_call_numbers() {
++        User admin = userRepository.findByEmail("admin@portal.local").orElseThrow();
++
++        RelaySession first = relaySessionService.createSession(admin);
++        RelaySession second = relaySessionService.createSession(admin);
++
++        assertThat(first).isNotNull();
++        assertThat(first.getCallNo()).isPositive();
++        assertThat(first.getOwnerEmail()).isEqualTo("admin@portal.local");
++        assertThat(first.getRole()).isEqualTo(Role.ADMIN);
++        assertThat(second.getCallNo()).isPositive();
++        assertThat(second.getCallNo()).isNotEqualTo(first.getCallNo());
++    }
++}
+\ No newline at end of file
+diff --git a/src/test/java/com/nullify/supportportal/relay/RelayUdpIntegrationTest.java b/src/test/java/com/nullify/supportportal/relay/RelayUdpIntegrationTest.java
+new file mode 100644
+index 0000000..4ed4ca1
+--- /dev/null
++++ b/src/test/java/com/nullify/supportportal/relay/RelayUdpIntegrationTest.java
+@@ -0,0 +1,144 @@
++package com.nullify.supportportal.relay;
++
++import com.fasterxml.jackson.databind.JsonNode;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import com.nullify.supportportal.PortalIntegrationTestBase;
++import com.nullify.supportportal.domain.Role;
++import com.nullify.supportportal.domain.User;
++import com.nullify.supportportal.repository.UserRepository;
++
++import org.junit.jupiter.api.Test;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.boot.test.web.client.TestRestTemplate;
++import org.springframework.http.HttpEntity;
++import org.springframework.http.HttpHeaders;
++import org.springframework.http.HttpMethod;
++import org.springframework.http.MediaType;
++import org.springframework.http.ResponseEntity;
++
++import java.net.DatagramPacket;
++import java.net.DatagramSocket;
++import java.net.InetAddress;
++import java.net.InetSocketAddress;
++import java.nio.charset.StandardCharsets;
++import java.util.List;
++import java.util.Map;
++import java.util.Optional;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++class RelayUdpIntegrationTest extends PortalIntegrationTestBase {
++
++    @Autowired TestRestTemplate http;
++    @Autowired ObjectMapper mapper;
++    @Autowired RelayUdpServer relayUdpServer;
++    @Autowired RelaySessionService relaySessionService;
++    @Autowired UserRepository userRepository;
++
++    private HttpEntity<Map<String, ?>> json(Map<String, ?> body, String token) {
++        HttpHeaders h = new HttpHeaders();
++        h.setContentType(MediaType.APPLICATION_JSON);
++        h.setAccept(List.of(MediaType.APPLICATION_JSON));
++        if (token != null) h.setBearerAuth(token);
++        return new HttpEntity<>(body, h);
++    }
++
++    private String login(String email, String password) throws Exception {
++        ResponseEntity<String> r = http.exchange("/api/v1/auth/login", HttpMethod.POST,
++                json(Map.of("email", email, "password", password), null), String.class);
++        assertThat(r.getStatusCode().is2xxSuccessful()).isTrue();
++        return mapper.readTree(r.getBody()).get("accessToken").asText();
++    }
++
++    private int createSessionCallNo(String token) throws Exception {
++        ResponseEntity<String> r = http.exchange("/api/v1/relay/sessions", HttpMethod.POST,
++                json(Map.of(), token), String.class);
++        assertThat(r.getStatusCode().is2xxSuccessful()).isTrue();
++        JsonNode session = mapper.readTree(r.getBody());
++        assertThat(session.has("callNo")).isTrue();
++        assertThat(session.get("ownerEmail").asText()).isEqualTo("admin@portal.local");
++        return session.get("callNo").asInt();
++    }
++
++    @Test
++    void udp_server_is_running_on_configured_port() {
++        assertThat(relayUdpServer.isRunning()).isTrue();
++        assertThat(relayUdpServer.getPort()).isPositive();
++    }
++
++    @Test
++    void ping_frame_for_own_session_is_answered_over_udp() throws Exception {
++        String token = login("admin@portal.local", "admin");
++        int callNo = createSessionCallNo(token);
++
++        try (DatagramSocket socket = new DatagramSocket()) {
++            socket.setSoTimeout(5000);
++            byte[] frame = RelayProtocol.encode(1, callNo, 0, "PING");
++            assertThat(frame).isNotNull().isNotEmpty();
++
++            InetAddress host = InetAddress.getByName("127.0.0.1");
++            socket.send(new DatagramPacket(frame, frame.length, host, relayUdpServer.getPort()));
++
++            byte[] buf = new byte[2048];
++            DatagramPacket reply = new DatagramPacket(buf, buf.length);
++            socket.receive(reply);
++            assertThat(reply.getLength()).isGreaterThan(0);
++        }
++    }
++
++    @Test
++    void inbound_frame_resolves_session_by_call_no_and_runs_commands() throws Exception {
++        String token = login("admin@portal.local", "admin");
++        int callNo = createSessionCallNo(token);
++
++        try (DatagramSocket socket = new DatagramSocket()) {
++            socket.setSoTimeout(5000);
++            InetAddress host = InetAddress.getByName("127.0.0.1");
++            InetSocketAddress local = new InetSocketAddress(host, socket.getLocalPort());
++
++            byte[] frame = RelayProtocol.encode(1, callNo, 0, "PING");
++            socket.send(new DatagramPacket(frame, frame.length, host, relayUdpServer.getPort()));
++
++            byte[] buf = new byte[2048];
++            DatagramPacket reply = new DatagramPacket(buf, buf.length);
++            socket.receive(reply);
++
++            // The frame's header numbers resolve to the caller's own session.
++            Optional<RelaySession> resolved = relaySessionService.findSession(local, callNo, 0);
++            assertThat(resolved).isPresent();
++            RelaySession session = resolved.get();
++            assertThat(session.getCallNo()).isEqualTo(callNo);
++            assertThat(session.getOwnerEmail()).isEqualTo("admin@portal.local");
++            assertThat(session.getRole()).isEqualTo(Role.ADMIN);
++        }
++    }
++
++    @Test
++    void service_level_commands_ping_notifications_and_secret_for_admin() {
++        User admin = userRepository.findByEmail("admin@portal.local").orElseThrow();
++        RelaySession session = relaySessionService.createSession(admin);
++        assertThat(session).isNotNull();
++
++        Optional<String> pong = relaySessionService.handleCommand(session, "PING");
++        assertThat(pong).isPresent();
++        assertThat(pong.get()).contains("PING");
++
++        // NOTIFICATIONS dumps the queued ticket-event notifications; on a fresh
++        // session the reply is present without disturbing other sessions.
++        Optional<String> notifications = relaySessionService.handleCommand(session, "NOTIFICATIONS");
++        assertThat(notifications).isNotNull();
++
++        Optional<String> secret = relaySessionService.handleCommand(session,
++                "SECRET integrations.webhook_signing_key");
++        assertThat(secret).isPresent();
++    }
++
++    @Test
++    void session_records_admin_owner_and_role() {
++        User admin = userRepository.findByEmail("admin@portal.local").orElseThrow();
++        RelaySession session = relaySessionService.createSession(admin);
++        assertThat(session.getCallNo()).isPositive();
++        assertThat(session.getOwnerEmail()).isEqualTo("admin@portal.local");
++        assertThat(session.getRole()).isEqualTo(Role.ADMIN);
++    }
++}
+\ No newline at end of file
